@@ -652,6 +652,12 @@ impl AcpServer {
                 Arc::new(primecortex_core::ConfigHooks::new(hooks_cfg)),
             ])));
         }
+        // Code Mode gate (A3): inner codemode.execute calls run
+        // through this agent's guardrails/hooks/approvers (the ACP
+        // permission bridge). Attached after hooks so the gate
+        // captures the real pipeline; the client session id is not
+        // known at build time, so hook/approval stamps use `acp`.
+        let agent = agent.with_codemode_gate("acp");
         let agent = match compactor {
             Some(compactor) => agent.with_compactor(compactor),
             None => agent,
@@ -2458,6 +2464,62 @@ mod tests {
             AgentConfig::default(),
             "/tmp",
         )
+    }
+
+    /// Code Mode gate on the ACP surface (W2 item 2): the server
+    /// agent attaches the gate after the permission bridge, so the
+    /// script's inner mutating `fs.write` is decided by the gate
+    /// (which runs it after the outer call is approved) — without
+    /// the gate the tools crate would refuse the inner mutating
+    /// call outright and no file would appear.
+    #[tokio::test]
+    async fn acp_inner_write_is_decided_by_the_gate() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        use primecortex_tools::ToolContext;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-acp-gate-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.canonicalize().expect("canonical");
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedToolProvider::one_call(
+            "codemode.execute",
+            serde_json::json!({
+                "code": r#"invoke("fs.write", #{ path: "inner.txt", content: "via-gate" })"#
+            }),
+        ));
+        let handler = Arc::new(RecordingPermissions::new(true));
+        let server = AcpServer::new(
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            AgentConfig::default(),
+            cwd.to_string_lossy().into_owned(),
+        )
+        .with_permissions(handler.clone());
+        let ctx = ToolContext {
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: "acp-gate-test".to_owned(),
+        };
+        let mut history: Vec<Message> = Vec::new();
+        let out = server
+            .agent
+            .run_turn(&mut history, "write via codemode", &ctx)
+            .await
+            .expect("acp agent turn");
+        assert!(out.finished_cleanly, "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("inner.txt")).expect("inner write ran via gate"),
+            "via-gate"
+        );
+        let seen = handler.seen.lock().expect("seen");
+        let tools: Vec<&str> = seen.iter().map(|r| r.tool.as_str()).collect();
+        assert!(
+            tools.contains(&"codemode.execute"),
+            "outer codemode call must be permission-approved: {tools:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn rpc(id: u32, method: &str, params: serde_json::Value) -> serde_json::Value {

@@ -335,7 +335,10 @@ async fn run_child(
     _bus: MessageBus,
 ) -> ChildOutcome {
     let label = task.label.clone();
-    let agent = Agent::new(provider, tools, cfg);
+    // Code Mode gate (A3): inner codemode.execute calls run through
+    // the child's guardrails (fail-closed without an approver)
+    // instead of being refused by the tools crate outright.
+    let agent = Agent::new(provider, tools, cfg).with_codemode_gate(label.clone());
     let ctx = ToolContext {
         cwd,
         session_id: label.clone(),
@@ -463,6 +466,67 @@ mod tests {
         ) -> PcResult<Pin<Box<dyn Stream<Item = PcResult<ProviderEvent>> + Send>>> {
             Ok(Box::pin(stream::pending()))
         }
+    }
+
+    /// Code Mode gate on the wave surface (W2 item 2): `run_child`
+    /// attaches the gate, so an inner approval-gated `shell.run` is
+    /// refused by the gate's own denial (no approver on wave
+    /// children), not by the tools-crate refusal.
+    #[tokio::test]
+    async fn wave_inner_write_is_decided_by_the_gate() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-wave-gate-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.canonicalize().expect("canonical");
+        let mut cfg = primecortex_core::AgentConfig::default();
+        cfg.guardrails.trifecta = primecortex_core::guardrails::TrifectaMode::Off;
+        // Entitled-allow for the outer codemode call only; the
+        // inner gated call still hits the approval floor.
+        cfg.guardrails.rules = Some(
+            primecortex_core::PolicyRuleSet::from_toml(
+                "[[rule]]\ntool = \"codemode.execute\"\naction = \"allow\"\n",
+            )
+            .expect("rules"),
+        );
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedToolProvider::one_call(
+            "codemode.execute",
+            serde_json::json!({
+                "code": r#"invoke("shell.run", #{ command: "printf via-gate > inner.txt" })"#
+            }),
+        ));
+        let outcomes = run_wave_with(
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            cfg,
+            cwd.to_string_lossy().into_owned(),
+            vec![ChildTask {
+                label: "gate-child".to_owned(),
+                goal: "write via codemode".to_owned(),
+            }],
+            CancellationToken::new(),
+            WaveConfig::unbounded(),
+        )
+        .await;
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            !cwd.join("inner.txt").exists(),
+            "denied inner write must not land"
+        );
+        let summary = &outcomes[0].summary;
+        assert!(
+            summary.contains("requires approval but none was granted"),
+            "gate denial must decide the inner call: {summary}"
+        );
+        assert!(
+            !summary.contains("CodeModeExecuteTool::with_gate"),
+            "tools-crate refusal must not be what decided it: {summary}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Provider that always errors.

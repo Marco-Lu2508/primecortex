@@ -231,10 +231,12 @@ pub async fn run_team(
         goal.trim()
     );
 
-    let synth_agent = Agent::new(provider, tools, cfg);
+    let synth_session_id = format!("team-{}-synth", team.name);
+    // Code Mode gate (A3): same policy surface as the wave members.
+    let synth_agent = Agent::new(provider, tools, cfg).with_codemode_gate(synth_session_id.clone());
     let synth_ctx = ToolContext {
         cwd: workdir,
-        session_id: format!("team-{}-synth", team.name),
+        session_id: synth_session_id,
     };
     let mut synth_history = Vec::new();
     let synth_out = synth_agent

@@ -61,6 +61,82 @@ impl Provider for FakeProvider {
     }
 }
 
+/// Scripted provider for agent-loop tests: streams one fixed tool
+/// call on the first turn, then echoes the last request message
+/// (usually the tool result) as plain text and stops. Lets surface
+/// tests assert on what the loop fed back after a gated tool call
+/// without a bespoke provider per crate.
+#[derive(Debug, Clone)]
+pub struct ScriptedToolProvider {
+    slug: String,
+    model: String,
+    /// Tool calls streamed on the first turn only.
+    pub tool_calls: Vec<super::ToolCallRequest>,
+    turns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ScriptedToolProvider {
+    /// A provider that makes one `name` tool call (with `arguments`)
+    /// on its first turn, then echoes the last message as text.
+    #[must_use]
+    pub fn one_call(name: impl Into<String>, arguments: serde_json::Value) -> Self {
+        Self {
+            slug: "fake".to_owned(),
+            model: "fake-model".to_owned(),
+            tool_calls: vec![super::ToolCallRequest {
+                id: "scripted-1".to_owned(),
+                name: name.into(),
+                arguments,
+            }],
+            turns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for ScriptedToolProvider {
+    fn slug(&self) -> &str {
+        &self.slug
+    }
+
+    fn default_model(&self) -> &str {
+        &self.model
+    }
+
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
+        use std::sync::atomic::Ordering;
+        let first = self.turns.fetch_add(1, Ordering::SeqCst) == 0;
+        let mut events = Vec::new();
+        if first {
+            for call in &self.tool_calls {
+                events.push(Ok(ProviderEvent::ToolCall(call.clone())));
+            }
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "tool_calls".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+        } else {
+            let echo = req
+                .messages
+                .last()
+                .map(|m| serde_json::to_string(&m.content).unwrap_or_default())
+                .unwrap_or_default();
+            let echo: String = echo.chars().take(4000).collect();
+            events.push(Ok(ProviderEvent::TextDelta(echo)));
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+        }
+        Ok(Box::pin(stream::iter(events)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

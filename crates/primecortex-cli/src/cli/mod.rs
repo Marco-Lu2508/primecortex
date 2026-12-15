@@ -32,6 +32,8 @@ pub mod provider;
 pub mod usage;
 
 #[cfg(test)]
+mod codemode_gate_tests;
+#[cfg(test)]
 mod flags_table_tests;
 
 pub(crate) use agent_build::*;

@@ -237,6 +237,7 @@ pub fn tui_agent(
     session: Session,
     tx: mpsc::Sender<WorkerMsg>,
 ) -> Agent {
+    let session_id = session.id.to_string();
     let sink: Arc<dyn SessionSink> = Arc::new(TuiPersistSink { store, session });
     let observer: primecortex_core::SharedTurnObserver =
         Arc::new(ChannelObserver { tx: tx.clone() });
@@ -246,6 +247,9 @@ pub fn tui_agent(
         .with_sink(sink)
         .with_observer(observer)
         .with_async_approver(approver)
+        // Code Mode gate (A3): last, so the gate captures the TUI
+        // async approver installed above.
+        .with_codemode_gate(session_id)
 }
 
 #[must_use]
@@ -255,9 +259,15 @@ pub fn tui_agent_without_approver(
     session: Session,
     tx: mpsc::Sender<WorkerMsg>,
 ) -> Agent {
+    let session_id = session.id.to_string();
     let sink: Arc<dyn SessionSink> = Arc::new(TuiPersistSink { store, session });
     let observer: primecortex_core::SharedTurnObserver = Arc::new(ChannelObserver { tx });
-    agent.with_sink(sink).with_observer(observer)
+    agent
+        .with_sink(sink)
+        .with_observer(observer)
+        // Code Mode gate (A3): captures the sync approver the
+        // factory installed for --approve-all/--deny-gated turns.
+        .with_codemode_gate(session_id)
 }
 
 /// Live TUI runtime: pure state + persistence/provider/hub handles.
@@ -1657,6 +1667,67 @@ mod tests {
                 tx,
             )
         })
+    }
+
+    /// Code Mode gate on the TUI surface (W2 item 2): `tui_agent`
+    /// attaches the gate after installing the channel approver, so
+    /// an inner mutating `fs.write` runs when the (test) user
+    /// approves both the outer codemode call and the inner write.
+    #[tokio::test]
+    async fn tui_agent_inner_write_runs_through_the_gate() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        use primecortex_tools::ToolContext;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-tui-gate-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.canonicalize().expect("canonical");
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let provider: Arc<dyn primecortex_provider::Provider> =
+            Arc::new(ScriptedToolProvider::one_call(
+                "codemode.execute",
+                serde_json::json!({
+                    "code": r#"invoke("fs.write", #{ path: "inner.txt", content: "via-gate" })"#
+                }),
+            ));
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if let WorkerMsg::ApprovalAsk { responder, .. } = msg {
+                    let _ = responder.send(true);
+                }
+            }
+        });
+        let session = Session::new_draft("fake", "fake-model", cwd.to_string_lossy().as_ref());
+        let agent = tui_agent(
+            Agent::new(
+                provider,
+                Arc::new(builtin_registry()),
+                AgentConfig::default(),
+            ),
+            store,
+            session.clone(),
+            tx,
+        );
+        let ctx = ToolContext {
+            cwd: cwd.to_string_lossy().into_owned(),
+            session_id: session.id.to_string(),
+        };
+        let mut history: Vec<Message> = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "write via codemode", &ctx)
+            .await
+            .expect("tui turn");
+        drain.abort();
+        assert!(out.finished_cleanly, "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("inner.txt")).expect("inner write ran via gate"),
+            "via-gate"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

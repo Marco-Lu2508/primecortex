@@ -273,7 +273,10 @@ pub(crate) async fn run_one_batch_task(
     task: BatchTaskItem,
 ) -> BatchRecord {
     let started = std::time::Instant::now();
-    let agent = Agent::new(provider, tools, cfg);
+    // Code Mode gate (A3): inner codemode.execute calls run through
+    // guardrails (fail-closed without an approver on this surface).
+    let agent =
+        Agent::new(provider, tools, cfg).with_codemode_gate(format!("batch-{}", task.index));
     let ctx = ToolContext {
         cwd,
         session_id: format!("batch-{}", task.index),

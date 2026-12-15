@@ -762,6 +762,9 @@ pub fn reflector_agent(
             ..AgentConfig::default()
         },
     )
+    // Code Mode gate (A3): the reflector turn runs over the full
+    // registry (codemode included) on the refine surface.
+    .with_codemode_gate("reflector")
 }
 
 /// Convenience: plan + parse in two calls (used by the CLI and tests).

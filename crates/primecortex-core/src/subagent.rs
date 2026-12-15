@@ -543,7 +543,10 @@ impl SubagentManager {
         };
         tokio::spawn(async move {
             let agent = approvers
-                .apply_to(Agent::new(provider, child_tools, cfg).with_steer_queue(steer_queue));
+                .apply_to(Agent::new(provider, child_tools, cfg).with_steer_queue(steer_queue))
+                // Code Mode gate (A3): after the inherited approvers
+                // so inner codemode calls run through them.
+                .with_codemode_gate(child_ctx.session_id.clone());
             let mut history = Vec::new();
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, child_cancel.clone())
@@ -648,8 +651,10 @@ impl SubagentManager {
         tokio::spawn(async move {
             // A resumed child keeps the approvers it was spawned
             // with (finding A5) — continue never widens its rights.
-            let agent =
-                approvers.apply_to(Agent::new(provider, tools, cfg).with_steer_queue(steer_queue));
+            let agent = approvers
+                .apply_to(Agent::new(provider, tools, cfg).with_steer_queue(steer_queue))
+                // Code Mode gate (A3): after the inherited approvers.
+                .with_codemode_gate(child_ctx.session_id.clone());
             let mut history = history;
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, cancel)

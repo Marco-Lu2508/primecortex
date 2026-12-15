@@ -916,7 +916,10 @@ async fn fire_one_turn(
         Arc::clone(&cfg.tools),
         cfg.cfg.clone(),
     )
-    .with_approver(Arc::clone(&cfg.approver));
+    .with_approver(Arc::clone(&cfg.approver))
+    // Code Mode gate (A3): inner codemode.execute calls run through
+    // the ticker approver instead of being refused outright.
+    .with_codemode_gate(session.id.to_string());
     let ctx = primecortex_tools::ToolContext {
         cwd: job_cwd.clone(),
         session_id: session.id.to_string(),
@@ -1004,7 +1007,10 @@ pub async fn fire_heartbeat_if_due(
         Arc::clone(&cfg.tools),
         cfg.cfg.clone(),
     )
-    .with_approver(Arc::clone(&cfg.approver));
+    .with_approver(Arc::clone(&cfg.approver))
+    // Code Mode gate (A3): inner codemode.execute calls run through
+    // the ticker approver instead of being refused outright.
+    .with_codemode_gate(session.id.to_string());
     let ctx = primecortex_tools::ToolContext {
         cwd: cfg.default_cwd.clone(),
         session_id: session.id.to_string(),
@@ -1314,6 +1320,57 @@ mod tests {
         assert_eq!(runs[0].outcome, RunOutcomeKind::Success);
         let text = std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read");
         assert!(text.contains("\"status\": \"success\""), "got: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Code Mode gate on the schedule ticker surface (W2 item 2):
+    /// `fire_one_turn` attaches the gate after the ticker approver,
+    /// so an inner mutating `fs.write` runs when the ticker
+    /// approver approves (without the gate the tools crate would
+    /// refuse it outright and no file would appear).
+    #[tokio::test]
+    async fn ticker_inner_write_runs_through_the_gate() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-cli-ticker-gate-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.canonicalize().expect("canonical");
+        let reg = open_job_registry(&dir).expect("registry");
+        let job = reg
+            .create(NewJob::new(
+                "gate",
+                "* * * * * *",
+                "UTC",
+                "write via codemode",
+            ))
+            .await
+            .expect("create");
+        let provider: Arc<dyn primecortex_provider::Provider> =
+            Arc::new(ScriptedToolProvider::one_call(
+                "codemode.execute",
+                serde_json::json!({
+                    "code": r#"invoke("fs.write", #{ path: "inner.txt", content: "via-gate" })"#
+                }),
+            ));
+        let cfg = TickerConfig::new(
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            primecortex_core::AgentConfig::default(),
+            approve_all_approver(),
+            cwd.to_string_lossy().into_owned(),
+            Duration::from_secs(30),
+        );
+        let fired = fire_one_turn(&reg, &cfg, &job).await.expect("fire");
+        assert_eq!(fired.status, "success", "{fired:?}");
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("inner.txt")).expect("inner write ran via gate"),
+            "via-gate"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

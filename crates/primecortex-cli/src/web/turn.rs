@@ -604,7 +604,14 @@ impl TurnRunner for AgentTurnRunner {
                 hub: approvals,
                 events,
             });
-            let agent = agent.with_observer(observer).with_async_approver(approver);
+            let agent = agent
+                .with_observer(observer)
+                .with_async_approver(approver)
+                // Code Mode gate (A3): inner codemode.execute calls run
+                // through this agent's guardrails/hooks/approvers.
+                // Attached after the async approver so the gate
+                // captures the real approval path.
+                .with_codemode_gate(session_id.to_string());
             let ctx = ToolContext {
                 cwd: cwd.to_owned(),
                 session_id: session_id.to_string(),

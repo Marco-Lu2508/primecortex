@@ -514,7 +514,10 @@ pub(crate) async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
                                 )
                             });
                         let agent =
-                            Agent::new(Arc::clone(&provider), Arc::clone(&tools), cfg.clone());
+                            Agent::new(Arc::clone(&provider), Arc::clone(&tools), cfg.clone())
+                                // Code Mode gate (A3): inner calls run
+                                // through guardrails, fail-closed here.
+                                .with_codemode_gate(session.id.to_string());
                         let ctx = ToolContext {
                             cwd: workdir.clone(),
                             session_id: session.id.to_string(),
