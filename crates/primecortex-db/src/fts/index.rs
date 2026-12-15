@@ -3,11 +3,8 @@
 //! more than 25% of a list is tombstones.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 
-use super::FtsDef;
 use super::tokenize::tokenize;
-use crate::maintainer::Maintainer;
 
 /// One posting: document sequence and in-document term frequency.
 /// Tombstoned postings stay in the list until compaction.
@@ -209,89 +206,6 @@ impl FtsTable {
         self.live_docs = 0;
         for (key, value) in entries {
             self.apply_put(key, None, value);
-        }
-    }
-}
-
-/// Multi-table full-text maintainer, notified on every applied
-/// put/delete through the [`Maintainer`] trait.
-pub struct FtsMaintainer {
-    pub(crate) tables: Mutex<HashMap<String, FtsTable>>,
-}
-
-impl Default for FtsMaintainer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FtsMaintainer {
-    /// Create an empty maintainer.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            tables: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Register (or, with `None`, unregister) the FTS definition for
-    /// `table`, dropping any current index data for it.
-    pub fn register_table(&self, table: &str, def: Option<&FtsDef>) {
-        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        match def {
-            Some(def) => {
-                tables.insert(table.to_string(), FtsTable::new(def.extract.clone()));
-            }
-            None => {
-                tables.remove(table);
-            }
-        }
-    }
-
-    /// Whether `table` has an FTS definition registered.
-    #[must_use]
-    pub fn is_registered(&self, table: &str) -> bool {
-        self.tables
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(table)
-    }
-
-    /// Approximate total resident bytes of all registered indexes.
-    #[must_use]
-    pub fn memory_bytes(&self) -> u64 {
-        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        tables.values().map(FtsTable::memory_bytes).sum()
-    }
-
-    /// Total live documents across registered tables.
-    #[must_use]
-    pub fn live_docs(&self) -> u64 {
-        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        tables.values().map(FtsTable::live_docs).sum()
-    }
-}
-
-impl Maintainer for FtsMaintainer {
-    fn on_put(&self, table: &str, key: &[u8], old: Option<&[u8]>, new: &[u8]) {
-        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = tables.get_mut(table) {
-            index.apply_put(key, old, new);
-        }
-    }
-
-    fn on_delete(&self, table: &str, key: &[u8], old: &[u8]) {
-        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = tables.get_mut(table) {
-            index.apply_delete(key, old);
-        }
-    }
-
-    fn rebuild(&self, table: &str, iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>) {
-        let entries: Vec<(Vec<u8>, Vec<u8>)> = iter.collect();
-        let mut tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = tables.get_mut(table) {
-            index.rebuild(&entries);
         }
     }
 }

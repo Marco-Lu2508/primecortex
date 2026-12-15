@@ -4,7 +4,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
-use super::index::{FtsMaintainer, FtsTable};
+use super::FtsMaintainer;
+use super::index::FtsTable;
 use super::tokenize::tokenize;
 
 /// BM25 `k1` (term-frequency saturation).
