@@ -1,9 +1,17 @@
 //! Static UI assets (T6): the split web frontend under `ui/`
-//! (`index.html`, `app.css` + `css/*.css`, `js/*.js` ES modules),
+//! (`app.css` + `css/*.css`, `js/*.js` ES modules, plus the
+//! `html/*.html` shell partials assembled in `web/mod.rs`),
 //! embedded at compile time with `include_str!` -- no build step,
 //! no filesystem reads at runtime. Served ungated like the HTML
 //! shell itself (the API behind the UI stays token-gated); the
 //! bodies contain no secrets, only markup/styles/code.
+//!
+//! `UI_ASSETS` is the single allowlist table (path, content type,
+//! body); the orphan test in `web/tests/ui_assets.rs` walks the
+//! `ui/` tree and fails if a served-type file is missing from the
+//! table or a table entry has no file. Every asset response
+//! carries `Cache-Control: no-cache` so a browser never mixes
+//! module versions after a binary upgrade.
 
 use super::*;
 
@@ -70,94 +78,105 @@ const ASSET_JS_VAULT_JS: &str = include_str!("../ui/js/vault.js");
 const ASSET_JS_WORKGROUP_JS: &str = include_str!("../ui/js/workgroup.js");
 const ASSET_JS_WORKSPACE_JS: &str = include_str!("../ui/js/workspace.js");
 
+/// One embedded UI asset: its path below `/ui/` (e.g.
+/// `js/main.js`), the `Content-Type` it is served with, and
+/// its compile-time-embedded body.
+#[derive(Debug)]
+pub(crate) struct UiAsset {
+    /// Path below `/ui/`.
+    pub(crate) path: &'static str,
+    /// `Content-Type` header value for this asset.
+    pub(crate) content_type: &'static str,
+    /// Embedded body.
+    pub(crate) body: &'static str,
+}
+
+/// Every served UI asset, keyed by path below `/ui/`.
+pub(crate) const UI_ASSETS: &[UiAsset] = &[
+    UiAsset { path: "app.css", content_type: "text/css; charset=utf-8", body: ASSET_APP_CSS },
+    UiAsset { path: "css/components.css", content_type: "text/css; charset=utf-8", body: ASSET_CSS_COMPONENTS_CSS },
+    UiAsset { path: "css/overrides.css", content_type: "text/css; charset=utf-8", body: ASSET_CSS_OVERRIDES_CSS },
+    UiAsset { path: "css/views.css", content_type: "text/css; charset=utf-8", body: ASSET_CSS_VIEWS_CSS },
+    UiAsset { path: "js/api.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_API_JS },
+    UiAsset { path: "js/approval-mode.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_APPROVAL_MODE_JS },
+    UiAsset { path: "js/approvals.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_APPROVALS_JS },
+    UiAsset { path: "js/attachments.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_ATTACHMENTS_JS },
+    UiAsset { path: "js/audit.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_AUDIT_JS },
+    UiAsset { path: "js/auth-overlay.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_AUTH_OVERLAY_JS },
+    UiAsset { path: "js/browser-view.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_BROWSER_VIEW_JS },
+    UiAsset { path: "js/canvas.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_CANVAS_JS },
+    UiAsset { path: "js/composer.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_COMPOSER_JS },
+    UiAsset { path: "js/core-head.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_CORE_HEAD_JS },
+    UiAsset { path: "js/core-views.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_CORE_VIEWS_JS },
+    UiAsset { path: "js/dictation.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_DICTATION_JS },
+    UiAsset { path: "js/effort.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_EFFORT_JS },
+    UiAsset { path: "js/i18n.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_I18N_JS },
+    UiAsset { path: "js/inbox.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_INBOX_JS },
+    UiAsset { path: "js/inspector.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_INSPECTOR_JS },
+    UiAsset { path: "js/live-call.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_LIVE_CALL_JS },
+    UiAsset { path: "js/main.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MAIN_JS },
+    UiAsset { path: "js/markdown.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MARKDOWN_JS },
+    UiAsset { path: "js/mcp.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MCP_JS },
+    UiAsset { path: "js/media-suite.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MEDIA_SUITE_JS },
+    UiAsset { path: "js/memory-graph.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MEMORY_GRAPH_JS },
+    UiAsset { path: "js/memory.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MEMORY_JS },
+    UiAsset { path: "js/mentions.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MENTIONS_JS },
+    UiAsset { path: "js/modals.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MODALS_JS },
+    UiAsset { path: "js/modelpicker.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_MODELPICKER_JS },
+    UiAsset { path: "js/plugins-a.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PLUGINS_A_JS },
+    UiAsset { path: "js/plugins-b.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PLUGINS_B_JS },
+    UiAsset { path: "js/plugins-oauth-done.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PLUGINS_OAUTH_DONE_JS },
+    UiAsset { path: "js/plugins-view.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PLUGINS_VIEW_JS },
+    UiAsset { path: "js/pcm-worklet.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PCM_WORKLET_JS },
+    UiAsset { path: "js/proactive-cards.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PROACTIVE_CARDS_JS },
+    UiAsset { path: "js/providers-a.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PROVIDERS_A_JS },
+    UiAsset { path: "js/providers-b.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_PROVIDERS_B_JS },
+    UiAsset { path: "js/remote.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_REMOTE_JS },
+    UiAsset { path: "js/routines.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_ROUTINES_JS },
+    UiAsset { path: "js/rules.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_RULES_JS },
+    UiAsset { path: "js/sanitize.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SANITIZE_JS },
+    UiAsset { path: "js/schedules.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SCHEDULES_JS },
+    UiAsset { path: "js/sessions.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SESSIONS_JS },
+    UiAsset { path: "js/settings-ui.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SETTINGS_UI_JS },
+    UiAsset { path: "js/skills.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SKILLS_JS },
+    UiAsset { path: "js/split-browser-a.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SPLIT_BROWSER_A_JS },
+    UiAsset { path: "js/split-browser-b.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SPLIT_BROWSER_B_JS },
+    UiAsset { path: "js/split-drag.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SPLIT_DRAG_JS },
+    UiAsset { path: "js/split-mirror.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SPLIT_MIRROR_JS },
+    UiAsset { path: "js/split-pane.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SPLIT_PANE_JS },
+    UiAsset { path: "js/split-tabs.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SPLIT_TABS_JS },
+    UiAsset { path: "js/state.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_STATE_JS },
+    UiAsset { path: "js/subagents.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_SUBAGENTS_JS },
+    UiAsset { path: "js/team-knowledge.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_TEAM_KNOWLEDGE_JS },
+    UiAsset { path: "js/teams.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_TEAMS_JS },
+    UiAsset { path: "js/terminal-core.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_TERMINAL_CORE_JS },
+    UiAsset { path: "js/terminal-ws.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_TERMINAL_WS_JS },
+    UiAsset { path: "js/themes.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_THEMES_JS },
+    UiAsset { path: "js/vault.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_VAULT_JS },
+    UiAsset { path: "js/workgroup.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_WORKGROUP_JS },
+    UiAsset { path: "js/workspace.js", content_type: "text/javascript; charset=utf-8", body: ASSET_JS_WORKSPACE_JS },
+];
+
 /// Serve one embedded UI asset by its path below `/ui/`
-/// (e.g. `js/main.js`, `app.css`, `css/views.css`).
-/// Unknown paths and any `..` segment are a 404: the match table
-/// is allowlist-only, so traversal strings simply never match.
+/// (e.g. `js/main.js`, `app.css`, `css/views.css`) with
+/// `Cache-Control: no-cache`. Unknown paths and any `..`
+/// segment are a 404: the table is allowlist-only, so
+/// traversal strings simply never match.
 pub(crate) async fn ui_asset(AxPath(asset): AxPath<String>) -> Response {
-    let (body, content_type): (&str, &str) = match asset.as_str() {
-        "app.css" => (ASSET_APP_CSS, "text/css; charset=utf-8"),
-        "css/components.css" => (ASSET_CSS_COMPONENTS_CSS, "text/css; charset=utf-8"),
-        "css/overrides.css" => (ASSET_CSS_OVERRIDES_CSS, "text/css; charset=utf-8"),
-        "css/views.css" => (ASSET_CSS_VIEWS_CSS, "text/css; charset=utf-8"),
-        "js/api.js" => (ASSET_JS_API_JS, "text/javascript; charset=utf-8"),
-        "js/approval-mode.js" => (ASSET_JS_APPROVAL_MODE_JS, "text/javascript; charset=utf-8"),
-        "js/approvals.js" => (ASSET_JS_APPROVALS_JS, "text/javascript; charset=utf-8"),
-        "js/attachments.js" => (ASSET_JS_ATTACHMENTS_JS, "text/javascript; charset=utf-8"),
-        "js/audit.js" => (ASSET_JS_AUDIT_JS, "text/javascript; charset=utf-8"),
-        "js/auth-overlay.js" => (ASSET_JS_AUTH_OVERLAY_JS, "text/javascript; charset=utf-8"),
-        "js/browser-view.js" => (ASSET_JS_BROWSER_VIEW_JS, "text/javascript; charset=utf-8"),
-        "js/canvas.js" => (ASSET_JS_CANVAS_JS, "text/javascript; charset=utf-8"),
-        "js/composer.js" => (ASSET_JS_COMPOSER_JS, "text/javascript; charset=utf-8"),
-        "js/core-head.js" => (ASSET_JS_CORE_HEAD_JS, "text/javascript; charset=utf-8"),
-        "js/core-views.js" => (ASSET_JS_CORE_VIEWS_JS, "text/javascript; charset=utf-8"),
-        "js/dictation.js" => (ASSET_JS_DICTATION_JS, "text/javascript; charset=utf-8"),
-        "js/effort.js" => (ASSET_JS_EFFORT_JS, "text/javascript; charset=utf-8"),
-        "js/i18n.js" => (ASSET_JS_I18N_JS, "text/javascript; charset=utf-8"),
-        "js/inbox.js" => (ASSET_JS_INBOX_JS, "text/javascript; charset=utf-8"),
-        "js/inspector.js" => (ASSET_JS_INSPECTOR_JS, "text/javascript; charset=utf-8"),
-        "js/live-call.js" => (ASSET_JS_LIVE_CALL_JS, "text/javascript; charset=utf-8"),
-        "js/main.js" => (ASSET_JS_MAIN_JS, "text/javascript; charset=utf-8"),
-        "js/markdown.js" => (ASSET_JS_MARKDOWN_JS, "text/javascript; charset=utf-8"),
-        "js/mcp.js" => (ASSET_JS_MCP_JS, "text/javascript; charset=utf-8"),
-        "js/media-suite.js" => (ASSET_JS_MEDIA_SUITE_JS, "text/javascript; charset=utf-8"),
-        "js/memory-graph.js" => (ASSET_JS_MEMORY_GRAPH_JS, "text/javascript; charset=utf-8"),
-        "js/memory.js" => (ASSET_JS_MEMORY_JS, "text/javascript; charset=utf-8"),
-        "js/mentions.js" => (ASSET_JS_MENTIONS_JS, "text/javascript; charset=utf-8"),
-        "js/modals.js" => (ASSET_JS_MODALS_JS, "text/javascript; charset=utf-8"),
-        "js/modelpicker.js" => (ASSET_JS_MODELPICKER_JS, "text/javascript; charset=utf-8"),
-        "js/plugins-a.js" => (ASSET_JS_PLUGINS_A_JS, "text/javascript; charset=utf-8"),
-        "js/plugins-b.js" => (ASSET_JS_PLUGINS_B_JS, "text/javascript; charset=utf-8"),
-        "js/plugins-oauth-done.js" => (
-            ASSET_JS_PLUGINS_OAUTH_DONE_JS,
-            "text/javascript; charset=utf-8",
-        ),
-        "js/plugins-view.js" => (ASSET_JS_PLUGINS_VIEW_JS, "text/javascript; charset=utf-8"),
-        "js/pcm-worklet.js" => (ASSET_JS_PCM_WORKLET_JS, "text/javascript; charset=utf-8"),
-        "js/proactive-cards.js" => (
-            ASSET_JS_PROACTIVE_CARDS_JS,
-            "text/javascript; charset=utf-8",
-        ),
-        "js/providers-a.js" => (ASSET_JS_PROVIDERS_A_JS, "text/javascript; charset=utf-8"),
-        "js/providers-b.js" => (ASSET_JS_PROVIDERS_B_JS, "text/javascript; charset=utf-8"),
-        "js/remote.js" => (ASSET_JS_REMOTE_JS, "text/javascript; charset=utf-8"),
-        "js/routines.js" => (ASSET_JS_ROUTINES_JS, "text/javascript; charset=utf-8"),
-        "js/rules.js" => (ASSET_JS_RULES_JS, "text/javascript; charset=utf-8"),
-        "js/sanitize.js" => (ASSET_JS_SANITIZE_JS, "text/javascript; charset=utf-8"),
-        "js/schedules.js" => (ASSET_JS_SCHEDULES_JS, "text/javascript; charset=utf-8"),
-        "js/sessions.js" => (ASSET_JS_SESSIONS_JS, "text/javascript; charset=utf-8"),
-        "js/settings-ui.js" => (ASSET_JS_SETTINGS_UI_JS, "text/javascript; charset=utf-8"),
-        "js/skills.js" => (ASSET_JS_SKILLS_JS, "text/javascript; charset=utf-8"),
-        "js/split-browser-a.js" => (
-            ASSET_JS_SPLIT_BROWSER_A_JS,
-            "text/javascript; charset=utf-8",
-        ),
-        "js/split-browser-b.js" => (
-            ASSET_JS_SPLIT_BROWSER_B_JS,
-            "text/javascript; charset=utf-8",
-        ),
-        "js/split-drag.js" => (ASSET_JS_SPLIT_DRAG_JS, "text/javascript; charset=utf-8"),
-        "js/split-mirror.js" => (ASSET_JS_SPLIT_MIRROR_JS, "text/javascript; charset=utf-8"),
-        "js/split-pane.js" => (ASSET_JS_SPLIT_PANE_JS, "text/javascript; charset=utf-8"),
-        "js/split-tabs.js" => (ASSET_JS_SPLIT_TABS_JS, "text/javascript; charset=utf-8"),
-        "js/state.js" => (ASSET_JS_STATE_JS, "text/javascript; charset=utf-8"),
-        "js/subagents.js" => (ASSET_JS_SUBAGENTS_JS, "text/javascript; charset=utf-8"),
-        "js/team-knowledge.js" => (ASSET_JS_TEAM_KNOWLEDGE_JS, "text/javascript; charset=utf-8"),
-        "js/teams.js" => (ASSET_JS_TEAMS_JS, "text/javascript; charset=utf-8"),
-        "js/terminal-core.js" => (ASSET_JS_TERMINAL_CORE_JS, "text/javascript; charset=utf-8"),
-        "js/terminal-ws.js" => (ASSET_JS_TERMINAL_WS_JS, "text/javascript; charset=utf-8"),
-        "js/themes.js" => (ASSET_JS_THEMES_JS, "text/javascript; charset=utf-8"),
-        "js/vault.js" => (ASSET_JS_VAULT_JS, "text/javascript; charset=utf-8"),
-        "js/workgroup.js" => (ASSET_JS_WORKGROUP_JS, "text/javascript; charset=utf-8"),
-        "js/workspace.js" => (ASSET_JS_WORKSPACE_JS, "text/javascript; charset=utf-8"),
-        _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-                r#"{"error":"unknown ui asset"}"#,
-            )
-                .into_response();
-        }
-    };
-    ([(header::CONTENT_TYPE, content_type)], body).into_response()
+    match UI_ASSETS.iter().find(|entry| entry.path == asset.as_str()) {
+        Some(entry) => (
+            [
+                (header::CONTENT_TYPE, entry.content_type),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            entry.body,
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            r#"{"error":"unknown ui asset"}"#,
+        )
+            .into_response(),
+    }
 }

@@ -3,8 +3,11 @@
 The former single-file `web/index.html` (9,228 lines) is split into
 embedded, no-build-step ES modules:
 
-- `index.html` — markup shell only. No inline `<script>`, no inline
-  `<style>`, no inline event handlers. Loads stylesheets and one
+- `html/*.html` — markup shell partials by area (head, sidebar,
+  topbar/chat, views, drawers, inspector), assembled at compile
+  time with `concat!(include_str!(…))` into `INDEX_HTML` in
+  `web/mod.rs`. No inline `<script>`, no inline `<style>`, no inline
+  event handlers. Loads stylesheets and one
   `<script type="module" src="/ui/js/main.js">`.
 - `app.css`, `css/components.css`, `css/views.css`, `css/overrides.css`
   — the former `<style>` block, split at top-level rule boundaries
@@ -15,10 +18,12 @@ embedded, no-build-step ES modules:
   feature modules in the original monolith order. `js/state.js` owns
   the shared mutable UI state; cross-module writes go through its
   exported setters (ES-module imports are read-only).
-- Served by `web/routes/assets.rs` (`GET /ui/{*asset}`, allowlist
-  match over `include_str!` bodies) and the shell via the existing
+- Served by `web/routes/assets.rs` (`GET /ui/{*asset}`, one const
+  allowlist table over `include_str!` bodies, `Cache-Control:
+  no-cache` on every asset) and the shell via the existing
   `GET /` route. Asset bodies are public code (no secrets); `/api/*`
-  stays token-gated as before.
+  stays token-gated as before. The table is kept complete by the
+  orphan test in `web/tests/ui_assets.rs`, which walks this tree.
 
 ## Security hardening in this split (finding C11, client side)
 

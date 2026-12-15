@@ -62,6 +62,15 @@ async fn ui_shell_and_assets_served_with_content_types() {
                 .starts_with(ctype),
             "{path} content type"
         );
+        assert!(
+            res.headers()
+                .get("cache-control")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                == "no-cache",
+            "{path} cache-control"
+        );
         let body = res.text().await.unwrap();
         assert!(!body.is_empty(), "{path} non-empty");
         assert!(!body.contains(" Dev"), "no marker");
@@ -76,9 +85,27 @@ async fn ui_shell_and_assets_served_with_content_types() {
         .text()
         .await
         .unwrap();
-    assert!(md.contains("&#39;"), "escapeHtml escapes single quote");
-    assert!(md.contains("&#96;"), "escapeHtml escapes backtick");
-    assert!(md.contains("function safeUrl"), "safeUrl present");
+    // sanitize.js carries the completed escapeHtml + URL-parser
+    // safeUrl (C11 regression pin); markdown.js imports both from it.
+    let san = client
+        .get(format!("{base}/ui/js/sanitize.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(san.contains("&#39;"), "escapeHtml escapes single quote");
+    assert!(san.contains("&#96;"), "escapeHtml escapes backtick");
+    assert!(san.contains("function safeUrl"), "safeUrl present");
+    assert!(
+        san.contains("new URL("),
+        "safeUrl validates with the URL parser"
+    );
+    assert!(
+        md.contains("from \"./sanitize.js\""),
+        "markdown.js imports the sanitizers"
+    );
     assert!(
         !md.contains("onclick="),
         "no inline handlers in markdown.js"
@@ -99,4 +126,45 @@ async fn ui_shell_has_no_inline_script_style_or_handlers() {
     assert!(!INDEX_HTML.contains("<style>"));
     assert!(!INDEX_HTML.contains("<script>"));
     assert!(INDEX_HTML.contains(r#"type="module""#));
+}
+
+/// Collect every served-type file (`.js`, `.css`) below `dir`,
+/// relative to `ui_root` with `/` separators.
+fn collect_served_files(dir: &std::path::Path, ui_root: &std::path::Path, out: &mut Vec<String>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if path.is_dir() {
+            collect_served_files(&path, ui_root, out);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("js" | "css")) {
+            let rel = path.strip_prefix(ui_root).unwrap();
+            out.push(
+                rel.components()
+                    .map(|c| c.as_os_str().to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+        }
+    }
+}
+
+#[test]
+fn ui_asset_table_matches_ui_tree() {
+    use crate::web::routes::assets::UI_ASSETS;
+    use std::collections::BTreeSet;
+
+    let ui_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/ui");
+    let mut files = Vec::new();
+    collect_served_files(&ui_root, &ui_root, &mut files);
+    let on_disk: BTreeSet<&str> = files.iter().map(String::as_str).collect();
+    let in_table: BTreeSet<&str> = UI_ASSETS.iter().map(|a| a.path).collect();
+
+    let missing: Vec<&&str> = on_disk.difference(&in_table).collect();
+    assert!(missing.is_empty(), "served files missing from table: {missing:?}");
+    let orphan: Vec<&&str> = in_table.difference(&on_disk).collect();
+    assert!(orphan.is_empty(), "table entries without a file: {orphan:?}");
+    assert_eq!(on_disk.len(), in_table.len(), "table/file count");
+    for entry in UI_ASSETS {
+        assert!(!entry.body.is_empty(), "{} body non-empty", entry.path);
+    }
 }
