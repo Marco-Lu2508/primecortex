@@ -450,6 +450,57 @@ fn spend_summary_counts_unknown_cost_rows() {
     assert!((summary.spent_usd - 0.01).abs() < 1e-12);
 }
 
+#[test]
+fn live_guard_fails_closed_on_bad_prices_caps_and_unknown_spend() {
+    // PROV-4 regression: NaN/inf/negative prices and caps refuse;
+    // unknown-cost ledger history under a cap refuses.
+    let base = |price_in, price_out, spent, unknown, cap| {
+        resolve_mode(
+            false,
+            true,
+            true,
+            12,
+            1,
+            1,
+            "paid-model",
+            price_in,
+            price_out,
+            spent,
+            unknown,
+            cap,
+        )
+    };
+    let err = base(Some(f64::NAN), Some(f64::NAN), 0.0, 0, Some(10.0))
+        .expect_err("NaN prices must refuse");
+    assert!(err.contains("finite, non-negative"), "{err}");
+    let err = base(Some(-1.0), Some(1.0), 0.0, 0, None).expect_err("negative price must refuse");
+    assert!(err.contains("finite, non-negative"), "{err}");
+    let err = base(Some(1.0), Some(1.0), 0.0, 0, Some(f64::INFINITY))
+        .expect_err("infinite cap must refuse");
+    assert!(err.contains("budget cap must be finite"), "{err}");
+    let err = base(Some(1.0), Some(1.0), 0.0, 2, Some(10.0))
+        .expect_err("unknown-cost history under a cap must refuse");
+    assert!(err.contains("unknown cost"), "{err}");
+    // Unknown history WITHOUT a cap still runs (documented posture).
+    assert_eq!(
+        base(Some(1.0), Some(1.0), 0.0, 2, None).expect("no cap: unknown rows tolerated"),
+        primecortex_eval::BenchMode::Live
+    );
+    // Non-finite/negative ledger rows count as unknown, not spend.
+    let mut negative = sample_row("primecortex", "live", true, 1.0);
+    negative.cost_usd = Some(-5.0);
+    let mut nan_row = sample_row("primecortex", "live", true, 1.0);
+    nan_row.cost_usd = Some(f64::NAN);
+    let summary = summarise_spend(&[negative, nan_row]);
+    assert_eq!(summary.unknown_rows, 2);
+    assert_eq!(summary.spent_usd, 0.0);
+    // Huge runs saturate the estimate instead of wrapping small.
+    assert_eq!(
+        primecortex_eval::estimate_tokens(usize::MAX, usize::MAX, usize::MAX),
+        u64::MAX
+    );
+}
+
 #[tokio::test]
 async fn fake_dry_run_over_committed_bank() {
     let bank = load_bank(&committed_bank()).expect("bank loads");
