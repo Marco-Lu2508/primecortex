@@ -21,6 +21,18 @@ pub type Approver = Arc<dyn Fn(&str, &serde_json::Value) -> bool + Send + Sync>;
 pub trait AsyncApprover: Send + Sync {
     /// Decide whether `tool` with `arguments` may run in `session_id`.
     async fn approve(&self, session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool;
+
+    /// Persist an "always allow this exact call" decision made
+    /// through this approver's own UI (default: no-op — most hosts
+    /// cannot save approvals). Implementations that offer an
+    /// always/always-allow choice override this to append an
+    /// exact-args `Allow` rule to the operator (data-dir) ruleset
+    /// and save it; the rule then matches ONLY the identical
+    /// `(tool, arguments)` call (see
+    /// `PolicyRule::exact_args_for`). Called by the approver
+    /// itself at answer time, never by the turn loop, so a plain
+    /// one-time "yes" never becomes a saved rule.
+    fn remember_approval(&self, _tool: &str, _arguments: &serde_json::Value) {}
 }
 
 /// Shared async approver handle.
