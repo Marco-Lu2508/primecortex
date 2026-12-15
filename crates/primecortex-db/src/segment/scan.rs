@@ -117,6 +117,30 @@ fn scan_inner(
 ) -> Result<ScanOutcome> {
     let file = std::fs::File::open(path)?;
     let file_len = file.metadata()?.len();
+    scan_inner_file(&file, file_len, from, upto, zero_window)
+}
+
+/// Scan frames from an already-open segment handle (catch-up
+/// reuses the cached reader handle instead of reopening the file
+/// per scan; positioned reads make the shared handle safe).
+/// `file_len` is the physical length the caller observed (scans
+/// bounded by `upto` never read past it).
+pub fn scan_frames_upto_file(
+    file: &std::fs::File,
+    file_len: u64,
+    from: u64,
+    upto: u64,
+) -> Result<ScanOutcome> {
+    scan_inner_file(file, file_len, from, Some(upto), None)
+}
+
+fn scan_inner_file(
+    file: &std::fs::File,
+    file_len: u64,
+    from: u64,
+    upto: Option<u64>,
+    zero_window: Option<u64>,
+) -> Result<ScanOutcome> {
     let effective = upto.map_or(file_len, |u| u.min(file_len));
     if from > effective {
         let end = if upto.is_some() {
@@ -141,7 +165,7 @@ fn scan_inner(
         let remaining = effective - pos;
         if remaining < header_len as u64 {
             let mut buf = vec![0u8; remaining as usize];
-            read_at_file(&file, pos, &mut buf)?;
+            read_at_file(file, pos, &mut buf)?;
             break if buf.iter().all(|b| *b == 0) {
                 ScanEnd::Eof
             } else {
@@ -149,14 +173,14 @@ fn scan_inner(
             };
         }
         let mut header = [0u8; 12];
-        read_at_file(&file, pos, &mut header)?;
+        read_at_file(file, pos, &mut header)?;
         // Strict scans verify zeros to the effective end; fast
         // scans stop after one zero window (see ZERO_TAIL_WINDOW).
         let zero_end = match zero_window {
             Some(window) => effective.min(pos.saturating_add(window)),
             None => effective,
         };
-        if header.iter().all(|b| *b == 0) && remainder_all_zero(&file, pos, zero_end)? {
+        if header.iter().all(|b| *b == 0) && remainder_all_zero(file, pos, zero_end)? {
             break ScanEnd::Eof;
         }
         let payload_len = u32::from_le_bytes(header[4..8].try_into().unwrap_or_default());
@@ -168,7 +192,7 @@ fn scan_inner(
             && let Some(frame_end) = frame_end.filter(|e| *e <= effective)
         {
             let mut payload = vec![0u8; payload_len as usize];
-            read_at_file(&file, pos + header_len as u64, &mut payload)?;
+            read_at_file(file, pos + header_len as u64, &mut payload)?;
             let stored = u32::from_le_bytes(header[8..12].try_into().unwrap_or_default());
             let mut hasher = crc::Crc32c::new();
             hasher.update(&header[4..8]);
@@ -194,7 +218,7 @@ fn scan_inner(
                 });
                 pos = next;
             }
-            None => break damage_end(&file, pos, effective)?,
+            None => break damage_end(file, pos, effective)?,
         }
     };
     Ok(ScanOutcome {

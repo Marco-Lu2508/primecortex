@@ -674,6 +674,25 @@ impl DbShared {
             .store(state.segments.len(), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Clone (dup) of the plain file handle serving segment `idx`
+    /// when the reader slot holds one for the segment `state`
+    /// names there (the active segment always does; closed
+    /// segments are mapped and return `None`). Catch-up scans use
+    /// the clone for positioned reads instead of reopening the
+    /// segment file per scan. Lock order matches
+    /// [`Self::ensure_segment_readers`] (state lock first, then
+    /// this mutex); callers hold the state lock.
+    pub(crate) fn seg_reader_file(&self, state: &crate::state::State, idx: usize) -> Option<File> {
+        let meta = state.segments.get(idx)?;
+        let readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        match readers.get(idx) {
+            Some(Some((name, SegReader::File(file)))) if name == &meta.name => {
+                file.try_clone().ok()
+            }
+            _ => None,
+        }
+    }
+
     /// Open one segment reader (mapping when `idx` is closed in
     /// `state`, file handle otherwise), ignoring failures via
     /// `None` so callers fall back to opening on demand.

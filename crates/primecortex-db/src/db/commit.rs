@@ -13,6 +13,7 @@
 //! oversized frames get their own segment).
 
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::{Seek, SeekFrom, Write};
 
 use super::apply::apply_one_owned;
@@ -183,11 +184,31 @@ fn encode_generation(
 }
 
 /// Positioned write at logical `offset` (preallocated segments
-/// must never be written through `O_APPEND` positioning).
+/// must never be written through `O_APPEND` positioning). On Unix
+/// this is one `pwrite64` per call instead of seek+write.
 fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(bytes)?;
-    Ok(())
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let mut done = 0usize;
+        while done < bytes.len() {
+            let n = file.write_at(&bytes[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "short positioned write in segment commit",
+                )));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
 }
 
 /// Physically write one generation (rotating before any frame that would

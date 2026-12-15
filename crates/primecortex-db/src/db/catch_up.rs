@@ -89,7 +89,7 @@ pub(crate) fn catch_up_inner(
                     _ => return Err(error),
                 };
                 if disk.generation == inner.manifest.generation
-                    && is_prefix(&inner.state.segments_names(), &disk.segments)
+                    && is_prefix_of_state(&inner.state, &disk.segments)
                 {
                     return Err(error);
                 }
@@ -112,6 +112,41 @@ fn catch_up_inner_once(
     inner: &mut DbInner,
     group: &mut GroupInner,
 ) -> Result<()> {
+    // Epoch fast path: the shared sequence epoch changes only when
+    // a layout-changing manifest store lands (every store site
+    // bumps it; open resets it after load). An unchanged epoch
+    // therefore proves the on-disk manifest still equals the mirror
+    // this handle last synced, so peer commits since then are
+    // appends to the active segment: scan them directly, skipping
+    // the manifest stat/clone and segment-list checks below. A
+    // peer that crashes between its manifest store and the epoch
+    // bump can make this scan touch a stale segment name; that
+    // surfaces as NotFound/txid-order errors and falls into the
+    // stale-generation retry in `catch_up_inner`, never wrong
+    // state (frames are only applied in txid order past our head).
+    if shared
+        .seq_seen_valid
+        .load(std::sync::atomic::Ordering::Relaxed)
+        && let Some((epoch, _, head_seg, head_len)) = shared.seq_full_snapshot()
+        && epoch
+            == shared
+                .seq_seen_epoch
+                .load(std::sync::atomic::Ordering::Relaxed)
+        && head_seg == inner.state.applied_segment as u64
+        && inner.state.applied_segment < inner.state.segments.len()
+    {
+        let from = inner.state.applied_offset;
+        if head_len == from {
+            sync_allocators(inner, group);
+            shared.ensure_segment_readers(&inner.state);
+            return Ok(());
+        }
+        if head_len > from {
+            return catch_up_fast_append(shared, inner, group, from, head_len);
+        }
+        // head_len < from cannot happen under an unchanged epoch;
+        // fall through to the full path defensively.
+    }
     let stamp = super::manifest_stamp_of(&shared.dir);
     let manifest_changed = inner.manifest_stamp.is_none() || stamp != inner.manifest_stamp;
     let disk_manifest = if manifest_changed {
@@ -129,7 +164,7 @@ fn catch_up_inner_once(
     };
 
     if disk_manifest.generation != inner.manifest.generation
-        || !is_prefix(&inner.state.segments_names(), &disk_manifest.segments)
+        || !is_prefix_of_state(&inner.state, &disk_manifest.segments)
     {
         if !group.frames.is_empty() || group.leader_active {
             // A local generation is in flight; applying it on top of a
@@ -178,7 +213,7 @@ fn catch_up_inner_once(
         let bounded = published.filter(|&(_, _, head_seg, _)| head_seg == seg_idx as u64);
         let outcome = match bounded {
             Some((_, _, _, head_len)) => {
-                scan_frames_upto(&shared.dir.join(&name), offset, head_len)?
+                scan_segment_upto(shared, inner, seg_idx, &name, offset, head_len)?
             }
             None => crate::segment::scan_frames_fast(&shared.dir.join(&name), offset)?,
         };
@@ -188,24 +223,7 @@ fn catch_up_inner_once(
             valid_len: scan_valid_len,
             ..
         } = outcome;
-        for frame in scanned_frames {
-            if frame.txid <= inner.state.last_txid {
-                return Err(Error::Corruption {
-                    segment: name,
-                    offset: frame.offset,
-                });
-            }
-            let (frame_offset, frame_len, txid) = (frame.offset, frame.frame_len, frame.txid);
-            apply_peer_frame(shared, inner, frame, seg_idx)?;
-            inner.state.last_txid = txid;
-            inner.appended_since_snapshot += frame_len;
-            offset = frame_offset + frame_len;
-            inner.state.applied_segment = seg_idx;
-            inner.state.applied_offset = offset;
-            if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
-                meta.len = offset;
-            }
-        }
+        apply_scanned_frames(shared, inner, seg_idx, &name, scanned_frames)?;
         match scan_end {
             crate::segment::ScanEnd::Eof => {
                 if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
@@ -236,8 +254,106 @@ fn catch_up_inner_once(
     Ok(())
 }
 
-fn is_prefix(known: &[String], full: &[String]) -> bool {
-    full.len() >= known.len() && full[..known.len()] == *known
+/// True when our mirrored segment names are a prefix of the
+/// on-disk manifest's (allocation-free comparison).
+fn is_prefix_of_state(state: &crate::state::State, full: &[String]) -> bool {
+    full.len() >= state.segments.len()
+        && state
+            .segments
+            .iter()
+            .zip(full.iter())
+            .all(|(meta, name)| meta.name == *name)
+}
+
+/// Bounded scan of one segment, reusing the cached reader handle
+/// when the slot still serves this segment (positioned reads);
+/// falls back to opening by path otherwise.
+fn scan_segment_upto(
+    shared: &DbShared,
+    inner: &DbInner,
+    seg_idx: usize,
+    name: &str,
+    offset: u64,
+    head_len: u64,
+) -> Result<crate::segment::ScanOutcome> {
+    if let Some(file) = shared.seg_reader_file(&inner.state, seg_idx) {
+        let file_len = file.metadata().map_or(u64::MAX, |m| m.len());
+        return crate::segment::scan_frames_upto_file(&file, file_len, offset, head_len);
+    }
+    scan_frames_upto(&shared.dir.join(name), offset, head_len)
+}
+
+/// Apply scanned frames in txid order past the applied head,
+/// advancing `applied_upto` and segment live accounting exactly
+/// like the inline loop this replaces.
+fn apply_scanned_frames(
+    shared: &DbShared,
+    inner: &mut DbInner,
+    seg_idx: usize,
+    name: &str,
+    frames: Vec<crate::segment::ScannedFrame>,
+) -> Result<()> {
+    for frame in frames {
+        if frame.txid <= inner.state.last_txid {
+            return Err(Error::Corruption {
+                segment: name.to_string(),
+                offset: frame.offset,
+            });
+        }
+        let (frame_offset, frame_len, txid) = (frame.offset, frame.frame_len, frame.txid);
+        apply_peer_frame(shared, inner, frame, seg_idx)?;
+        inner.state.last_txid = txid;
+        inner.appended_since_snapshot += frame_len;
+        let offset = frame_offset + frame_len;
+        inner.state.applied_segment = seg_idx;
+        inner.state.applied_offset = offset;
+        if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
+            meta.len = offset;
+        }
+    }
+    Ok(())
+}
+
+/// Epoch-fast-path append catch-up: scan and apply peer frames in
+/// the active segment between `from` and the published head length
+/// (see `catch_up_inner_once`). TornTail here means the published
+/// head raced a rotation we did not take the fast path for; the
+/// frames scanned so far are complete and ordered, the rest is
+/// picked up by the next catch-up.
+fn catch_up_fast_append(
+    shared: &DbShared,
+    inner: &mut DbInner,
+    group: &mut GroupInner,
+    from: u64,
+    head_len: u64,
+) -> Result<()> {
+    let seg_idx = inner.state.applied_segment;
+    let name = inner.state.segments[seg_idx].name.clone();
+    let outcome = scan_segment_upto(shared, inner, seg_idx, &name, from, head_len)?;
+    let crate::segment::ScanOutcome {
+        frames,
+        end,
+        valid_len,
+        ..
+    } = outcome;
+    apply_scanned_frames(shared, inner, seg_idx, &name, frames)?;
+    match end {
+        crate::segment::ScanEnd::Eof => {
+            if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
+                meta.len = valid_len;
+            }
+        }
+        crate::segment::ScanEnd::TornTail { .. } => {}
+        crate::segment::ScanEnd::Corrupt { at } => {
+            return Err(Error::Corruption {
+                segment: name,
+                offset: at,
+            });
+        }
+    }
+    sync_allocators(inner, group);
+    shared.ensure_segment_readers(&inner.state);
+    Ok(())
 }
 
 fn sync_allocators(inner: &DbInner, group: &mut GroupInner) {
@@ -263,15 +379,33 @@ fn apply_peer_frame(
         locs,
     } = frame;
     for (op, loc) in ops.into_iter().zip(locs) {
+        // Pre-images feed maintainer notification only, and apply
+        // gates notification on the observed sets (mirroring
+        // `Tx::put_old`): for unobserved tables (the common plain
+        // KV case, including the system table) skip materializing
+        // old values entirely. A table observed only by name still
+        // materializes, because apply promotes it on first sight
+        // and then notifies with this pre-image.
+        let table_id = op.table_id;
+        let observed = table_id != crate::state::SYSTEM_TABLE_ID
+            && (inner.observed_tables.contains(&table_id)
+                || inner
+                    .state
+                    .table_name(table_id)
+                    .is_some_and(|name| inner.observed_names.contains(name)));
         let fop = match op.kind {
             Kind::Put | Kind::Delete => FrameOp {
-                old: shared.materialize(&inner.state, op.table_id, &op.key)?,
+                old: if observed {
+                    shared.materialize(&inner.state, table_id, &op.key)?
+                } else {
+                    None
+                },
                 removed: Vec::new(),
                 op,
             },
             Kind::DeletePrefix => {
                 let mut removed = Vec::new();
-                if let Some(map) = inner.state.data.get(&op.table_id) {
+                if observed && let Some(map) = inner.state.data.get(&table_id) {
                     for (key, value_ref) in map.range(op.key.clone()..) {
                         if !key.starts_with(&op.key) {
                             break;
