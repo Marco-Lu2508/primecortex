@@ -317,7 +317,25 @@ pub fn configure_process_group_std(cmd: &mut std::process::Command) {
 /// with the child (e.g. write stdin) before [`collect_capped`].
 pub fn spawn_grouped(cmd: &mut tokio::process::Command) -> std::io::Result<Child> {
     configure_process_group(cmd);
-    cmd.spawn()
+    spawn_busy_retry(cmd)
+}
+
+/// Spawn, retrying `ETXTBSY` ("text file busy") a few times. A script this
+/// process just wrote can stay open for writing for a moment in a child
+/// that another thread forked between `fork` and `exec`; a short pause and
+/// a retry is the standard remedy. This is a rare error path, so the tiny
+/// blocking sleep (at most 150 ms in total) is acceptable.
+fn spawn_busy_retry(cmd: &mut tokio::process::Command) -> std::io::Result<Child> {
+    let mut attempt: u64 = 0;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Kills the child's process tree when dropped (cancel path), unless
@@ -518,7 +536,7 @@ pub async fn run_capped(
     config: CapConfig,
 ) -> std::result::Result<CappedOutput, ProcError> {
     configure_process_group(&mut command);
-    let child = command.spawn().map_err(ProcError::Spawn)?;
+    let child = spawn_busy_retry(&mut command).map_err(ProcError::Spawn)?;
     collect_capped(child, config).await
 }
 
