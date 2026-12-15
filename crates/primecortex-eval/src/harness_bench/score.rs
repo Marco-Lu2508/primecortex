@@ -66,17 +66,15 @@ fn render_table(groups: &[(&(String, String), &Vec<&BenchRow>)], fake: bool) -> 
         } else {
             "gemessen"
         };
+        let solved = solved_cell(members);
+        let rate = pct(members.iter().filter(|r| r.passed).count(), members.len());
+        let mean = format!("{:.3}", mean_score(members));
+        let tokens = tokens_cell(members);
+        let wall = format!("{} ms", mean_wall_ms(members));
+        let cost = cost_cell(members);
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            harness,
-            arm,
-            solved_cell(members),
-            pct(members.iter().filter(|r| r.passed).count(), members.len()),
-            format!("{:.3}", mean_score(members)),
-            tokens_cell(members),
-            format!("{} ms", mean_wall_ms(members)),
-            cost_cell(members),
-            status,
+            harness, arm, solved, rate, mean, tokens, wall, cost, status,
         ));
     }
     out
