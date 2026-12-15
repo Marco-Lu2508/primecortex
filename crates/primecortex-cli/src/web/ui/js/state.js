@@ -4,6 +4,15 @@
 // import the bindings and mutate them through the exported setters below
 // (ES-module imports are read-only live bindings).
 const $ = (id) => document.getElementById(id);
+// localStorage can throw (denied in sandboxed documents); every access
+// goes through these guards so the app boots and themes still apply
+// from the server store when storage is unavailable.
+function safeLocalGet(key) {
+  try { return localStorage.getItem(key); } catch (_) { return null; }
+}
+function safeLocalSet(key, value) {
+  try { localStorage.setItem(key, value); } catch (_) {}
+}
 const transcript = $("transcript");
 
 let currentId = null;
@@ -19,6 +28,8 @@ let userPickedTheme = null;
 let currentApprovalMode = "ask";
 let currentLang = "en";
 let lastHarnessRev = -1;
+// Unified theme state (preset + mode + accent), owned by js/themes.js.
+let themeState = { mode: "dark", preset: "copper-graphite", accent: "", scheme: "dark" };
 let activeProviderId = "";
 let activeModelId = "";
 let editingAllowedModels = [];
@@ -58,8 +69,8 @@ let splitCanvasQueuedBuf = null;
 let splitBrowserLaunching = false;
 // Module-level caches that were top-level `let` in the monolith but are only
 // assigned (never rebound) by their owning module.
-let provOnlyConfigured = localStorage.getItem("pc_prov_only_configured") === "1";
-let modelTierMode = localStorage.getItem("pc_model_tier") || "latest"; // "latest" | "all"
+let provOnlyConfigured = safeLocalGet("pc_prov_only_configured") === "1";
+let modelTierMode = safeLocalGet("pc_model_tier") || "latest"; // "latest" | "all"
 const providersCache = [];
 
 // Setters: the only legal way to rebind a shared `let` across modules.
@@ -73,6 +84,8 @@ export function setActiveProviderId(v) { activeProviderId = v; }
 export function setActiveModelId(v) { activeModelId = v; }
 export function setEditingAllowedModels(v) { editingAllowedModels = v; }
 export function setUserPickedTheme(v) { userPickedTheme = v; }
+export function setThemeState(v) { themeState = v; }
+export { safeLocalGet, safeLocalSet };
 export function setCurrentApprovalMode(v) { currentApprovalMode = v; }
 export function setCurrentReasoningLevel(v) { currentReasoningLevel = v; }
 export function setActiveReasoningLevels(v) { activeReasoningLevels = v; }
@@ -116,7 +129,7 @@ export function setMcpLastServers(v) { mcpLastServers = v; }
 // Extra setters for the two localStorage-backed filter flags.
 export function setProvOnlyConfigured(v) { provOnlyConfigured = v; }
 export function setModelTierMode(v) { modelTierMode = v; }
-export { $, transcript, providersCache, currentId, sessionsCache, busy, promptEl, picker, openToolCards, activeProviderId, activeModelId, editingAllowedModels, provOnlyConfigured, modelTierMode, userPickedTheme, currentApprovalMode, currentReasoningLevel, activeReasoningLevels, inspTab, currentLang, lastHarnessRev, currentView, lastWorkspaceView, lastSettingsView, mpSelectedIdx, splitBrowserLaunching, activeTermId, termWs, termPollTimer, termHistory, termHistoryIdx, activeBrowserId, browserWs, activeSplitTab, splitBrowserWs, splitBrowserId, splitNaturalW, splitNaturalH, splitCursorHideTimer, splitResizeDebounce, splitBannerHideTimer, splitWsAutoRetryTimer, splitCanvasDecoding, splitCanvasQueuedBuf, pendingAttachments, inboxItemsCache, nativePluginsCache, oauthFamiliesCache, nativePluginFilterCat, canvasArtifactsCache, workspaceFiles, selectedWorkspaceFile, mcpPresetFilter, mcpLastPresets, mcpLastServers };
+export { $, transcript, providersCache, currentId, sessionsCache, busy, promptEl, picker, openToolCards, activeProviderId, activeModelId, editingAllowedModels, provOnlyConfigured, modelTierMode, userPickedTheme, themeState, currentApprovalMode, currentReasoningLevel, activeReasoningLevels, inspTab, currentLang, lastHarnessRev, currentView, lastWorkspaceView, lastSettingsView, mpSelectedIdx, splitBrowserLaunching, activeTermId, termWs, termPollTimer, termHistory, termHistoryIdx, activeBrowserId, browserWs, activeSplitTab, splitBrowserWs, splitBrowserId, splitNaturalW, splitNaturalH, splitCursorHideTimer, splitResizeDebounce, splitBannerHideTimer, splitWsAutoRetryTimer, splitCanvasDecoding, splitCanvasQueuedBuf, pendingAttachments, inboxItemsCache, nativePluginsCache, oauthFamiliesCache, nativePluginFilterCat, canvasArtifactsCache, workspaceFiles, selectedWorkspaceFile, mcpPresetFilter, mcpLastPresets, mcpLastServers };
 
 // Hook slots replacing cross-module function rebinding (split-tabs and
 // split-mirror in the monolith reassigned functions declared elsewhere).

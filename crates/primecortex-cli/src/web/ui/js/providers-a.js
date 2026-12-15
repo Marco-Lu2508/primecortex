@@ -3,8 +3,7 @@ import { apiFetch } from "./api.js";
 import { syncEffortUi } from "./effort.js";
 import { escapeHtml } from "./markdown.js";
 import { renderProvidersGrid } from "./providers-b.js";
-import { $, modelTierMode, picker, providersCache, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setCurrentReasoningLevel, setProvOnlyConfigured, userPickedTheme } from "./state.js";
-import { applyWebTheme } from "./themes.js";
+import { $, modelTierMode, picker, providersCache, safeLocalGet, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setCurrentReasoningLevel, setProvOnlyConfigured } from "./state.js";
 
 async function loadProviders() {
   try {
@@ -29,10 +28,11 @@ async function loadProviders() {
     setActiveModelId(data.active_model || "");
     // Auto-enable "Nur konfigurierte" when at least one provider is configured and user has not explicitly turned it off
     const anyConfigured = providersCache.some((p) => p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth");
-    if (anyConfigured && localStorage.getItem("pc_prov_only_configured") === null) {
+    if (anyConfigured && safeLocalGet("pc_prov_only_configured") === null) {
       setProvOnlyConfigured(true);
     }
-    if (data.theme && !userPickedTheme) applyWebTheme(data.theme);
+    // Theme state is owned by /api/settings (js/themes.js); the legacy
+    // providers-config theme field no longer hydrates the UI.
     const mi = data.active_model_info || null;
     const prettyName = (mi && mi.name) ? mi.name : (data.active_model || "");
     const pillLabel = (prettyName && data.active_model !== "-")

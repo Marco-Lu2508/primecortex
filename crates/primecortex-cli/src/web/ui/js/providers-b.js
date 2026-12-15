@@ -3,7 +3,7 @@ import { escapeHtml } from "./markdown.js";
 import { safeUrl } from "./sanitize.js";
 import { modelSourceLabel, renderAllowedChips, switchModelQuick } from "./modelpicker.js";
 import { PROV_CODES, filterModelsForTier, loadProviders } from "./providers-a.js";
-import { $, modelTierMode, picker, provOnlyConfigured, providersCache, setEditingAllowedModels, setModelTierMode, setProvOnlyConfigured } from "./state.js";
+import { $, modelTierMode, picker, provOnlyConfigured, providersCache, safeLocalSet, setEditingAllowedModels, setModelTierMode, setProvOnlyConfigured } from "./state.js";
 
 function syncProviderFilterButtons() {
   const cfgBtn = $("prov-only-configured-btn");
@@ -18,13 +18,13 @@ function syncProviderFilterButtons() {
 }
 $("prov-only-configured-btn")?.addEventListener("click", () => {
   setProvOnlyConfigured(!provOnlyConfigured);
-  localStorage.setItem("pc_prov_only_configured", provOnlyConfigured ? "1" : "0");
+  safeLocalSet("pc_prov_only_configured", provOnlyConfigured ? "1" : "0");
   syncProviderFilterButtons();
   renderProvidersGrid();
 });
 $("model-tier-toggle-btn")?.addEventListener("click", () => {
   setModelTierMode(modelTierMode === "all" ? "latest" : "all");
-  localStorage.setItem("pc_model_tier", modelTierMode);
+  safeLocalSet("pc_model_tier", modelTierMode);
   syncProviderFilterButtons();
   void loadProviders();
 });

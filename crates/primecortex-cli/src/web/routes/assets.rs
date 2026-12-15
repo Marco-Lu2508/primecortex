@@ -321,6 +321,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/terminal-ws.js"),
     ),
     (
+        "js/theme-model.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/theme-model.js"),
+    ),
+    (
         "js/themes.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/themes.js"),

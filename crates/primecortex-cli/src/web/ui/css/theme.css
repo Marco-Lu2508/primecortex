@@ -220,4 +220,18 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); }
   .topbar { grid-template-columns: auto minmax(0, 1fr) auto; }
   .topbar-center { min-width: 0; overflow-x: auto; }
 }
+/* Accent overrides (F1/F3): JS only flips data-accent; the pairs live
+   here per scheme and mirror ACCENT_PRESETS in js/theme-model.js
+   (pinned by tests/theme-model.test.mjs). Dark pairs are lightened so
+   accent-as-text passes AA on dark canvases; light pairs deepened so
+   white text on the accent passes AA. No data-accent = the theme
+   preset's own accent (theme.css :root / js/themes.js table). */
+:root[data-accent="emerald"] { --primary: #34d399; --accent: #34d399; --primary-hover: #6ee7b7; --accent-hover: #6ee7b7; --on-primary: #052e22; --on-accent: #052e22; }
+:root[data-theme="light"][data-accent="emerald"] { --primary: #047857; --accent: #047857; --primary-hover: #065f46; --accent-hover: #065f46; --on-primary: #ffffff; --on-accent: #ffffff; }
+:root[data-accent="cobalt"] { --primary: #8ab4ff; --accent: #8ab4ff; --primary-hover: #a8c8ff; --accent-hover: #a8c8ff; --on-primary: #0b1226; --on-accent: #0b1226; }
+:root[data-theme="light"][data-accent="cobalt"] { --primary: #2563eb; --accent: #2563eb; --primary-hover: #1d4ed8; --accent-hover: #1d4ed8; --on-primary: #ffffff; --on-accent: #ffffff; }
+:root[data-accent="violet"] { --primary: #c4b5fd; --accent: #c4b5fd; --primary-hover: #ddd0fe; --accent-hover: #ddd0fe; --on-primary: #241145; --on-accent: #241145; }
+:root[data-theme="light"][data-accent="violet"] { --primary: #6d28d9; --accent: #6d28d9; --primary-hover: #5b21b6; --accent-hover: #5b21b6; --on-primary: #ffffff; --on-accent: #ffffff; }
+:root[data-accent="rose"] { --primary: #fb7185; --accent: #fb7185; --primary-hover: #fda4af; --accent-hover: #fda4af; --on-primary: #2a0a12; --on-accent: #2a0a12; }
+:root[data-theme="light"][data-accent="rose"] { --primary: #be123c; --accent: #be123c; --primary-hover: #9f1239; --accent-hover: #9f1239; --on-primary: #ffffff; --on-accent: #ffffff; }
 

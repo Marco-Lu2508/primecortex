@@ -261,8 +261,11 @@ async function syncHarnessConfig(initial = false) {
     setLastHarnessRev(cfg.revision);
     if (cfg.language && cfg.language !== currentLang) applyLanguage(cfg.language);
     else if (initial) applyLanguage(cfg.language || "en");
-    if (cfg.theme) {
-      try { applyWebTheme(cfg.theme); } catch (e) {}
+    if (cfg.theme && !initial) {
+      // Live agent preset change (harness.set_ui): treat as a preset
+      // pick and persist into the unified settings store. Initial load
+      // is owned by /api/settings via js/themes.js.
+      try { applyWebTheme(cfg.theme, { persist: true }); } catch (e) {}
     }
   } catch (e) {
     if (initial) applyLanguage("en");

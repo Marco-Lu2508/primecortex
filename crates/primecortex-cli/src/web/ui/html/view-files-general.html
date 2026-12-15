@@ -50,21 +50,32 @@
             <h3>Oberfläche, Design &amp; Chat-Verhalten</h3>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-theme">Farbschema (Theme)</label>
+                <label for="set-theme">Mode</label>
                 <select id="set-theme" class="input">
-                  <option value="dark">Dunkel (Dark)</option>
-                  <option value="light">Hell (Light)</option>
-                  <option value="system">System automatisch</option>
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                  <option value="system">System</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-accent">Akzentfarbe</label>
+                <label for="set-theme-preset">Theme preset</label>
+                <select id="set-theme-preset" class="input">
+                  <option value="copper-graphite">Obsidian (dark)</option>
+                  <option value="paper-light">Paper Light (light)</option>
+                  <option value="tokyo-night">Tokyo Night (dark)</option>
+                  <option value="catppuccin-mocha">Catppuccin Mocha (dark)</option>
+                  <option value="gruvbox-dark">Gruvbox Dark (dark)</option>
+                  <option value="monochrome">Monochrome (dark)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-accent">Accent colour</label>
                 <select id="set-accent" class="input">
-                  <option value="amber">Warm Amber (Standard)</option>
-                  <option value="emerald">Emerald Grün</option>
-                  <option value="cobalt">Cobalt Blau</option>
-                  <option value="violet">Violett</option>
-                  <option value="rose">Rose / Rot</option>
+                  <option value="">Theme default</option>
+                  <option value="emerald">Emerald</option>
+                  <option value="cobalt">Cobalt</option>
+                  <option value="violet">Violet</option>
+                  <option value="rose">Rose</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:180px;">

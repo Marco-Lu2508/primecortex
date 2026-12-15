@@ -24,9 +24,21 @@ pub const APP_SETTINGS_FILE: &str = "app-settings.json";
 #[serde(default)]
 pub struct AppSettings {
     // ---- 1. Oberfläche & Chat ----
-    /// `"dark"` | `"light"` | `"system"`
+    /// Theme mode: `"dark"` | `"light"` | `"system"` (System picks the
+    /// default preset for the OS scheme). Kept under the legacy field
+    /// name `theme`; mirrored into `theme_mode` on save.
     pub theme: String,
-    /// `"amber"` | `"emerald"` | `"cobalt"` | `"rose"` | `"violet"`
+    /// Theme mode mirror (`"dark"` | `"light"` | `"system"`).
+    #[serde(default)]
+    pub theme_mode: String,
+    /// Theme preset slug (`copper-graphite`, `paper-light`,
+    /// `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`,
+    /// `monochrome`); empty means the default preset for the mode.
+    #[serde(default)]
+    pub theme_preset: String,
+    /// Accent override: `""` (theme default) | `"emerald"` |
+    /// `"cobalt"` | `"violet"` | `"rose"`. Legacy `"amber"` (the old
+    /// single-valued default override) migrates to `""` on load.
     pub accent_color: String,
     /// `"compact"` | `"normal"` | `"comfortable"`
     pub font_scale: String,
@@ -101,7 +113,9 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "dark".to_owned(),
-            accent_color: "amber".to_owned(),
+            theme_mode: "dark".to_owned(),
+            theme_preset: "copper-graphite".to_owned(),
+            accent_color: String::new(),
             font_scale: "normal".to_owned(),
             show_thinking_collapsed: true,
             compact_tool_groups: true,
@@ -164,13 +178,77 @@ fn opt_nonempty(s: &str) -> Option<String> {
     }
 }
 
+/// Valid theme preset slugs and their schemes (mirrors
+/// `js/theme-model.js`; each preset is dark or light).
+const THEME_PRESETS: &[(&str, &str)] = &[
+    ("copper-graphite", "dark"),
+    ("paper-light", "light"),
+    ("tokyo-night", "dark"),
+    ("catppuccin-mocha", "dark"),
+    ("gruvbox-dark", "dark"),
+    ("monochrome", "dark"),
+];
+const ACCENT_COLORS: &[&str] = &["emerald", "cobalt", "violet", "rose"];
+
+fn preset_scheme(slug: &str) -> Option<&'static str> {
+    THEME_PRESETS.iter().find(|(s, _)| *s == slug).map(|(_, sc)| *sc)
+}
+
+fn default_preset_for_mode(mode: &str) -> &'static str {
+    // "system" cannot be resolved server-side; the client resolves it
+    // against prefers-color-scheme on every apply.
+    if mode == "light" {
+        "paper-light"
+    } else {
+        "copper-graphite"
+    }
+}
+
+/// Normalize the unified theme fields: legacy mode in `theme`, legacy
+/// `"amber"` accent (= no override), missing/invalid preset falls back
+/// to the mode default, and an explicit preset pulls a non-system
+/// mode to its scheme. Applied on load and on every save so the
+/// persisted shape is always canonical.
+fn normalize_theme_fields(s: &mut AppSettings) {
+    let mode_in = if !s.theme_mode.trim().is_empty() {
+        s.theme_mode.trim().to_ascii_lowercase()
+    } else {
+        s.theme.trim().to_ascii_lowercase()
+    };
+    let mut mode = if ["dark", "light", "system"].contains(&mode_in.as_str()) {
+        mode_in
+    } else {
+        "dark".to_owned()
+    };
+    let accent_in = s.accent_color.trim().to_ascii_lowercase();
+    s.accent_color = if ACCENT_COLORS.contains(&accent_in.as_str()) {
+        accent_in
+    } else {
+        String::new()
+    };
+    let preset_in = s.theme_preset.trim().to_ascii_lowercase();
+    let preset = if preset_scheme(&preset_in).is_some() {
+        if mode != "system" {
+            mode = preset_scheme(&preset_in).unwrap_or("dark").to_owned();
+        }
+        preset_in
+    } else {
+        default_preset_for_mode(&mode).to_owned()
+    };
+    s.theme = mode.clone();
+    s.theme_mode = mode;
+    s.theme_preset = preset;
+}
+
 impl AppSettings {
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
-        std::fs::read_to_string(data_dir.join(APP_SETTINGS_FILE))
+        let mut s = std::fs::read_to_string(data_dir.join(APP_SETTINGS_FILE))
             .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        normalize_theme_fields(&mut s);
+        s
     }
 
     pub fn save(&self, data_dir: &Path) -> std::result::Result<(), String> {
@@ -298,6 +376,7 @@ pub(super) async fn set_settings_handler(
     body.terminal_font_size = body.terminal_font_size.clamp(10.0, 22.0);
     body.terminal_scrollback_kb = body.terminal_scrollback_kb.clamp(16, 1024);
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
+    normalize_theme_fields(&mut body);
 
     // 1. Apply approval mode live (step-up-gated for full_auto)
     let mode = ApprovalMode::from_str_lossy(&body.approval_mode);
@@ -344,6 +423,53 @@ pub(super) async fn set_settings_handler(
     })))
 }
 
+/// Partial theme update (`POST /api/settings/theme`): the single
+/// persisted theme state (mode + preset + accent) shared by the
+/// sidebar picker and the Settings selects. Only the provided fields
+/// change; everything else in `app-settings.json` is preserved.
+#[derive(Debug, Deserialize)]
+pub struct ThemeUpdateReq {
+    #[serde(default)]
+    pub theme_mode: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub theme_preset: Option<String>,
+    #[serde(default)]
+    pub accent_color: Option<String>,
+}
+
+/// `POST /api/settings/theme` — update mode/preset/accent only.
+pub(super) async fn set_theme_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<ThemeUpdateReq>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = state.data_dir.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut s = AppSettings::load(dir);
+    if let Some(m) = body.theme_mode.or(body.theme) {
+        s.theme_mode = m;
+        s.theme = s.theme_mode.clone();
+    }
+    if let Some(p) = body.theme_preset {
+        s.theme_preset = p;
+    }
+    if let Some(a) = body.accent_color {
+        s.accent_color = a;
+    }
+    normalize_theme_fields(&mut s);
+    s.save(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "settings": s,
+    })))
+}
+
 /// `POST /api/settings/reset` — restore factory defaults cleanly.
 pub(super) async fn reset_settings_handler(
     State(state): State<Arc<WebState>>,
@@ -369,6 +495,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("pc-app-settings-{}", uuid::Uuid::new_v4()));
         let s = AppSettings {
             theme: "light".into(),
+            theme_mode: "light".into(),
+            theme_preset: "paper-light".into(),
             accent_color: "emerald".into(),
             live_one_click_start: true,
             live_voice: "Aoede".into(),
@@ -384,5 +512,51 @@ mod tests {
         assert_eq!(mc.video_model.as_deref(), Some("omni-next"));
         assert!(mc.image_model.is_none());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_theme_fields_migrate_on_load() {
+        // Pre-unification file: mode under `theme`, no preset field,
+        // and the old single-valued "amber" accent (= no override).
+        let tmp = std::env::temp_dir().join(format!("pc-app-settings-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        std::fs::write(
+            tmp.join(APP_SETTINGS_FILE),
+            r#"{"theme":"light","accent_color":"amber"}"#,
+        )
+        .expect("write legacy");
+        let loaded = AppSettings::load(&tmp);
+        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.theme_mode, "light");
+        assert_eq!(loaded.theme_preset, "paper-light");
+        assert_eq!(loaded.accent_color, "");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_theme_fields_preset_pulls_mode() {
+        let mut s = AppSettings {
+            theme: "dark".into(),
+            theme_mode: "dark".into(),
+            theme_preset: "paper-light".into(),
+            accent_color: "cobalt".into(),
+            ..AppSettings::default()
+        };
+        normalize_theme_fields(&mut s);
+        assert_eq!(s.theme_mode, "light");
+        assert_eq!(s.theme_preset, "paper-light");
+        assert_eq!(s.accent_color, "cobalt");
+        // Invalid values fall back to the mode default + no override.
+        let mut bad = AppSettings {
+            theme: "sepia".into(),
+            theme_mode: String::new(),
+            theme_preset: "nope".into(),
+            accent_color: "amber".into(),
+            ..AppSettings::default()
+        };
+        normalize_theme_fields(&mut bad);
+        assert_eq!(bad.theme_mode, "dark");
+        assert_eq!(bad.theme_preset, "copper-graphite");
+        assert_eq!(bad.accent_color, "");
     }
 }

@@ -3,19 +3,12 @@ import { apiFetch } from "./api.js";
 import { loadApprovalMode } from "./approval-mode.js";
 import { escapeHtml } from "./markdown.js";
 import { $, transcript, userPickedTheme } from "./state.js";
+import { applyThemeState } from "./themes.js";
 
 // ---------------------------------------------------------------------------
 // Central Comprehensive Settings Page (#view-general-settings) + Live Apply
 // ---------------------------------------------------------------------------
 (function initGeneralSettingsUi() {
-  const ACCENT_MAP = {
-    amber:   { accent: "#a94f28", hover: "#9a4a24", onAccent: "#ffffff", soft: "rgba(169,79,40,0.14)" },
-    emerald: { accent: "#047857", hover: "#065f46", onAccent: "#ffffff", soft: "rgba(4,120,87,0.14)" },
-    cobalt:  { accent: "#2563eb", hover: "#1d4ed8", onAccent: "#ffffff", soft: "rgba(37,99,235,0.14)" },
-    violet:  { accent: "#6d28d9", hover: "#5b21b6", onAccent: "#ffffff", soft: "rgba(109,40,217,0.14)" },
-    rose:    { accent: "#be123c", hover: "#9f1239", onAccent: "#ffffff", soft: "rgba(190,18,60,0.14)" },
-  };
-
   function openSettingsTab(tabName) {
     document.querySelectorAll(".settings-tab-btn").forEach((b) => {
       const on = b.dataset.stab === tabName;
@@ -35,30 +28,16 @@ import { $, transcript, userPickedTheme } from "./state.js";
   function applySettingsLive(s) {
     window.pcAppSettings = s || {};
     const root = document.documentElement;
-    // Theme
-    const effTheme = s.theme === "system"
-      ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
-      : (s.theme || "dark");
-    root.dataset.theme = effTheme;
-    // Surface tokens come from css/theme.css via [data-theme]; clear any
-    // stale inline surface overrides from older settings so the token
-    // layer (and the theme picker in themes.js) governs both modes.
-    // A theme the user just picked in the picker wins over this load.
+    // Theme (preset + mode + accent) is owned by js/themes.js and the
+    // per-scheme CSS accent pairs; settings only delegates so both
+    // controls always show the same persisted state (F1/F3). A theme
+    // the user just picked wins over this hydration.
     if (!userPickedTheme) {
-      for (const prop of ["--bg", "--bg-2", "--bg-rail", "--text", "--text-2", "--border"]) {
-        root.style.removeProperty(prop);
-      }
+      applyThemeState(
+        { mode: s.theme_mode || s.theme, preset: s.theme_preset, accent: s.accent_color },
+        { persist: false },
+      );
     }
-    // Accent color (every option darkened until white text passes AA)
-    const ac = ACCENT_MAP[s.accent_color] || ACCENT_MAP.amber;
-    root.style.setProperty("--accent", ac.accent);
-    root.style.setProperty("--accent-hover", ac.hover);
-    root.style.setProperty("--primary", ac.accent);
-    root.style.setProperty("--primary-hover", ac.hover);
-    root.style.setProperty("--accent-soft", ac.soft);
-    root.style.setProperty("--primary-soft", ac.soft);
-    root.style.setProperty("--on-accent", ac.onAccent);
-    root.style.setProperty("--on-primary", ac.onAccent);
     // Font scale
     const scaleMap = { compact: "13px", normal: "14px", comfortable: "15.5px" };
     root.style.fontSize = scaleMap[s.font_scale] || "14px";
@@ -80,8 +59,9 @@ import { $, transcript, userPickedTheme } from "./state.js";
     const setVal = (id, v) => { if ($(id)) $(id).value = v ?? ""; };
     const setChk = (id, v) => { if ($(id)) $(id).checked = !!v; };
 
-    setVal("set-theme", s.theme || "dark");
-    setVal("set-accent", s.accent_color || "amber");
+    setVal("set-theme", s.theme_mode || s.theme || "dark");
+    setVal("set-theme-preset", s.theme_preset || "");
+    setVal("set-accent", s.accent_color || "");
     setVal("set-font-scale", s.font_scale || "normal");
     setChk("set-show-thinking-collapsed", s.show_thinking_collapsed !== false);
     setChk("set-compact-tools", s.compact_tool_groups !== false);
@@ -139,7 +119,9 @@ import { $, transcript, userPickedTheme } from "./state.js";
     const chk = (id, fb = false) => ($(id) ? !!$(id).checked : fb);
     return {
       theme: val("set-theme", "dark"),
-      accent_color: val("set-accent", "amber"),
+      theme_mode: val("set-theme", "dark"),
+      theme_preset: val("set-theme-preset", ""),
+      accent_color: val("set-accent", ""),
       font_scale: val("set-font-scale", "normal"),
       show_thinking_collapsed: chk("set-show-thinking-collapsed", true),
       compact_tool_groups: chk("set-compact-tools", true),
@@ -247,8 +229,9 @@ import { $, transcript, userPickedTheme } from "./state.js";
   $("set-term-font")?.addEventListener("input", () => {
     if ($("set-term-font-val")) $("set-term-font-val").textContent = $("set-term-font").value;
   });
-  // Live preview of theme/accent/font immediately on dropdown change
-  ["set-theme", "set-accent", "set-font-scale", "set-term-font"].forEach((id) => {
+  // Live preview of font on dropdown change (theme controls apply and
+  // persist in js/themes.js so both pickers stay in sync).
+  ["set-font-scale", "set-term-font"].forEach((id) => {
     $(id)?.addEventListener("change", () => applySettingsLive(collectSettingsForm()));
   });
 

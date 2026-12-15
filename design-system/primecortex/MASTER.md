@@ -60,11 +60,45 @@ Primary CTAs (send button in ready state, `.btn.accent`) use
 Soft tints derive from the accent, never hardcode a hue:
 `--accent-soft: color-mix(in oklab, var(--primary) 16%, transparent)`.
 
-Extra community themes in `js/themes.js` (Tokyo, Mocha, Gruvbox, Mono) keep
-their own surfaces but must still set `--on-accent` and `--accent-soft` so
-primary buttons stay readable; the settings accent picker darkens every
-option until white text passes AA (copper `#a94f28`, emerald `#047857`,
-cobalt `#2563eb`, violet `#6d28d9`, rose `#be123c`).
+Extra community presets in `js/themes.js` (Tokyo, Mocha, Gruvbox, Mono)
+keep their own surfaces and accents (each passes the same AA pairs on
+its own canvas, pinned by `tests/theme-model.test.mjs`).
+
+## Theme model (one state, three axes)
+
+- **Preset** — a surface palette, always dark or always light:
+  Obsidian / Paper Light / Tokyo Night / Catppuccin Mocha /
+  Gruvbox Dark / Monochrome (`data-preset` on `<html>`, surfaces set
+  inline by `js/themes.js`).
+- **Mode** — Dark / Light / System. Non-system modes pick the default
+  preset for that mode (Dark → Obsidian, Light → Paper Light);
+  System follows `prefers-color-scheme` live and also picks that
+  mode's default preset. Picking a preset directly pulls a
+  non-system mode to the preset's scheme.
+- **Accent** — optional override layered on top
+  (`data-accent="emerald|cobalt|violet|rose"`; absent = the preset's
+  own accent). Accent pairs live in `css/theme.css` per scheme
+  (`:root[data-accent=x]` and `:root[data-theme=light][data-accent=x]`,
+  mirrored in `js/theme-model.js` `ACCENT_PRESETS`): dark pairs are
+  lightened, light pairs deepened, and every pair passes AA both as
+  on-accent text and as accent-as-text on every preset canvas of its
+  scheme. JS never writes accent variables inline when an override is
+  active (inline would beat the CSS pairs and flatten the presets).
+
+Persistence is single-source: `theme_mode` + `theme_preset` +
+`accent_color` in `app-settings.json`, written by
+`POST /api/settings/theme` (partial) or the full settings save.
+Both controls (sidebar preset popover and the Settings
+mode/preset/accent selects) read and write the same state through
+`applyThemeState` in `js/themes.js`, so they can never disagree.
+Boot applies a guarded localStorage *cache* first (no flash on
+reload) and then reconciles with the server store; all storage
+access goes through `safeLocalGet`/`safeLocalSet` in `js/state.js`,
+so a denied-storage document still themes correctly from the server.
+Legacy migration: old `theme: dark|light|system` becomes the mode,
+the old `"amber"` accent (the former single-valued default
+override) becomes no override, and a missing preset becomes the
+mode default (`AppSettings::load` + `normalize_theme_fields`).
 
 ## Typography (self-hosted, same-origin only)
 
@@ -123,7 +157,10 @@ cobalt `#2563eb`, violet `#6d28d9`, rose `#be123c`).
 `--bg-2`/`--bg-surface`/`--surface` = `--bg-elev`,
 `--text-2` = `--text-dim`, `--text-3` = `--muted`,
 `--green` = `--success`, `--red` = `--danger`.
-`js/themes.js` `applyWebTheme` sets `--on-accent`, `--accent-soft` and the
-`--primary` family inline for every theme slug; `js/settings-ui.js` does
-the same for the accent picker. Inline style always beats this sheet, so
-the JS tables are part of the design system, not an afterthought.
+`js/themes.js` `applyWebTheme`/`applyThemeState` sets `--on-accent`,
+`--accent-soft` and the `--primary` family inline only from the active
+preset table, and removes them when an accent override is active so
+the CSS `[data-accent]` pairs govern. `js/settings-ui.js` never
+writes accent variables. Inline style beats this sheet, so the JS
+tables and the CSS pairs are part of the design system, not an
+afterthought (tests/theme-model.test.mjs pins all three together).
