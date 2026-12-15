@@ -256,9 +256,7 @@ impl DbShared {
         let Some(map) = state.data.get(&table_id) else {
             return Ok(Vec::new());
         };
-        let refs: Vec<&ValueRef> = map.values().collect();
-        let values = self.materialize_refs_batch(state, &refs)?;
-        Ok(map.keys().cloned().zip(values).collect())
+        self.materialize_scan_rows(state, map.iter())
     }
 }
 
