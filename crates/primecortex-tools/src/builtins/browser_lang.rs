@@ -45,14 +45,14 @@ impl BrowserLanguage {
     /// Chromium flag form: `--lang=<tag>`.
     #[must_use]
     pub(crate) fn lang_arg(&self) -> String {
-        format!("--lang={}", self.tag)
+        format!("--lang={}", self.tag())
     }
 
     /// `Accept-Language` list: `<tag>,<primary>;q=0.9,en-US;q=0.8,en;q=0.7`
     /// with duplicates removed (for `en-US` this is `en-US,en;q=0.9`).
     #[must_use]
     pub(crate) fn accept_language(&self) -> String {
-        let primary = self.tag.split('-').next().unwrap_or(&self.tag);
+        let primary = self.tag().split('-').next().unwrap_or(self.tag());
         let candidates: [(&str, Option<&str>); 4] = [
             (self.tag.as_str(), None),
             (primary, Some("0.9")),
