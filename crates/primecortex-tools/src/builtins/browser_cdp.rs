@@ -249,18 +249,56 @@ pub(crate) fn ephemeral_profile_dir() -> PathBuf {
 /// the ephemeral per-call profile: no operator cookies, logins,
 /// local storage or autofill are ever visible to (or written by)
 /// the rendered page, and the profile is deleted after the call.
+///
+/// `--no-sandbox` is added only when running as root (effective uid
+/// 0): Chromium's setuid sandbox cannot engage for root, and
+/// disabling it for ordinary users would strip a real isolation
+/// boundary for no reason.
 pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<String> {
-    vec![
+    let mut argv = vec![
         binary.to_owned(),
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
-        "--no-sandbox".to_owned(),
-        "--mute-audio".to_owned(),
-        format!("--remote-debugging-port={port}"),
-        "--remote-debugging-address=127.0.0.1".to_owned(),
-        format!("--user-data-dir={}", profile_dir.to_string_lossy()),
-        "about:blank".to_owned(),
-    ]
+    ];
+    if running_as_root() {
+        argv.push("--no-sandbox".to_owned());
+    }
+    argv.push("--mute-audio".to_owned());
+    argv.push(format!("--remote-debugging-port={port}"));
+    argv.push("--remote-debugging-address=127.0.0.1".to_owned());
+    argv.push(format!("--user-data-dir={}", profile_dir.to_string_lossy()));
+    argv.push("about:blank".to_owned());
+    argv
+}
+
+/// Whether this process runs with effective uid 0. On Linux the
+/// effective uid is parsed from `/proc/self/status` (no `unsafe`,
+/// no libc call); elsewhere the answer is conservatively `false`.
+pub(crate) fn running_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        euid_is_root_from_status(status.as_deref())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Effective-uid==0 check over `/proc/self/status` content: the
+/// `Uid:` line lists `real effective saved-set fsuid`, so the
+/// second field decides. Missing/unparseable input is not root.
+pub(crate) fn euid_is_root_from_status(status: Option<&str>) -> bool {
+    let Some(status) = status else {
+        return false;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().nth(1) == Some("0");
+        }
+    }
+    false
 }
 
 /// Environment handed to Chromium (pure-ish: reads the scrubbed

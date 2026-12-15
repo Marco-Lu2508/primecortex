@@ -38,6 +38,123 @@ const DEFAULT_READ_LINE_LIMIT: usize = 400;
 const MAX_READ_LINE_LIMIT: usize = 2_000;
 /// Hard byte cap per `fs.read` payload (64 KiB).
 const MAX_READ_BYTES: usize = 64 * 1024;
+/// Hard cap on the size of a file `fs.read` will open at all (16 MiB),
+/// checked via metadata before reading so an oversized file is refused
+/// without loading it into memory.
+const MAX_READ_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Result of one streamed line-window read.
+struct ReadWindow {
+    /// Collected line text (at most `MAX_READ_BYTES`, char-boundary safe).
+    content: String,
+    /// Total lines in the file (counted while streaming).
+    total_lines: usize,
+    /// Lines collected into `content`.
+    taken_lines: usize,
+    /// Whether collection stopped early (byte cap) even at EOF.
+    capped: bool,
+}
+
+/// Stream `full`, collecting only lines `[start_idx, start_idx+limit)`
+/// subject to the `MAX_READ_BYTES` window cap, and counting total
+/// lines. Memory stays bounded by one stored line (<= `MAX_READ_BYTES`)
+/// plus the collected window: a single huge line is stored truncated
+/// (rest scanned past) instead of being loaded whole.
+async fn read_line_window(
+    full: &Path,
+    display_path: &str,
+    start_idx: usize,
+    limit: usize,
+) -> Result<ReadWindow> {
+    use tokio::io::AsyncReadExt as _;
+    let mut file = tokio::fs::File::open(full)
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("fs.read {display_path}: {e}")))?;
+    let io_err = |e: std::io::Error| PrimeCortexError::Tool(format!("fs.read {display_path}: {e}"));
+    let mut content = String::new();
+    let mut total_lines = 0usize;
+    let mut taken_lines = 0usize;
+    let mut capped = false;
+    let mut stop_collecting = false;
+    // Current line: stored bytes (capped) + full byte count seen.
+    let mut cur: Vec<u8> = Vec::new();
+    let mut cur_len = 0usize;
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buf).await.map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            if cur.len() < MAX_READ_BYTES {
+                cur.push(byte);
+            }
+            cur_len += 1;
+            if byte == b'\n' {
+                total_lines += 1;
+                let idx = total_lines - 1;
+                if !stop_collecting && idx >= start_idx && taken_lines < limit {
+                    if !content.is_empty() && content.len() + cur_len > MAX_READ_BYTES {
+                        stop_collecting = true;
+                        capped = true;
+                    } else {
+                        let text = line_bytes_to_string(&cur, cur_len, display_path)?;
+                        content.push_str(&text);
+                        taken_lines += 1;
+                        if cur_len > MAX_READ_BYTES {
+                            capped = true;
+                            stop_collecting = true;
+                        }
+                    }
+                }
+                cur.clear();
+                cur_len = 0;
+            }
+        }
+    }
+    if cur_len > 0 {
+        total_lines += 1;
+        let idx = total_lines - 1;
+        if !stop_collecting && idx >= start_idx && taken_lines < limit {
+            if !content.is_empty() && content.len() + cur_len > MAX_READ_BYTES {
+                capped = true;
+            } else {
+                let text = line_bytes_to_string(&cur, cur_len, display_path)?;
+                content.push_str(&text);
+                taken_lines += 1;
+                if cur_len > MAX_READ_BYTES {
+                    capped = true;
+                }
+            }
+        }
+    }
+    Ok(ReadWindow {
+        content,
+        total_lines,
+        taken_lines,
+        capped,
+    })
+}
+
+/// Convert one stored line (possibly truncated at `MAX_READ_BYTES`)
+/// to a String, trimming an incomplete trailing UTF-8 sequence only
+/// when the line was truncated; invalid UTF-8 in a complete line is
+/// an error (matching the old whole-file `read_to_string`).
+fn line_bytes_to_string(bytes: &[u8], full_len: usize, display_path: &str) -> Result<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Ok(s.to_owned()),
+        Err(_) if full_len > MAX_READ_BYTES => {
+            let mut end = bytes.len();
+            while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+                end -= 1;
+            }
+            Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+        }
+        Err(_) => Err(PrimeCortexError::Tool(format!(
+            "fs.read {display_path}: file is not valid UTF-8"
+        ))),
+    }
+}
 
 /// `fs.read` — read a UTF-8 text file (or line range) inside the workspace.
 pub struct ReadFileTool;
@@ -71,9 +188,26 @@ impl Tool for ReadFileTool {
         let req_offset = optional_usize(&arguments, "offset")?;
         let req_limit = optional_usize(&arguments, "limit")?;
         let full = resolve_confined(&ctx.cwd, &path)?;
-        let text = tokio::fs::read_to_string(&full)
+        // Metadata size check before reading anything: oversized
+        // files are refused without loading them into memory.
+        let meta = tokio::fs::metadata(&full)
             .await
             .map_err(|e| PrimeCortexError::Tool(format!("fs.read {path}: {e}")))?;
+        if !meta.is_file() {
+            return Err(PrimeCortexError::Tool(format!(
+                "fs.read {path}: not a regular file"
+            )));
+        }
+        if meta.len() > MAX_READ_FILE_BYTES {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "fs.read {path}: file is {} bytes, over the {MAX_READ_FILE_BYTES}-byte cap; \
+                 refusing to read it into memory",
+                meta.len()
+            )));
+        }
+        // Offset/limit validation after the file checks, matching the
+        // historical error precedence (a missing file reports the
+        // missing-file error even with offset=0).
         if req_offset == Some(0) {
             return Err(PrimeCortexError::InvalidInput(
                 "fs.read `offset` is 1-based and must be >= 1".to_owned(),
@@ -84,26 +218,28 @@ impl Tool for ReadFileTool {
                 "fs.read `limit` must be >= 1".to_owned(),
             ));
         }
-
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let total_lines = lines.len();
+        let start_line = req_offset.unwrap_or(1);
+        let start_idx = start_line.saturating_sub(1);
+        let limit = req_limit
+            .unwrap_or(DEFAULT_READ_LINE_LIMIT)
+            .clamp(1, MAX_READ_LINE_LIMIT);
+        let window = read_line_window(&full, &path, start_idx, limit).await?;
+        let total_lines = window.total_lines;
+        let sliced = window.content;
         // Fast path: small files requested without explicit range return exact text
         // (100% backwards-compatible with every existing caller).
         if req_offset.is_none()
             && req_limit.is_none()
             && total_lines <= DEFAULT_READ_LINE_LIMIT
-            && text.len() <= MAX_READ_BYTES
+            && !window.capped
         {
             return Ok(ToolOutput::ok(serde_json::json!({
                 "path": path,
-                "content": text,
+                "content": sliced,
                 "total_lines": total_lines,
                 "truncated": false,
             })));
         }
-
-        let start_line = req_offset.unwrap_or(1);
-        let start_idx = start_line.saturating_sub(1);
         if start_idx >= total_lines && total_lines > 0 {
             return Ok(ToolOutput::ok(serde_json::json!({
                 "path": path,
@@ -114,36 +250,13 @@ impl Tool for ReadFileTool {
                 "truncated": false,
             })));
         }
-        let limit = req_limit
-            .unwrap_or(DEFAULT_READ_LINE_LIMIT)
-            .clamp(1, MAX_READ_LINE_LIMIT);
-
-        let mut sliced = String::new();
-        let mut taken_lines = 0usize;
-        for line in lines.iter().skip(start_idx).take(limit) {
-            if !sliced.is_empty() && sliced.len() + line.len() > MAX_READ_BYTES {
-                break;
-            }
-            if sliced.is_empty() && line.len() > MAX_READ_BYTES {
-                // Single huge line: cap cleanly at a char boundary.
-                let mut end = MAX_READ_BYTES;
-                while !line.is_char_boundary(end) {
-                    end -= 1;
-                }
-                sliced.push_str(&line[..end]);
-                taken_lines += 1;
-                break;
-            }
-            sliced.push_str(line);
-            taken_lines += 1;
-        }
+        let taken_lines = window.taken_lines;
         let end_line = if taken_lines == 0 {
             start_line.saturating_sub(1)
         } else {
             start_line + taken_lines - 1
         };
-        let truncated = end_line < total_lines
-            || (sliced.len() < text.len() && start_idx == 0 && end_line == total_lines);
+        let truncated = end_line < total_lines || window.capped;
         let mut payload = serde_json::json!({
             "path": path,
             "content": sliced,

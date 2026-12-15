@@ -204,6 +204,12 @@ fn chromium_argv_pins_ephemeral_profile_and_dirs_are_unique() {
         argv.iter().any(|a| a == "--remote-debugging-port=9222"),
         "argv must carry the debug port: {argv:?}"
     );
+    // `--no-sandbox` only when running as root (effective uid 0).
+    assert_eq!(
+        argv.iter().any(|a| a == "--no-sandbox"),
+        running_as_root(),
+        "no-sandbox flag must match root status: {argv:?}"
+    );
     // Per call: two calls never share a profile (no cookie persistence
     // across calls, no ambient operator profile).
     assert_ne!(
@@ -211,6 +217,21 @@ fn chromium_argv_pins_ephemeral_profile_and_dirs_are_unique() {
         ephemeral_profile_dir(),
         "ephemeral profile dirs must be unique per call"
     );
+}
+
+#[test]
+fn euid_is_root_from_status_reads_effective_uid() {
+    assert!(euid_is_root_from_status(Some(
+        "Name:\tx\nUid:\t0\t0\t0\t0\n"
+    )));
+    // Real uid root-ish but effective non-root -> not root.
+    assert!(!euid_is_root_from_status(Some("Uid:\t0\t1000\t0\t0\n")));
+    assert!(!euid_is_root_from_status(Some(
+        "Uid:\t1000\t1000\t1000\t1000\n"
+    )));
+    assert!(!euid_is_root_from_status(Some("Name:\tx\n")));
+    assert!(!euid_is_root_from_status(None));
+    assert!(!euid_is_root_from_status(Some("Uid:\t\n")));
 }
 
 #[test]

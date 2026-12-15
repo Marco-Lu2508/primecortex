@@ -231,3 +231,64 @@ async fn read_supports_line_offset_limit_and_caps_large_files() {
     assert!(matches!(err, PrimeCortexError::InvalidInput(_)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn read_refuses_oversized_file_via_metadata_before_reading() {
+    let dir = temp_cwd("read-oversized");
+    // Sparse file just over the cap: metadata len is huge but no
+    // real bytes are written, so only a metadata-first check refuses
+    // it cheaply (the old whole-file read would load it all).
+    let file = std::fs::File::create(dir.join("huge.txt")).expect("create");
+    file.set_len(MAX_READ_FILE_BYTES + 1).expect("sparse");
+    drop(file);
+    let tool = ReadFileTool;
+    let err = tool
+        .run(&ctx(&dir), serde_json::json!({"path": "huge.txt"}))
+        .await
+        .expect_err("oversized file must be refused");
+    assert!(err.to_string().contains("cap"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn read_caps_single_huge_line_without_loading_it() {
+    let dir = temp_cwd("read-huge-line");
+    std::fs::write(dir.join("long.txt"), "x".repeat(200_000)).expect("fixture");
+    let tool = ReadFileTool;
+    let out = tool
+        .run(&ctx(&dir), serde_json::json!({"path": "long.txt"}))
+        .await
+        .expect("huge line read must succeed capped");
+    let content = out.content["content"].as_str().expect("content");
+    assert!(
+        content.len() <= MAX_READ_BYTES,
+        "got {} bytes",
+        content.len()
+    );
+    assert_eq!(out.content["truncated"], serde_json::json!(true));
+    assert_eq!(out.content["total_lines"], serde_json::json!(1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grep_does_not_follow_symlink_out_of_workspace() {
+    let dir = temp_cwd("grep-symlink");
+    let outside = temp_cwd("grep-symlink-out");
+    std::fs::write(outside.join("secret.txt"), "needle outside\n").expect("fixture");
+    std::fs::write(dir.join("real.txt"), "needle inside\n").expect("fixture");
+    std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("link.txt")).expect("symlink");
+    let tool = GrepTool;
+    let out = tool
+        .run(&ctx(&dir), serde_json::json!({"pattern": "needle"}))
+        .await
+        .expect("grep must succeed");
+    let matches = out.content["matches"].as_array().expect("matches");
+    let paths: Vec<&str> = matches
+        .iter()
+        .map(|m| m["path"].as_str().expect("path"))
+        .collect();
+    assert_eq!(paths, vec!["real.txt"], "got {paths:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside);
+}

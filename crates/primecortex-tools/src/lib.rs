@@ -67,13 +67,13 @@ pub use builtins::{
     ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
     ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
     VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
-    voice_status,
+    register_codemode_tools_with_gate, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
     load_mcp_config, load_mcp_into, mcp_config_path,
 };
-pub use registry::ToolRegistry;
+pub use registry::{CallGate, GateVerdict, ToolRegistry};
 
 /// Build a [`ToolRegistry`] pre-populated with every built-in:
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
@@ -178,45 +178,6 @@ pub fn builtin_registry() -> ToolRegistry {
     register_codemode_tools(&mut registry);
     registry
 }
-
-/// Built-in tools deferred by [`HarnessProfile::Smart`] / [`builtin_registry_smart`]
-/// until `tool_search` activates them (shrinks prefix tokens by >50% while
-/// keeping 100% capability on demand).
-pub const SMART_DEFERRED_BUILTINS: &[&str] = &[
-    "browser.cua",
-    "browser.act",
-    "browser.click",
-    "browser.close",
-    "browser.eval",
-    "browser.fetch",
-    "browser.goto",
-    "browser.open",
-    "browser.screenshot",
-    "browser.snapshot",
-    "browser.type",
-    "code.exec",
-    "computer.click",
-    "computer.screenshot",
-    "computer.type",
-    "image.edit",
-    "image.generate",
-    "image.read",
-    "music.generate",
-    "programmatic",
-    "shell.kill",
-    "shell.list",
-    "shell.open",
-    "shell.read",
-    "shell.wait",
-    "shell.write",
-    "video.edit",
-    "video.extend",
-    "video.generate",
-    "video.upscale",
-    "vision.analyze",
-    "voice.speak",
-    "voice.transcribe",
-];
 
 /// Ultra-compact coding & navigation core kept eager in [`HarnessProfile::Smart`].
 /// Every other tool (browser, vault, memory, skills, subagents, native plugins,

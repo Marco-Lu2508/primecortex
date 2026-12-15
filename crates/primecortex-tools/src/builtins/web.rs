@@ -15,7 +15,10 @@
 
 use super::path::{optional_usize, required_string, truncate_line, truncate_middle};
 use super::web_html::{extract_title, html_to_markdown, html_to_text, inline_text};
-use super::web_http::{SEARCH_URL_ENV, fetch_capped, parse_http_url, redact_credentials};
+use super::web_http::{
+    AllowedEndpoint, SEARCH_URL_ENV, fetch_capped, fetch_capped_for_endpoint, parse_http_url,
+    redact_credentials,
+};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -168,7 +171,10 @@ impl Tool for WebFetchToolTestInner {
 /// (operator configuration). There is no `endpoint` tool argument
 /// and no `allow_private_localhost` argument — both are ignored if
 /// supplied; without the env var the tool honestly returns
-/// `Unsupported`. Loopback fixture tests use the `#[cfg(test)]`
+/// `Unsupported`. The configured endpoint's exact host:port is
+/// allowed through the SSRF guard explicitly (operator choice, e.g.
+/// a LAN SearXNG on a non-standard port); redirects to any other
+/// target stay guarded. Loopback fixture tests use the `#[cfg(test)]`
 /// constructor, which pins an endpoint internally.
 pub struct WebSearchTool;
 
@@ -239,6 +245,10 @@ async fn run_web_search(
         .unwrap_or(DEFAULT_TIMEOUT_SECS as usize)
         .clamp(1, MAX_TIMEOUT_SECS as usize);
 
+    let endpoint_from_env = !matches!(
+        &endpoint_override,
+        Some(ep) if !ep.trim().is_empty()
+    );
     let endpoint = match endpoint_override {
         Some(ep) if !ep.trim().is_empty() => ep.trim().to_owned(),
         _ => search_endpoint_from_env()?,
@@ -249,13 +259,22 @@ async fn run_web_search(
         pairs.append_pair("format", "json");
         pairs.append_pair("q", &query);
     }
+    // The operator-configured endpoint is allowed explicitly at its
+    // exact host:port even when private/non-standard (a documented
+    // local/LAN SearXNG); every other target keeps the full guard.
+    let allowed = if endpoint_from_env && !allow_private {
+        AllowedEndpoint::from_url(&url)
+    } else {
+        None
+    };
 
-    let response = fetch_capped(
+    let response = fetch_capped_for_endpoint(
         url.as_str(),
         Duration::from_secs(timeout_secs as u64),
         SEARCH_MAX_BYTES,
         DEFAULT_MAX_REDIRECTS,
         allow_private,
+        allowed,
     )
     .await?;
     if response.status != 200 {

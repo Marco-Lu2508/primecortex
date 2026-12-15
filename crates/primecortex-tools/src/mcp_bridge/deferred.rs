@@ -72,7 +72,10 @@ impl DeferredStore {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DeferredInner> {
-        self.inner.lock().expect("deferred store lock poisoned")
+        // Poisoned lock: the inner maps/sets stay structurally
+        // consistent (all mutations are single insert/extend steps),
+        // so recover the guard instead of panicking in production.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Hold back one tool definition (later registration replaces).
@@ -80,6 +83,18 @@ impl DeferredStore {
         self.lock()
             .entries
             .insert(entry.exposed_name.clone(), entry);
+    }
+
+    /// Hold back one tool definition, failing with `false` (and
+    /// keeping the existing entry) when `exposed_name` is already
+    /// held — collision-checked variant of [`Self::register`].
+    pub fn try_register(&self, entry: DeferredEntry) -> bool {
+        let mut inner = self.lock();
+        if inner.entries.contains_key(&entry.exposed_name) {
+            return false;
+        }
+        inner.entries.insert(entry.exposed_name.clone(), entry);
+        true
     }
 
     /// Whether any deferred tools are held.

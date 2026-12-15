@@ -48,6 +48,48 @@ use std::time::Duration;
 /// `web.search` (e.g. `http://localhost:8080`).
 pub(crate) const SEARCH_URL_ENV: &str = "PRIMECORTEX_WEB_SEARCH_URL";
 
+/// One operator-configured endpoint (`host` + effective port) that
+/// the SSRF guard lets through explicitly — used only for the
+/// `web.search` endpoint from `$PRIMECORTEX_WEB_SEARCH_URL`, where a
+/// local/private/non-standard-port service (a LAN SearXNG on
+/// `http://localhost:8080`) is the operator's deliberate choice.
+/// Matching is exact (normalized host + port); any other host/port,
+/// including redirect targets, goes through the normal guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AllowedEndpoint {
+    host: String,
+    port: u16,
+}
+
+impl AllowedEndpoint {
+    /// Capture the exact host:port of `url` (scheme-default port
+    /// when unspecified). `None` when the URL has no usable port.
+    pub(crate) fn from_url(url: &reqwest::Url) -> Option<Self> {
+        Some(Self {
+            host: normalize_host(url.host_str()?),
+            port: url.port_or_known_default()?,
+        })
+    }
+
+    /// Whether `url` is exactly this endpoint (host + effective port).
+    pub(crate) fn allows(&self, url: &reqwest::Url) -> bool {
+        match url.host_str() {
+            Some(host) => {
+                normalize_host(host) == self.host && url.port_or_known_default() == Some(self.port)
+            }
+            None => false,
+        }
+    }
+}
+
+/// Lowercase host without trailing dot or IPv6 brackets.
+fn normalize_host(host: &str) -> String {
+    host.trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
+}
+
 /// Play the role of a browser enough that origin servers accept the
 /// request (many reject empty/default agents outright).
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
@@ -126,6 +168,30 @@ pub(crate) async fn fetch_capped(
     .await
 }
 
+/// Like [`fetch_capped`], but one exact operator-configured endpoint
+/// (`allowed`, captured from the configured URL itself) bypasses the
+/// private-host/port guard for hops to that host:port only. Redirects
+/// to any other target are guarded normally.
+pub(crate) async fn fetch_capped_for_endpoint(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    max_redirects: usize,
+    allow_private: bool,
+    allowed: Option<AllowedEndpoint>,
+) -> Result<HttpResponse> {
+    fetch_inner(
+        url,
+        timeout,
+        max_bytes,
+        max_redirects,
+        allow_private,
+        allowed,
+        Arc::new(SystemResolver),
+    )
+    .await
+}
+
 /// Fetch with an explicit DNS resolver seam (tests inject fakes;
 /// production passes [`SystemResolver`] via [`fetch_capped`]).
 pub(crate) async fn fetch_with_resolver(
@@ -136,8 +202,35 @@ pub(crate) async fn fetch_with_resolver(
     allow_private: bool,
     resolver: Arc<dyn DnsResolver>,
 ) -> Result<HttpResponse> {
+    fetch_inner(
+        url,
+        timeout,
+        max_bytes,
+        max_redirects,
+        allow_private,
+        None,
+        resolver,
+    )
+    .await
+}
+
+/// Shared fetch core: per-hop guard + DNS pinning. `allowed` (one
+/// exact operator endpoint) lifts the guard for hops to that
+/// host:port only.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_inner(
+    url: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    max_redirects: usize,
+    allow_private: bool,
+    allowed: Option<AllowedEndpoint>,
+    resolver: Arc<dyn DnsResolver>,
+) -> Result<HttpResponse> {
+    let endpoint_allows =
+        |u: &reqwest::Url| allow_private || allowed.as_ref().map(|a| a.allows(u)).unwrap_or(false);
     let parsed = parse_http_url(url)?;
-    guard_url(&parsed, allow_private)?;
+    guard_url(&parsed, endpoint_allows(&parsed))?;
 
     let mut current = parsed;
     let mut redirects_followed = 0usize;
@@ -146,7 +239,8 @@ pub(crate) async fn fetch_with_resolver(
         // to a checked address for exactly this hop/host/port. A
         // fresh client per hop keeps the pin exact across redirects
         // to the same hostname on a different port.
-        let pinned = pin_addresses(&current, allow_private, resolver.as_ref()).await?;
+        let hop_allow_private = endpoint_allows(&current);
+        let pinned = pin_addresses(&current, hop_allow_private, resolver.as_ref()).await?;
         let client = build_pinned_client(timeout, &current, pinned.as_deref())?;
 
         let response = client.get(current.clone()).send().await.map_err(|e| {
@@ -185,7 +279,7 @@ pub(crate) async fn fetch_with_resolver(
             let next = current.join(&location).map_err(|e| {
                 PrimeCortexError::InvalidInput(format!("web: bad redirect target: {e}"))
             })?;
-            guard_url(&next, allow_private)?;
+            guard_url(&next, endpoint_allows(&next))?;
             current = next;
             continue;
         }

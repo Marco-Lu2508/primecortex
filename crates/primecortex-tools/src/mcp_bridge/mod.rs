@@ -24,8 +24,10 @@ pub mod load_mcp;
 pub mod serve;
 
 pub use client::{
-    DeferredMcpTool, MRTR_MAX_ROUNDS, McpClient, McpTool, NegotiatedProtocol, RegisterReport,
-    ResolvedProtocolMode, call_result_to_output, list_tools_once, to_tool_definition,
+    DeferredMcpTool, MAX_MCP_DESCRIPTION_CHARS, MRTR_MAX_ROUNDS, McpClient, McpTool,
+    NegotiatedProtocol, RegisterReport, ResolvedProtocolMode, annotation_flags,
+    call_result_to_output, framed_mcp_description, list_tools_once, to_tool_definition,
+    to_tool_definition_with_trust,
 };
 pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport, ProtocolMode};
 pub use deferred::{DeferredBuiltinTool, DeferredEntry, DeferredStore, ToolSearchTool};
@@ -57,6 +59,7 @@ mod tests {
             env: HashMap::new(),
             transport: McpTransport::Stdio,
             exposure,
+            trusted: false,
             mode: ProtocolMode::Auto,
             tools: HashMap::new(),
         }
@@ -137,6 +140,60 @@ mod tests {
         // Unknown upstream tool is a protocol error, surfaced as Tool error.
         let err = client.call_tool_raw("nope", serde_json::json!({})).await;
         assert!(err.is_err(), "unknown tool must error: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn register_into_rejects_name_collision_instead_of_replacing() {
+        use crate::{Tool, ToolContext};
+        use async_trait::async_trait;
+        use primecortex_types::{Result as PcResult, ToolDefinition, ToolOutput};
+
+        struct CollidingTool;
+        #[async_trait]
+        impl Tool for CollidingTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "mcp.fake.echo".to_owned(),
+                    description: "pre-existing".to_owned(),
+                    parameters: serde_json::json!({}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _arguments: serde_json::Value,
+            ) -> PcResult<ToolOutput> {
+                Ok(ToolOutput::ok(serde_json::json!("pre-existing")))
+            }
+        }
+
+        let client = connect_in_process(test_server(Exposure::Direct)).await;
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CollidingTool));
+        let err = client
+            .register_into(&mut registry)
+            .await
+            .expect_err("collision with existing mcp.fake.echo must error");
+        assert!(err.to_string().contains("mcp.fake.echo"), "got: {err}");
+        // The pre-existing tool must not have been replaced.
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "collision-test".into(),
+        };
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "x1".into(),
+                    name: "mcp.fake.echo".into(),
+                    arguments: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("pre-existing tool still callable");
+        assert_eq!(out.content, serde_json::json!("pre-existing"));
     }
 
     #[tokio::test]
@@ -337,6 +394,7 @@ mod tests {
             transport: McpTransport::Stdio,
             exposure: Exposure::Direct,
             mode: ProtocolMode::Auto,
+            trusted: false,
             tools: HashMap::new(),
         };
         let client = McpClient::connect_stdio(server)
@@ -402,6 +460,7 @@ mod tests {
             // Pin the pre-existing session-lifecycle HTTP fixture: this
             // test guards that the legacy path keeps working unchanged.
             mode: ProtocolMode::Session,
+            trusted: false,
             tools: HashMap::new(),
         };
         let connected = McpClient::connect_http(server).await;

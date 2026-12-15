@@ -12,15 +12,22 @@
 //! - **100 % pure Rust** (`rhai` with `no_os`): zero Node, zero Python, zero
 //!   filesystem/env/network access from inside the script.
 //! - **Hard resource bounds**: max 50,000 VM operations, max 32 nested call frames,
-//!   max 32 tool invocations per script, 30 KB output cap.
+//!   max 32 tool invocations per script, wall-clock script timeout
+//!   (default 120 s), 30 KB output cap.
 //! - **Credentials stay in the Rust host**: scripts only receive `call(name, args)`.
+//! - **Inner calls are gated**: scripts reach only *active* tools (never
+//!   unactivated deferred ones), `codemode.search` cannot activate tools,
+//!   and without a [`crate::registry::CallGate`] wired by the core, inner
+//!   calls to approval-gated or mutating tools are refused.
 
+use crate::registry::{CallGate, GateVerdict};
 use crate::{Tool, ToolContext, ToolRegistry};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolCall, ToolDefinition, ToolOutput};
 use rhai::{Dynamic, Engine, Map};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Max VM operations per Code Mode script (guards against infinite loops).
 const MAX_OPERATIONS: u64 = 50_000;
@@ -36,6 +43,8 @@ const MAX_MAP_SIZE: usize = 2_048;
 const MAX_TOOL_CALLS: usize = 32;
 /// Max serialized result characters returned to the model.
 const MAX_RESULT_CHARS: usize = 30_000;
+/// Default whole-script wall-clock limit for `codemode.execute` (seconds).
+pub const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 120;
 
 /// Build a tightly bounded pure-Rust Rhai sandbox engine.
 fn sandbox_engine() -> Engine {
@@ -120,17 +129,18 @@ fn register_catalog_fns(engine: &mut Engine, registry: Arc<ToolRegistry>) {
         }
     });
 
-    let reg_activate = registry;
-    engine.register_fn("activate", move |name: &str| -> bool {
-        reg_activate.activate_deferred(name)
-    });
+    // NOTE: no `activate()` helper is registered — neither
+    // `codemode.search` nor `codemode.execute` may activate deferred
+    // tools. Activation stays with the model-facing `tool_search`
+    // tool (and the core's approval flow), never with a script.
 }
 
 /// `codemode.search` — Cloudflare Code Mode discovery tool.
 ///
 /// Runs a pure-Rust sandboxed script over the complete active + deferred tool catalog
-/// (`list()`, `search(query)`, `schema(name)`, `activate(name)`), keeping thousands
-/// of tool schemas out of the model context window.
+/// (`list()`, `search(query)`, `schema(name)`), keeping thousands
+/// of tool schemas out of the model context window. Scripts cannot
+/// activate deferred tools — use `tool_search` for that.
 pub struct CodeModeSearchTool {
     registry: Arc<ToolRegistry>,
 }
@@ -151,7 +161,8 @@ impl Tool for CodeModeSearchTool {
             description: "Cloudflare-style Code Mode discovery: run a small sandboxed Rhai \
                 script against the full tool & MCP catalog without loading schemas into context. \
                 Available helpers: `list()`, `search(query)`, `search(query, limit)`, \
-                `schema(tool_name)`, `activate(tool_name)`. Return only the compact data you need."
+                `schema(tool_name)`. Discovery only — scripts cannot activate deferred tools \
+                (use `tool_search`). Return only the compact data you need."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -208,13 +219,38 @@ impl Tool for CodeModeSearchTool {
 /// the sandbox, and returns only the final distilled output.
 pub struct CodeModeExecuteTool {
     registry: Arc<ToolRegistry>,
+    gate: Option<Arc<dyn CallGate>>,
+    script_timeout: Duration,
 }
 
 impl CodeModeExecuteTool {
-    /// Construct a `codemode.execute` tool bound to `registry`.
+    /// Construct a `codemode.execute` tool bound to `registry` with no
+    /// [`CallGate`] (inner calls to approval-gated or mutating tools
+    /// are refused) and the default script timeout.
     #[must_use]
     pub fn new(registry: Arc<ToolRegistry>) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            gate: None,
+            script_timeout: Duration::from_secs(DEFAULT_SCRIPT_TIMEOUT_SECS),
+        }
+    }
+
+    /// Wire the call gate consulted before every inner tool call
+    /// (builder style; the core supplies its real policy here).
+    #[must_use]
+    pub fn with_gate(mut self, gate: Arc<dyn CallGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// Override the whole-script wall-clock timeout (default
+    /// [`DEFAULT_SCRIPT_TIMEOUT_SECS`] seconds; zero disables it —
+    /// only for tests that pin the op-count bound instead).
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.script_timeout = timeout;
+        self
     }
 }
 
@@ -257,12 +293,14 @@ impl Tool for CodeModeExecuteTool {
             .to_owned();
 
         let registry = Arc::clone(&self.registry);
+        let gate = self.gate.clone();
+        let script_timeout = self.script_timeout;
         let ctx_owned = ctx.clone();
         let handle = tokio::runtime::Handle::current();
         let call_counter = Arc::new(AtomicUsize::new(0));
         let counter_for_out = Arc::clone(&call_counter);
 
-        let value = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
+        let blocking = tokio::task::spawn_blocking(move || -> Result<serde_json::Value> {
             let mut engine = sandbox_engine();
             register_catalog_fns(&mut engine, Arc::clone(&registry));
 
@@ -283,10 +321,46 @@ impl Tool for CodeModeExecuteTool {
                             format!("exceeded max {MAX_TOOL_CALLS} tool calls per script").into(),
                         );
                     }
-                    let Some(tool) = reg_call.get_any(name) else {
-                        return Err(format!("unknown tool: {name}").into());
+                    // Active tools only: `get` (never `get_any`), so an
+                    // unactivated deferred tool is unreachable from a
+                    // script even though `codemode.search` can see its
+                    // schema in the catalog.
+                    let Some(tool) = reg_call.get(name) else {
+                        return Err(format!(
+                            "unknown or not active tool: {name} \
+                             (activate deferred tools with tool_search first)"
+                        )
+                        .into());
                     };
+                    let def = tool.definition();
                     let args_json = dynamic_to_json(Dynamic::from_map(args));
+                    match &gate {
+                        Some(gate) => {
+                            let gate = Arc::clone(gate);
+                            let def_for_gate = def.clone();
+                            let args_for_gate = args_json.clone();
+                            let verdict = rt.block_on(async move {
+                                gate.authorize(&def_for_gate, &args_for_gate).await
+                            });
+                            if let GateVerdict::Deny(reason) = verdict {
+                                return Err(format!(
+                                    "call gate denied inner call to `{name}`: {reason}"
+                                )
+                                .into());
+                            }
+                        }
+                        None => {
+                            if def.requires_approval || def.mutates {
+                                return Err(format!(
+                                    "codemode.execute: refusing inner call to `{name}` \
+                                     without a CallGate (requires_approval={}, mutates={}); \
+                                     wire one with CodeModeExecuteTool::with_gate",
+                                    def.requires_approval, def.mutates
+                                )
+                                .into());
+                            }
+                        }
+                    }
                     let call_req = ToolCall {
                         id: format!("codemode-{count}"),
                         name: name.to_owned(),
@@ -305,9 +379,29 @@ impl Tool for CodeModeExecuteTool {
                 .eval(&code)
                 .map_err(|e| PrimeCortexError::Tool(format!("codemode.execute error: {e}")))?;
             Ok(dynamic_to_json(res))
-        })
-        .await
-        .map_err(|e| PrimeCortexError::Tool(format!("codemode.execute join error: {e}")))??;
+        });
+        let value = if script_timeout.is_zero() {
+            blocking
+                .await
+                .map_err(|e| PrimeCortexError::Tool(format!("codemode.execute join error: {e}")))?
+        } else {
+            match tokio::time::timeout(script_timeout, blocking).await {
+                Ok(joined) => joined.map_err(|e| {
+                    PrimeCortexError::Tool(format!("codemode.execute join error: {e}"))
+                })?,
+                Err(_) => {
+                    return Err(PrimeCortexError::Tool(format!(
+                        "codemode.execute: script timed out after {}s \
+                         (wall-clock limit; the blocking script may finish \
+                         detached, its result is discarded)",
+                        script_timeout.as_secs()
+                    )));
+                }
+            }
+        }?;
+        // NOTE: both branches above end in `?` on the *join* result,
+        // yielding the blocking task's own `Result<Value>`; the `?`
+        // after the `if` propagates inner script errors.
 
         let calls_made = counter_for_out.load(Ordering::SeqCst);
         let serialized = serde_json::to_string(&value).unwrap_or_default();
@@ -333,6 +427,15 @@ pub fn register_codemode_tools(registry: &mut ToolRegistry) {
     let shared = Arc::new(registry.clone());
     registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
     registry.register(Arc::new(CodeModeExecuteTool::new(shared)));
+}
+
+/// Register both Code Mode tools with `gate` wired into
+/// `codemode.execute` (the core's real inner-call policy). Same
+/// snapshot caveat as [`register_codemode_tools`].
+pub fn register_codemode_tools_with_gate(registry: &mut ToolRegistry, gate: Arc<dyn CallGate>) {
+    let shared = Arc::new(registry.clone());
+    registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
+    registry.register(Arc::new(CodeModeExecuteTool::new(shared).with_gate(gate)));
 }
 
 #[cfg(test)]
@@ -427,5 +530,208 @@ mod tests {
         assert!(err.to_string().contains("codemode.execute error"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct AllowGate;
+    #[async_trait]
+    impl CallGate for AllowGate {
+        async fn authorize(&self, _def: &ToolDefinition, _args: &serde_json::Value) -> GateVerdict {
+            GateVerdict::Allow
+        }
+    }
+
+    struct DenyGate;
+    #[async_trait]
+    impl CallGate for DenyGate {
+        async fn authorize(&self, _def: &ToolDefinition, _args: &serde_json::Value) -> GateVerdict {
+            GateVerdict::Deny("test policy denies".to_owned())
+        }
+    }
+
+    struct SlowTool;
+    #[async_trait]
+    impl Tool for SlowTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "test.slow".to_owned(),
+                description: "sleeps".to_owned(),
+                parameters: serde_json::json!({}),
+                requires_approval: false,
+                mutates: false,
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: &ToolContext,
+            _arguments: serde_json::Value,
+        ) -> Result<ToolOutput> {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(ToolOutput::ok(serde_json::json!("slow-done")))
+        }
+    }
+
+    fn gate_test_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("pc-codemode-gate-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir.canonicalize().expect("canonical")
+    }
+
+    async fn exec_code(reg: &ToolRegistry, ctx: &ToolContext, code: &str) -> Result<ToolOutput> {
+        reg.dispatch(
+            ctx,
+            &ToolCall {
+                id: "gate-1".into(),
+                name: "codemode.execute".into(),
+                arguments: serde_json::json!({ "code": code }),
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn codemode_without_gate_refuses_mutating_inner_calls() {
+        let dir = gate_test_dir("nogate");
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(WriteFileTool));
+        register_codemode_tools(&mut reg);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-nogate".into(),
+        };
+        let err = exec_code(
+            &reg,
+            &ctx,
+            r#"invoke("fs.write", #{ path: "x.txt", content: "hi" })"#,
+        )
+        .await
+        .expect_err("mutating inner call without a gate must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("CallGate"), "got: {msg}");
+        assert!(!dir.join("x.txt").exists(), "file must not be written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codemode_gate_allows_and_denies_inner_calls() {
+        let dir = gate_test_dir("gate");
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-gate".into(),
+        };
+        // Allow gate: mutating inner call runs.
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(WriteFileTool));
+        register_codemode_tools_with_gate(&mut reg, Arc::new(AllowGate));
+        let out = exec_code(
+            &reg,
+            &ctx,
+            r#"invoke("fs.write", #{ path: "x.txt", content: "hi" })"#,
+        )
+        .await
+        .expect("gate-allowed write must run");
+        assert_eq!(out.content["tool_calls_made"], 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("x.txt")).expect("read"),
+            "hi"
+        );
+
+        // Deny gate: even a read-only inner call is refused with reason.
+        let mut reg2 = ToolRegistry::new();
+        reg2.register(Arc::new(ReadFileTool));
+        register_codemode_tools_with_gate(&mut reg2, Arc::new(DenyGate));
+        let err = exec_code(&reg2, &ctx, r#"invoke("fs.read", #{ path: "x.txt" })"#)
+            .await
+            .expect_err("deny gate must refuse");
+        assert!(err.to_string().contains("test policy denies"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codemode_inner_calls_reach_only_active_tools() {
+        let dir = gate_test_dir("active");
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s-active".into(),
+        };
+        let mut reg = ToolRegistry::new();
+        reg.register_deferred(Arc::new(WriteFileTool));
+        register_codemode_tools_with_gate(&mut reg, Arc::new(AllowGate));
+        // Unactivated deferred tool: refused before the gate is consulted.
+        let err = exec_code(
+            &reg,
+            &ctx,
+            r#"invoke("fs.write", #{ path: "x.txt", content: "hi" })"#,
+        )
+        .await
+        .expect_err("unactivated deferred tool must be unreachable");
+        assert!(err.to_string().contains("not active"), "got: {err}");
+        assert!(!dir.join("x.txt").exists());
+        // After activation the same script runs (gate allows).
+        assert!(reg.activate_deferred("fs.write"));
+        let out = exec_code(
+            &reg,
+            &ctx,
+            r#"invoke("fs.write", #{ path: "x.txt", content: "hi" })"#,
+        )
+        .await
+        .expect("activated tool must run under allow gate");
+        assert_eq!(out.content["tool_calls_made"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn codemode_search_cannot_activate_deferred_tools() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(ReadFileTool));
+        reg.register_deferred(Arc::new(WriteFileTool));
+        register_codemode_tools(&mut reg);
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-noactivate".into(),
+        };
+        let out = reg
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "a1".into(),
+                    name: "codemode.search".into(),
+                    arguments: serde_json::json!({
+                        "code": r#"activate("fs.write")"#
+                    }),
+                },
+            )
+            .await;
+        // Script must fail (no activate helper) or at least not activate.
+        if let Ok(out) = &out {
+            assert!(out.is_error, "activate attempt must not succeed: {out:?}");
+        }
+        assert_eq!(reg.hidden_deferred_count(), 1, "still hidden");
+        assert!(!reg.contains("fs.write"), "must stay unactivated");
+    }
+
+    #[tokio::test]
+    async fn codemode_execute_script_timeout_bounds_wall_clock() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(SlowTool));
+        let shared = Arc::new(reg.clone());
+        reg.register(Arc::new(
+            CodeModeExecuteTool::new(shared).with_timeout(Duration::from_millis(100)),
+        ));
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "s-timeout".into(),
+        };
+        let started = std::time::Instant::now();
+        let err = exec_code(&reg, &ctx, r#"invoke("test.slow", #{})"#)
+            .await
+            .expect_err("slow script must hit the wall-clock timeout");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout must bound the call, took {:?}",
+            started.elapsed()
+        );
     }
 }

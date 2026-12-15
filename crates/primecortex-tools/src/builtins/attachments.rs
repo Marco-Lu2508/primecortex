@@ -10,7 +10,9 @@
 //!   ZIP Central Directory / Local Header parsing + `miniz_oxide` DEFLATE + XML extraction.
 //! - Produces an explicit, honest notice for unsupported audio/video instead of silently dropping it.
 
-use miniz_oxide::inflate::{decompress_to_vec, decompress_to_vec_zlib};
+use miniz_oxide::inflate::{
+    TINFLStatus, decompress_to_vec_with_limit, decompress_to_vec_zlib_with_limit,
+};
 use primecortex_types::ContentPart;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -23,6 +25,14 @@ const MAX_XML_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum extracted text characters attached per document so prompts never overflow silently.
 const MAX_EXTRACTED_CHARS: usize = 120_000;
+/// Maximum total decompressed bytes kept from one ZIP archive
+/// (zip-bomb guard across members, on top of the per-member cap).
+const MAX_ZIP_TOTAL_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum inflated bytes for one PDF stream (enforced while
+/// inflating, not after).
+const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total inflated bytes across all streams of one PDF.
+const MAX_PDF_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 
 /// Provider wire category used for capability routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +455,43 @@ pub fn route_attachment(
 // Pure-Rust ZIP reader (Stored + DEFLATE via miniz_oxide)
 // ============================================================================
 
+/// Inflate one ZIP member with the output limit enforced *while*
+/// inflating (zip-bomb guard): `Ok(None)` = skip this member
+/// (oversized or unsupported method), corrupt DEFLATE is an error.
+fn inflate_zip_member(
+    raw: &[u8],
+    method: u16,
+    name: &str,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    match method {
+        0 => {
+            if raw.len() > MAX_XML_ENTRY_BYTES {
+                Ok(None)
+            } else {
+                Ok(Some(raw.to_vec()))
+            }
+        }
+        8 => match decompress_to_vec_with_limit(raw, MAX_XML_ENTRY_BYTES) {
+            Ok(decoded) => Ok(Some(decoded)),
+            Err(e) if e.status == TINFLStatus::HasMoreOutput => Ok(None),
+            Err(e) => Err(format!("ZIP deflate error in {name}: {e:?}")),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Inflate one PDF stream with the output limit enforced while
+/// inflating. On limit/corruption the bounded partial output is
+/// used when present; a stream that produced nothing falls back to
+/// its raw bytes (uncompressed stream case).
+fn inflate_pdf_stream(raw: &[u8], limit: usize) -> Vec<u8> {
+    match decompress_to_vec_zlib_with_limit(raw, limit) {
+        Ok(decoded) => decoded,
+        Err(e) if !e.output.is_empty() => e.output,
+        Err(_) => raw.to_vec(),
+    }
+}
+
 /// Read all entries from a ZIP archive (DOCX / XLSX / PPTX) in Pure Rust.
 /// Uses the End-of-Central-Directory + Central Directory so data-descriptor
 /// archives (size=0 in Local File Header) work reliably!
@@ -476,6 +523,7 @@ pub fn read_zip_entries(data: &[u8]) -> std::result::Result<HashMap<String, Vec<
     ]) as usize;
 
     let mut out = HashMap::new();
+    let mut total_decoded: usize = 0;
     let mut pos = cd_offset;
     for _ in 0..cd_entries {
         if pos + 46 > data.len() || data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
@@ -487,6 +535,12 @@ pub fn read_zip_entries(data: &[u8]) -> std::result::Result<HashMap<String, Vec<
             data[pos + 21],
             data[pos + 22],
             data[pos + 23],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            data[pos + 24],
+            data[pos + 25],
+            data[pos + 26],
+            data[pos + 27],
         ]) as usize;
         let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
@@ -522,16 +576,19 @@ pub fn read_zip_entries(data: &[u8]) -> std::result::Result<HashMap<String, Vec<
             continue;
         }
         let raw = &data[data_start..data_end];
-        let decoded = match method {
-            0 => raw.to_vec(),
-            8 => {
-                decompress_to_vec(raw).map_err(|e| format!("ZIP deflate error in {name}: {e:?}"))?
-            }
-            _ => continue,
-        };
-        if decoded.len() <= MAX_XML_ENTRY_BYTES {
-            out.insert(name, decoded);
+        // Declared-size early skip (a lying header is still caught
+        // by the bounded inflate below).
+        if uncomp_size > MAX_XML_ENTRY_BYTES {
+            continue;
         }
+        let Some(decoded) = inflate_zip_member(raw, method, &name)? else {
+            continue;
+        };
+        if total_decoded.saturating_add(decoded.len()) > MAX_ZIP_TOTAL_BYTES {
+            break;
+        }
+        total_decoded += decoded.len();
+        out.insert(name, decoded);
     }
     Ok(out)
 }
@@ -697,9 +754,16 @@ pub fn extract_pptx_text(bytes: &[u8]) -> std::result::Result<String, String> {
 pub fn extract_pdf_text(bytes: &[u8]) -> String {
     let mut chunks: Vec<String> = Vec::new();
 
-    // 1. Scan all `stream ... endstream` blocks and try both zlib-decompressed and raw bytes
+    // 1. Scan all `stream ... endstream` blocks and inflate each with
+    // a hard output limit enforced while inflating (per-stream and
+    // whole-document totals), so a zip-bomb PDF stream cannot expand
+    // unboundedly in memory before any size check sees it.
     let mut pos = 0;
+    let mut total_inflated: usize = 0;
     while let Some(rel) = find_subslice(&bytes[pos..], b"stream") {
+        if total_inflated >= MAX_PDF_TOTAL_BYTES {
+            break;
+        }
         let mut s = pos + rel + 6;
         if s < bytes.len() && bytes[s] == b'\r' {
             s += 1;
@@ -711,11 +775,11 @@ pub fn extract_pdf_text(bytes: &[u8]) -> String {
             break;
         };
         let raw_stream = trim_ascii_end(&bytes[s..s + end_rel]);
-        if let Ok(inflated) = decompress_to_vec_zlib(raw_stream) {
-            extract_pdf_text_ops(&inflated, &mut chunks);
-        } else {
-            extract_pdf_text_ops(raw_stream, &mut chunks);
-        }
+        let remaining = MAX_PDF_TOTAL_BYTES.saturating_sub(total_inflated);
+        let limit = MAX_PDF_STREAM_BYTES.min(remaining);
+        let inflated = inflate_pdf_stream(raw_stream, limit);
+        total_inflated = total_inflated.saturating_add(inflated.len());
+        extract_pdf_text_ops(&inflated, &mut chunks);
         pos = s + end_rel + 9;
     }
 
@@ -1117,5 +1181,73 @@ mod tests {
         let pptx_text = extract_pptx_text(&pptx_bytes).expect("pptx");
         assert!(pptx_text.contains("### Slide 1\nQ1 Architecture Review"));
         assert!(pptx_text.contains("### Slide 2\nPure Rust Zero Sidecars"));
+    }
+
+    #[test]
+    fn zip_inflate_is_bounded_during_inflation_and_total_capped() {
+        // One member inflating past the per-member cap is skipped
+        // (bounded while inflating); a small sibling still reads.
+        let bomb = vec![b'x'; MAX_XML_ENTRY_BYTES + 1];
+        let zip = build_test_zip(&[
+            ("word/document.xml", &bomb[..]),
+            ("docProps/core.xml", b"<core/>".as_slice()),
+        ]);
+        let entries = read_zip_entries(&zip).expect("zip reads");
+        assert!(
+            !entries.contains_key("word/document.xml"),
+            "oversized member skipped"
+        );
+        assert_eq!(
+            entries.get("docProps/core.xml").map(Vec::as_slice),
+            Some(b"<core/>".as_slice())
+        );
+
+        // Total cap across members: four 15 MiB members, only the
+        // first three fit under the 48 MiB total.
+        let chunk = |b: u8| vec![b; 15 * 1024 * 1024];
+        let (a, b, c, d) = (chunk(b'a'), chunk(b'b'), chunk(b'c'), chunk(b'd'));
+        let zip = build_test_zip(&[
+            ("a.xml", &a[..]),
+            ("b.xml", &b[..]),
+            ("c.xml", &c[..]),
+            ("d.xml", &d[..]),
+        ]);
+        let entries = read_zip_entries(&zip).expect("zip reads");
+        let total: usize = entries.values().map(Vec::len).sum();
+        assert!(total <= MAX_ZIP_TOTAL_BYTES, "total {total} over cap");
+        assert_eq!(
+            entries.len(),
+            3,
+            "kept entries: {:?}",
+            entries.keys().collect::<Vec<_>>()
+        );
+
+        // Helper-level: a small caller limit stops output at the cap.
+        let capped = inflate_pdf_stream(&compress_to_vec_zlib(&vec![b'y'; 100_000], 6), 1_024);
+        assert!(
+            capped.len() <= 1_024,
+            "bounded output, got {}",
+            capped.len()
+        );
+    }
+
+    #[test]
+    fn pdf_stream_inflate_is_bounded() {
+        // A stream whose inflated text exceeds the per-stream cap is
+        // truncated while inflating; extracted text stays bounded.
+        let inner = format!(
+            "BT /F1 12 Tf ({}) Tj ET",
+            "z".repeat(MAX_PDF_STREAM_BYTES + 1_000_000)
+        );
+        let compressed = compress_to_vec_zlib(inner.as_bytes(), 6);
+        let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n".to_vec();
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF");
+        let text = extract_pdf_text(&pdf);
+        assert!(
+            text.len() <= MAX_PDF_STREAM_BYTES + 4096,
+            "extracted text must stay bounded, got {} chars",
+            text.len()
+        );
     }
 }

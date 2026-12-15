@@ -6,9 +6,42 @@
 //! on demand via [`ToolRegistry::activate_deferred`] (or invoked via Code Mode).
 
 use super::{Tool, ToolContext};
+use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolCall, ToolDefinition, ToolOutput};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, RwLock};
+
+/// Verdict returned by a [`CallGate`] for one inner Code Mode call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// The inner call may run.
+    Allow,
+    /// The inner call is refused; the string explains why to the caller.
+    Deny(String),
+}
+
+impl GateVerdict {
+    /// Whether this verdict allows the call.
+    #[must_use]
+    pub const fn is_allow(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+/// Authorization hook for tools invoked *inside* `codemode.execute`
+/// scripts.
+///
+/// The agent core owns rules, approval prompts, hooks and the audit
+/// ledger; the tools crate cannot reach them from inside a script, so
+/// the core wires its real policy through this trait (see
+/// `CodeModeExecuteTool::with_gate`). Without a gate, Code Mode
+/// refuses inner calls to tools that require approval or mutate
+/// state — a script must never be a way around the approval flow.
+#[async_trait]
+pub trait CallGate: Send + Sync {
+    /// Decide whether the inner call to `def` with `args` may run.
+    async fn authorize(&self, def: &ToolDefinition, args: &serde_json::Value) -> GateVerdict;
+}
 
 #[derive(Default)]
 struct DeferredLayer {
@@ -36,6 +69,21 @@ impl ToolRegistry {
         self.tools.insert(tool.definition().name, tool);
     }
 
+    /// Register an eagerly visible tool, failing on a name collision
+    /// instead of silently replacing the tool already registered
+    /// under that name. Use [`Self::register_replacing`] when
+    /// replacement is the point (host wrappers).
+    pub fn try_register(&mut self, tool: Arc<dyn Tool>) -> Result<()> {
+        let name = tool.definition().name;
+        if self.tools.contains_key(&name) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "tool registry: a tool named `{name}` is already registered (refusing silent replace)"
+            )));
+        }
+        self.tools.insert(name, tool);
+        Ok(())
+    }
+
     /// Register a lazy/deferred tool that is **hidden** from [`Self::definitions`]
     /// (zero name-leak, zero schema tokens) until [`Self::activate_deferred`] is called.
     pub fn register_deferred(&mut self, tool: Arc<dyn Tool>) {
@@ -51,6 +99,21 @@ impl ToolRegistry {
         if let Ok(mut guard) = self.deferred.write() {
             guard.tools.insert(name, tool);
         }
+    }
+
+    /// Register a lazy/deferred tool through a shared `&self`,
+    /// failing on a name collision instead of silently replacing the
+    /// deferred tool already held under that name.
+    pub fn try_register_deferred_shared(&self, tool: Arc<dyn Tool>) -> Result<()> {
+        let name = tool.definition().name;
+        let mut guard = self.deferred.write().unwrap_or_else(|e| e.into_inner());
+        if guard.tools.contains_key(&name) || self.tools.contains_key(&name) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "tool registry: a tool named `{name}` is already registered (refusing silent replace)"
+            )));
+        }
+        guard.tools.insert(name, tool);
+        Ok(())
     }
 
     /// Activate one deferred tool by exact name so subsequent [`Self::definitions`]
@@ -283,5 +346,22 @@ mod tests {
         assert!(reg.contains("fs.write"));
         let after: Vec<String> = reg.definitions().into_iter().map(|d| d.name).collect();
         assert_eq!(after, vec!["fs.read", "fs.write"]);
+    }
+
+    #[test]
+    fn try_register_rejects_name_collisions() {
+        let mut reg = ToolRegistry::new();
+        reg.try_register(Arc::new(ReadFileTool))
+            .expect("first registration");
+        let err = reg
+            .try_register(Arc::new(ReadFileTool))
+            .expect_err("collision must be an error, not a silent replace");
+        assert!(err.to_string().contains("fs.read"), "got: {err}");
+        reg.try_register_deferred_shared(Arc::new(WriteFileTool))
+            .expect("first deferred registration");
+        let err = reg
+            .try_register_deferred_shared(Arc::new(WriteFileTool))
+            .expect_err("deferred collision must be an error");
+        assert!(err.to_string().contains("fs.write"), "got: {err}");
     }
 }
