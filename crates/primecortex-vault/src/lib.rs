@@ -16,7 +16,10 @@ pub use team_sync::{
     compute_entry_hash, parse_peer_tokens_env, scan_for_secrets,
 };
 pub use tools::{SharedVault, VaultHistoryTool, VaultNoteTool, VaultSearchTool, VaultSyncTool};
-pub use vcs::{GitSyncReport, VaultCommit, VaultDiff, VaultVcs};
+pub use vcs::{
+    GitSyncReport, VaultCommit, VaultDiff, VaultVcs, git_sync_allowlisted, is_valid_object_id,
+    validate_tree_path,
+};
 
 #[cfg(test)]
 mod tests {
