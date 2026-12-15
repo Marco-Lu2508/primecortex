@@ -335,6 +335,98 @@ fn main() {
         start.elapsed().as_secs_f64() * 1000.0 / vec_queries as f64
     );
 
+    // Maintainer snapshot restore vs rebuild-from-values timing:
+    // snapshot the seeded bench db, then time define() (which
+    // restores FTS/vector blobs) on a fresh handle against define()
+    // on a snapshot-less copy (which rebuilds from all values).
+    db.snapshot().expect("snapshot bench maintainers");
+    drop(db);
+    let restore_top = {
+        let db = Db::open(&dir, Options::default()).expect("reopen for restore");
+        let start = Instant::now();
+        db.define(
+            TableDef::new("bench_fts").with_fts(FtsDef::new(|value: &[u8]| {
+                String::from_utf8_lossy(value).into_owned()
+            })),
+        )
+        .expect("define fts restore");
+        db.define(
+            TableDef::new("bench_vec").with_vector(VectorDef::new(384, |value: &[u8]| {
+                Some(
+                    value
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect(),
+                )
+            })),
+        )
+        .expect("define vector restore");
+        let elapsed = start.elapsed();
+        let hits = db
+            .search_text("bench_fts", "alpha", FtsMode::Or, None, 1)
+            .expect("fts search after restore");
+        println!(
+            "fts_vector_restore_define: {:.1} ms (20k docs + 20kx384 vectors)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        hits.first().map(|(k, _)| k.clone())
+    };
+    let copy_dir =
+        std::env::temp_dir().join(format!("pcx2-quickbench-copy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&copy_dir);
+    std::fs::create_dir_all(&copy_dir).expect("create copy dir");
+    for entry in std::fs::read_dir(&dir).expect("read bench dir") {
+        let entry = entry.expect("bench entry");
+        let path = entry.path();
+        if path.is_file() {
+            std::fs::copy(&path, copy_dir.join(entry.file_name())).expect("copy bench file");
+        }
+    }
+    for entry in std::fs::read_dir(&copy_dir).expect("read copy dir") {
+        let path = entry.expect("copy entry").path();
+        if path.to_string_lossy().ends_with(".idx") {
+            std::fs::remove_file(&path).expect("remove copy snapshot");
+        }
+    }
+    let rebuild_top = {
+        let db = Db::open(&copy_dir, Options::default()).expect("open rebuild copy");
+        let start = Instant::now();
+        db.define(
+            TableDef::new("bench_fts").with_fts(FtsDef::new(|value: &[u8]| {
+                String::from_utf8_lossy(value).into_owned()
+            })),
+        )
+        .expect("define fts rebuild");
+        db.define(
+            TableDef::new("bench_vec").with_vector(VectorDef::new(384, |value: &[u8]| {
+                Some(
+                    value
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect(),
+                )
+            })),
+        )
+        .expect("define vector rebuild");
+        let elapsed = start.elapsed();
+        let hits = db
+            .search_text("bench_fts", "alpha", FtsMode::Or, None, 1)
+            .expect("fts search after rebuild");
+        println!(
+            "fts_vector_rebuild_define: {:.1} ms (20k docs + 20kx384 vectors)",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        hits.first().map(|(k, _)| k.clone())
+    };
+    assert_eq!(restore_top, rebuild_top, "restore and rebuild agree");
+    let _ = std::fs::remove_dir_all(&copy_dir);
+    let db =
+        Db::open(&dir, Options::default().durability(Durability::Normal)).expect("reopen bench db");
+
     println!("stats: {:?}", db.stats().expect("stats"));
     let _ = std::fs::remove_dir_all(&dir);
 }

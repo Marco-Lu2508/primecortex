@@ -262,6 +262,7 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     inner.pending_tail_ops = outcome.tail_ops;
     inner.maintainer_restore_head = restore_head;
     shared.cache.clear();
+    shared.clear_verified_frames();
     {
         let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.clear();
@@ -282,17 +283,52 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         inner
             .vector_maintainer
             .register_table(name, def.vector.as_ref());
-        if let Some(tid) = inner.state.table_id(name) {
+        // Built-in snapshots first (plus tail ops); rebuild when declined.
+        let mut fts_restored = false;
+        let mut vector_restored = false;
+        if let Some(blob) = DbShared::take_pending(inner, name, crate::snapshot::FTS_BLOB_ORDINAL)
+            && inner.fts_maintainer.restore(name, &blob)
+        {
+            fts_restored = true;
+        }
+        if let Some(blob) =
+            DbShared::take_pending(inner, name, crate::snapshot::VECTOR_BLOB_ORDINAL)
+            && inner.vector_maintainer.restore(name, &blob)
+        {
+            vector_restored = true;
+        }
+        if fts_restored {
+            DbShared::deliver_tail_ops(
+                inner,
+                name,
+                inner.fts_maintainer.as_ref() as &dyn Maintainer,
+            );
+        }
+        if vector_restored {
+            DbShared::deliver_tail_ops(
+                inner,
+                name,
+                inner.vector_maintainer.as_ref() as &dyn Maintainer,
+            );
+        }
+        let needs_entries = !def.indexes.is_empty() || !fts_restored || !vector_restored;
+        if needs_entries && let Some(tid) = inner.state.table_id(name) {
             let entries = shared.table_entries(&inner.state, tid)?;
-            inner
-                .index_maintainer
-                .rebuild(name, Box::new(entries.clone().into_iter()));
-            inner
-                .fts_maintainer
-                .rebuild(name, Box::new(entries.clone().into_iter()));
-            inner
-                .vector_maintainer
-                .rebuild(name, Box::new(entries.into_iter()));
+            if !def.indexes.is_empty() {
+                inner
+                    .index_maintainer
+                    .rebuild(name, Box::new(entries.clone().into_iter()));
+            }
+            if !fts_restored {
+                inner
+                    .fts_maintainer
+                    .rebuild(name, Box::new(entries.clone().into_iter()));
+            }
+            if !vector_restored {
+                inner
+                    .vector_maintainer
+                    .rebuild(name, Box::new(entries.into_iter()));
+            }
         }
     }
     let maintainers: Vec<(String, std::sync::Arc<dyn crate::maintainer::Maintainer>)> =

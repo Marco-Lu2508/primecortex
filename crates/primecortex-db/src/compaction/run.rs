@@ -100,6 +100,7 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
     inner.state = candidate;
     inner.manifest = new_manifest;
     shared.cache.clear();
+    shared.clear_verified_frames();
     shared
         .seg_readers
         .lock()

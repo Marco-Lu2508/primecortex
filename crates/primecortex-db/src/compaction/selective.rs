@@ -162,6 +162,7 @@ pub(crate) fn selective_locked(
     inner.state = candidate;
     inner.manifest = new_manifest;
     shared.cache.clear();
+    shared.clear_verified_frames();
     shared
         .seg_readers
         .lock()

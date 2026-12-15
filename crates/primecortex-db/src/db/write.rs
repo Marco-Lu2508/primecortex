@@ -224,17 +224,64 @@ impl Db {
         inner
             .vector_maintainer
             .register_table(&def.name, def.vector.as_ref());
-        if let Some(tid) = inner.state.table_id(&def.name) {
+        // Built-in maintainer snapshots: restore from the loaded
+        // snapshot's blobs (exact only at the load-time head, with
+        // post-snapshot tail ops delivered after); otherwise rebuild.
+        let at_restore_head = inner.maintainer_restore_head == Some(inner.state.last_txid);
+        let mut fts_restored = false;
+        let mut vector_restored = false;
+        if at_restore_head {
+            if let Some(blob) =
+                DbShared::take_pending(&mut inner, &def.name, crate::snapshot::FTS_BLOB_ORDINAL)
+                && inner.fts_maintainer.restore(&def.name, &blob)
+            {
+                fts_restored = true;
+            }
+            if let Some(blob) =
+                DbShared::take_pending(&mut inner, &def.name, crate::snapshot::VECTOR_BLOB_ORDINAL)
+                && inner.vector_maintainer.restore(&def.name, &blob)
+            {
+                vector_restored = true;
+            }
+        } else {
+            DbShared::discard_pending(&mut inner, &def.name, crate::snapshot::FTS_BLOB_ORDINAL);
+            DbShared::discard_pending(&mut inner, &def.name, crate::snapshot::VECTOR_BLOB_ORDINAL);
+        }
+        if fts_restored {
+            DbShared::deliver_tail_ops(
+                &inner,
+                &def.name,
+                inner.fts_maintainer.as_ref() as &dyn Maintainer,
+            );
+        }
+        if vector_restored {
+            DbShared::deliver_tail_ops(
+                &inner,
+                &def.name,
+                inner.vector_maintainer.as_ref() as &dyn Maintainer,
+            );
+        }
+        // Entries are only materialized when something actually
+        // rebuilds from them (secondary indexes always rebuild;
+        // restored FTS/vector maintainers do not need the scan).
+        let needs_entries = !def.indexes.is_empty() || !fts_restored || !vector_restored;
+        if needs_entries && let Some(tid) = inner.state.table_id(&def.name) {
             let entries = shared.table_entries(&inner.state, tid)?;
-            inner
-                .index_maintainer
-                .rebuild(&def.name, Box::new(entries.clone().into_iter()));
-            inner
-                .fts_maintainer
-                .rebuild(&def.name, Box::new(entries.clone().into_iter()));
-            inner
-                .vector_maintainer
-                .rebuild(&def.name, Box::new(entries.into_iter()));
+            if !def.indexes.is_empty() {
+                inner
+                    .index_maintainer
+                    .rebuild(&def.name, Box::new(entries.clone().into_iter()));
+            }
+            if !fts_restored {
+                inner
+                    .fts_maintainer
+                    .rebuild(&def.name, Box::new(entries.clone().into_iter()));
+            }
+            if !vector_restored {
+                inner
+                    .vector_maintainer
+                    .rebuild(&def.name, Box::new(entries.into_iter()));
+            }
         }
         inner.table_defs.insert(def.name.clone(), def);
         Ok(())

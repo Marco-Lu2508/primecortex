@@ -75,10 +75,15 @@ impl DbShared {
                 offset: *offset,
             });
         };
-        // Lazy value CRC: re-read the containing frame and verify its
-        // header-inclusive CRC before returning any of its bytes. A
-        // mismatch is corruption, never silently returned data.
-        let bytes = if *frame_len > 0 {
+        // Lazy value CRC: on first read of a frame, re-read it and
+        // verify its header-inclusive CRC before returning any of
+        // its bytes (mismatch is corruption, never silently
+        // returned data). Later values in the same frame skip
+        // straight to their bytes via the verified-frame set.
+        let frame_key = (*segment, *frame_offset, *frame_len);
+        let bytes = if *frame_len > 0 && self.frame_verified(&frame_key) {
+            self.read_segment_value(&meta.name, *offset, *len)?
+        } else if *frame_len > 0 {
             let frame = self.read_segment_value(&meta.name, *frame_offset, *frame_len)?;
             let corrupt = || Error::Corruption {
                 segment: meta.name.clone(),
@@ -98,6 +103,7 @@ impl DbShared {
             if hasher.finish() != stored {
                 return Err(corrupt());
             }
+            self.mark_frame_verified(frame_key);
             let rel = offset.checked_sub(*frame_offset).ok_or_else(corrupt)? as usize;
             let end = rel.checked_add(*len as usize).ok_or_else(corrupt)?;
             frame.get(rel..end).ok_or_else(corrupt)?.to_vec()

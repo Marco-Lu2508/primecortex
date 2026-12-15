@@ -30,10 +30,10 @@ pub(crate) struct FtsTable {
     /// Per-term tombstone counts, kept in sync with `terms` posting
     /// flags so compaction checks are O(1) instead of rescanning the
     /// whole posting list on every delete.
-    tombstone_counts: HashMap<String, u64>,
+    pub(crate) tombstone_counts: HashMap<String, u64>,
     pub(crate) docs: BTreeMap<u32, DocEntry>,
-    key_to_seq: HashMap<Vec<u8>, u32>,
-    next_seq: u32,
+    pub(crate) key_to_seq: HashMap<Vec<u8>, u32>,
+    pub(crate) next_seq: u32,
     pub(crate) total_len: u64,
     pub(crate) live_docs: u64,
 }

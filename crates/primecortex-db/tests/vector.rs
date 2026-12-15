@@ -182,3 +182,115 @@ fn query_edge_cases_and_reopen() {
     }
     cleanup(&dir);
 }
+
+/// SplitMix64 seeded RNG for the property-style workload below.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn component(&mut self) -> f32 {
+        (self.below(9) as f32 - 4.0) * 0.5
+    }
+}
+
+#[test]
+fn vector_restored_from_snapshot_equals_rebuilt_property() {
+    use std::collections::BTreeMap;
+
+    let dir = temp_dir("restore");
+    let mut rng = Rng(0xBEEF);
+    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut apply_ops = |db: &Db, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, count: u64| {
+        for _ in 0..count {
+            let key = format!("v{:02}", rng.below(40)).into_bytes();
+            match rng.below(100) {
+                0..=74 => {
+                    let value = encode(&[rng.component(), rng.component(), rng.component()]);
+                    db.put("vecs", &key, &value).unwrap();
+                    model.insert(key, value);
+                }
+                75..=84 => {
+                    // Wrong dimensions: counted, not indexed.
+                    let value = encode(&[1.0, 2.0]);
+                    db.put("vecs", &key, &value).unwrap();
+                    model.insert(key, value);
+                }
+                85..=89 => {
+                    let value = encode(&[0.0, 0.0, 0.0]);
+                    db.put("vecs", &key, &value).unwrap();
+                    model.insert(key, value);
+                }
+                _ => {
+                    db.delete("vecs", &key).unwrap();
+                    model.remove(&key);
+                }
+            }
+        }
+    };
+    let mut want_wrong = 0u64;
+    let mut want_zero = 0u64;
+    {
+        let db = Db::open(&dir, Options::default()).unwrap();
+        define_vecs(&db);
+        apply_ops(&db, &mut model, 200);
+        db.snapshot().unwrap();
+        // Tail ops after the snapshot must reach the restored index.
+        apply_ops(&db, &mut model, 120);
+        let stats = db.stats().unwrap();
+        want_wrong = stats.vector_wrong_dims;
+        want_zero = stats.vector_zero_vectors;
+    }
+
+    // Reference: same final values, maintainer rebuilt from values.
+    let ref_dir = temp_dir("restore-ref");
+    let db_ref = Db::open(&ref_dir, Options::default()).unwrap();
+    define_vecs(&db_ref);
+    for (key, value) in &model {
+        db_ref.put("vecs", key, value).unwrap();
+    }
+
+    // Restored: snapshot blob (+ counters) + tail delivery at define.
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert!(!db.stats().unwrap().snapshot_ignored);
+    define_vecs(&db);
+    for query in [[1.0f32, 0.2, 0.0], [0.0, 1.0, 0.3], [-1.0, 0.0, 0.5]] {
+        let got = db.search_vector("vecs", &query, None, 10).unwrap();
+        let want = db_ref.search_vector("vecs", &query, None, 10).unwrap();
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "query {query:?}: {got:?} vs {want:?}"
+        );
+        for ((gk, gs), (wk, ws)) in got.iter().zip(want.iter()) {
+            assert_eq!(gk, wk, "query {query:?}");
+            assert!((gs - ws).abs() < 1e-6, "query {query:?} score {gs} vs {ws}");
+        }
+    }
+    // Counters are historical (every rejected put counts), so the
+    // restored values must equal the pre-reopen counters exactly --
+    // a rebuild from final values would count fewer.
+    let stats = db.stats().unwrap();
+    assert_eq!(
+        stats.vector_wrong_dims, want_wrong,
+        "wrong-dims counter restored"
+    );
+    assert_eq!(
+        stats.vector_zero_vectors, want_zero,
+        "zero-vector counter restored"
+    );
+    drop(db);
+    drop(db_ref);
+    cleanup(&dir);
+    cleanup(&ref_dir);
+}

@@ -157,6 +157,12 @@ fn collect_blobs(inner: &DbInner) -> Vec<(String, u64, Vec<u8>)> {
         }
         *ordinal += 1;
     }
+    for (name, bytes) in inner.fts_maintainer.snapshot_all() {
+        blobs.push((name, crate::snapshot::FTS_BLOB_ORDINAL, bytes));
+    }
+    for (name, bytes) in inner.vector_maintainer.snapshot_all() {
+        blobs.push((name, crate::snapshot::VECTOR_BLOB_ORDINAL, bytes));
+    }
     blobs
 }
 
