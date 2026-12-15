@@ -9,7 +9,7 @@
 //!
 //! Writes are atomic: tmp file + `sync_all` + rename + directory fsync.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +27,7 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir)?.sync_all()?;
+        std::fs::File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
     {
