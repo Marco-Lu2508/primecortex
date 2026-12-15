@@ -471,10 +471,9 @@ pub async fn exchange_pkce_code(
             body.chars().take(240).collect::<String>()
         )));
     }
-    let val: serde_json::Value =
-        crate::http_client::read_json_capped(resp)
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("oauth token json: {e}")))?;
+    let val: serde_json::Value = crate::http_client::read_json_capped(resp)
+        .await
+        .map_err(|e| PrimeCortexError::Provider(format!("oauth token json: {e}")))?;
     parse_token_response(&val, Some(token_url.to_owned()), Some(client_id))
 }
 
@@ -516,10 +515,9 @@ pub async fn refresh_oauth_token(
             body.chars().take(240).collect::<String>()
         )));
     }
-    let val: serde_json::Value =
-        crate::http_client::read_json_capped(resp)
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("oauth refresh json: {e}")))?;
+    let val: serde_json::Value = crate::http_client::read_json_capped(resp)
+        .await
+        .map_err(|e| PrimeCortexError::Provider(format!("oauth refresh json: {e}")))?;
     let mut updated = parse_token_response(&val, Some(token_url.to_owned()), Some(client_id))?;
     if updated.refresh_token.is_none() {
         updated.refresh_token = existing.refresh_token.clone();

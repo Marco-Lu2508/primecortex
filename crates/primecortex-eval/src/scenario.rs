@@ -956,8 +956,7 @@ pub(crate) fn read_rel(root: &Path, rel: &str) -> Result<String, String> {
         if !canon.starts_with(&canon_root) {
             return Err(format!("{rel} is a symlink escaping the workspace"));
         }
-        let target_md = std::fs::metadata(&canon)
-            .map_err(|e| format!("{rel} unreadable: {e}"))?;
+        let target_md = std::fs::metadata(&canon).map_err(|e| format!("{rel} unreadable: {e}"))?;
         if !target_md.is_file() {
             return Err(format!("{rel} is not a regular file"));
         }
@@ -972,7 +971,10 @@ pub(crate) fn read_rel(root: &Path, rel: &str) -> Result<String, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{rel} unreadable: {e}"))?;
     if bytes.len() as u64 > MAX_EVAL_FILE_BYTES {
-        return Err(format!("{rel} exceeds {} byte read cap", MAX_EVAL_FILE_BYTES));
+        return Err(format!(
+            "{rel} exceeds {} byte read cap",
+            MAX_EVAL_FILE_BYTES
+        ));
     }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
@@ -1151,7 +1153,10 @@ mod tests {
             &root,
             &trace,
         );
-        assert!(!escape_check.passed, "escaping symlink must fail: {escape_check:?}");
+        assert!(
+            !escape_check.passed,
+            "escaping symlink must fail: {escape_check:?}"
+        );
         let inside_check = evaluate_check(
             &ArtifactCheck::FileContains {
                 path: "inside.txt".into(),
@@ -1160,7 +1165,10 @@ mod tests {
             &root,
             &trace,
         );
-        assert!(inside_check.passed, "internal symlink may read: {inside_check:?}");
+        assert!(
+            inside_check.passed,
+            "internal symlink may read: {inside_check:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
     }
@@ -1170,12 +1178,7 @@ mod tests {
         // PROV-12 regression: a hanging command fails at the cap
         // instead of hanging the scorer.
         let root = temp_root("cmdcap");
-        let fast = evaluate_command_capped(
-            "true",
-            &[],
-            &root,
-            std::time::Duration::from_secs(5),
-        );
+        let fast = evaluate_command_capped("true", &[], &root, std::time::Duration::from_secs(5));
         assert!(fast.passed, "{fast:?}");
         let slow = evaluate_command_capped(
             "sleep",

@@ -81,7 +81,7 @@ pub fn budget_cap_usd() -> Option<f64> {
 /// instead of wrapping to a small number in release.
 #[must_use]
 pub fn estimate_tokens(tasks: usize, arms: usize, runs: usize) -> u64 {
-    let sat = |a: u64, b: u64| a.checked_mul(b).unwrap_or(u64::MAX);
+    let sat = |a: u64, b: u64| a.saturating_mul(b);
     sat(
         sat(sat(tasks as u64, arms.max(1) as u64), runs as u64),
         EST_TOKENS_PER_TASK,

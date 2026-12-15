@@ -577,10 +577,7 @@ async fn pilot_empty_seeds_is_honest_zero_report() {
         );
     }
     assert!(
-        report
-            .notes
-            .iter()
-            .any(|n| n.contains("no complete pairs")),
+        report.notes.iter().any(|n| n.contains("no complete pairs")),
         "no-data deltas must be stamped: {:?}",
         report.notes
     );

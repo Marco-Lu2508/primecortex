@@ -438,8 +438,7 @@ mod tests {
             ],
         };
         let scenario = BenchScenario::shared()[0].clone();
-        let outcome =
-            run_external_scenario(&harness, &scenario, Duration::from_millis(150)).await;
+        let outcome = run_external_scenario(&harness, &scenario, Duration::from_millis(150)).await;
         assert!(
             matches!(&outcome, HarnessOutcome::Failed { reason, .. } if reason.contains("timed out")),
             "{outcome:?}"

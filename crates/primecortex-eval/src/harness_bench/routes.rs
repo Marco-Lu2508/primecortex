@@ -140,7 +140,7 @@ pub fn render_template(template: &str, fields: &BTreeMap<String, String>, code: 
         };
         let token = &tail[..close];
         if token == "code" {
-            out.push_str(&code);
+            out.push_str(code);
         } else if let Some(field) = token.strip_prefix("value:") {
             out.push_str(fields.get(field).map_or("", String::as_str));
         } else {

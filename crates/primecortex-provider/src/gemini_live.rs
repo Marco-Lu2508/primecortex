@@ -1076,15 +1076,18 @@ mod tests {
         )
         .expect("json");
         let events = parse_server_frame(&v);
-        assert!(events.iter().any(|e| matches!(
-            e,
-            LiveServerEvent::Usage {
-                prompt_tokens: Some(900),
-                completion_tokens: Some(45),
-                cached_tokens: Some(700),
-                total_tokens: Some(945),
-            }
-        )), "usageMetadata must surface: {events:?}");
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                LiveServerEvent::Usage {
+                    prompt_tokens: Some(900),
+                    completion_tokens: Some(45),
+                    cached_tokens: Some(700),
+                    total_tokens: Some(945),
+                }
+            )),
+            "usageMetadata must surface: {events:?}"
+        );
         let mut acct = LiveUsageAccounting::new();
         for e in &events {
             acct.observe(e);

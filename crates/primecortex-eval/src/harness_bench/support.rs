@@ -68,9 +68,7 @@ pub(crate) fn restore_pristine(task: &HarnessTask, root: &Path) {
         // symlink, remove the LINK itself — following it (or
         // writing through it) would touch files outside the
         // workspace.
-        if std::fs::symlink_metadata(&dest)
-            .is_ok_and(|md| md.file_type().is_symlink())
-        {
+        if std::fs::symlink_metadata(&dest).is_ok_and(|md| md.file_type().is_symlink()) {
             let _ = std::fs::remove_file(&dest);
         } else {
             let _ = std::fs::remove_dir_all(&dest);

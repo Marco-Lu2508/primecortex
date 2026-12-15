@@ -39,7 +39,7 @@ use super::{
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -423,7 +423,9 @@ struct PartialTool {
     input_json: String,
 }
 
-type ToolTable = HashMap<i64, PartialTool>;
+/// BTreeMap (D20 residual): deterministic block-index order when
+/// partial tools drain, never HashMap iteration order.
+type ToolTable = BTreeMap<i64, PartialTool>;
 
 /// Streaming state: which block index is a text/thinking/tool block, the
 /// tool fragments, and the usage reported by `message_start`/`message_delta`.
@@ -1099,13 +1101,23 @@ mod tests {
             &mut st,
         ));
         out.extend(parse_event(
-            &frame("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}"#),
+            &frame(
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}"#,
+            ),
             &mut st,
         ));
-        assert!(out.iter().any(|e| matches!(
-            e,
-            Ok(ProviderEvent::Done { prompt_tokens: Some(50), completion_tokens: None, .. })
-        )), "completion must stay None when never reported: {out:?}");
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                Ok(ProviderEvent::Done {
+                    prompt_tokens: Some(50),
+                    completion_tokens: None,
+                    ..
+                })
+            )),
+            "completion must stay None when never reported: {out:?}"
+        );
     }
 
     #[test]

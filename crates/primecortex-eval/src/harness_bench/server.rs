@@ -205,12 +205,7 @@ fn serve_conn(mut stream: std::net::TcpStream, state: &ServerState) {
                 Ok(n) => remaining = remaining.saturating_sub(n),
             }
         }
-        respond(
-            &mut stream,
-            413,
-            "text/plain",
-            b"request body too large\n",
-        );
+        respond(&mut stream, 413, "text/plain", b"request body too large\n");
         return;
     }
     let body = if head.content_length > 0 {
@@ -243,12 +238,10 @@ fn serve_conn(mut stream: std::net::TcpStream, state: &ServerState) {
     // plain ASCII file names, and an encoded name simply 404s.
     // PROV-15: size-capped static file responses.
     match std::fs::metadata(&file) {
-        Ok(md) if md.is_file() && md.len() <= MAX_FILE_BYTES => {
-            match std::fs::read(&file) {
-                Ok(bytes) => respond(&mut stream, 200, content_type(&file), &bytes),
-                Err(_) => respond(&mut stream, 404, "text/plain", b"not found\n"),
-            }
-        }
+        Ok(md) if md.is_file() && md.len() <= MAX_FILE_BYTES => match std::fs::read(&file) {
+            Ok(bytes) => respond(&mut stream, 200, content_type(&file), &bytes),
+            Err(_) => respond(&mut stream, 404, "text/plain", b"not found\n"),
+        },
         Ok(md) if md.is_file() => {
             respond(&mut stream, 413, "text/plain", b"file too large\n");
         }

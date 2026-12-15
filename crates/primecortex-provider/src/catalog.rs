@@ -1905,8 +1905,10 @@ mod tests {
         // PROV-16 regression: active selection is authoritative.
         // (baseten: obscure env var, unset in test environments;
         // its saved entry carries no key.)
-        let mut cfg = ProvidersConfig::default();
-        cfg.active_provider = Some("baseten".to_owned());
+        let mut cfg = ProvidersConfig {
+            active_provider: Some("baseten".to_owned()),
+            ..Default::default()
+        };
         cfg.providers.insert(
             "baseten".to_owned(),
             SavedProviderEntry {

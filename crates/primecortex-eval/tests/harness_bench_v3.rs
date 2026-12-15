@@ -461,11 +461,8 @@ fn random_code_server_issues_unknowable_code_and_caps_body() {
         .iter()
         .find(|t| t.id == "browser-form-reserve")
         .expect("form task");
-    let server = primecortex_eval::FixtureServer::start_with_random_code(
-        task.site_path.clone(),
-        0,
-    )
-    .expect("random-code server");
+    let server = primecortex_eval::FixtureServer::start_with_random_code(task.site_path.clone(), 0)
+        .expect("random-code server");
     let code = server.confirmation_code().to_owned();
     assert!(code.starts_with("BNCH"), "code shape: {code}");
     assert_eq!(code.len(), 12, "BNCH + 8 digits: {code}");
@@ -482,6 +479,10 @@ fn random_code_server_issues_unknowable_code_and_caps_body() {
     assert!(ok.contains(&code), "issued code expected in response: {ok}");
     let big = "x".repeat(2 * 1024 * 1024);
     let oversize = http_exchange(&reserve_url, "POST", Some(&big));
-    assert!(oversize.contains("413"), "oversize body must 413: {}", &oversize[..oversize.len().min(120)]);
+    assert!(
+        oversize.contains("413"),
+        "oversize body must 413: {}",
+        &oversize[..oversize.len().min(120)]
+    );
     server.stop();
 }

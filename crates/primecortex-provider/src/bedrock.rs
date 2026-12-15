@@ -41,7 +41,7 @@ use futures::stream::{self, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -636,7 +636,8 @@ struct PartialTool {
 /// Streaming mapping state.
 #[derive(Debug, Default)]
 struct ConverseState {
-    block_tools: HashMap<i64, PartialTool>,
+    /// BTreeMap (D20 residual): deterministic index order.
+    block_tools: BTreeMap<i64, PartialTool>,
     input_tokens: Option<u32>,
     output_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
@@ -1521,10 +1522,7 @@ mod tests {
             }) => Some((finish_reason.clone(), *prompt_tokens, *completion_tokens)),
             _ => None,
         });
-        assert_eq!(
-            done,
-            Some(("tool_calls".to_owned(), Some(21), Some(9)))
-        );
+        assert_eq!(done, Some(("tool_calls".to_owned(), Some(21), Some(9))));
         // Stream tokens folded after the fact from the metadata event:
         assert_eq!(state.input_tokens, Some(21));
         assert_eq!(state.output_tokens, Some(9));

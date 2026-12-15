@@ -140,8 +140,7 @@ pub async fn run_bank_learning(
                     row.arm = arm.as_str().to_owned();
                     let stamp = format!(
                         "family={family}; instance={}; arm_mode={mode}; lessons+{delta}; runs={}",
-                        task.instance,
-                        one_opts.runs
+                        task.instance, one_opts.runs
                     );
                     row.note = Some(match &row.note {
                         Some(existing) => format!("{stamp}; {existing}"),

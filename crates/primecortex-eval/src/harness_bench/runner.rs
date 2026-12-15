@@ -538,8 +538,8 @@ pub(crate) fn live_cost_usd(
     for r in records {
         let input = r.input_tokens.unwrap_or(0) as f64;
         let output = r.output_tokens.unwrap_or(0) as f64;
-        let cache = r.cached_input_tokens.unwrap_or(0) as f64
-            + r.cache_creation_tokens.unwrap_or(0) as f64;
+        let cache =
+            r.cached_input_tokens.unwrap_or(0) as f64 + r.cache_creation_tokens.unwrap_or(0) as f64;
         cost += input * price_in / 1_000_000.0
             + output * price_out / 1_000_000.0
             + cache * cache_rate / 1_000_000.0;
@@ -581,7 +581,10 @@ mod tests {
         let records = vec![record(Some(100), Some(10), Some(800), Some(50))];
         let cost = live_cost_usd(&records, 3.0, 15.0).expect("cost");
         let expected = 100.0 * 3.0 / 1e6 + 10.0 * 15.0 / 1e6 + 850.0 * 15.0 / 1e6;
-        assert!((cost - expected).abs() < 1e-12, "got {cost} want {expected}");
+        assert!(
+            (cost - expected).abs() < 1e-12,
+            "got {cost} want {expected}"
+        );
     }
 
     #[test]

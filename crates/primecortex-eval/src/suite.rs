@@ -2014,7 +2014,9 @@ pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
     let k = b.min(c);
     let nf = n as f64;
     let kf = k as f64;
-    let log_term_k = ln_gamma(nf + 1.0) - ln_gamma(kf + 1.0) - ln_gamma(nf - kf + 1.0)
+    let log_term_k = ln_gamma(nf + 1.0)
+        - ln_gamma(kf + 1.0)
+        - ln_gamma(nf - kf + 1.0)
         - nf * std::f64::consts::LN_2;
     // Relative terms t_i = term_i / term_k via downward recurrence
     // t_{i-1} = t_i * i / (n - i + 1), starting t_k = 1.
@@ -2032,14 +2034,14 @@ pub fn mcnemar_exact_p_value(b: usize, c: usize) -> f64 {
 fn ln_gamma(x: f64) -> f64 {
     const C: [f64; 9] = [
         0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1259.139_216_722_402_8,
+        676.5203681218851,
+        -1259.1392167224028,
         771.323_428_777_653_1,
         -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
+        12.507343278686905,
+        -0.13857109526572012,
         9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
+        1.5056327351493116e-7,
     ];
     if x < 0.5 {
         // Reflection formula.
@@ -2956,11 +2958,7 @@ fn paired_deltas(
         let (cl_lo, cl_hi) = if by_task.len() < 2 {
             (-1.0, 1.0)
         } else {
-            clustered_bootstrap_ci(
-                &by_task,
-                resamples,
-                bootstrap_seed ^ (discriminant + 101),
-            )
+            clustered_bootstrap_ci(&by_task, resamples, bootstrap_seed ^ (discriminant + 101))
         };
         if pairs == 0 {
             notes.push(format!(
@@ -3178,11 +3176,11 @@ where
     .await
 }
 
-/// Budget tokens of one pilot record (PROV-3): prompt + completion
-/// + cache read/creation (reported cache sides; unreported cache
-/// contributes 0). `None` when prompt or completion is unreported
-/// — unknown usage, which a budgeted pilot must treat as budget
-/// exceeded rather than 0 spend.
+/// Budget tokens of one pilot record (PROV-3): prompt plus
+///   completion plus cache read/creation (reported cache sides;
+///   unreported cache contributes 0). `None` when prompt or
+///   completion is unreported — unknown usage, which a budgeted
+///   pilot must treat as budget exceeded rather than 0 spend.
 fn pilot_record_budget_tokens(record: &PilotRecord) -> Option<u64> {
     let prompt = record.prompt_tokens?;
     let completion = record.completion_tokens?;
@@ -3810,10 +3808,7 @@ mod tests {
         assert_eq!(report.records.len(), 1, "{:?}", report.records);
         assert!(outcome.budget_exceeded, "{outcome:?}");
         assert!(
-            report
-                .notes
-                .iter()
-                .any(|n| n.contains("unknown spend")),
+            report.notes.iter().any(|n| n.contains("unknown spend")),
             "notes must disclose unknown-usage stop: {:?}",
             report.notes
         );
@@ -4997,9 +4992,15 @@ mod tests {
         // PROV-21 regression: balanced large-n must not underflow
         // to a false p=0.0 "highly significant".
         let balanced = mcnemar_exact_p_value(600, 600);
-        assert!(balanced > 0.99, "balanced 600/600 p must be ~1, got {balanced}");
+        assert!(
+            balanced > 0.99,
+            "balanced 600/600 p must be ~1, got {balanced}"
+        );
         let balanced2 = mcnemar_exact_p_value(3000, 2900);
-        assert!(balanced2 > 0.01 && balanced2 < 0.5, "near-balanced p sane: {balanced2}");
+        assert!(
+            balanced2 > 0.01 && balanced2 < 0.5,
+            "near-balanced p sane: {balanced2}"
+        );
         // Extreme one-sided really is tiny.
         let extreme = mcnemar_exact_p_value(2000, 0);
         assert!(extreme < 1e-100, "one-sided p tiny: {extreme}");

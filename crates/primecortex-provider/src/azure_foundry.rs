@@ -830,13 +830,12 @@ impl AzureStreamState {
                     self.terminal_seen = true;
                     self.saw_done_marker = true;
                     self.finish_reason_known = true;
-                    self.finish_reason = if v.get("type").and_then(|x| x.as_str())
-                        == Some("response.incomplete")
-                    {
-                        crate::canonical_finish_reason("incomplete")
-                    } else {
-                        crate::canonical_finish_reason("completed")
-                    };
+                    self.finish_reason =
+                        if v.get("type").and_then(|x| x.as_str()) == Some("response.incomplete") {
+                            crate::canonical_finish_reason("incomplete")
+                        } else {
+                            crate::canonical_finish_reason("completed")
+                        };
                     if let Some(u) = v.pointer("/response/usage") {
                         if let Some(p) = u.get("input_tokens").and_then(|x| x.as_u64()) {
                             self.prompt_tokens = u32::try_from(p).ok();
@@ -1489,10 +1488,17 @@ mod tests {
             },
             &mut out,
         );
-        assert!(out.iter().any(|e| matches!(
-            e,
-            ProviderEvent::Done { prompt_tokens: Some(10), completion_tokens: Some(3), .. }
-        )), "prompt flush at terminal+usage: {out:?}");
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                ProviderEvent::Done {
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(3),
+                    ..
+                }
+            )),
+            "prompt flush at terminal+usage: {out:?}"
+        );
 
         let mut st2 = AzureStreamState::new(AzureFoundryWire::Responses);
         let mut out2 = VecDeque::new();

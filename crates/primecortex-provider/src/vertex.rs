@@ -493,47 +493,49 @@ impl VertexProvider {
         // every waiter queued on the cache lock.
         let fetch = async {
             match &self.cfg.auth {
-            VertexAuth::StaticBearer(s) => Ok((s.clone(), 3600u64)),
-            VertexAuth::ServiceAccount(sa) => {
-                let jwt = build_rs256_service_account_jwt(sa, now)?;
-                let token_uri = sa
-                    .token_uri
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
-                let resp = client
-                    .post(token_uri)
-                    .form(&[
-                        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                        ("assertion", jwt.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        PrimeCortexError::Provider(format!("Vertex OAuth exchange: {e}"))
-                    })?;
-                parse_google_token_response(resp).await
-            }
-            VertexAuth::AuthorizedUser(au) => {
-                let token_uri = au
-                    .token_uri
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
-                let resp = client
-                    .post(token_uri)
-                    .form(&[
-                        ("grant_type", "refresh_token"),
-                        ("client_id", au.client_id.as_str()),
-                        ("client_secret", au.client_secret.as_str()),
-                        ("refresh_token", au.refresh_token.as_str()),
-                    ])
-                    .send()
-                    .await
-                    .map_err(|e| PrimeCortexError::Provider(format!("Vertex ADC refresh: {e}")))?;
-                parse_google_token_response(resp).await
-            }
-            VertexAuth::Broken(msg) => Err(PrimeCortexError::InvalidInput(msg.clone())),
+                VertexAuth::StaticBearer(s) => Ok((s.clone(), 3600u64)),
+                VertexAuth::ServiceAccount(sa) => {
+                    let jwt = build_rs256_service_account_jwt(sa, now)?;
+                    let token_uri = sa
+                        .token_uri
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
+                    let resp = client
+                        .post(token_uri)
+                        .form(&[
+                            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+                            ("assertion", jwt.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            PrimeCortexError::Provider(format!("Vertex OAuth exchange: {e}"))
+                        })?;
+                    parse_google_token_response(resp).await
+                }
+                VertexAuth::AuthorizedUser(au) => {
+                    let token_uri = au
+                        .token_uri
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(DEFAULT_GOOGLE_TOKEN_URI);
+                    let resp = client
+                        .post(token_uri)
+                        .form(&[
+                            ("grant_type", "refresh_token"),
+                            ("client_id", au.client_id.as_str()),
+                            ("client_secret", au.client_secret.as_str()),
+                            ("refresh_token", au.refresh_token.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .map_err(|e| {
+                            PrimeCortexError::Provider(format!("Vertex ADC refresh: {e}"))
+                        })?;
+                    parse_google_token_response(resp).await
+                }
+                VertexAuth::Broken(msg) => Err(PrimeCortexError::InvalidInput(msg.clone())),
             }
         };
         let (tok, ttl) = tokio::time::timeout(std::time::Duration::from_secs(30), fetch)
@@ -997,9 +999,10 @@ impl Provider for VertexProvider {
                 .request_timeout
                 .unwrap_or(std::time::Duration::from_secs(30));
             let fetch = async {
-                let resp = req.send().await.map_err(|e| {
-                    PrimeCortexError::Provider(format!("vertex list_models: {e}"))
-                })?;
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| PrimeCortexError::Provider(format!("vertex list_models: {e}")))?;
                 if !resp.status().is_success() {
                     return Err(PrimeCortexError::Provider(format!(
                         "vertex list_models HTTP {}",
@@ -1377,13 +1380,12 @@ impl VertexStreamState {
                     self.terminal_seen = true;
                     self.saw_done_marker = true;
                     self.finish_reason_known = true;
-                    self.finish_reason = if v.get("type").and_then(|x| x.as_str())
-                        == Some("response.incomplete")
-                    {
-                        crate::canonical_finish_reason("incomplete")
-                    } else {
-                        crate::canonical_finish_reason("completed")
-                    };
+                    self.finish_reason =
+                        if v.get("type").and_then(|x| x.as_str()) == Some("response.incomplete") {
+                            crate::canonical_finish_reason("incomplete")
+                        } else {
+                            crate::canonical_finish_reason("completed")
+                        };
                     if let Some(u) = v.pointer("/response/usage") {
                         if let Some(p) = u.get("input_tokens").and_then(|x| x.as_u64()) {
                             self.prompt_tokens = u32::try_from(p).ok();
@@ -1659,11 +1661,9 @@ fn pem_pkcs8_to_der(pem: &str) -> Result<Vec<u8>> {
 async fn parse_google_token_response(resp: reqwest::Response) -> Result<(String, u64)> {
     let status = resp.status();
     // PROV-6: capped body read instead of `resp.text()` unbounded.
-    let bytes = crate::http_client::read_body_capped(
-        resp,
-        crate::http_client::MAX_SINGLE_BODY_BYTES,
-    )
-    .await?;
+    let bytes =
+        crate::http_client::read_body_capped(resp, crate::http_client::MAX_SINGLE_BODY_BYTES)
+            .await?;
     let text = String::from_utf8_lossy(&bytes);
     if !status.is_success() {
         return Err(PrimeCortexError::Provider(format!(
@@ -2761,10 +2761,7 @@ mod tests {
             Ok(_) => panic!("collision must refuse"),
             Err(e) => e,
         };
-        assert!(
-            err.to_string().contains("collision"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("collision"), "got: {err}");
     }
 
     #[tokio::test]

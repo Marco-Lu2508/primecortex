@@ -153,10 +153,12 @@ pub async fn probe_ollama(base_url: &str) -> Result<Vec<OllamaModelInfo>> {
         let show_attempt = async {
             let resp = client.post(&show_url).json(&body).send().await;
             match resp {
-                Ok(resp) if resp.status().is_success() => match crate::http_client::read_json_capped(resp).await {
-                    Ok(doc) => parse_ollama_capabilities(&doc),
-                    Err(_) => Vec::new(),
-                },
+                Ok(resp) if resp.status().is_success() => {
+                    match crate::http_client::read_json_capped(resp).await {
+                        Ok(doc) => parse_ollama_capabilities(&doc),
+                        Err(_) => Vec::new(),
+                    }
+                }
                 _ => Vec::new(),
             }
         };

@@ -32,14 +32,13 @@ pub const MAX_SSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Read a response body chunk-wise, refusing past `cap` bytes
 /// (PROV-6) instead of buffering the whole body first.
-pub async fn read_body_capped(
-    mut resp: reqwest::Response,
-    cap: usize,
-) -> Result<Vec<u8>> {
+pub async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| {
-        PrimeCortexError::Provider(format!("response body unreadable: {e}"))
-    })? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PrimeCortexError::Provider(format!("response body unreadable: {e}")))?
+    {
         if out.len() + chunk.len() > cap {
             return Err(PrimeCortexError::Provider(format!(
                 "response body exceeds {cap} byte cap"
@@ -53,10 +52,7 @@ pub async fn read_body_capped(
 /// Read only the first `cap` bytes of a response body (error
 /// snippets): stops reading at the cap instead of consuming a
 /// potentially endless error body (PROV-6).
-pub async fn read_body_prefix(
-    mut resp: reqwest::Response,
-    cap: usize,
-) -> Vec<u8> {
+pub async fn read_body_prefix(mut resp: reqwest::Response, cap: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     while out.len() < cap {
         match resp.chunk().await {
@@ -76,9 +72,8 @@ pub async fn read_json_capped<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
 ) -> Result<T> {
     let bytes = read_body_capped(resp, MAX_SINGLE_BODY_BYTES).await?;
-    serde_json::from_slice(&bytes).map_err(|e| {
-        PrimeCortexError::Provider(format!("invalid JSON response: {e}"))
-    })
+    serde_json::from_slice(&bytes)
+        .map_err(|e| PrimeCortexError::Provider(format!("invalid JSON response: {e}")))
 }
 
 /// Build the shared HTTP client for `cfg`.
