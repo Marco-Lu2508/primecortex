@@ -24,9 +24,8 @@ pub(crate) fn positional_session_id_or_usage(
     flags: &Flags,
     command: &str,
 ) -> Option<SessionId> {
-    let text = flags.positional.first()?;
-    match parse_session_id(text) {
-        Ok(id) => Some(id),
+    match parse_optional_session_id(flags.positional.first().map(String::as_str)) {
+        Ok(id) => id,
         Err(e) => exit_usage(&format!(
             "{command}: {e} (pass a session id from `sessions list`, or no positional argument)"
         )),
