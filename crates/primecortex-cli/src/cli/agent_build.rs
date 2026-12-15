@@ -514,6 +514,30 @@ pub(crate) fn attach_codemode_gate(
     agent.with_codemode_gate(session_id.to_owned())
 }
 
+/// Foreign-tool skill compat dirs for this home: `$HOME/.claude/skills`
+/// and `$HOME/.agents/skills`, existing dirs only, in that order.
+fn skill_compat_dirs_for(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    [".claude/skills", ".agents/skills"]
+        .into_iter()
+        .map(|rel| home.join(rel))
+        .filter(|p| p.is_dir())
+        .collect()
+}
+
+/// Compat dirs enabled by `PRIMECORTEX_SKILL_COMPAT=1` (opt-in; unset
+/// behaviour unchanged — no compat skills are loaded).
+fn skill_compat_dirs() -> Vec<PathBuf> {
+    if std::env::var("PRIMECORTEX_SKILL_COMPAT").is_ok_and(|v| v.trim() == "1") {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        skill_compat_dirs_for(home.as_deref())
+    } else {
+        Vec::new()
+    }
+}
+
 pub(crate) fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
     let root = skills_dir(dir);
     let team_dir = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")
@@ -524,11 +548,17 @@ pub(crate) fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
         .ok()
         .map(|d| d.join(".primecortex").join("skills"))
         .filter(|p| p.is_dir());
-    if !root.exists() && team_dir.is_none() && ws_dir.is_none() {
+    let compat_dirs = skill_compat_dirs();
+    if !root.exists() && team_dir.is_none() && ws_dir.is_none() && compat_dirs.is_empty() {
         return Ok(SkillRegistry::new());
     }
-    let reg = SkillRegistry::load_layered(&root, ws_dir.as_deref(), team_dir.as_deref())
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let reg = SkillRegistry::load_layered_compat(
+        &root,
+        ws_dir.as_deref(),
+        team_dir.as_deref(),
+        &compat_dirs,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
     // Isolation is visible, never silent: broken/duplicate files are
     // skipped by the loader; surface each warning plus the count so
     // operators (and the turn path) can see what did not load.
@@ -547,3 +577,34 @@ pub(crate) fn load_skills(dir: &Path) -> anyhow::Result<SkillRegistry> {
 
 #[cfg(test)]
 mod learning_builder_tests;
+
+#[cfg(test)]
+mod skill_compat_tests {
+    use super::skill_compat_dirs_for;
+    use std::path::PathBuf;
+
+    #[test]
+    fn compat_dirs_are_existing_home_subdirs_in_order() {
+        let base = std::env::temp_dir().join(format!("pc-clihome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let claude = base.join(".claude/skills");
+        std::fs::create_dir_all(&claude).expect("mkdir claude");
+        // `.agents/skills` absent → skipped; `.claude/skills` present → kept.
+        let found = skill_compat_dirs_for(Some(&base));
+        assert_eq!(found, vec![claude]);
+        let agents = base.join(".agents/skills");
+        std::fs::create_dir_all(&agents).expect("mkdir agents");
+        let found = skill_compat_dirs_for(Some(&base));
+        assert_eq!(
+            found,
+            vec![base.join(".claude/skills"), base.join(".agents/skills")],
+            "claude dir precedes agents dir"
+        );
+        assert!(skill_compat_dirs_for(None).is_empty());
+        assert_eq!(
+            skill_compat_dirs_for(Some(PathBuf::from("no-such-home-xyz").as_path())),
+            Vec::<PathBuf>::new()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
