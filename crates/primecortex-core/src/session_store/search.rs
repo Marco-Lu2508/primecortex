@@ -1,7 +1,7 @@
 //! Message search: CortexDB FTS candidates, then the exact legacy
 //! term-frequency ranking, snippets and role filter in memory.
 
-use primecortex_db::{FtsMode, KeyReader};
+use primecortex_db::{FtsMode, KeyReader, MAX_TERM_PREFIX_EXPANSIONS};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
 
 use super::api::{SessionStore, T_MESSAGES, db_err, read_meta};
@@ -124,11 +124,15 @@ impl SessionStore {
     /// Tokenized search over every session's messages, ranked by
     /// term frequency (most term occurrences first) with
     /// `[…]`-highlighted snippets. Candidates come from the
-    /// CortexDB full-text index over `messages`; ranking, snippets
-    /// and the role filter are the exact legacy logic, so ordering
-    /// is pinned by fixture parity tests (BM25 order alone is not
-    /// the result). An effectively-empty query (or `limit == 0`, or
-    /// an empty `role_filter`) yields an empty result.
+    /// CortexDB full-text index over `messages` with last-term
+    /// prefix expansion (type-ahead on the final query term);
+    /// ranking counts the index tokenizer's folded tokens (exact
+    /// per term, prefix for the last term), snippets and the role
+    /// filter are the legacy logic, so ordering for exact-token
+    /// queries is pinned by fixture parity tests (BM25 order alone
+    /// is not the result). An effectively-empty query (or
+    /// `limit == 0`, or an empty `role_filter`) yields an empty
+    /// result.
     pub fn search_messages(
         &self,
         query: &str,
@@ -143,21 +147,24 @@ impl SessionStore {
         {
             return Ok(Vec::new());
         }
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| {
-                t.trim_matches(|c: char| !c.is_alphanumeric())
-                    .to_lowercase()
-            })
-            .filter(|t| t.chars().any(|c| c.is_alphanumeric()))
-            .collect();
+        // Derive terms with the index tokenizer (folding included) so
+        // scoring sees the same tokens the FTS index stored; the last
+        // term prefix-matches (type-ahead), earlier terms exact.
+        let terms: Vec<String> = primecortex_db::fts::tokenize(query);
         if terms.is_empty() {
             return Ok(Vec::new());
         }
         let total = self.db.count_prefix(T_MESSAGES, b"").map_err(db_err)?;
         let candidates = self
             .db
-            .search_text(T_MESSAGES, query, FtsMode::Or, None, total.max(1))
+            .search_text_term_prefix(
+                T_MESSAGES,
+                query,
+                FtsMode::Or,
+                None,
+                total.max(1),
+                MAX_TERM_PREFIX_EXPANSIONS,
+            )
             .map_err(db_err)?;
         let mut hits: Vec<(usize, SessionHit)> = Vec::new();
         let mut metas: HashMap<String, Option<super::state::StoredSessionMeta>> = HashMap::new();
@@ -183,11 +190,23 @@ impl SessionStore {
             if text.trim().is_empty() {
                 continue;
             }
-            let lower = text.to_lowercase();
+            // Score over the folded token stream (same tokenizer as
+            // the index): exact token counts per term, except the
+            // last term, which counts tokens it prefixes. Without
+            // this, prefix candidates would score 0 and be dropped.
+            let haystack_tokens = primecortex_db::fts::tokenize(&text);
+            let last_idx = terms.len() - 1;
             let mut score = 0usize;
             let mut matched_any = false;
-            for term in &terms {
-                let count = lower.matches(term.as_str()).count();
+            for (idx, term) in terms.iter().enumerate() {
+                let count = if idx == last_idx {
+                    haystack_tokens
+                        .iter()
+                        .filter(|tok| tok.starts_with(term.as_str()))
+                        .count()
+                } else {
+                    haystack_tokens.iter().filter(|tok| *tok == term).count()
+                };
                 if count > 0 {
                     matched_any = true;
                 }

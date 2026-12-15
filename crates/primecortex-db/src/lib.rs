@@ -26,7 +26,7 @@ pub mod vector;
 pub use db::verify::{VerifyCorruption, VerifyReport};
 pub use db::{Db, Stats};
 pub use error::{Error, Result};
-pub use fts::{FtsDef, FtsMode};
+pub use fts::{FtsDef, FtsMode, MAX_TERM_PREFIX_EXPANSIONS};
 pub use key::{Key, KeyReader};
 pub use maintainer::{IndexDef, Maintainer, TableDef};
 pub use options::{Durability, IoHook, Options};

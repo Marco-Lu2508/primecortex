@@ -17,6 +17,12 @@ const K1: f64 = 1.2;
 /// BM25 `b` (document-length normalization strength).
 const B: f64 = 0.75;
 
+/// Shared cap on last-term prefix expansions for callers of
+/// `search_term_prefix` (session search, memory recall): the last
+/// tokenized query term expands to at most this many dictionary
+/// terms, in lexicographic order.
+pub const MAX_TERM_PREFIX_EXPANSIONS: usize = 64;
+
 /// How query terms combine: any term matches (`Or`) or every distinct
 /// query term must match (`And`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

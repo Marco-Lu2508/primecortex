@@ -5,7 +5,7 @@
 //! tokenizer for candidate generation is CortexDB's folding FTS
 //! tokenizer (schön=schon, Straße=strasse, CJK bigrams).
 
-use primecortex_db::FtsMode;
+use primecortex_db::{FtsMode, MAX_TERM_PREFIX_EXPANSIONS};
 use primecortex_types::{MemoryEntry, Result};
 
 use super::api::{MemoryStore, T_ENTRIES, db_err};
@@ -140,7 +140,14 @@ impl MemoryStore {
             let total = self.db.count_prefix(T_ENTRIES, b"").map_err(db_err)?;
             let hits = self
                 .db
-                .search_text(T_ENTRIES, &query.query, FtsMode::Or, None, total.max(1))
+                .search_text_term_prefix(
+                    T_ENTRIES,
+                    &query.query,
+                    FtsMode::Or,
+                    None,
+                    total.max(1),
+                    MAX_TERM_PREFIX_EXPANSIONS,
+                )
                 .map_err(db_err)?;
             let mut raw: Vec<(StoredMemoryEntry, f64)> = Vec::with_capacity(hits.len());
             for (key, score) in hits {
