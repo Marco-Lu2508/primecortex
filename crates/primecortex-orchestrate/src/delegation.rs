@@ -136,6 +136,11 @@ impl Delegation {
 #[derive(Default)]
 pub struct DelegationHub {
     tasks: Mutex<HashMap<String, Delegation>>,
+    /// CLI-10: per-delegation cancellation tokens, registered at
+    /// handoff and fired by `cancel` so the worker actually stops
+    /// (self-delegation via the wave token, foreign ACP via the
+    /// prompt-wait race that kills the child process).
+    cancels: Mutex<HashMap<String, CancellationToken>>,
 }
 
 impl DelegationHub {
@@ -170,18 +175,33 @@ impl DelegationHub {
         self.tasks.lock().await.get(id).cloned()
     }
 
-    /// Cancel a running delegation (best-effort: marks it; a worker
-    /// that finishes afterwards does not overwrite the cancel).
+    /// Cancel a running delegation: marks the card cancelled AND
+    /// fires the worker's cancellation token (CLI-10) so the worker
+    /// stops spending tokens instead of running to completion
+    /// behind a "cancelled" card. A worker that finishes afterwards
+    /// does not overwrite the cancel.
     pub async fn cancel(&self, id: &str) -> bool {
-        let mut map = self.tasks.lock().await;
-        match map.get_mut(id) {
-            Some(d) if d.status == DelegationStatus::Running => {
-                d.status = DelegationStatus::Cancelled;
-                d.finished_at = Some(now_ts());
-                true
+        let cancelled = {
+            let mut map = self.tasks.lock().await;
+            match map.get_mut(id) {
+                Some(d) if d.status == DelegationStatus::Running => {
+                    d.status = DelegationStatus::Cancelled;
+                    d.finished_at = Some(now_ts());
+                    true
+                }
+                _ => false,
             }
-            _ => false,
+        };
+        if cancelled
+            && let Some(token) = self.cancels.lock().await.remove(id)
+        {
+            token.cancel();
         }
+        cancelled
+    }
+
+    async fn register_cancel(&self, id: &str, token: CancellationToken) {
+        self.cancels.lock().await.insert(id.to_owned(), token);
     }
 
     async fn insert_running(&self, d: Delegation) {
@@ -195,15 +215,20 @@ impl DelegationHub {
         result: Option<String>,
         error: Option<String>,
     ) {
-        let mut map = self.tasks.lock().await;
-        if let Some(d) = map.get_mut(id)
-            && d.status == DelegationStatus::Running
         {
-            d.status = status;
-            d.result = result;
-            d.error = error;
-            d.finished_at = Some(now_ts());
+            let mut map = self.tasks.lock().await;
+            if let Some(d) = map.get_mut(id)
+                && d.status == DelegationStatus::Running
+            {
+                d.status = status;
+                d.result = result;
+                d.error = error;
+                d.finished_at = Some(now_ts());
+            }
         }
+        // CLI-10: the worker is done (or was cancelled); its token
+        // must not leak for a later delegation id reuse.
+        self.cancels.lock().await.remove(id);
     }
 }
 
@@ -371,6 +396,12 @@ pub async fn handoff(
         finished_at: None,
     };
     ctx.hub.insert_running(delegation.clone()).await;
+    // CLI-10: register the worker's cancellation token BEFORE the
+    // handle escapes, so `cancel` can always reach the worker.
+    let cancel = CancellationToken::new();
+    ctx.hub
+        .register_cancel(&delegation.id, cancel.clone())
+        .await;
 
     let hub = ctx.hub.clone();
     let id_clone = delegation.id.clone();
@@ -380,13 +411,16 @@ pub async fn handoff(
     let cwd = ctx.cwd.clone();
     tokio::spawn(async move {
         let (status, result, error) =
-            run_delegation(&entry, &effective_task, provider, tools, cfg, &cwd).await;
+            run_delegation(&entry, &effective_task, provider, tools, cfg, &cwd, cancel).await;
         hub.finish(&id_clone, status, result, error).await;
     });
     Ok(delegation)
 }
 
 /// Execute one handoff (self in-process, foreign over ACP stdio).
+/// `cancel` is the delegation's hub token (CLI-10): the self path
+/// hands it to the wave, the foreign path races it against the
+/// stdio round-trip and kills the child process on cancel.
 async fn run_delegation(
     entry: &AgentEntry,
     task: &str,
@@ -394,10 +428,11 @@ async fn run_delegation(
     tools: Arc<ToolRegistry>,
     cfg: AgentConfig,
     cwd: &str,
+    cancel: CancellationToken,
 ) -> (DelegationStatus, Option<String>, Option<String>) {
     if entry.id == "primecortex" {
         let label = format!("delegate:{}", entry.id);
-        let outcomes = crate::wave::run_wave(
+        let outcomes = crate::wave::run_wave_with(
             provider,
             tools,
             cfg,
@@ -407,6 +442,8 @@ async fn run_delegation(
                 goal: task.to_owned(),
                 isolation: crate::wave::IsolationMode::Shared,
             }],
+            cancel,
+            crate::wave::WaveConfig::unbounded(),
         )
         .await;
         return match outcomes.into_iter().next() {
@@ -435,7 +472,7 @@ async fn run_delegation(
         };
     }
     // Foreign ACP agent: real stdio round-trip.
-    match run_foreign_acp(entry, task).await {
+    match run_foreign_acp(entry, task, cancel).await {
         Ok(text) => (
             DelegationStatus::Completed,
             Some(truncate(&text, 8_000)),
@@ -450,10 +487,19 @@ async fn run_delegation(
 }
 
 /// `initialize` + `session/new` + `session/prompt` against a foreign
-/// ACP binary over stdio; returns the assistant text (from the
-/// prompt result `_meta` when present, else accumulated chunks are
-/// not available on this synchronous path — reply text only).
-async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
+/// ACP binary over stdio; returns the assistant text.
+///
+/// CLI-3: a spec-conformant agent streams its answer as
+/// `session/update` `agent_message_chunk` notifications and its
+/// prompt result carries no text field — so the prompt wait
+/// accumulates chunk text (falling back to any result text field)
+/// and answers agent→client requests instead of ignoring them:
+/// `session/request_permission` is denied (this delegation has no
+/// interactive user to ask; deny-by-default matches the local
+/// no-approver posture), every other request gets `-32601`.
+/// CLI-10: `cancel` races the whole round-trip; on cancel the
+/// child process tree is killed exactly as on timeout.
+async fn run_foreign_acp(entry: &AgentEntry, task: &str, cancel: CancellationToken) -> Result<String> {
     use tokio::io::BufReader;
     let Some(path) = entry.found_path.clone() else {
         return Err(not_installed_error(entry));
@@ -490,6 +536,7 @@ async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
         .take()
         .ok_or_else(|| PrimeCortexError::Tool(format!("{}: no stdout pipe", entry.id)))?;
     let mut reader = BufReader::new(stdout);
+    let mut streamed = String::new();
 
     let work = async {
         // initialize
@@ -500,7 +547,7 @@ async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
             serde_json::json!({"protocolVersion": 1}),
         )
         .await?;
-        let init = read_rpc(&mut reader, 1, entry).await?;
+        let init = read_rpc_responding(&mut reader, &mut stdin, 1, entry, None).await?;
         if init.get("error").is_some() {
             return Err(PrimeCortexError::Tool(format!(
                 "{} refused initialize: {}",
@@ -510,7 +557,7 @@ async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
         }
         // session/new
         write_rpc(&mut stdin, 2, "session/new", serde_json::json!({"cwd": std::env::current_dir().ok().and_then(|p| p.to_str().map(ToOwned::to_owned))})).await?;
-        let created = read_rpc(&mut reader, 2, entry).await?;
+        let created = read_rpc_responding(&mut reader, &mut stdin, 2, entry, None).await?;
         let session_id = created
             .pointer("/result/sessionId")
             .and_then(serde_json::Value::as_str)
@@ -527,17 +574,31 @@ async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
             }),
         )
         .await?;
-        let prompted = read_rpc(&mut reader, 3, entry).await?;
-        extract_acp_reply(&prompted)
+        let prompted =
+            read_rpc_responding(&mut reader, &mut stdin, 3, entry, Some(&mut streamed)).await?;
+        extract_acp_reply(&prompted, &streamed)
     };
-    let result = tokio::time::timeout(Duration::from_secs(FOREIGN_TIMEOUT_SECS), work).await;
-    match result {
-        Ok(r) => {
+    enum ForeignOutcome {
+        Done(Result<String>),
+        TimedOut,
+        Cancelled,
+    }
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => ForeignOutcome::Cancelled,
+        r = tokio::time::timeout(Duration::from_secs(FOREIGN_TIMEOUT_SECS), work) => match r {
+            Ok(res) => ForeignOutcome::Done(res),
+            Err(_) => ForeignOutcome::TimedOut,
+        },
+    };
+    match outcome {
+        ForeignOutcome::Done(r) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             r
         }
-        Err(_) => {
+        ForeignOutcome::TimedOut | ForeignOutcome::Cancelled => {
+            let cancelled = matches!(outcome, ForeignOutcome::Cancelled);
             // Never signal an unknown/invalid pid: `unwrap_or(-1)`
             // here used to mean `kill(-1, 9)` (every process of the
             // user). Only a real spawned-child pid (> 1) is signalled.
@@ -546,10 +607,17 @@ async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
-            Err(PrimeCortexError::Tool(format!(
-                "{} timed out after {FOREIGN_TIMEOUT_SECS}s",
-                entry.id
-            )))
+            if cancelled {
+                Err(PrimeCortexError::Tool(format!(
+                    "{} delegation cancelled",
+                    entry.id
+                )))
+            } else {
+                Err(PrimeCortexError::Tool(format!(
+                    "{} timed out after {FOREIGN_TIMEOUT_SECS}s",
+                    entry.id
+                )))
+            }
         }
     }
 }
@@ -558,11 +626,22 @@ async fn write_rpc<W>(stdin: &mut W, id: i64, method: &str, params: serde_json::
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    write_json_line(
+        stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+        }),
+    )
+    .await
+}
+
+/// Write one JSON-RPC frame as a newline-terminated line + flush.
+async fn write_json_line<W>(stdin: &mut W, value: &serde_json::Value) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::AsyncWriteExt as _;
-    let line = serde_json::json!({
-        "jsonrpc": "2.0", "id": id, "method": method, "params": params,
-    })
-    .to_string();
+    let line = value.to_string();
     stdin
         .write_all(format!("{line}\n").as_bytes())
         .await
@@ -573,13 +652,22 @@ where
         .map_err(|e| PrimeCortexError::Tool(format!("flush rpc: {e}")))
 }
 
-async fn read_rpc<R>(
+/// Read frames until the response carrying `expect_id`, answering
+/// agent→client requests on the way (CLI-3) and, when `streamed`
+/// is given, accumulating `agent_message_chunk` text into it (the
+/// spec-conformant reply channel). Responses to other ids and
+/// non-message notifications are ignored; unparseable lines are
+/// skipped as log noise, exactly as before.
+async fn read_rpc_responding<R, W>(
     reader: &mut R,
+    stdin: &mut W,
     expect_id: i64,
     entry: &AgentEntry,
+    mut streamed: Option<&mut String>,
 ) -> Result<serde_json::Value>
 where
     R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncBufReadExt as _;
     loop {
@@ -597,21 +685,108 @@ where
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue; // log/noise line on stdout: skip, keep waiting
         };
-        if v.get("id").and_then(serde_json::Value::as_i64) == Some(expect_id) {
+        if v.get("method").is_none()
+            && v.get("id").and_then(serde_json::Value::as_i64) == Some(expect_id)
+        {
             return Ok(v);
         }
-        // Notifications (session/update etc.) are skipped here: the
-        // prompt result carries the final text in `_meta` when the
-        // agent supports it (PrimeCortex does).
+        match v.get("method").and_then(|m| m.as_str()) {
+            Some(method) if v.get("id").is_some() => {
+                // Agent→client request: answer it now or the agent
+                // waits (until the foreign timeout) for a reply
+                // this path previously never sent.
+                answer_agent_request(stdin, &v, method).await?;
+            }
+            Some(_) => {
+                if let Some(buffer) = streamed.as_mut() {
+                    accumulate_agent_chunk(&v, buffer);
+                }
+            }
+            None => {}
+        }
     }
 }
 
-/// Assistant text from a `session/prompt` result: `_meta.primecortex`
-/// carries no text itself, but foreign agents commonly also answer
-/// with `result.text` or stream updates before the result; the
-/// honest extraction here is: result text fields, else an explicit
-/// "no text in reply" failure — never a fabricated summary.
-fn extract_acp_reply(prompted: &serde_json::Value) -> Result<String> {
+/// Append one `agent_message_chunk` notification's text to `buffer`
+/// (other update kinds — tool cards, thoughts — are not reply text).
+fn accumulate_agent_chunk(frame: &serde_json::Value, buffer: &mut String) {
+    let Some(update) = frame.pointer("/params/update") else {
+        return;
+    };
+    if update.get("sessionUpdate").and_then(|v| v.as_str()) != Some("agent_message_chunk") {
+        return;
+    }
+    if let Some(text) = update
+        .pointer("/content/text")
+        .and_then(|v| v.as_str())
+        .or_else(|| update.get("text").and_then(|v| v.as_str()))
+    {
+        buffer.push_str(text);
+    }
+}
+
+/// Answer one agent→client request from the delegation loop
+/// (CLI-3). Permission asks are denied deny-by-default: a headless
+/// delegation has no interactive user, so it must never silently
+/// allow — it picks the agent's own reject option when offered
+/// (else the spec `cancelled` outcome). Every other request is
+/// `-32601` (unsupported here, honestly).
+async fn answer_agent_request<W>(
+    stdin: &mut W,
+    request: &serde_json::Value,
+    method: &str,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let id = request.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    if method == "session/request_permission" {
+        let reject = request
+            .pointer("/params/options")
+            .and_then(|v| v.as_array())
+            .and_then(|options| {
+                options.iter().find(|option| {
+                    option
+                        .get("kind")
+                        .and_then(|k| k.as_str())
+                        .is_some_and(|kind| kind.starts_with("reject"))
+                })
+            })
+            .and_then(|option| option.get("optionId"))
+            .cloned();
+        let result = match reject {
+            Some(option_id) => serde_json::json!({
+                "outcome": {"outcome": "selected", "optionId": option_id},
+            }),
+            None => serde_json::json!({"outcome": {"outcome": "cancelled"}}),
+        };
+        return write_json_line(
+            stdin,
+            &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+        )
+        .await;
+    }
+    write_json_line(
+        stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("delegation client cannot answer {method}"),
+            },
+        }),
+    )
+    .await
+}
+
+/// Assistant text from a `session/prompt` exchange: result text
+/// fields when the agent puts them there (PrimeCortex does,
+/// non-spec), else the accumulated `agent_message_chunk` text the
+/// prompt wait collected (CLI-3 — the spec-conformant channel),
+/// else an explicit "no text in reply" failure — never a
+/// fabricated summary.
+fn extract_acp_reply(prompted: &serde_json::Value, streamed: &str) -> Result<String> {
     if let Some(err) = prompted.get("error") {
         return Err(PrimeCortexError::Tool(format!(
             "session/prompt failed: {}",
@@ -631,17 +806,19 @@ fn extract_acp_reply(prompted: &serde_json::Value) -> Result<String> {
             return Ok(s.to_owned());
         }
     }
-    // PrimeCortex-style result: stopReason + _meta usage/toolsRun —
-    // the answer text itself streams as session/update notifications
-    // which this synchronous path does not retain. Say so honestly
-    // instead of inventing text: surface stopReason + meta keys.
+    // Spec-conformant agents answer only in streamed chunks (their
+    // prompt result is just a stopReason): the accumulated chunk
+    // text collected during the prompt wait is the reply.
+    if !streamed.trim().is_empty() {
+        return Ok(streamed.to_owned());
+    }
     let stop = prompted
         .pointer("/result/stopReason")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
     Err(PrimeCortexError::Tool(format!(
         "agent answered (stopReason={stop}) but carried no text field in the prompt \
-         result; streamed update text is not retained by this handoff path"
+         result and streamed no agent_message_chunk text"
     )))
 }
 
@@ -766,6 +943,163 @@ mod tests {
             "got: {err:?}"
         );
         assert!(format!("{err}").contains("depth 2"), "got: {err}");
+    }
+
+    /// Stream that never yields; dropping it flips `dropped` (our
+    /// stand-in for "the core loop abandoned this turn").
+    struct HangingStream {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl futures::Stream for HangingStream {
+        type Item = primecortex_types::Result<primecortex_provider::ProviderEvent>;
+
+        fn poll_next(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for HangingStream {
+        fn drop(&mut self) {
+            self.dropped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct HangingProvider {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for HangingProvider {
+        fn slug(&self) -> &str {
+            "hanging"
+        }
+
+        fn default_model(&self) -> &str {
+            "hanging-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            self.started.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::pin(HangingStream {
+                dropped: Arc::clone(&self.dropped),
+            }))
+        }
+    }
+
+    /// CLI-10: `DelegationHub::cancel` must actually stop the worker
+    /// (its provider stream is dropped), not only flip the card.
+    #[tokio::test]
+    async fn hub_cancel_actually_stops_the_worker() {
+        let mut catalog = crate::catalog::probe_catalog_with(Some(""));
+        if let Some(pc) = catalog.iter_mut().find(|e| e.id == "primecortex") {
+            pc.found_path = Some("/bin/true".to_owned());
+        }
+        let mut ctx = ctx_with(catalog);
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        ctx.provider = Arc::new(HangingProvider {
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+        let d = handoff(&ctx, "lead-1", "primecortex", "hang forever", 1)
+            .await
+            .expect("handoff returns a handle");
+        for _ in 0..200 {
+            if started.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst), "worker started");
+        assert!(ctx.hub.cancel(&d.id).await, "running delegation cancels");
+        let mut stopped = false;
+        for _ in 0..200 {
+            if dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stopped, "cancel must drop the worker's in-flight turn");
+        let card = ctx.hub.get(&d.id).await.expect("card");
+        assert_eq!(card.status, DelegationStatus::Cancelled);
+    }
+
+    /// CLI-3: a spec-conformant foreign agent streams
+    /// `agent_message_chunk` updates and answers with no `text`
+    /// field in the prompt result. The reply text lives in the
+    /// chunks (accumulated during the prompt wait), and the
+    /// agent→client permission request mid-stream must be answered
+    /// (denied) instead of hanging the read until the timeout.
+    #[tokio::test]
+    async fn foreign_prompt_reply_comes_from_streamed_chunks() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let entry = crate::catalog::AgentEntry {
+            id: "foreign".to_owned(),
+            label: "Foreign".to_owned(),
+            launch: crate::catalog::AgentLaunch {
+                binary: "foreign".to_owned(),
+                args: Vec::new(),
+            },
+            found_path: Some("foreign".to_owned()),
+            acp_probe: None,
+        };
+        let payload = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hello \"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"shell.run\"},\"options\":[{\"optionId\":\"allow_once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"kind\":\"reject_once\"}]}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"world\"}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}\n",
+        );
+        let (mut write_end, read_end) = tokio::io::duplex(64 * 1024);
+        write_end.write_all(payload.as_bytes()).await.expect("seed");
+        let mut reader = tokio::io::BufReader::new(read_end);
+        // The delegation client's stdin side: answers written here
+        // are what the foreign agent would read back.
+        let (mut stdin, mut client_read) = tokio::io::duplex(64 * 1024);
+        let mut streamed = String::new();
+        let prompted = read_rpc_responding(
+            &mut reader,
+            &mut stdin,
+            3,
+            &entry,
+            Some(&mut streamed),
+        )
+        .await
+        .expect("prompt response frame");
+        assert_eq!(streamed, "Hello world", "chunks accumulate in order");
+        let reply = extract_acp_reply(&prompted, &streamed)
+            .expect("streamed agent_message_chunk text must be the reply");
+        assert_eq!(reply, "Hello world");
+        // The mid-stream permission request was answered with the
+        // agent's own reject option (deny-by-default), id echoed.
+        drop(stdin);
+        let mut answers = String::new();
+        client_read
+            .read_to_string(&mut answers)
+            .await
+            .expect("read answers");
+        assert!(answers.contains("\"id\":99"), "answers: {answers}");
+        assert!(
+            answers.contains("reject_once"),
+            "permission ask must be denied with its reject option: {answers}"
+        );
     }
 
     #[cfg(unix)]
