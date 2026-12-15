@@ -42,7 +42,7 @@ pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         provider.slug(),
         provider.default_model(),
-        agent_config(flags.reasoning.as_deref()).reasoning_effort,
+        flags_agent_config(&flags).reasoning_effort,
         session.id,
         dir.display()
     );

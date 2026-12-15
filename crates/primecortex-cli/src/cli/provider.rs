@@ -108,24 +108,46 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
     Ok(Some(cfg))
 }
 
+/// Whether `--fake` wins for this invocation (CLI-8): `--fake` forces
+/// the deterministic fake unless a routing config was EXPLICITLY named
+/// (`--config` / `$PRIMECORTEX_CONFIG`). A `<data-dir>/routing.toml`
+/// that merely happens to exist never overrides an offline `--fake`
+/// smoke check into live paid calls, and a broken data-dir routing
+/// file never breaks `--fake`.
+pub(crate) fn fake_wins(flags: &Flags) -> bool {
+    flags.fake
+        && flags.config.is_none()
+        && env_nonempty("PRIMECORTEX_CONFIG").is_none()
+}
+
+/// Per-role `reasoning_effort` from the invocation's routing config
+/// (CLI-9), when one loads and resolves (`None` on any failure — the
+/// caller layers flag/env/default on top, so a broken config stays a
+/// loud error on the provider path, not here).
+pub(crate) fn route_reasoning_effort(flags: &Flags, role: primecortex_provider::routing::ModelRole) -> Option<String> {
+    let cfg = load_routing_config(flags).ok().flatten()?;
+    cfg.resolve(role).ok().and_then(|r| r.reasoning_effort)
+}
+
 /// Provider for one role — the single path all surfaces share
 /// (run/repl/tui/acp/eval/schedule/wave/models).
 ///
-/// Order: `--fake` forces the deterministic fake (byte-identical
-/// offline behaviour) *unless* a routing config was explicitly named
-/// (`--config`/`$PRIMECORTEX_CONFIG`/data-dir file), in which case
-/// the config decides (a `fake` wire stays fake; any other wire is
-/// built by the registry and fails loudly when unresolvable).
-/// Without any config: env-live (`PRIMECORTEX_API_KEY`) or fake.
-/// A broken named config is an `Err`, never a silent fallback.
+/// Order: [`fake_wins`] (`--fake` with no explicitly named routing
+/// config) returns the deterministic fake before any routing file is
+/// read. With an explicitly named config (`--config`/
+/// `$PRIMECORTEX_CONFIG`) the config decides (a `fake` wire stays
+/// fake; any other wire is built by the registry and fails loudly
+/// when unresolvable). Without any config: env-live
+/// (`PRIMECORTEX_API_KEY`) or fake. A broken named config is an
+/// `Err`, never a silent fallback.
 pub(crate) fn pick_provider_for_role(
     flags: &Flags,
     role: ModelRole,
 ) -> anyhow::Result<Arc<dyn Provider>> {
-    let routing = load_routing_config(flags)?;
-    if flags.fake && routing.is_none() {
+    if fake_wins(flags) {
         return Ok(Arc::new(FakeProvider::text_only("ready")));
     }
+    let routing = load_routing_config(flags)?;
     if let Some(cfg) = routing {
         let registry = ProviderRegistry::new(cfg);
         return registry.provider_for(role).map_err(|e| {
@@ -262,7 +284,8 @@ pub(crate) fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Com
         .or_else(|| env_nonempty("PRIMECORTEX_KEEP_RECENT").and_then(|v| v.parse().ok()))
         .unwrap_or(6);
     let cfg = match load_routing_config(flags) {
-        Ok(Some(cfg)) => cfg,
+        Ok(Some(cfg)) if !fake_wins(flags) => cfg,
+        Ok(Some(_)) => RoutingConfig::fake(),
         Ok(None) if flags.fake => RoutingConfig::fake(),
         Ok(None) => RoutingConfig::default(),
         Err(e) => {
@@ -295,6 +318,9 @@ pub(crate) fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Com
 /// to the live/fake fallback instead of failing the invocation.
 pub(crate) fn pick_side_provider(flags: &Flags) -> Option<Arc<dyn Provider>> {
     let side_model = env_nonempty("PRIMECORTEX_SIDE_MODEL")?;
+    if fake_wins(flags) {
+        return Some(Arc::new(FakeProvider::text_only("ready")));
+    }
     if let Ok(Some(mut cfg)) = load_routing_config(flags) {
         let provider_slug = cfg
             .roles
@@ -366,5 +392,33 @@ mod provider_tests {
             )
         );
         assert_eq!(worker.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    /// CLI-8: `--fake` wins over a merely-present (even broken)
+    /// `<data-dir>/routing.toml` — no live build, no routing error.
+    #[test]
+    fn fake_wins_over_broken_data_dir_routing() {
+        let saved = std::env::var("PRIMECORTEX_CONFIG").ok();
+        unsafe { std::env::remove_var("PRIMECORTEX_CONFIG") };
+        let dir =
+            std::env::temp_dir().join(format!("pc-cli8-fake-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("routing.toml"), "this is not [ valid toml").expect("broken");
+        let flags = crate::cli::Flags {
+            fake: true,
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        assert!(super::fake_wins(&flags));
+        let provider = super::pick_provider_for_role(&flags, primecortex_provider::routing::ModelRole::Worker)
+            .expect("fake must win without loading the broken routing file");
+        assert_eq!(provider.slug(), "fake");
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var("PRIMECORTEX_CONFIG", v),
+                None => std::env::remove_var("PRIMECORTEX_CONFIG"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -22,7 +22,7 @@ pub(crate) async fn cmd_models(args: &[String]) -> anyhow::Result<()> {
         return Ok(());
     }
     let flags = parse_flags(args)?;
-    if flags.fake && load_routing_config(&flags)?.is_none() {
+    if fake_wins(&flags) {
         println!("fake provider: model listing unsupported (deterministic fake has no catalogue)");
         println!("default model: fake-model");
         return Ok(());
@@ -102,7 +102,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
         .reasoning
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
-        .unwrap_or_else(|| "max".to_owned());
+        .unwrap_or_else(|| AgentConfig::default().reasoning_effort);
     let key_set = env_nonempty("PRIMECORTEX_API_KEY").is_some();
     let role = flags_role(&flags);
     let routing_path = routing_source(&flags);

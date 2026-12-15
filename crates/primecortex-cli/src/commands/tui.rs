@@ -260,7 +260,7 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     } else {
         HarnessProfile::Smart
     };
-    let reasoning = agent_config(flags.reasoning.as_deref()).reasoning_effort;
+    let reasoning = flags_agent_config(&flags).reasoning_effort;
     // MCP tools are loaded once for the whole TUI session; `_mcp`
     // owns the connections and must outlive every turn.
     let (tools_for_factory, _mcp) = registry_with_mcp_for(&dir, profile).await?;

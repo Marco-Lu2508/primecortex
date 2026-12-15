@@ -10,7 +10,7 @@
 //!   PRIMECORTEX_MODEL    (default anthropic/claude-sonnet-4)
 //!   PRIMECORTEX_SIDE_MODEL (optional cheap model id for side-calls — reflection/profile/compaction; empty/unset = Reviewer/Compactor role routing unchanged)
 //!   PRIMECORTEX_PROVIDER (default openrouter; override slug when using a custom endpoint)
-//!   PRIMECORTEX_REASONING (default max)
+//!   PRIMECORTEX_REASONING (default high, the core AgentConfig default; `--reasoning` flag and routing-config per-role effort layer above/below it — see CLI-9 precedence in `resolve_reasoning_effort`)
 //!   PRIMECORTEX_DATA_DIR (session/memory/skills/schedule storage root)
 //!   PRIMECORTEX_TELEGRAM_BOT_TOKEN / _ALLOWED_CHAT_IDS / _API_BASE (`telegram` gateway only)
 //!   PRIMECORTEX_TRIFECTA (off|confirm|block; lethal-trifecta egress policy, default confirm)

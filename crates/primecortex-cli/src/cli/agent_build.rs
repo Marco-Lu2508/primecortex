@@ -428,7 +428,7 @@ pub(crate) fn agent_config_for(
     let reasoning = reasoning_override
         .map(str::to_owned)
         .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
-        .unwrap_or_else(|| "max".to_owned());
+        .unwrap_or_else(|| AgentConfig::default().reasoning_effort);
     let personality = personality
         .map(str::to_owned)
         .or_else(|| env_nonempty("PRIMECORTEX_PERSONALITY"))
@@ -453,6 +453,24 @@ pub(crate) fn agent_config_for(
     }
 }
 
+/// One reasoning-effort precedence chain for every CLI surface
+/// (CLI-9): explicit `--reasoning` flag > `PRIMECORTEX_REASONING`
+/// env > per-role routing-config `reasoning_effort` > the core
+/// [`AgentConfig::default`] effort (`high`). The CLI default matches
+/// core — surfaces that start from `AgentConfig::default()` (TUI/ACP
+/// factories) and flag-built agents now agree.
+#[must_use]
+pub(crate) fn resolve_reasoning_effort(
+    flag: Option<&str>,
+    env: Option<&str>,
+    route: Option<&str>,
+) -> String {
+    flag.or(env)
+        .or(route)
+        .map(str::to_owned)
+        .unwrap_or_else(|| AgentConfig::default().reasoning_effort)
+}
+
 pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     let mut cfg = with_self_refine(
         agent_config_for(flags.reasoning.as_deref(), flags.personality.as_deref()),
@@ -464,6 +482,13 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     // Validated commands already exited 2 on an unknown value; the
     // unwrap_or_default here only guards unvalidated helper paths.
     cfg.profile = resolve_profile(flags).unwrap_or_default();
+    // CLI-9: the per-role routing effort reaches the agent here
+    // (below env and flag, above the core default).
+    cfg.reasoning_effort = resolve_reasoning_effort(
+        flags.reasoning.as_deref(),
+        env_nonempty("PRIMECORTEX_REASONING").as_deref(),
+        route_reasoning_effort(flags, flags_role(flags)).as_deref(),
+    );
     cfg
 }
 
@@ -626,5 +651,31 @@ mod skill_compat_tests {
             Vec::<PathBuf>::new()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_precedence_tests {
+    use super::resolve_reasoning_effort;
+    use primecortex_core::AgentConfig;
+
+    /// CLI-9: flag > env > route > core default — and the CLI
+    /// default is the core default, never a hardcoded `"max"`.
+    #[test]
+    fn reasoning_precedence_is_flag_env_route_core_default() {
+        assert_eq!(
+            resolve_reasoning_effort(Some("low"), Some("high"), Some("max")),
+            "low"
+        );
+        assert_eq!(
+            resolve_reasoning_effort(None, Some("high"), Some("max")),
+            "high"
+        );
+        assert_eq!(resolve_reasoning_effort(None, None, Some("max")), "max");
+        assert_eq!(
+            resolve_reasoning_effort(None, None, None),
+            AgentConfig::default().reasoning_effort
+        );
+        assert_ne!(resolve_reasoning_effort(None, None, None), "max");
     }
 }
