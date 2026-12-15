@@ -10,7 +10,7 @@ use super::config::ProactiveState;
 use super::state::StandingResponsibility;
 use super::store::ProactiveStore;
 use crate::schedule::{CronSchedule, parse_zone};
-use chrono::{DateTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Timelike};
 use chrono_tz::Tz;
 use sha2::{Digest, Sha256};
 
@@ -188,6 +188,7 @@ pub fn enqueue_event_check(store: &ProactiveStore, responsibility_id: &str) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{TimeZone as _, Utc};
 
     fn ts(y: i32, m: u32, d: u32, h: u32, mi: u32, s: u32) -> i64 {
         Utc.with_ymd_and_hms(y, m, d, h, mi, s)
