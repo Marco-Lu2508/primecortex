@@ -130,7 +130,13 @@ async fn main() -> anyhow::Result<()> {
         "audit" => cmd_audit(args)?,
         "trust" => cmd_trust(args)?,
         "untrust" => cmd_untrust(args)?,
-        "bench" => cmd_bench(args).await?,
+        "bench" => {
+            if args.first().map(String::as_str) == Some("harness") {
+                cmd_bench_harness(&args[1..]).await?;
+            } else {
+                cmd_bench(args).await?;
+            }
+        }
         "--help" | "-h" | "help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n{USAGE}");

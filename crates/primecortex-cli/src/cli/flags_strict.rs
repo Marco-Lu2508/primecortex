@@ -49,6 +49,12 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "max-seconds",
     "gate-cmd",
     "output",
+    "bank",
+    "runs",
+    "budget-usd",
+    "price-input-per-1m",
+    "price-output-per-1m",
+    "spend-file",
     "focus",
     "text",
     "file",
@@ -73,6 +79,8 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "context",
     "allow-any-sender",
     "i-understand-remote-exec",
+    "i-understand-cost",
+    "live",
     "insecure-no-auth",
     "learning",
     "help",
@@ -106,6 +114,7 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
             | "--keep-recent"
             | "--agents"
             | "--page-budget"
+            | "--runs"
             | "--max-turns" => {
                 value
                     .parse::<usize>()
@@ -140,6 +149,9 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
             }
             "--score" | "--eval-score" => {
                 value.parse::<f32>().map_err(|_| bad("a number"))?;
+            }
+            "--budget-usd" | "--price-input-per-1m" | "--price-output-per-1m" => {
+                value.parse::<f64>().map_err(|_| bad("a number"))?;
             }
             _ => {}
         }

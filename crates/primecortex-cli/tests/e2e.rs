@@ -2805,3 +2805,100 @@ fn skills_extract_refuses_active_overwrite_and_list_isolates_broken() {
 
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// T18: `bench harness --live` without `--i-understand-cost` prints
+/// the cost estimate and exits 2 having run nothing (no results
+/// file). Refusal happens before any provider is built, so this
+/// test makes no live call.
+#[test]
+fn bench_harness_live_without_ack_refuses_with_estimate() {
+    let data = temp_data("bench-harness-live-refused");
+    let bank = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/taskbank");
+    let out_dir = data.join("results");
+    let mut cmd = prime_cmd(&data);
+    cmd.env_remove("PRIMECORTEX_CHROMIUM")
+        .env_remove("PRIMECORTEX_BENCH_BUDGET_USD")
+        .args([
+            "bench",
+            "harness",
+            "--bank",
+            bank.to_str().expect("bank path"),
+            "--out",
+            out_dir.to_str().expect("out path"),
+            "--live",
+            "--model",
+            "meta/muse-ember-1.1",
+        ]);
+    let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout: {}\nstderr: {}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let combined = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(combined.contains("live cost estimate"), "{combined}");
+    assert!(combined.contains("i-understand-cost"), "{combined}");
+    assert!(combined.contains("nothing was run"), "{combined}");
+    assert!(
+        !out_dir.join("results.jsonl").exists(),
+        "refusal must not write results"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// T18: default `bench harness` is the offline fake dry-run over
+/// the committed bank; `bench harness report` then renders the
+/// fake block from the written JSONL. No live call is made.
+#[test]
+fn bench_harness_fake_dry_run_and_report() {
+    let data = temp_data("bench-harness-fake");
+    let bank = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/taskbank");
+    let out_dir = data.join("results");
+    let mut cmd = prime_cmd(&data);
+    cmd.env_remove("PRIMECORTEX_CHROMIUM").args([
+        "bench",
+        "harness",
+        "--bank",
+        bank.to_str().expect("bank path"),
+        "--out",
+        out_dir.to_str().expect("out path"),
+    ]);
+    let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
+    assert!(
+        out.status.success(),
+        "fake dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(out_dir.join("results.jsonl")).expect("results written");
+    let rows: Vec<primecortex_eval::BenchRow> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("jsonl parses"))
+        .collect();
+    assert_eq!(rows.len(), 12, "{rows:?}");
+    assert!(rows.iter().all(|r| r.arm == "fake"), "{rows:?}");
+    assert!(
+        rows.iter()
+            .filter(|r| r.kind == "browser")
+            .all(|r| !r.passed && r.steps.is_none()),
+        "browser rows honest without Chromium: {rows:?}"
+    );
+    let mut cmd = prime_cmd(&data);
+    cmd.args([
+        "bench",
+        "harness",
+        "report",
+        "--out",
+        out_dir.to_str().expect("out path"),
+    ]);
+    let out = common::output_timed(&mut cmd, RUN_TIMEOUT);
+    assert!(out.status.success(), "report failed");
+    let report = stdout(&out);
+    assert!(
+        report.contains("offline contract run — not model quality"),
+        "{report}"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
