@@ -11,8 +11,8 @@
 //! deferred layer, never Smart deferred proxies), so the call was
 //! denied by guardrails and the model searched forever.
 
-use super::common::*;
 use super::super::*;
+use super::common::*;
 use async_trait::async_trait;
 use primecortex_tools::builtins::ReadFileTool;
 use primecortex_tools::{ToolContext, ToolRegistry};
@@ -169,7 +169,10 @@ async fn smart_activation_reaches_next_request_and_executes() {
     assert!(
         !requests[0].iter().any(|d| d.name == "browser.open"),
         "step-1 request must not advertise browser.open yet: {:?}",
-        requests[0].iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
+        requests[0]
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
     );
     // Step 2 (the F1 assertion): the request after activation MUST
     // advertise browser.open with its FULL schema.
@@ -179,7 +182,10 @@ async fn smart_activation_reaches_next_request_and_executes() {
         .unwrap_or_else(|| {
             panic!(
                 "step-2 request must advertise browser.open after tool_search; got: {:?}",
-                requests[1].iter().map(|d| d.name.as_str()).collect::<Vec<_>>()
+                requests[1]
+                    .iter()
+                    .map(|d| d.name.as_str())
+                    .collect::<Vec<_>>()
             )
         });
     assert!(

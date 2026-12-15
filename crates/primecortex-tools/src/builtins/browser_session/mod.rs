@@ -120,12 +120,12 @@ pub(crate) use profile::{
     browser_profile_data_dir, resolve_browser_data_dir, resolve_profile_dir, validate_profile_name,
 };
 pub(crate) use render::fetch_rendered_via_session;
-pub use session::{
-    close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
-};
 pub(crate) use session::{
     BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
     session_key, sessions_table, stop_session_sync,
+};
+pub use session::{
+    close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};

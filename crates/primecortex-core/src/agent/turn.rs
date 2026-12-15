@@ -151,8 +151,7 @@ impl Agent {
         // tool names so a budget refusal can name the tools the
         // searches activated since turn start.
         let mut consecutive_tool_searches: usize = 0;
-        let turn_initial_tool_names: Vec<String> =
-            defs.iter().map(|d| d.name.clone()).collect();
+        let turn_initial_tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -1500,8 +1499,9 @@ impl Agent {
                         // Phase 1; a speculative handle spawned during
                         // streaming must not run detached (its result
                         // is discarded) — abort it here.
-                        if let Some(h) =
-                            speculative_handles.get_mut(*call_idx).and_then(Option::take)
+                        if let Some(h) = speculative_handles
+                            .get_mut(*call_idx)
+                            .and_then(Option::take)
                         {
                             h.abort();
                         }

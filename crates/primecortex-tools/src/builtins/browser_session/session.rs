@@ -297,11 +297,10 @@ pub async fn close_browser_session(id: &str) -> bool {
 /// agent process (reparented to init) with its profile dir left
 /// on disk.
 pub async fn close_all_browser_sessions() {
-    let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> =
-        match sessions_table().lock() {
-            Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
-            Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
-        };
+    let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> = match sessions_table().lock() {
+        Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
+        Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
+    };
     for arc in drained {
         let mut sess = arc.lock().await;
         sess.shutdown();
@@ -314,11 +313,10 @@ pub async fn close_all_browser_sessions() {
 /// whose lock is free; a still-locked session shuts down via its
 /// `Drop` when the last clone releases it.
 pub fn close_all_browser_sessions_sync() {
-    let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> =
-        match sessions_table().lock() {
-            Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
-            Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
-        };
+    let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> = match sessions_table().lock() {
+        Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
+        Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
+    };
     for arc in &drained {
         stop_session_sync(arc);
     }

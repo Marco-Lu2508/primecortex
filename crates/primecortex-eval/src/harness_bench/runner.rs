@@ -217,9 +217,7 @@ pub async fn run_bank(
     let mut rows = Vec::new();
     for task in &bank.tasks {
         for rep in 0..runs {
-            rows.push(
-                run_one(bank, task, &provider, &tools, opts, rep, &git_sha, git_src).await,
-            );
+            rows.push(run_one(bank, task, &provider, &tools, opts, rep, &git_sha, git_src).await);
         }
     }
     // Bench-run end (T28 F3): close every browser session the

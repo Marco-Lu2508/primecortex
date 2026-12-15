@@ -237,7 +237,11 @@ mod tests {
         );
         let many: Vec<String> = (0..23).map(|i| format!("t{i}")).collect();
         let note = format_tools_note(&many);
-        let shown: Vec<&str> = note.strip_prefix("tools=").expect("prefix").split(',').collect();
+        let shown: Vec<&str> = note
+            .strip_prefix("tools=")
+            .expect("prefix")
+            .split(',')
+            .collect();
         assert_eq!(shown.len(), 20, "at most 20 names shown: {note}");
         assert!(note.ends_with("+3"), "remainder counted: {note}");
         assert!(note.contains("t19+3"), "boundary name then +N: {note}");

@@ -241,7 +241,11 @@ fn call_example(entry: &DeferredEntry) -> String {
         let keys: Vec<&String> = if required.is_empty() {
             properties.keys().take(3).collect()
         } else {
-            required.iter().filter_map(|r| properties.get_key_value(*r).map(|(k, _)| k)).take(3).collect()
+            required
+                .iter()
+                .filter_map(|r| properties.get_key_value(*r).map(|(k, _)| k))
+                .take(3)
+                .collect()
         };
         for key in keys {
             let ty = properties

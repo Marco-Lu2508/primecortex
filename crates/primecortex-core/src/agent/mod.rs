@@ -242,8 +242,8 @@ use guards::*;
 pub use guards::{
     CACHE_KEEPALIVE_THRESHOLD, LOOP_GUARD_ABORT_AT, LOOP_GUARD_NUDGE_AT,
     MAX_PARALLEL_TOOL_CONCURRENCY, STALL_IDENTICAL_ERRORS, STALL_LONG_TOOL_EXEMPT,
-    STALL_NO_PROGRESS_STEPS, TOOL_SEARCH_ABORT_AT, TOOL_SEARCH_BUDGET, StallMode, StallTracker,
-    StallVerdict, canonical_arguments, is_quiet_stop, loop_guard_abort_text,
+    STALL_NO_PROGRESS_STEPS, StallMode, StallTracker, StallVerdict, TOOL_SEARCH_ABORT_AT,
+    TOOL_SEARCH_BUDGET, canonical_arguments, is_quiet_stop, loop_guard_abort_text,
     loop_guard_nudge_text, stall_abort_text, stall_nudge_text, tool_call_signature,
     tool_search_budget_abort_text, tool_search_budget_text,
 };

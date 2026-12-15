@@ -111,7 +111,10 @@ async fn web_browser_close_shuts_down_even_while_arc_is_held() {
     let arc = lookup_web_browser(&key).expect("lookup planted");
     let pid = arc.lock().await.child.id();
 
-    assert!(web_browser_close(&key).expect("close"), "session was registered");
+    assert!(
+        web_browser_close(&key).expect("close"),
+        "session was registered"
+    );
 
     let child_alive = pid_alive(pid);
     let dir_exists = dir.exists();

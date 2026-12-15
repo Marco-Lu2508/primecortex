@@ -508,7 +508,10 @@ async fn approval_auto_runs_gated_shell_and_deny_records_denial() {
     let note = rows[0].note.clone().unwrap_or_default();
     assert!(note.contains("approval=auto"), "note: {note}");
     assert!(note.contains("profile=smart"), "profile stamp: {note}");
-    assert!(note.contains("tools=shell.run"), "executed tools stamp: {note}");
+    assert!(
+        note.contains("tools=shell.run"),
+        "executed tools stamp: {note}"
+    );
     assert!(note.contains("git_src=build"), "build git stamp: {note}");
     // deny: the gated call is denied headless, the file never
     // lands, the row fails and records the denial in its note.
