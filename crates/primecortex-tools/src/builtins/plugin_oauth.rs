@@ -13,9 +13,9 @@ use super::native_plugins::{NativePluginEntry, NativePluginsConfig};
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Static OAuth 2.0 provider specification for a plugin family.
@@ -437,6 +437,190 @@ pub fn oauth_family_for(id_or_family: &str) -> Option<&'static OAuthFamilySpec> 
         .find(|f| f.family == id_or_family || f.plugin_ids.contains(&id_or_family))
 }
 
+/// Last-two-labels registrable domain of a host (naive public-suffix
+/// handling: good enough to separate provider brands, e.g.
+/// `oauth2.googleapis.com` -> `googleapis.com`).
+fn registrable_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() >= 2 {
+        format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1])
+    } else {
+        host
+    }
+}
+
+/// Registrable domains a family's custom endpoints may live on, derived
+/// from the built-in authorize/token URLs of the family spec.
+fn family_allowed_domains(spec: &OAuthFamilySpec) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for url in [spec.authorize_url, spec.token_url] {
+        if let Ok(parsed) = reqwest::Url::parse(url)
+            && let Some(host) = parsed.host_str()
+            && !host.is_empty()
+        {
+            out.insert(registrable_domain(host));
+        }
+    }
+    out
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Validate a custom/discovered OAuth endpoint before any secret or code
+/// is sent to it (EXT-15): `https` only (exact loopback `http` excepted),
+/// no userinfo, and the host must belong to the family's provider
+/// domains. Applied at DCR adoption and at every use site.
+fn validate_oauth_endpoint(spec: &OAuthFamilySpec, url: &str, what: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|e| {
+        PrimeCortexError::InvalidInput(format!(
+            "invalid OAuth {what} endpoint {url:?} for {}: {e}",
+            spec.family
+        ))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "OAuth {what} endpoint for {} must not contain userinfo",
+            spec.family
+        )));
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    if host.is_empty() {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "OAuth {what} endpoint for {} has no host",
+            spec.family
+        )));
+    }
+    if is_loopback_host(host) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            return Ok(());
+        }
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "OAuth {what} endpoint for {} must use https (loopback http excepted)",
+            spec.family
+        )));
+    }
+    if parsed.scheme() != "https" {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "OAuth {what} endpoint for {} must use https (got scheme {:?} host {host:?})",
+            spec.family,
+            parsed.scheme()
+        )));
+    }
+    if !family_allowed_domains(spec).contains(&registrable_domain(host)) {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "OAuth {what} endpoint host {host:?} is not a {} provider host",
+            spec.family
+        )));
+    }
+    Ok(())
+}
+
+/// Least-privilege scope set for connecting only `targets` of a
+/// multi-plugin family (EXT-35): family baseline (auth/refresh) plus
+/// each target plugin's own scopes. `None` when the family has a
+/// single plugin or a target has no dedicated mapping — callers fall
+/// back to the family `default_scopes` in those cases.
+fn scopes_for_targets(spec: &OAuthFamilySpec, targets: &[String]) -> Option<String> {
+    if spec.plugin_ids.len() <= 1 {
+        return None;
+    }
+    let mut scopes: Vec<&'static str> = match spec.family {
+        "google" => vec!["openid", "email", "profile"],
+        "microsoft" => vec!["offline_access", "openid", "profile", "email"],
+        "atlassian" => vec!["offline_access", "read:me"],
+        _ => return None,
+    };
+    for target in targets {
+        match (spec.family, target.as_str()) {
+            ("google", "google-gmail") => {
+                scopes.push("https://www.googleapis.com/auth/gmail.modify")
+            }
+            ("google", "google-drive") => {
+                scopes.push("https://www.googleapis.com/auth/drive.readonly");
+                scopes.push("https://www.googleapis.com/auth/drive.file");
+            }
+            ("google", "google-calendar") => {
+                scopes.push("https://www.googleapis.com/auth/calendar")
+            }
+            ("google", "google-docs") => scopes.push("https://www.googleapis.com/auth/documents"),
+            ("google", "google-sheets") => {
+                scopes.push("https://www.googleapis.com/auth/spreadsheets")
+            }
+            ("google", "google-cloud") => {
+                scopes.push("https://www.googleapis.com/auth/cloud-platform.read-only")
+            }
+            ("microsoft", "microsoft-outlook") => {
+                scopes.push("User.Read");
+                scopes.push("Mail.ReadWrite");
+                scopes.push("Calendars.ReadWrite");
+            }
+            ("microsoft", "microsoft-teams") => scopes.push("Chat.ReadWrite"),
+            ("microsoft", "microsoft-onedrive") => scopes.push("Files.ReadWrite"),
+            ("microsoft", "microsoft-sharepoint") => scopes.push("Sites.Read.All"),
+            ("microsoft", "microsoft-azure-devops") => {}
+            ("atlassian", "atlassian-jira") => {
+                scopes.push("read:jira-work");
+                scopes.push("write:jira-work");
+                scopes.push("read:jira-user");
+            }
+            ("atlassian", "atlassian-confluence") => {
+                scopes.push("read:confluence-content.all");
+                scopes.push("write:confluence-content");
+                scopes.push("search:confluence");
+            }
+            _ => return None,
+        }
+    }
+    Some(scopes.join(" "))
+}
+
+/// Char-boundary-safe client-id hint for family views (EXT-26):
+/// first 12 *chars* plus an ellipsis when longer than 14 chars.
+fn client_id_hint(client_id: &str) -> String {
+    if client_id.chars().count() > 14 {
+        format!("{}…", client_id.chars().take(12).collect::<String>())
+    } else {
+        client_id.to_owned()
+    }
+}
+
+/// Provider-error summary for user-visible errors (EXT-16): only the
+/// `error`/`error_description`-style fields, capped — raw token-endpoint
+/// bodies (which may carry refresh/id tokens) are never echoed.
+fn oauth_error_summary(v: &serde_json::Value) -> String {
+    for key in ["error", "error_description", "error_message", "message"] {
+        if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+            return s.chars().take(200).collect();
+        }
+    }
+    "no error details returned by the provider".to_owned()
+}
+
+/// Constant-time byte equality for binding-hash comparison (EXT-14).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Hex-encoded SHA-256 of `s` (browser-binding hashes, EXT-14).
+fn hex_sha256(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 /// Persisted OAuth App credentials (per provider family) stored with `0o600` in `<data_dir>/oauth-apps.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OAuthAppCreds {
@@ -617,6 +801,19 @@ async fn register_dcr_against(
             ))
         })?;
 
+    // EXT-15: discovered endpoints are adopted only when they belong to
+    // the expected provider (https, or loopback for local fixtures).
+    if let Some(spec) = oauth_family_for(family) {
+        validate_oauth_endpoint(spec, &auth_server, "authorization server")?;
+        if let Some(ep) = &authorize_ep {
+            validate_oauth_endpoint(spec, ep, "authorize")?;
+        }
+        if let Some(ep) = &token_ep {
+            validate_oauth_endpoint(spec, ep, "token")?;
+        }
+        validate_oauth_endpoint(spec, reg_ep, "registration")?;
+    }
+
     // Step 3: RFC 7591 Dynamic Client Registration (public PKCE client)
     let reg_body = serde_json::json!({
         "client_name": "PrimeCortex",
@@ -706,13 +903,7 @@ pub fn list_oauth_family_views(data_dir: &Path) -> Vec<OAuthFamilyView> {
         .iter()
         .map(|spec| {
             let resolved = apps.resolve(spec);
-            let client_id_hint = resolved.as_ref().map(|c| {
-                if c.client_id.len() > 14 {
-                    format!("{}…", &c.client_id[..12])
-                } else {
-                    c.client_id.clone()
-                }
-            });
+            let client_id_hint = resolved.as_ref().map(|c| client_id_hint(&c.client_id));
             let connected_plugins: Vec<String> = spec
                 .plugin_ids
                 .iter()
@@ -749,7 +940,13 @@ pub struct PendingOAuthFlow {
     pub redirect_uri: String,
     pub code_verifier: String,
     pub created_at_unix: i64,
+    /// Hex SHA-256 of the per-flow browser binding token (EXT-14); only
+    /// the browser that started the flow presents the matching token.
+    pub browser_binding_hash: String,
 }
+
+/// Maximum simultaneously pending OAuth flows (EXT-36).
+pub const MAX_PENDING_OAUTH_FLOWS: usize = 32;
 
 /// Thread-safe store of active OAuth PKCE flows.
 #[derive(Default)]
@@ -766,6 +963,10 @@ pub struct OAuthStartResult {
     pub state: String,
     pub redirect_uri: String,
     pub target_plugins: Vec<String>,
+    /// Secret per-flow browser binding token (EXT-14). The web layer must
+    /// hand it to the starting browser only (httpOnly cookie) and present
+    /// it back to `complete_callback`; it must not be exposed to scripts.
+    pub browser_binding: String,
 }
 
 /// Result returned after completing an OAuth 2.0 callback exchange.
@@ -829,11 +1030,24 @@ impl OAuthFlowStore {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(spec.authorize_url);
-        let scopes = creds
+        // EXT-15: never send the user to a non-provider authorize endpoint.
+        validate_oauth_endpoint(spec, authorize_base, "authorize")?;
+        // EXT-35: an explicitly configured scope string wins; a
+        // single-plugin connect requests only that plugin's scopes
+        // (family baseline + its own); a family connect keeps defaults.
+        let custom_scopes = creds
             .scopes
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(spec.default_scopes);
+            .map(ToOwned::to_owned);
+        let scopes: String = if let Some(s) = custom_scopes {
+            s
+        } else if connect_family || spec.family == plugin_or_family {
+            spec.default_scopes.to_owned()
+        } else {
+            scopes_for_targets(spec, &target_plugins)
+                .unwrap_or_else(|| spec.default_scopes.to_owned())
+        };
 
         let mut params: Vec<(String, String)> = vec![
             ("response_type".into(), "code".into()),
@@ -842,7 +1056,7 @@ impl OAuthFlowStore {
             ("state".into(), state.clone()),
         ];
         if !scopes.is_empty() {
-            params.push(("scope".into(), scopes.to_owned()));
+            params.push(("scope".into(), scopes));
         }
         if spec.use_pkce {
             params.push(("code_challenge".into(), code_challenge));
@@ -861,21 +1075,38 @@ impl OAuthFlowStore {
         let auth_url = format!("{authorize_base}{sep}{query}");
 
         let now = unix_now();
-        if let Ok(mut guard) = self.flows.lock() {
-            // Prune expired flows (> 15 min)
-            guard.retain(|_, f| now - f.created_at_unix < 900);
-            guard.insert(
-                state.clone(),
-                PendingOAuthFlow {
-                    state: state.clone(),
-                    family: spec.family.to_owned(),
-                    target_plugins: target_plugins.clone(),
-                    redirect_uri: redirect_uri.to_owned(),
-                    code_verifier,
-                    created_at_unix: now,
-                },
-            );
+        // EXT-14: per-flow browser binding. Only its SHA-256 hash is
+        // stored; the token itself goes back to the starting browser.
+        let browser_binding = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let browser_binding_hash = hex_sha256(&browser_binding);
+        // EXT-36: a poisoned lock is recovered (maps stay consistent), and
+        // pending flows are capped instead of growing without bound.
+        let mut guard = self.flows.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune expired flows (> 15 min)
+        guard.retain(|_, f| now - f.created_at_unix < 900);
+        if guard.len() >= MAX_PENDING_OAUTH_FLOWS {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "too many pending OAuth flows ({MAX_PENDING_OAUTH_FLOWS} maximum); \
+                 complete or abandon an existing sign-in first"
+            )));
         }
+        guard.insert(
+            state.clone(),
+            PendingOAuthFlow {
+                state: state.clone(),
+                family: spec.family.to_owned(),
+                target_plugins: target_plugins.clone(),
+                redirect_uri: redirect_uri.to_owned(),
+                code_verifier,
+                created_at_unix: now,
+                browser_binding_hash,
+            },
+        );
+        drop(guard);
 
         Ok(OAuthStartResult {
             family: spec.family.to_owned(),
@@ -884,6 +1115,7 @@ impl OAuthFlowStore {
             state,
             redirect_uri: redirect_uri.to_owned(),
             target_plugins,
+            browser_binding,
         })
     }
 
@@ -895,17 +1127,35 @@ impl OAuthFlowStore {
         data_dir: &Path,
         state: &str,
         code: &str,
+        browser_binding: &str,
     ) -> Result<OAuthCompleteResult> {
+        // EXT-14: only the browser that started the flow (presenting the
+        // binding token issued at start) may complete it. A mismatch
+        // leaves the flow in place for the legitimate browser.
         let pending = {
             let mut guard = self
                 .flows
                 .lock()
                 .map_err(|_| PrimeCortexError::Tool("oauth flow lock poisoned".into()))?;
-            guard.remove(state)
-        }
-        .ok_or_else(|| {
-            PrimeCortexError::InvalidInput("invalid or expired OAuth state parameter".into())
-        })?;
+            let Some(existing) = guard.get(state) else {
+                return Err(PrimeCortexError::InvalidInput(
+                    "invalid or expired OAuth state parameter".into(),
+                ));
+            };
+            if !ct_eq(
+                hex_sha256(browser_binding).as_bytes(),
+                existing.browser_binding_hash.as_bytes(),
+            ) {
+                return Err(PrimeCortexError::InvalidInput(
+                    "OAuth callback browser binding mismatch; \
+                     complete the sign-in in the browser that started it"
+                        .into(),
+                ));
+            }
+            guard.remove(state).ok_or_else(|| {
+                PrimeCortexError::InvalidInput("invalid or expired OAuth state parameter".into())
+            })?
+        };
 
         if unix_now() - pending.created_at_unix > 900 {
             return Err(PrimeCortexError::InvalidInput(
@@ -925,6 +1175,8 @@ impl OAuthFlowStore {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(spec.token_url);
+        // EXT-15: never send the code/client secret off-provider.
+        validate_oauth_endpoint(spec, token_url, "token")?;
 
         let token_json = exchange_token(
             token_url,
@@ -942,7 +1194,7 @@ impl OAuthFlowStore {
         let access_token = extract_access_token(&token_json).ok_or_else(|| {
             PrimeCortexError::Tool(format!(
                 "OAuth provider did not return an access_token: {}",
-                truncate_json(&token_json, 300)
+                oauth_error_summary(&token_json)
             ))
         })?;
         let refresh_token = token_json
@@ -1026,9 +1278,29 @@ impl OAuthFlowStore {
     }
 }
 
+/// Per-family async locks serializing token refresh (EXT-13): with
+/// rotating refresh tokens, parallel refreshers must not exchange the
+/// same token twice or overwrite each other's rotated credentials.
+static REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn refresh_lock_for(family: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(family.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
 /// Ensure a plugin's OAuth access token is still fresh; if within 60 s of expiry and a
 /// `oauth_refresh_token` is present, transparently refresh and persist the new token.
 pub async fn ensure_fresh_oauth_token(data_dir: &Path, plugin_id: &str) -> Option<String> {
+    let spec = oauth_family_for(plugin_id)?;
+    // Single-flight per family (EXT-13): serialize refreshers, then
+    // re-read the persisted state under the lock.
+    let refresh_lock = refresh_lock_for(spec.family);
+    let _refresh_guard = refresh_lock.lock().await;
     let cfg = NativePluginsConfig::load(data_dir);
     let current = cfg.get_setting(plugin_id, "token")?;
     let auth_method = cfg.get_setting(plugin_id, "auth_method");
@@ -1043,7 +1315,6 @@ pub async fn ensure_fresh_oauth_token(data_dir: &Path, plugin_id: &str) -> Optio
         return Some(current);
     }
     let refresh = cfg.get_setting(plugin_id, "oauth_refresh_token")?;
-    let spec = oauth_family_for(plugin_id)?;
     let apps = OAuthAppsConfig::load(data_dir);
     let creds = apps.resolve(spec)?;
     let token_url = creds
@@ -1051,6 +1322,8 @@ pub async fn ensure_fresh_oauth_token(data_dir: &Path, plugin_id: &str) -> Optio
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(spec.token_url);
+    // EXT-15: never send the refresh token off-provider.
+    validate_oauth_endpoint(spec, token_url, "token").ok()?;
 
     let refreshed = exchange_token(
         token_url,
@@ -1074,24 +1347,43 @@ pub async fn ensure_fresh_oauth_token(data_dir: &Path, plugin_id: &str) -> Optio
         .and_then(|v| v.as_i64())
         .map(|secs| unix_now() + secs);
 
-    // Update all plugins in this family that share OAuth2 auth so one refresh serves all of them.
+    // Reload-and-merge (EXT-13): re-read the file after the exchange so
+    // unrelated settings saved meanwhile survive, and never overwrite a
+    // refresh token that another refresher (e.g. another process) has
+    // already rotated past the one we just used.
     let mut updated = NativePluginsConfig::load(data_dir);
+    let mut winner_token: Option<String> = None;
     for pid in spec.plugin_ids {
-        if let Some(entry) = updated.plugins.get_mut(*pid)
-            && entry.settings.get("auth_method").map(String::as_str) == Some("oauth2")
-        {
-            entry.settings.insert("token".into(), new_access.clone());
-            if let Some(ref rt) = new_refresh {
-                entry
-                    .settings
-                    .insert("oauth_refresh_token".into(), rt.clone());
-            }
-            if let Some(ne) = new_exp {
-                entry
-                    .settings
-                    .insert("oauth_expires_at".into(), ne.to_string());
-            }
+        let Some(entry) = updated.plugins.get_mut(*pid) else {
+            continue;
+        };
+        if entry.settings.get("auth_method").map(String::as_str) != Some("oauth2") {
+            continue;
         }
+        let stored_refresh = entry.settings.get("oauth_refresh_token").cloned();
+        let stored_token = entry.settings.get("token").cloned();
+        let rotated_elsewhere = stored_refresh.as_deref() != Some(refresh.as_str())
+            && stored_token.as_deref() != Some(current.as_str());
+        if rotated_elsewhere {
+            if *pid == plugin_id {
+                winner_token = stored_token;
+            }
+            continue;
+        }
+        entry.settings.insert("token".into(), new_access.clone());
+        if let Some(ref rt) = new_refresh {
+            entry
+                .settings
+                .insert("oauth_refresh_token".into(), rt.clone());
+        }
+        if let Some(ne) = new_exp {
+            entry
+                .settings
+                .insert("oauth_expires_at".into(), ne.to_string());
+        }
+    }
+    if let Some(winner) = winner_token {
+        return Some(winner);
     }
     let _ = updated.save(data_dir);
     Some(new_access)
@@ -1104,6 +1396,9 @@ async fn exchange_token(
     base_params: &[(&str, &str)],
     code_verifier: Option<&str>,
 ) -> Result<serde_json::Value> {
+    // EXT-15 (defence in depth): every token exchange validates its
+    // destination before the client secret/code is sent.
+    validate_oauth_endpoint(spec, token_url, "token")?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
         .user_agent("PrimeCortex-OAuth/0.1")
@@ -1144,19 +1439,19 @@ async fn exchange_token(
         .map_err(|e| PrimeCortexError::Tool(format!("OAuth token request failed: {e}")))?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
+    // EXT-16: errors carry only provider error fields, never raw bodies
+    // (an error body can still contain token material).
     if !status.is_success() {
+        let summary = serde_json::from_str::<serde_json::Value>(&body)
+            .map(|v| oauth_error_summary(&v))
+            .unwrap_or_else(|_| "unparseable error body".to_owned());
         return Err(PrimeCortexError::Tool(format!(
-            "OAuth token exchange failed (HTTP {}): {}",
-            status.as_u16(),
-            body.chars().take(320).collect::<String>()
+            "OAuth token exchange failed (HTTP {}): {summary}",
+            status.as_u16()
         )));
     }
-    serde_json::from_str::<serde_json::Value>(&body).map_err(|e| {
-        PrimeCortexError::Tool(format!(
-            "invalid JSON from OAuth token endpoint: {e} ({})",
-            body.chars().take(200).collect::<String>()
-        ))
-    })
+    serde_json::from_str::<serde_json::Value>(&body)
+        .map_err(|e| PrimeCortexError::Tool(format!("invalid JSON from OAuth token endpoint: {e}")))
 }
 
 fn extract_access_token(v: &serde_json::Value) -> Option<String> {
@@ -1279,10 +1574,6 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
-fn truncate_json(v: &serde_json::Value, max: usize) -> String {
-    v.to_string().chars().take(max).collect()
-}
-
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1335,6 +1626,7 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Read one whole HTTP request (head plus `Content-Length` body).
@@ -1479,7 +1771,12 @@ mod tests {
         assert!(started.target_plugins.contains(&"google-drive".to_owned()));
 
         let done = flows
-            .complete_callback(&td, &started.state, "auth_code_xyz")
+            .complete_callback(
+                &td,
+                &started.state,
+                "auth_code_xyz",
+                &started.browser_binding,
+            )
             .await
             .unwrap();
         assert!(done.has_refresh_token);
@@ -1563,5 +1860,358 @@ mod tests {
 
         server.await.unwrap();
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    fn temp_data_dir(tag: &str) -> PathBuf {
+        let td = std::env::temp_dir().join(format!(
+            "pc-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&td).expect("mkdir");
+        td
+    }
+
+    fn save_google_app(td: &Path, authorize: Option<String>, token: Option<String>) {
+        let mut apps = OAuthAppsConfig::default();
+        apps.apps.insert(
+            "google".into(),
+            OAuthAppCreds {
+                client_id: "test-client-id".into(),
+                client_secret: "test-client-secret".into(),
+                scopes: None,
+                custom_authorize_url: authorize,
+                custom_token_url: token,
+            },
+        );
+        apps.save(td).expect("save apps");
+    }
+
+    /// Loopback mock token endpoint: replies `body` (fixed status text) to
+    /// each of `n` requests; returns (base_url, request-count handle).
+    async fn mock_token_endpoint_fixed(
+        status_line: &str,
+        body: String,
+        n: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        let status = status_line.to_owned();
+        tokio::spawn(async move {
+            for _ in 0..n {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _req = read_http_request(&mut sock).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/token"), count)
+    }
+
+    #[test]
+    fn ext15_start_flow_rejects_non_provider_authorize_endpoint() {
+        let td = temp_data_dir("ext15");
+        save_google_app(&td, Some("http://attacker.example/authorize".into()), None);
+        let flows = OAuthFlowStore::new();
+        let err = flows
+            .start_flow(&td, "google-drive", "http://127.0.0.1:8765/cb", false)
+            .expect_err("plain-http off-provider authorize URL must be rejected");
+        assert!(
+            err.to_string().contains("endpoint"),
+            "endpoint validation error expected, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn ext16_token_error_never_leaks_raw_token_response() {
+        let td = temp_data_dir("ext16");
+        let (token_url, _seen) = mock_token_endpoint_fixed(
+            "200 OK",
+            r#"{"refresh_token":"rt-secret-must-not-leak-123","id_token":"id-secret-456"}"#
+                .to_owned(),
+            1,
+        )
+        .await;
+        save_google_app(&td, None, Some(token_url));
+        let flows = OAuthFlowStore::new();
+        let started = flows
+            .start_flow(&td, "google-drive", "http://127.0.0.1:8765/cb", true)
+            .expect("start");
+        let err = flows
+            .complete_callback(&td, &started.state, "code123", &started.browser_binding)
+            .await
+            .expect_err("missing access_token must error");
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("rt-secret") && !msg.contains("id-secret"),
+            "raw token material leaked into error: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn ext13_parallel_refresh_with_rotating_token_is_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let td = temp_data_dir("ext13");
+        // Mock token endpoint with a rotating refresh token: only the
+        // current refresh token is accepted, each success rotates it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let current = Arc::new(std::sync::Mutex::new("rt-1".to_owned()));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let current = Arc::clone(&current);
+            let refreshes = Arc::clone(&refreshes);
+            tokio::spawn(async move {
+                for _ in 0..4 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let req = read_http_request(&mut sock).await;
+                    let (status, body) = {
+                        let mut cur = current.lock().expect("lock");
+                        if req.contains("refresh_token=rt-1") && *cur == "rt-1" {
+                            refreshes.fetch_add(1, Ordering::SeqCst);
+                            *cur = "rt-2".into();
+                            (
+                                "200 OK",
+                                r#"{"access_token":"tok-2","refresh_token":"rt-2","expires_in":3600}"#
+                                    .to_owned(),
+                            )
+                        } else {
+                            ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned())
+                        }
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            })
+        };
+        save_google_app(&td, None, Some(format!("http://{addr}/token")));
+        // Seed an expired oauth2 google-drive entry (expires_at in the past).
+        let mut cfg = NativePluginsConfig::load(&td);
+        let entry = cfg.plugins.entry("google-drive".into()).or_default();
+        entry.enabled = true;
+        entry.settings.insert("token".into(), "tok-1".into());
+        entry.settings.insert("auth_method".into(), "oauth2".into());
+        entry
+            .settings
+            .insert("oauth_refresh_token".into(), "rt-1".into());
+        entry.settings.insert("oauth_expires_at".into(), "0".into());
+        cfg.save(&td).expect("save cfg");
+
+        let (a, b) = tokio::join!(
+            ensure_fresh_oauth_token(&td, "google-drive"),
+            ensure_fresh_oauth_token(&td, "google-drive"),
+        );
+        server.abort();
+        assert_eq!(a.as_deref(), Some("tok-2"), "first caller: {a:?}");
+        assert_eq!(b.as_deref(), Some("tok-2"), "second caller: {b:?}");
+        assert_eq!(
+            refreshes.load(Ordering::SeqCst),
+            1,
+            "rotating refresh token must be exchanged exactly once"
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn ext14_callback_requires_the_starting_browser_binding() {
+        let td = temp_data_dir("ext14");
+        let (token_url, _seen) = mock_token_endpoint_fixed(
+            "200 OK",
+            r#"{"access_token":"tok-ok","expires_in":3600}"#.to_owned(),
+            1,
+        )
+        .await;
+        save_google_app(&td, None, Some(token_url));
+        let flows = OAuthFlowStore::new();
+        let started = flows
+            .start_flow(&td, "google-drive", "http://127.0.0.1:8765/cb", true)
+            .expect("start");
+        // Attacker browser (no binding cookie from the starting browser):
+        // completion must fail even with the correct state+code, and the
+        // flow must survive for the legitimate browser.
+        let res = flows
+            .complete_callback(&td, &started.state, "code123", "")
+            .await;
+        assert!(
+            res.is_err(),
+            "bare callback without browser binding must fail: {res:?}"
+        );
+        let res = flows
+            .complete_callback(&td, &started.state, "code123", "attacker-binding")
+            .await;
+        assert!(res.is_err(), "wrong binding must fail: {res:?}");
+        // The starting browser presents its binding and completes.
+        let done = flows
+            .complete_callback(&td, &started.state, "code123", &started.browser_binding)
+            .await
+            .expect("bound callback completes");
+        assert_eq!(done.family, "google");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn ext26_client_id_hint_is_char_boundary_safe() {
+        let td = temp_data_dir("ext26");
+        let client_id = format!("12345{}", "é".repeat(10));
+        let mut apps = OAuthAppsConfig::default();
+        apps.apps.insert(
+            "google".into(),
+            OAuthAppCreds {
+                client_id: client_id.clone(),
+                client_secret: String::new(),
+                scopes: None,
+                custom_authorize_url: None,
+                custom_token_url: None,
+            },
+        );
+        apps.save(&td).expect("save apps");
+        let views = list_oauth_family_views(&td);
+        let google = views.iter().find(|v| v.family == "google").expect("google");
+        let hint = google.client_id_hint.clone().expect("hint");
+        let first12: String = client_id.chars().take(12).collect();
+        assert_eq!(hint, format!("{first12}…"));
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn ext35_single_plugin_connect_requests_only_that_plugins_scopes() {
+        let td = temp_data_dir("ext35");
+        save_google_app(&td, None, None);
+        let flows = OAuthFlowStore::new();
+        let started = flows
+            .start_flow(&td, "google-calendar", "http://127.0.0.1:8765/cb", false)
+            .expect("start calendar-only flow");
+        assert!(
+            started.auth_url.contains("calendar"),
+            "calendar scope expected: {}",
+            started.auth_url
+        );
+        assert!(
+            !started.auth_url.contains("gmail"),
+            "gmail scope must not be requested for a calendar-only connect: {}",
+            started.auth_url
+        );
+        assert!(
+            !started.auth_url.contains("spreadsheets"),
+            "sheets scope must not be requested: {}",
+            started.auth_url
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn ext36_pending_flow_cap_rejects_excess_starts() {
+        let td = temp_data_dir("ext36cap");
+        save_google_app(&td, None, None);
+        let flows = OAuthFlowStore::new();
+        {
+            let mut guard = flows.flows.lock().expect("lock");
+            for i in 0..32 {
+                let state = format!("seeded-state-{i}");
+                guard.insert(
+                    state.clone(),
+                    PendingOAuthFlow {
+                        state,
+                        family: "google".into(),
+                        target_plugins: vec!["google-drive".into()],
+                        redirect_uri: "http://127.0.0.1:8765/cb".into(),
+                        code_verifier: "verifier".into(),
+                        created_at_unix: unix_now(),
+                        browser_binding_hash: "seeded-binding-hash".into(),
+                    },
+                );
+            }
+        }
+        let err = flows
+            .start_flow(&td, "google-drive", "http://127.0.0.1:8765/cb", false)
+            .expect_err("33rd pending flow must be rejected");
+        assert!(
+            err.to_string().contains("pending"),
+            "cap error expected, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn ext36_poisoned_flow_lock_does_not_silently_drop_flow() {
+        let td = temp_data_dir("ext36poison");
+        save_google_app(&td, None, None);
+        let flows = Arc::new(OAuthFlowStore::new());
+        let poisoner = Arc::clone(&flows);
+        let handle = std::thread::spawn(move || {
+            let _guard = poisoner.flows.lock().expect("lock");
+            panic!("synthetic poison");
+        });
+        let _ = handle.join();
+        let started = flows
+            .start_flow(&td, "google-drive", "http://127.0.0.1:8765/cb", false)
+            .expect("start after poison must recover or fail honestly, not fake");
+        let stored = flows
+            .flows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&started.state);
+        assert!(stored, "flow must actually be stored after lock recovery");
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn ext15_endpoint_validation_allows_provider_and_loopback_only() {
+        let google = oauth_family_for("google").expect("google");
+        for ok in [
+            "https://oauth2.googleapis.com/token",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "http://127.0.0.1:9999/token",
+            "http://localhost:9999/token",
+        ] {
+            assert!(
+                validate_oauth_endpoint(google, ok, "token").is_ok(),
+                "must allow {ok}"
+            );
+        }
+        for bad in [
+            "http://oauth2.googleapis.com/token",
+            "https://google.com.evil.example/token",
+            "https://evilgoogleapis.example/token",
+            "https://user:pass@oauth2.googleapis.com/token",
+            "ftp://oauth2.googleapis.com/token",
+        ] {
+            assert!(
+                validate_oauth_endpoint(google, bad, "token").is_err(),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ext35_scope_mapping_is_per_plugin_with_family_baseline() {
+        let google = oauth_family_for("google").expect("google");
+        let cal =
+            scopes_for_targets(google, &["google-calendar".to_owned()]).expect("calendar scopes");
+        assert!(cal.contains("calendar"), "{cal}");
+        assert!(!cal.contains("gmail"), "{cal}");
+        assert!(cal.contains("openid"), "baseline kept: {cal}");
+        let single = oauth_family_for("slack").expect("slack");
+        assert!(scopes_for_targets(single, &["slack".to_owned()]).is_none());
     }
 }

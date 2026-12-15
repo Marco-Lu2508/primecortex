@@ -1195,7 +1195,7 @@ pub(crate) const ENTERPRISE_PLUGINS: &[EnterprisePluginDef] = &[
         category: "Project Management",
         description: "Query Monday.com boards and items via Monday GraphQL API v2.",
         default_base_url: "https://api.monday.com/v2",
-        base_url_field: None,
+        base_url_field: Some("base_url"),
         auth: AuthScheme::SingleHeader {
             header: "Authorization",
             key_field: "token",
@@ -1790,7 +1790,7 @@ pub(crate) const ENTERPRISE_PLUGINS: &[EnterprisePluginDef] = &[
         category: "Storage & Data",
         description: "List folders and search files via Dropbox API v2.",
         default_base_url: "https://api.dropboxapi.com/2",
-        base_url_field: None,
+        base_url_field: Some("base_url"),
         auth: AuthScheme::Bearer,
         extra_headers: &[],
         test_path: "",
@@ -1991,17 +1991,40 @@ pub async fn test_enterprise_plugin(data_dir: &Path, plugin_id: &str) -> Result<
     let cfg = NativePluginsConfig::load(data_dir);
     let entry = cfg.plugins.get(plugin_id).cloned().unwrap_or_default();
     if def.test_path.is_empty() {
-        // GraphQL or POST-only connectors (Monday, Dropbox): verify credentials exist.
+        // EXT-32: credentials-present is not endpoint-verified. Monday
+        // (GraphQL) and Dropbox (POST-only) get a real authenticated
+        // probe; anything else without a test path reports honestly
+        // instead of a fake success.
         validate_auth_present(def, &entry)?;
+        let probe: Option<(&str, serde_json::Value)> = match def.id {
+            "monday" => Some(("", serde_json::json!({"query": "query { me { id name } }"}))),
+            "dropbox" => Some(("/users/get_current_account", serde_json::json!({}))),
+            _ => None,
+        };
+        let Some((probe_path, probe_body)) = probe else {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "verified": false,
+                "credentials_present": true,
+                "plugin": plugin_id,
+                "note": "Credentials are present locally but this connector cannot be tested without a mutating request; the endpoint was NOT verified."
+            }));
+        };
+        let out =
+            execute_enterprise_request(def, &entry, "POST", probe_path, None, Some(&probe_body))
+                .await?;
         return Ok(serde_json::json!({
             "ok": true,
+            "verified": true,
             "plugin": plugin_id,
-            "note": "Credentials validated locally (connector uses POST/GraphQL endpoints)."
+            "status": out["status"],
+            "note": "Endpoint verified with an authenticated request."
         }));
     }
     let out = execute_enterprise_request(def, &entry, "GET", def.test_path, None, None).await?;
     Ok(serde_json::json!({
         "ok": true,
+        "verified": true,
         "plugin": plugin_id,
         "status": out["status"],
     }))
@@ -2079,6 +2102,43 @@ fn b64_std(bytes: &[u8]) -> String {
     out
 }
 
+/// Percent-encode a value for use inside one URL path segment or one
+/// query value (EXT-12): unreserved bytes pass through, everything else
+/// becomes `%XX` — so `/`, `?`, `#`, `%`, spaces and non-ASCII can never
+/// leak out of their segment.
+fn pct_encode_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Validate + encode one model-supplied path-template substitution
+/// (EXT-12): separators and traversal segments are rejected outright;
+/// anything else is percent-encoded so it stays inside its segment.
+fn encode_path_segment(param: &str, val: &str) -> Result<String> {
+    let val = val.trim();
+    let invalid = val.is_empty()
+        || val == "."
+        || val == ".."
+        || val.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%')
+        });
+    if invalid {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "invalid path parameter `{param}` value {val:?}: \
+             must be a single non-empty URL path segment (no `/`, `?`, `#`, `%`, whitespace, or `.`/`..`)"
+        )));
+    }
+    Ok(pct_encode_value(val))
+}
+
 /// Validate a plugin `base_url` by parsing it (never by string
 /// prefix): embedded userinfo is rejected, `https` is required,
 /// and plain `http` is allowed only for the exact loopback hosts
@@ -2134,7 +2194,14 @@ pub(crate) async fn execute_enterprise_request(
         let v1 = entry.settings.get(k1).map(String::as_str).unwrap_or("");
         let v2 = entry.settings.get(k2).map(String::as_str).unwrap_or("");
         let sep = if url.contains('?') { '&' } else { '?' };
-        url.push_str(&format!("{sep}{q1}={v1}&{q2}={v2}"));
+        // EXT-12: QueryPair credentials are percent-encoded, never raw.
+        url.push_str(&format!(
+            "{sep}{}={}&{}={}",
+            pct_encode_value(q1),
+            pct_encode_value(v1),
+            pct_encode_value(q2),
+            pct_encode_value(v2)
+        ));
     }
 
     let client = reqwest::Client::builder()
@@ -2337,10 +2404,9 @@ impl Tool for EnterpriseApiTool {
                         self.def.tool_prefix, self.action.suffix
                     ))
                 })?;
-            path.replace_range(
-                open..=(open + 1 + close),
-                val.trim().trim_start_matches('/'),
-            );
+            // EXT-12: substituted values stay inside their path segment.
+            let encoded = encode_path_segment(&key, val)?;
+            path.replace_range(open..=(open + 1 + close), &encoded);
         }
         let query = self.action.query_param.and_then(|qp| {
             arguments
@@ -2496,5 +2562,110 @@ mod tests {
                 def.name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ext12_path_params_cannot_escape_their_segment() {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ext12-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = NativePluginsConfig::default();
+        let mut entry = NativePluginEntry {
+            enabled: true,
+            ..Default::default()
+        };
+        // Closed loopback port: without segment validation the call would
+        // fail with a connection error; with it, validation fires first.
+        entry
+            .settings
+            .insert("base_url".into(), "http://127.0.0.1:1".into());
+        entry
+            .settings
+            .insert("email".into(), "dev@example.com".into());
+        entry.settings.insert("token".into(), "secret-token".into());
+        cfg.plugins.insert("atlassian-jira".into(), entry);
+        cfg.save(&dir).expect("save cfg");
+
+        let mut reg = ToolRegistry::new();
+        register_enterprise_plugin_tools(&mut reg, &cfg, &Arc::new(dir.clone()));
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "ext12".into(),
+        };
+        let err = reg
+            .dispatch(
+                &ctx,
+                &primecortex_types::ToolCall {
+                    id: "c1".into(),
+                    name: "jira.get_issue".into(),
+                    arguments: serde_json::json!({ "id": "../../billing/accounts?x=1#" }),
+                },
+            )
+            .await
+            .expect_err("traversal path param must be rejected before any request");
+        assert!(
+            err.to_string().contains("path parameter"),
+            "segment validation error expected, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext32_empty_test_path_performs_a_real_verified_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"data":{"me":{"id":"42"}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "pc-ext32-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut cfg = NativePluginsConfig::default();
+        let mut entry = NativePluginEntry {
+            enabled: true,
+            ..Default::default()
+        };
+        entry
+            .settings
+            .insert("base_url".into(), format!("http://{addr}"));
+        entry.settings.insert("token".into(), "monday-token".into());
+        cfg.plugins.insert("monday".into(), entry);
+        cfg.save(&dir).expect("save cfg");
+
+        let out = test_enterprise_plugin(&dir, "monday")
+            .await
+            .expect("monday probe");
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "probe must hit the endpoint"
+        );
+        assert_eq!(out["ok"], true, "probe result: {out}");
+        assert_eq!(
+            out["verified"], true,
+            "result must distinguish verified from credentials-present: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

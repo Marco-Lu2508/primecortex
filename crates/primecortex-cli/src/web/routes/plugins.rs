@@ -214,7 +214,7 @@ pub(crate) async fn start_plugin_oauth_handler(
     AxPath(id): AxPath<String>,
     headers: axum::http::HeaderMap,
     Json(body): Json<StartOAuthBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let Some(spec) = primecortex_tools::oauth_family_for(&id) else {
         return Err(err_json(
             StatusCode::BAD_REQUEST,
@@ -267,14 +267,33 @@ pub(crate) async fn start_plugin_oauth_handler(
     };
 
     match flow_res {
-        Ok(res) => Ok(Json(serde_json::json!({
-            "ok": true,
-            "auth_url": res.auth_url,
-            "family": res.family,
-            "display_name": res.display_name,
-            "redirect_uri": res.redirect_uri,
-            "target_plugins": res.target_plugins,
-        }))),
+        Ok(res) => {
+            // EXT-14 (login-CSRF binding): hand the per-flow binding token
+            // to the starting browser only, as an httpOnly cookie scoped
+            // to the OAuth routes; the callback must present it back.
+            let secure = if origin.starts_with("https://") {
+                "; Secure"
+            } else {
+                ""
+            };
+            let cookie = format!(
+                "pc_oauth_binding={}; HttpOnly; SameSite=Lax; Path=/api/plugins/oauth; Max-Age=900{secure}",
+                res.browser_binding
+            );
+            Ok((
+                StatusCode::OK,
+                [(header::SET_COOKIE, cookie)],
+                Json(serde_json::json!({
+                    "ok": true,
+                    "auth_url": res.auth_url,
+                    "family": res.family,
+                    "display_name": res.display_name,
+                    "redirect_uri": res.redirect_uri,
+                    "target_plugins": res.target_plugins,
+                })),
+            )
+                .into_response())
+        }
         Err(e) if e.to_string().contains("OAUTH_APP_NOT_CONFIGURED:") => Err((
             StatusCode::CONFLICT,
             Json(serde_json::json!({
@@ -378,6 +397,7 @@ fn oauth_callback_csp() -> String {
 
 pub(crate) async fn plugin_oauth_callback_handler(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Query(q): Query<OAuthCallbackQuery>,
 ) -> Response {
     let dir = web_data_dir(&state);
@@ -388,9 +408,20 @@ pub(crate) async fn plugin_oauth_callback_handler(
             q.error_description.unwrap_or_default()
         ))
     } else if let (Some(st), Some(code)) = (q.state.as_deref(), q.code.as_deref()) {
+        // EXT-14: the starting browser's binding cookie must be present;
+        // a bare cross-site callback (login CSRF) carries no valid binding.
+        let binding = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|cookies| {
+                cookies
+                    .split(';')
+                    .find_map(|c| c.trim().strip_prefix("pc_oauth_binding=").map(str::trim))
+            })
+            .unwrap_or("");
         state
             .plugin_oauth
-            .complete_callback(&dir, st, code)
+            .complete_callback(&dir, st, code, binding)
             .await
             .map_err(|e| e.to_string())
     } else {
@@ -462,6 +493,11 @@ h1{{margin:0 0 8px;font-size:18px;}}p{{margin:0;color:#a1a1aa;font-size:13.5px;l
             StatusCode::BAD_REQUEST
         })
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        // The binding cookie is single-use: clear it on completion.
+        .header(
+            header::SET_COOKIE,
+            "pc_oauth_binding=; HttpOnly; SameSite=Lax; Path=/api/plugins/oauth; Max-Age=0",
+        )
         // This page's own CSP: hash-pinned constant script only, so
         // it stays valid when the global CSP drops 'unsafe-inline'.
         .header(
