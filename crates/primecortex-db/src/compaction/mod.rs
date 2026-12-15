@@ -67,11 +67,18 @@ pub(crate) fn hard_needed(state: &State, options: &Options) -> bool {
 }
 
 /// True when enough log has been appended since the last snapshot:
-/// `max(snapshot_every_bytes, last snapshot size)` (0 disables).
+/// `max(snapshot_every_bytes, 4 * last snapshot size)` (0 disables).
+/// The 4x term keeps a large bulk window from paying repeated
+/// full-index serializations: once a snapshot exists, the next one
+/// is due only after four times its own size in new log bytes
+/// (steady-state small writers see no change while the last
+/// snapshot is smaller than a quarter of the base cadence).
 pub(crate) fn snapshot_due(inner: &DbInner, options: &Options) -> bool {
     options.snapshot_every_bytes > 0
         && inner.appended_since_snapshot
-            >= options.snapshot_every_bytes.max(inner.last_snapshot_size)
+            >= options
+                .snapshot_every_bytes
+                .max(inner.last_snapshot_size.saturating_mul(4))
 }
 
 /// Plan a segment-selective compaction run: closed segments (never

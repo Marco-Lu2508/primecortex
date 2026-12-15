@@ -81,9 +81,10 @@ pub struct Options {
     /// the last segment is truncated in both modes.
     pub repair: bool,
     /// Append this many log bytes between index snapshots. A snapshot is
-    /// taken after every `max(snapshot_every_bytes, last snapshot size)`
-    /// appended bytes (0 disables periodic snapshots; explicit
-    /// `Db::snapshot` and compaction still write one).
+    /// taken after every `max(snapshot_every_bytes, 4 * last snapshot
+    /// size)` appended bytes (T1F bulk-window cadence; 0 disables
+    /// periodic snapshots; explicit `Db::snapshot` and compaction
+    /// still write one).
     pub snapshot_every_bytes: u64,
     /// Optional fault-injection hook consulted at every physical write,
     /// sync and atomic rename. `None` in production.

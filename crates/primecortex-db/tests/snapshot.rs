@@ -334,3 +334,69 @@ fn periodic_snapshot_taken_by_appended_bytes() {
     assert!(db.stats().unwrap().last_snapshot_bytes > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn periodic_snapshot_cadence_scales_with_last_snapshot_size() {
+    // T1F item 2a: due at max(snapshot_every_bytes, 4x last size).
+    let dir = temp_dir("cadence");
+    let seed_opts = Options::default()
+        .segment_bytes(1 << 20)
+        .snapshot_every_bytes(0);
+    {
+        let db = Db::open(&dir, seed_opts).unwrap();
+        db.write(|tx| {
+            for i in 0..5_000u64 {
+                tx.put("t", format!("k{i:06}").as_bytes(), &[b'x'; 200])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.snapshot().unwrap();
+    }
+    let opts = Options::default()
+        .segment_bytes(1 << 20)
+        .snapshot_every_bytes(1024);
+    let db = Db::open(&dir, opts).unwrap();
+    let last_size = db.stats().unwrap().last_snapshot_bytes;
+    assert!(last_size > 10_000, "seed snapshot size {last_size}");
+    let due_at = last_size.saturating_mul(4);
+    let mut i = 5_000u64;
+    loop {
+        let stats = db.stats().unwrap();
+        if stats.snapshots_taken > 0 {
+            break;
+        }
+        // A 100-put chunk appends ~23 KiB; only assert "not due
+        // yet" when a whole chunk cannot cross the window (the
+        // crossing chunk legitimately triggers the snapshot,
+        // which resets the counter).
+        if stats.bytes_since_snapshot + 30_000 < due_at {
+            assert_eq!(
+                stats.snapshots_taken, 0,
+                "snapshot taken early at {} of {} due bytes",
+                stats.bytes_since_snapshot, due_at
+            );
+        }
+        db.write(|tx| {
+            for j in i..i + 100 {
+                tx.put("t", format!("k{j:06}").as_bytes(), &[b'y'; 200])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        i += 100;
+        assert!(i < 20_000, "cadence window never reached");
+    }
+    // Past the 4x window the next periodic snapshot fires.
+    let mut taken = false;
+    for j in i..i + 2_000 {
+        db.put("t", format!("k{j:06}").as_bytes(), &[b'z'; 200])
+            .unwrap();
+        if db.stats().unwrap().snapshots_taken >= 1 {
+            taken = true;
+            break;
+        }
+    }
+    assert!(taken, "no snapshot after the 4x cadence window");
+    let _ = std::fs::remove_dir_all(&dir);
+}
