@@ -1,0 +1,167 @@
+//! Small shared text helpers.
+
+/// Truncate `text` to at most `max_chars` characters (counted as Unicode
+/// scalar values, never bytes), preferring a word boundary.
+///
+/// * Text that already fits is returned unchanged (no ellipsis).
+/// * When cutting, the last whitespace inside the final 20% of the
+///   character window is preferred; failing that, the text is cut at
+///   the window edge.
+/// * Trailing whitespace/punctuation is trimmed and a single `…` is
+///   appended, so the result never exceeds `max_chars` chars.
+/// * A cut that would split a combining-character sequence (or leave
+///   a dangling ZWJ / variation selector / skin-tone modifier) drops
+///   the whole trailing cluster instead.
+/// * `max_chars == 0` yields `""`; `max_chars == 1` yields `"…"` for
+///   any text longer than one char.
+pub fn truncate_preview(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    // Reserve one char for the ellipsis.
+    let budget = max_chars - 1;
+    let window_start = budget.saturating_sub(budget / 5);
+    let mut cut = (window_start..budget)
+        .rev()
+        .find(|&i| chars[i].is_whitespace())
+        .filter(|&i| i > 0)
+        .unwrap_or(budget);
+    // If the first excluded char continues the last included grapheme
+    // cluster (combining mark, ZWJ join, variation selector, skin
+    // tone), drop that whole cluster rather than orphaning a base char.
+    if cut < chars.len() && cut > 0 && cluster_continues(chars[cut]) {
+        while cut > 0 {
+            cut -= 1;
+            if !cluster_continues(chars[cut]) {
+                break;
+            }
+        }
+    }
+    while cut > 0 && is_trailing_trim(chars[cut - 1]) {
+        cut -= 1;
+    }
+    let mut out: String = chars[..cut].iter().collect();
+    out.push('…');
+    out
+}
+
+/// Whether `c` continues the previous grapheme cluster (combining
+/// marks in the common ranges, ZWJ, variation selectors, emoji
+/// skin-tone modifiers). Cheap range checks only; no Unicode tables.
+fn cluster_continues(c: char) -> bool {
+    let u = u32::from(c);
+    (0x0300..=0x036F).contains(&u)
+        || (0x1AB0..=0x1AFF).contains(&u)
+        || (0x1DC0..=0x1DFF).contains(&u)
+        || (0x20D0..=0x20FF).contains(&u)
+        || (0xFE00..=0xFE0F).contains(&u)
+        || (0xFE20..=0xFE2F).contains(&u)
+        || (0x1F3FB..=0x1F3FF).contains(&u)
+        || u == 0x200D
+        || (0xE0100..=0xE01EF).contains(&u)
+}
+
+/// Whether `c` should be trimmed from the end of a cut preview:
+/// whitespace, cluster continuations, ASCII punctuation, and common
+/// CJK/full-width punctuation.
+fn is_trailing_trim(c: char) -> bool {
+    c.is_whitespace()
+        || cluster_continues(c)
+        || c.is_ascii_punctuation()
+        || matches!(
+            c,
+            '…' | '·'
+                | '—'
+                | '–'
+                | '«'
+                | '»'
+                | '“'
+                | '”'
+                | '„'
+                | '‚'
+                | '‘'
+                | '’'
+                | '。'
+                | '，'
+                | '、'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorter_and_exact_length_text_unchanged() {
+        assert_eq!(truncate_preview("hello", 10), "hello");
+        assert_eq!(truncate_preview("hello", 5), "hello");
+        assert_eq!(truncate_preview("", 5), "");
+        assert_eq!(truncate_preview("héllo", 5), "héllo");
+    }
+
+    #[test]
+    fn ascii_prefers_last_whitespace_in_final_fifth() {
+        // budget 10, window starts at 8; the space at index 9 wins.
+        let out = truncate_preview("aaaa bbbb cccc dddd", 11);
+        assert_eq!(out, "aaaa bbbb…");
+        assert!(out.chars().count() <= 11);
+    }
+
+    #[test]
+    fn ascii_without_whitespace_cuts_at_budget() {
+        let out = truncate_preview("abcdefghij", 5);
+        assert_eq!(out, "abcd…");
+        assert_eq!(out.chars().count(), 5);
+    }
+
+    #[test]
+    fn trailing_punctuation_trimmed_before_ellipsis() {
+        let out = truncate_preview("hello, world again", 8);
+        assert_eq!(out, "hello…");
+        assert!(!out.contains(','));
+    }
+
+    #[test]
+    fn umlauts_and_emoji_at_boundary_stay_whole() {
+        let text = "äöü äöü äöü äöü äöü";
+        let out = truncate_preview(text, 9);
+        assert!(out.chars().count() <= 9, "out={out:?}");
+        assert!(out.ends_with('…'), "out={out:?}");
+        assert!(text.starts_with(out.trim_end_matches('…')), "out={out:?}");
+
+        let text = "a😀b😀c😀d😀e😀f";
+        let out = truncate_preview(text, 6);
+        assert_eq!(out, "a😀b😀c…");
+        assert_eq!(out.chars().count(), 6);
+
+        // Combining acute after the cut point must not orphan the base e.
+        let text = "cafe\u{301} muesli and more text here";
+        let out = truncate_preview(text, 5);
+        assert!(!out.ends_with('\u{301}'), "out={out:?}");
+        assert!(out.chars().count() <= 5, "out={out:?}");
+    }
+
+    #[test]
+    fn edge_budgets() {
+        assert_eq!(truncate_preview("abc", 0), "");
+        assert_eq!(truncate_preview("abc", 1), "…");
+        assert_eq!(truncate_preview("a", 1), "a");
+    }
+}
