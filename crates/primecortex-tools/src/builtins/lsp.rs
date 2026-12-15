@@ -23,6 +23,8 @@ use std::time::Duration;
 pub const LSP_CMD_ENV: &str = "PRIMECORTEX_LSP_CMD";
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const MAX_TIMEOUT_SECS: u64 = 300;
+/// Retained-output cap per stream (bounded during reading).
+const LSP_MAX_BYTES_PER_STREAM: usize = 4 * 1024 * 1024;
 
 /// `lsp.diagnostics` — fast read-only compiler/LSP diagnostics for the workspace.
 pub struct LspDiagnosticsTool;
@@ -116,39 +118,39 @@ impl Tool for LspDiagnosticsTool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let child = cmd.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                PrimeCortexError::Unsupported(format!(
-                    "lsp.diagnostics: executable `{program}` not found on PATH"
-                ))
-            } else {
-                PrimeCortexError::Tool(format!("lsp.diagnostics spawn `{program}`: {e}"))
+        // Capped concurrent drain: cargo JSON output is bounded
+        // during reading (4 MiB head+tail per stream); timeout kills
+        // the whole tree. Missing executable stays honest Unsupported.
+        let capped = match super::proc::run_capped(
+            cmd,
+            super::proc::CapConfig::with_max_bytes(
+                Duration::from_secs(timeout_secs),
+                LSP_MAX_BYTES_PER_STREAM,
+            ),
+        )
+        .await
+        {
+            Ok(capped) => capped,
+            Err(e) => {
+                return Err(super::proc::proc_error_to_tool(
+                    &format!("lsp.diagnostics `{program}`"),
+                    &e,
+                ));
             }
-        })?;
+        };
 
-        let output =
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
-                .await
-            {
-                Ok(Ok(out)) => out,
-                Ok(Err(e)) => {
-                    return Err(PrimeCortexError::Tool(format!(
-                        "lsp.diagnostics wait `{program}`: {e}"
-                    )));
-                }
-                Err(_) => {
-                    return Ok(ToolOutput::ok(serde_json::json!({
-                        "backend": backend_label,
-                        "timed_out": true,
-                        "exit_code": serde_json::Value::Null,
-                        "diagnostics": format!("diagnostics timed out after {timeout_secs}s"),
-                    })));
-                }
-            };
+        if capped.timed_out {
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "backend": backend_label,
+                "timed_out": true,
+                "exit_code": serde_json::Value::Null,
+                "diagnostics": format!("diagnostics timed out after {timeout_secs}s"),
+            })));
+        }
 
-        let exit_code = output.status.code();
-        let stdout_raw = String::from_utf8_lossy(&output.stdout);
-        let stderr_raw = String::from_utf8_lossy(&output.stderr);
+        let exit_code = capped.status.code();
+        let stdout_raw = String::from_utf8_lossy(&capped.stdout);
+        let stderr_raw = String::from_utf8_lossy(&capped.stderr);
         let (shaped_stdout, stdout_cut) = shape_stream_output(&stdout_raw);
         let (shaped_stderr, stderr_cut) = shape_stream_output(&stderr_raw);
 
@@ -159,7 +161,7 @@ impl Tool for LspDiagnosticsTool {
             "ok": exit_code == Some(0),
             "diagnostics": shaped_stdout,
             "stderr": shaped_stderr,
-            "truncated": stdout_cut || stderr_cut,
+            "truncated": stdout_cut || stderr_cut || capped.truncated(),
         })))
     }
 }
