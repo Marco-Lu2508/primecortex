@@ -80,13 +80,19 @@ impl LoadedMcp {
         self.deferred_store.names()
     }
 
-    /// Gracefully close every connected server.
+    /// Gracefully close every connected server, concurrently and
+    /// time-bounded per server (EXT-22): one wedged server must neither
+    /// block nor skip closing the rest.
     pub async fn close(mut self) -> Result<()> {
         let clients = std::mem::take(&mut self.clients);
-        for client in clients {
-            // Best-effort: one wedged server must not block the rest.
+        let results = futures::future::join_all(clients.into_iter().map(|client| async move {
             let name = client.server_config().name.clone();
-            if let Err(e) = client.close().await {
+            let res = client.close().await;
+            (name, res)
+        }))
+        .await;
+        for (name, res) in results {
+            if let Err(e) = res {
                 eprintln!("warning: closing mcp server {name}: {e}");
             }
         }

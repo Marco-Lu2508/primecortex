@@ -24,8 +24,9 @@ pub mod load_mcp;
 pub mod serve;
 
 pub use client::{
-    DeferredMcpTool, MAX_MCP_DESCRIPTION_CHARS, MRTR_MAX_ROUNDS, McpClient, McpTool,
-    NegotiatedProtocol, RegisterReport, ResolvedProtocolMode, annotation_flags,
+    CodemodeMcpTool, DeferredMcpTool, MAX_DISCOVER_PROBE_BODY_BYTES, MAX_MCP_DESCRIPTION_CHARS,
+    MAX_MCP_SCHEMA_CHARS, MCP_CLOSE_TIMEOUT, MCP_CONNECT_TIMEOUT, MRTR_MAX_ROUNDS, McpClient,
+    McpTool, NegotiatedProtocol, RegisterReport, ResolvedProtocolMode, annotation_flags,
     call_result_to_output, call_result_to_output_with_limit, framed_mcp_description,
     list_tools_once, resource_result_to_text, to_tool_definition, to_tool_definition_with_trust,
 };
@@ -441,6 +442,171 @@ mod tests {
         let out = call_result_to_output(&err);
         assert!(out.is_error);
         assert_eq!(out.content["text"], serde_json::json!("nope"));
+    }
+
+    #[tokio::test]
+    async fn ext20_codemode_tool_run_is_gated_until_activation() {
+        let client = connect_in_process(test_server(Exposure::Codemode)).await;
+        let mut registry = ToolRegistry::new();
+        client.register_into(&mut registry).await.expect("register");
+        // Reachable via the catalog (get_any) with no activation at all:
+        // run() must refuse instead of forwarding to the server.
+        let tool = registry
+            .get_any("mcp.fake.echo")
+            .expect("codemode tool in catalog");
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "ext20".into(),
+        };
+        let out = tool
+            .run(&ctx, serde_json::json!({ "text": "ungated" }))
+            .await
+            .expect("gated run returns an output");
+        assert!(
+            out.is_error,
+            "unactivated codemode tool must refuse: {out:?}"
+        );
+        assert!(
+            out.content["error"]
+                .as_str()
+                .expect("error text")
+                .contains("tool_search"),
+            "{out:?}"
+        );
+
+        // Activation via the builtin tool_search (shared deferred store)
+        // makes the same catalog handle callable.
+        assert!(registry.contains("tool_search"));
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "ext20-search".into(),
+                    name: "tool_search".into(),
+                    arguments: serde_json::json!({ "query": "echo text" }),
+                },
+            )
+            .await
+            .expect("tool_search dispatch");
+        assert!(!out.is_error, "{out:?}");
+        let out = tool
+            .run(&ctx, serde_json::json!({ "text": "after activation" }))
+            .await
+            .expect("activated run");
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.content["text"], serde_json::json!("after activation"));
+    }
+
+    #[tokio::test]
+    async fn ext21_registration_collision_rolls_back_whole_server() {
+        use crate::{Tool, ToolContext};
+        use async_trait::async_trait;
+        use primecortex_types::{Result as PcResult, ToolDefinition, ToolOutput};
+
+        struct CollidingFail;
+        #[async_trait]
+        impl Tool for CollidingFail {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "mcp.fake.fail".to_owned(),
+                    description: "pre-existing".to_owned(),
+                    parameters: serde_json::json!({}),
+                    requires_approval: false,
+                    mutates: false,
+                }
+            }
+            async fn run(
+                &self,
+                _ctx: &ToolContext,
+                _arguments: serde_json::Value,
+            ) -> PcResult<ToolOutput> {
+                Ok(ToolOutput::ok(serde_json::json!("pre-existing")))
+            }
+        }
+
+        let client = connect_in_process(test_server(Exposure::Direct)).await;
+        let mut registry = ToolRegistry::new();
+        registry.register(Arc::new(CollidingFail));
+        let err = client
+            .register_into(&mut registry)
+            .await
+            .expect_err("collision on second tool must fail registration");
+        assert!(err.to_string().contains("mcp.fake.fail"), "got: {err}");
+        assert!(
+            registry.get_any("mcp.fake.echo").is_none(),
+            "first tool must be rolled back, not left as a phantom"
+        );
+        assert!(registry.get_any("mcp.fake.fail").is_some());
+    }
+
+    #[tokio::test]
+    async fn ext22_stdio_connect_to_silent_server_times_out() {
+        // `cat` accepts spawn but never answers initialize.
+        let server = McpServerConfig {
+            name: "silent".to_owned(),
+            command: "cat".to_owned(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            transport: McpTransport::Stdio,
+            exposure: Exposure::Direct,
+            mode: ProtocolMode::Session,
+            trusted: false,
+            tools: HashMap::new(),
+            output_token_limit: None,
+        };
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            McpClient::connect_stdio(server),
+        )
+        .await;
+        assert!(
+            matches!(res, Ok(Err(_))),
+            "connect must fail with its own timeout, not hang"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(25),
+            "connect timeout must bound the wait"
+        );
+    }
+
+    #[test]
+    fn ext23_structured_content_and_schema_obey_caps() {
+        use super::client::{call_result_to_output_with_limit, to_tool_definition};
+        use rmcp::model::{CallToolResult, ContentBlock, Tool as UpstreamTool};
+        use std::sync::Arc;
+
+        // Structured payload far above a 2-token (8-char) cap.
+        let mut result = CallToolResult::success(vec![ContentBlock::text("small")]);
+        result.structured_content = Some(serde_json::json!({
+            "blob": "x".repeat(50_000),
+        }));
+        let out = call_result_to_output_with_limit(&result, Some(2));
+        let serialized = serde_json::to_string(&out.content).expect("serialize");
+        assert!(
+            serialized.len() < 1_000,
+            "structured content must be capped, got {} chars",
+            serialized.len()
+        );
+        assert!(serialized.contains("truncated"), "{serialized:.200}");
+
+        // Oversized input schema must not be adopted verbatim.
+        let huge_schema = serde_json::json!({
+            "type": "object",
+            "description": "y".repeat(50_000),
+            "properties": { "text": { "type": "string" } },
+        })
+        .as_object()
+        .expect("obj")
+        .clone();
+        let def = UpstreamTool::new("echo", "desc", Arc::new(huge_schema));
+        let mapped = to_tool_definition("fake", &def);
+        let params = serde_json::to_string(&mapped.parameters).expect("params");
+        assert!(
+            params.len() < 40_000,
+            "input schema must be capped, got {} chars",
+            params.len()
+        );
     }
 
     #[tokio::test]
