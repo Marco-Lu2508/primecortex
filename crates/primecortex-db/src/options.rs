@@ -27,6 +27,13 @@ pub trait IoHook: Send + Sync {
     fn on_rename(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
         Ok(())
     }
+
+    /// Called before a compaction deletes an old segment file. Return
+    /// `Err` to simulate a failed delete (the file is then recorded in
+    /// the manifest `trash` list and retried later).
+    fn on_delete(&self, _path: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// On-disk format version written into `MANIFEST` and segment frames.
@@ -66,13 +73,28 @@ pub struct Options {
     /// [`crate::Stats::repaired_bytes`]. A torn tail of the last segment
     /// is truncated in both modes.
     pub repair: bool,
-    /// Reserved for the snapshot writer (a later slice): append this many
-    /// log bytes between index snapshots. Currently unused; snapshots are
-    /// not written yet.
+    /// Append this many log bytes between index snapshots. A snapshot is
+    /// taken after every `max(snapshot_every_bytes, last snapshot size)`
+    /// appended bytes (0 disables periodic snapshots; explicit
+    /// `Db::snapshot` and compaction still write one).
     pub snapshot_every_bytes: u64,
     /// Optional fault-injection hook consulted at every physical write,
     /// sync and atomic rename. `None` in production.
     pub io_hook: Option<Arc<dyn IoHook>>,
+    /// Total log bytes above which the soft compaction watermark can
+    /// fire (worst segment at least 25% dead). Default 16 MiB.
+    pub compact_soft_bytes: u64,
+    /// Total log bytes above which the hard watermark can throttle
+    /// writers when dead bytes exceed 75% of the total. Default
+    /// 256 MiB.
+    pub compact_hard_bytes: u64,
+    /// Bounded sleep applied per commit while over the hard watermark.
+    /// `0` disables the sleep (the throttle counter still records).
+    pub writer_throttle_ms: u64,
+    /// When true, commits may trigger soft compaction and periodic
+    /// snapshots after they land. Explicit `compact()`/`snapshot()`
+    /// always run regardless.
+    pub auto_compact: bool,
 }
 
 impl std::fmt::Debug for Options {
@@ -86,6 +108,10 @@ impl std::fmt::Debug for Options {
             .field("repair", &self.repair)
             .field("snapshot_every_bytes", &self.snapshot_every_bytes)
             .field("io_hook", &self.io_hook.is_some())
+            .field("compact_soft_bytes", &self.compact_soft_bytes)
+            .field("compact_hard_bytes", &self.compact_hard_bytes)
+            .field("writer_throttle_ms", &self.writer_throttle_ms)
+            .field("auto_compact", &self.auto_compact)
             .finish()
     }
 }
@@ -101,6 +127,10 @@ impl Default for Options {
             repair: false,
             snapshot_every_bytes: 32 * 1024 * 1024,
             io_hook: None,
+            compact_soft_bytes: 16 * 1024 * 1024,
+            compact_hard_bytes: 256 * 1024 * 1024,
+            writer_throttle_ms: 2,
+            auto_compact: true,
         }
     }
 }
@@ -158,6 +188,41 @@ impl Options {
     #[must_use]
     pub fn io_hook(mut self, hook: Arc<dyn IoHook>) -> Self {
         self.io_hook = Some(hook);
+        self
+    }
+
+    /// Set the soft compaction watermark total-bytes floor.
+    #[must_use]
+    pub fn compact_soft_bytes(mut self, value: u64) -> Self {
+        self.compact_soft_bytes = value;
+        self
+    }
+
+    /// Set the hard (writer-throttling) watermark total-bytes floor.
+    #[must_use]
+    pub fn compact_hard_bytes(mut self, value: u64) -> Self {
+        self.compact_hard_bytes = value;
+        self
+    }
+
+    /// Set the bounded per-commit throttle sleep in milliseconds.
+    #[must_use]
+    pub fn writer_throttle_ms(mut self, value: u64) -> Self {
+        self.writer_throttle_ms = value;
+        self
+    }
+
+    /// Enable or disable commit-time automatic compaction/snapshots.
+    #[must_use]
+    pub fn auto_compact(mut self, value: bool) -> Self {
+        self.auto_compact = value;
+        self
+    }
+
+    /// Set the periodic snapshot cadence in appended log bytes.
+    #[must_use]
+    pub fn snapshot_every_bytes(mut self, value: u64) -> Self {
+        self.snapshot_every_bytes = value;
         self
     }
 }

@@ -1,20 +1,29 @@
-//! Open-time recovery: read the manifest, replay segment frames in order.
+//! Open-time recovery: read the manifest, load the snapshot when it
+//! is usable, then replay only frames after its `applied_upto`
+//! (closed segments in the replay range may come from hint files).
+//! Without a usable snapshot the full log replays, using hints for
+//! closed segments and frame scans otherwise.
 //!
-//! A torn tail (bad/incomplete final frame of the last segment, nothing
-//! valid after it) is truncated and opening continues — that is a crashed
-//! append. Damage anywhere else is [`Error::Corruption`]; with
-//! `Options::repair` the log is instead truncated at the first bad frame
-//! (later segments dropped) and the dropped byte count is reported.
+//! A torn tail (bad/incomplete final frame of the last segment,
+//! nothing valid after it) is truncated and opening continues — that
+//! is a crashed append. Damage anywhere else is
+//! [`Error::Corruption`]; with `Options::repair` the log is instead
+//! truncated at the first bad frame (later segments dropped) and the
+//! dropped byte count is reported. A corrupt or unknown-version
+//! snapshot is ignored (flagged in the outcome) and never fails the
+//! open: the full log replays instead.
 //!
-//! `cleanup_orphans` is true only for the initial `Db::open`, which holds
-//! the exclusive file lock while loading; catch-up reloads pass false so a
-//! peer mid-rotation is never disturbed.
+//! `cleanup_orphans` is true only for the initial `Db::open`, which
+//! holds the exclusive file lock while loading; catch-up reloads
+//! pass false so a peer mid-rotation is never disturbed.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::manifest::{Manifest, sync_dir};
+use crate::hint::{apply_hint, load_hint, remove_hint};
+use crate::manifest::{Manifest, retry_trash, sync_dir};
 use crate::options::Options;
 use crate::segment::{ScanEnd, list_segment_files, scan_frames, segment_name};
 use crate::state::State;
@@ -27,6 +36,17 @@ pub struct LoadOutcome {
     pub manifest: Manifest,
     /// Bytes dropped by torn-tail truncation or repair during this load.
     pub repaired_bytes: u64,
+    /// True when a snapshot was recorded but ignored (corrupt,
+    /// unknown version, missing, or generation/segment mismatch).
+    pub snapshot_ignored: bool,
+    /// Size in bytes of the snapshot that was loaded, 0 when none.
+    pub snapshot_size: u64,
+    /// Log bytes appended after the loaded snapshot (all valid log
+    /// bytes when no snapshot was used).
+    pub bytes_since_snapshot: u64,
+    /// `(table, ordinal, blob)` maintainer snapshots from the loaded
+    /// snapshot, pending delivery to maintainers at registration.
+    pub maintainer_snapshots: Vec<(String, u64, Vec<u8>)>,
 }
 
 fn create_segment_file(dir: &Path, name: &str) -> Result<()> {
@@ -67,6 +87,7 @@ fn rebuild_manifest_from_disk(
         generation,
         segments: names,
         snapshot: None,
+        trash: Vec::new(),
     };
     manifest.store(dir, hook)?;
     Ok(manifest)
@@ -77,6 +98,135 @@ fn truncate_segment(dir: &Path, name: &str, at: u64) -> Result<()> {
     file.set_len(at)?;
     file.sync_all()?;
     Ok(())
+}
+
+/// Delete files belonging to no listed segment (crashed compaction
+/// leftovers, stale hints/snapshots, atomic-write temp files).
+/// Best effort per file. Caller holds the exclusive lock.
+fn cleanup_orphan_files(dir: &Path, manifest: &Manifest) {
+    let listed: HashSet<&str> = manifest.segments.iter().map(String::as_str).collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if name.contains(".tmp-") {
+            let _ = std::fs::remove_file(&path);
+        } else if crate::segment::parse_segment_name(&name).is_some()
+            && !listed.contains(name.as_str())
+        {
+            let _ = std::fs::remove_file(&path);
+            remove_hint(dir, &name);
+        } else if let Some(stem) = name.strip_suffix(".hint") {
+            if !listed.contains(format!("{stem}.log").as_str()) {
+                let _ = std::fs::remove_file(&path);
+            }
+        } else if name.starts_with("snap-")
+            && name.ends_with(".idx")
+            && manifest.snapshot.as_deref() != Some(name.as_str())
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Scan-apply one segment from `from`. Returns `Some(drop_from)` when
+/// repair truncated the log at this segment.
+#[allow(clippy::too_many_arguments)]
+fn replay_scanned(
+    state: &mut State,
+    repaired: &mut u64,
+    dir: &Path,
+    name: &str,
+    idx: usize,
+    is_last: bool,
+    from: u64,
+    options: &Options,
+) -> Result<Option<usize>> {
+    let outcome = scan_frames(&dir.join(name), from)?;
+    let mut drop_from: Option<usize> = None;
+    let bad_at = match outcome.end {
+        ScanEnd::Eof => None,
+        ScanEnd::TornTail { at } => {
+            if is_last {
+                *repaired += outcome.file_len.saturating_sub(at);
+                truncate_segment(dir, name, at)?;
+                state.segments[idx].len = at;
+                Some(at)
+            } else if options.repair {
+                *repaired += outcome.file_len.saturating_sub(at);
+                truncate_segment(dir, name, at)?;
+                state.segments[idx].len = at;
+                drop_from = Some(idx + 1);
+                Some(at)
+            } else {
+                return Err(Error::Corruption {
+                    segment: name.into(),
+                    offset: at,
+                });
+            }
+        }
+        ScanEnd::Corrupt { at } => {
+            if options.repair {
+                *repaired += outcome.file_len.saturating_sub(at);
+                truncate_segment(dir, name, at)?;
+                state.segments[idx].len = at;
+                drop_from = Some(idx + 1);
+                Some(at)
+            } else {
+                return Err(Error::Corruption {
+                    segment: name.into(),
+                    offset: at,
+                });
+            }
+        }
+    };
+    // txid is an order check only (identity is segment position).
+    let mut prev_txid = state.last_txid;
+    let mut apply_count = outcome.frames.len();
+    let mut violation_at: Option<u64> = None;
+    for (fi, frame) in outcome.frames.iter().enumerate() {
+        if frame.txid <= prev_txid {
+            violation_at = Some(frame.offset);
+            apply_count = fi;
+            break;
+        }
+        prev_txid = frame.txid;
+    }
+    if let Some(at) = violation_at {
+        if bad_at.is_some() {
+            apply_count = outcome.frames.len();
+        } else if options.repair {
+            *repaired += outcome.file_len.saturating_sub(at);
+            truncate_segment(dir, name, at)?;
+            state.segments[idx].len = at;
+            drop_from = Some(idx + 1);
+        } else {
+            return Err(Error::Corruption {
+                segment: name.into(),
+                offset: at,
+            });
+        }
+    }
+    let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
+    for frame in &outcome.frames[..apply_count] {
+        for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
+            state.apply_op(
+                op,
+                loc,
+                idx,
+                frame.offset,
+                frame.frame_len,
+                options.inline_max,
+            );
+        }
+        state.last_txid = frame.txid;
+    }
+    if bad_at.is_none() && violation_at.is_none() {
+        state.segments[idx].len = valid_len;
+    }
+    Ok(drop_from)
 }
 
 /// Load and replay the database in `dir`, creating it when absent.
@@ -110,9 +260,8 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
             });
         }
     }
+    let mut manifest_dirty = false;
     if keep == 0 {
-        // Every listed segment is missing and repair was requested:
-        // start over with a fresh segment in the same generation.
         manifest = fresh_manifest(dir, manifest.generation.max(1), hook)?;
     } else if keep < manifest.segments.len() {
         manifest.segments.truncate(keep);
@@ -120,99 +269,95 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
     }
 
     if cleanup_orphans {
-        let listed: std::collections::HashSet<&str> =
-            manifest.segments.iter().map(String::as_str).collect();
-        for name in list_segment_files(dir)? {
-            if !listed.contains(name.as_str()) {
-                let _ = std::fs::remove_file(dir.join(&name));
-            }
+        // Trash from an earlier compaction is retried under the
+        // exclusive open lock; successes leave the list.
+        if retry_trash(dir, &mut manifest.trash, hook) {
+            manifest_dirty = true;
         }
+        cleanup_orphan_files(dir, &manifest);
     }
 
-    let mut state = State::new(&manifest.segments);
+    // Snapshot attempt: any failure means full replay, never an error.
+    let mut snapshot_ignored = false;
+    let mut snapshot_size: u64 = 0;
+    let mut maintainer_snapshots: Vec<(String, u64, Vec<u8>)> = Vec::new();
+    let mut covered_bytes: u64 = 0;
+    let mut loaded: Option<(State, usize, u64)> = None;
+    if let Some(snap_name) = manifest.snapshot.clone() {
+        let parsed = std::fs::read(dir.join(&snap_name))
+            .ok()
+            .and_then(|bytes| {
+                let size = bytes.len() as u64;
+                crate::snapshot::parse_snapshot(&bytes)
+                    .ok()
+                    .map(|d| (d, size))
+            })
+            .filter(|(data, _)| data.generation == manifest.generation);
+        match parsed {
+            Some((data, size)) => {
+                let covered: u64 = data
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .map(|(i, seg)| {
+                        if i < data.applied_segment {
+                            seg.len
+                        } else if i == data.applied_segment {
+                            data.applied_offset
+                        } else {
+                            0
+                        }
+                    })
+                    .sum();
+                match crate::snapshot::state_from_snapshot(&data, &manifest.segments) {
+                    Some((state, applied)) => {
+                        covered_bytes = covered;
+                        snapshot_size = size;
+                        maintainer_snapshots = data.maintainer_blobs;
+                        loaded = Some((state, applied, data.applied_offset));
+                    }
+                    None => snapshot_ignored = true,
+                }
+            }
+            None => snapshot_ignored = true,
+        }
+    }
+    let (mut state, start_idx, start_offset) = match loaded {
+        Some((state, applied, offset)) => (state, applied, offset),
+        None => (State::new(&manifest.segments), 0, 0),
+    };
+
     let total = manifest.segments.len();
     let mut drop_from: Option<usize> = None;
-
-    for idx in 0..total {
+    for idx in start_idx..total {
         let name = manifest.segments[idx].clone();
-        let outcome = scan_frames(&dir.join(&name), 0)?;
         let is_last = idx + 1 == total;
-        let bad_at = match outcome.end {
-            ScanEnd::Eof => None,
-            ScanEnd::TornTail { at } => {
-                if is_last {
-                    repaired_bytes += outcome.file_len.saturating_sub(at);
-                    truncate_segment(dir, &name, at)?;
-                    state.segments[idx].len = at;
-                    Some(at)
-                } else if options.repair {
-                    repaired_bytes += outcome.file_len.saturating_sub(at);
-                    truncate_segment(dir, &name, at)?;
-                    state.segments[idx].len = at;
-                    drop_from = Some(idx + 1);
-                    Some(at)
-                } else {
-                    return Err(Error::Corruption {
-                        segment: name,
-                        offset: at,
-                    });
-                }
-            }
-            ScanEnd::Corrupt { at } => {
-                if options.repair {
-                    repaired_bytes += outcome.file_len.saturating_sub(at);
-                    truncate_segment(dir, &name, at)?;
-                    state.segments[idx].len = at;
-                    drop_from = Some(idx + 1);
-                    Some(at)
-                } else {
-                    return Err(Error::Corruption {
-                        segment: name,
-                        offset: at,
-                    });
-                }
-            }
-        };
-        // txid is an order check only (identity is segment position):
-        // applied txids must strictly increase along the log.
-        let mut prev_txid = state.last_txid;
-        let mut apply_count = outcome.frames.len();
-        let mut violation_at: Option<u64> = None;
-        for (fi, frame) in outcome.frames.iter().enumerate() {
-            if frame.txid <= prev_txid {
-                violation_at = Some(frame.offset);
-                apply_count = fi;
-                break;
-            }
-            prev_txid = frame.txid;
-        }
-        if let Some(at) = violation_at {
-            if bad_at.is_some() {
-                // Scan already flagged this segment; the earlier bad
-                // offset wins and frames before it carry valid txids.
-                apply_count = outcome.frames.len();
-            } else if options.repair {
-                repaired_bytes += outcome.file_len.saturating_sub(at);
-                truncate_segment(dir, &name, at)?;
-                state.segments[idx].len = at;
-                drop_from = Some(idx + 1);
-            } else {
-                return Err(Error::Corruption {
-                    segment: name,
-                    offset: at,
-                });
+        let from = if idx == start_idx { start_offset } else { 0 };
+        // Closed segments wholly inside the replay range may replay
+        // from their hint file; any hint problem falls back to a scan.
+        let mut hint_applied = false;
+        if from == 0 && !is_last {
+            let file_len = std::fs::metadata(dir.join(&name))?.len();
+            if let Some(hint) = load_hint(dir, &name, file_len)
+                && apply_hint(&mut state, dir, &name, idx, &hint).is_ok()
+            {
+                state.segments[idx].len = file_len;
+                hint_applied = true;
             }
         }
-        let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
-        for frame in &outcome.frames[..apply_count] {
-            for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
-                state.apply_op(op, loc, idx, frame.offset, options.inline_max);
-            }
-            state.last_txid = frame.txid;
+        if hint_applied {
+            continue;
         }
-        if bad_at.is_none() && violation_at.is_none() {
-            state.segments[idx].len = valid_len;
-        }
+        drop_from = replay_scanned(
+            &mut state,
+            &mut repaired_bytes,
+            dir,
+            &name,
+            idx,
+            is_last,
+            from,
+            options,
+        )?;
         if drop_from.is_some() {
             break;
         }
@@ -224,6 +369,7 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
                 .map(|m| m.len())
                 .unwrap_or(0);
             let _ = std::fs::remove_file(dir.join(name));
+            remove_hint(dir, name);
         }
         manifest.segments.truncate(from);
         state.segments.truncate(from);
@@ -232,15 +378,25 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
             state.seg_index.insert(meta.name.clone(), idx);
         }
         manifest.store(dir, hook)?;
+        manifest_dirty = false;
     }
 
     let last = state.segments.len() - 1;
     state.applied_segment = last;
     state.applied_offset = state.segments[last].len;
+    let total_valid: u64 = state.segments.iter().map(|m| m.len).sum();
+    let bytes_since_snapshot = total_valid.saturating_sub(covered_bytes);
+    if manifest_dirty {
+        manifest.store(dir, hook)?;
+    }
 
     Ok(LoadOutcome {
         state,
         manifest,
         repaired_bytes,
+        snapshot_ignored,
+        snapshot_size,
+        bytes_since_snapshot,
+        maintainer_snapshots,
     })
 }

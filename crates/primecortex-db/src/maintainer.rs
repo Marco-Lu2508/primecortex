@@ -85,6 +85,23 @@ pub trait Maintainer: Send + Sync {
     /// of `(key, value)` pairs. Called at registration and after a
     /// wholesale state reload.
     fn rebuild(&self, table: &str, iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>);
+
+    /// Serialize this maintainer's state for `table` into an index
+    /// snapshot. Default `None`: the snapshot stores no maintainer
+    /// blobs and loaders rebuild from values via [`Self::rebuild`].
+    /// Called by the snapshot writer under the commit locks;
+    /// implementations must not call back into the database.
+    fn snapshot(&self, _table: &str) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Restore state previously produced by [`Self::snapshot`] for
+    /// `table`. Return `false` to decline (unknown/foreign blob): the
+    /// loader then rebuilds from values via [`Self::rebuild`], exactly
+    /// as it does when no blob is present.
+    fn restore(&self, _table: &str, _bytes: &[u8]) -> bool {
+        false
+    }
 }
 
 /// Built-in secondary-index maintainer backing [`IndexDef`]s.

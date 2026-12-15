@@ -254,9 +254,18 @@ fn apply_frames(shared: &DbShared, frames: &[PreparedFrame]) {
             continue;
         };
         for (fop, loc) in frame.ops.iter().zip(frame.locs.iter()) {
-            apply_one(shared, &mut inner, fop, loc, seg_idx, frame.frame_offset);
+            apply_one(
+                shared,
+                &mut inner,
+                fop,
+                loc,
+                seg_idx,
+                frame.frame_offset,
+                frame.len as u64,
+            );
         }
         inner.state.last_txid = frame.txid;
+        inner.appended_since_snapshot += frame.len as u64;
         inner.state.applied_segment = seg_idx;
         inner.state.applied_offset = frame.frame_offset + frame.len as u64;
         let applied = inner.state.applied_offset;

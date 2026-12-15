@@ -1,5 +1,4 @@
-//! Administrative operations: flush, backup, and the (not yet
-//! implemented) snapshot/compact entry points.
+//! Administrative operations: flush, backup, snapshot and compact.
 
 use std::fs::File;
 use std::path::Path;
@@ -62,7 +61,7 @@ impl Db {
                 "backup target already contains a MANIFEST".into(),
             ));
         }
-        let mut files: Vec<String> = segments;
+        let mut files: Vec<String> = segments.clone();
         if let Some(snapshot) = &snapshot
             && self.shared.dir.join(snapshot).exists()
         {
@@ -72,24 +71,30 @@ impl Db {
             std::fs::copy(self.shared.dir.join(name), target.join(name))?;
             File::open(target.join(name))?.sync_all()?;
         }
+        for name in &segments {
+            let hint_name = crate::hint::hint_name(name);
+            if self.shared.dir.join(&hint_name).exists() {
+                let _ = std::fs::copy(self.shared.dir.join(&hint_name), target.join(&hint_name));
+            }
+        }
         std::fs::copy(self.shared.dir.join("MANIFEST"), target.join("MANIFEST"))?;
         File::open(target.join("MANIFEST"))?.sync_all()?;
         sync_dir(target)
     }
 
-    /// Write an index snapshot. Not yet implemented (later slice);
-    /// returns [`Error::Unsupported`] rather than faking a snapshot.
+    /// Write an index snapshot of the current state (all tables'
+    /// key → value-ref maps, counters, table ids, `applied_upto`,
+    /// plus maintainer blobs) and record it in the MANIFEST.
+    /// Open replays only frames after the snapshot.
     pub fn snapshot(&self) -> Result<()> {
-        Err(Error::Unsupported(
-            "index snapshots land in a later slice".into(),
-        ))
+        crate::compaction::snapshot_db(self)
     }
 
-    /// Compact the log. Not yet implemented (later slice); returns
-    /// [`Error::Unsupported`] rather than faking compaction.
+    /// Force a full compaction: rewrite live records into a new
+    /// generation under the exclusive lock, snapshot, swap the
+    /// MANIFEST atomically, then delete the old segments (failed
+    /// deletions are retried later via the trash list).
     pub fn compact(&self) -> Result<()> {
-        Err(Error::Unsupported(
-            "compaction lands in a later slice".into(),
-        ))
+        crate::compaction::compact_db(self)
     }
 }

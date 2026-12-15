@@ -6,8 +6,10 @@
 
 pub mod cache;
 pub mod codec;
+pub mod compaction;
 pub mod db;
 pub mod error;
+pub mod hint;
 pub mod key;
 pub mod lock;
 pub mod maintainer;
@@ -15,6 +17,7 @@ pub mod manifest;
 pub mod options;
 pub mod recovery;
 pub mod segment;
+pub mod snapshot;
 pub mod state;
 pub mod table;
 

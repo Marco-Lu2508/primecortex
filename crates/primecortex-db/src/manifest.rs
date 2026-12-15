@@ -1,8 +1,11 @@
 //! `MANIFEST` file: format version, generation, segment list, snapshot
-//! name. Binary layout (little-endian, CRC-32C trailer over all preceding
-//! bytes): `magic "CDBM" | format_version u32 | generation u64 |
-//! snapshot_flag u8 [len varint | name] | segment_count varint |
-//! (len varint | name)* | crc32c u32`.
+//! name and trash list. Binary layout (little-endian, CRC-32C trailer
+//! over all preceding bytes): `magic "CDBM" | format_version u32 |
+//! generation u64 | snapshot_flag u8 [len varint | name] |
+//! segment_count varint | (len varint | name)* |
+//! trash_count varint | (len varint | name)* | crc32c u32`.
+//! Manifests written before the trash list existed end after the
+//! segment list and parse with an empty trash list.
 //!
 //! Writes are atomic: tmp file + `sync_all` + rename + directory fsync.
 
@@ -61,6 +64,28 @@ pub fn write_atomic(
     sync_dir(dir)
 }
 
+/// Attempt to delete every file in `trash` (consulting the hook
+/// before each delete when present). Entries whose file is gone or
+/// removed drop out; failures stay. Returns true when the list
+/// changed. Used by compaction and by open-time recovery.
+pub fn retry_trash(dir: &Path, trash: &mut Vec<String>, hook: Option<&dyn IoHook>) -> bool {
+    let before = trash.len();
+    trash.retain(|name| {
+        let path = dir.join(name);
+        if let Some(hook) = hook
+            && hook.on_delete(&path).is_err()
+        {
+            return true;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    });
+    trash.len() != before
+}
+
 /// Parsed `MANIFEST` contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
@@ -73,6 +98,10 @@ pub struct Manifest {
     pub segments: Vec<String>,
     /// Index snapshot file name, if one is recorded.
     pub snapshot: Option<String>,
+    /// Segment files scheduled for deletion whose removal failed or is
+    /// deferred (e.g. held open in another process); retried on the
+    /// next compaction or open and dropped from the list on success.
+    pub trash: Vec<String>,
 }
 
 impl Manifest {
@@ -84,6 +113,7 @@ impl Manifest {
             generation: 1,
             segments: vec![first_segment],
             snapshot: None,
+            trash: Vec::new(),
         }
     }
 
@@ -118,6 +148,11 @@ impl Manifest {
         }
         encode_u64(self.segments.len() as u64, &mut out);
         for name in &self.segments {
+            encode_u64(name.len() as u64, &mut out);
+            out.extend_from_slice(name.as_bytes());
+        }
+        encode_u64(self.trash.len() as u64, &mut out);
+        for name in &self.trash {
             encode_u64(name.len() as u64, &mut out);
             out.extend_from_slice(name.as_bytes());
         }
@@ -166,6 +201,14 @@ impl Manifest {
         for _ in 0..seg_count {
             segments.push(read_name(body, &mut pos).ok_or_else(corrupt)?);
         }
+        // Pre-trash manifests end here; newer ones carry a trash list.
+        let mut trash = Vec::new();
+        if pos < body.len() {
+            let trash_count = decode_u64(body, &mut pos).map_err(|_| corrupt())?;
+            for _ in 0..trash_count {
+                trash.push(read_name(body, &mut pos).ok_or_else(corrupt)?);
+            }
+        }
         if pos != body.len() {
             return Err(corrupt());
         }
@@ -174,6 +217,7 @@ impl Manifest {
             generation,
             segments,
             snapshot,
+            trash,
         })
     }
 }
