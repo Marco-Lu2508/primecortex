@@ -150,9 +150,7 @@ where
                 Ok(Some(Err(e))) => Some((Err(format!("stream error: {e}")), (inner, true))),
                 Ok(None) => None,
                 Err(_) => Some((
-                    Err(format!(
-                        "stream idle timeout after {idle:?} with no data"
-                    )),
+                    Err(format!("stream idle timeout after {idle:?} with no data")),
                     (inner, true),
                 )),
             }

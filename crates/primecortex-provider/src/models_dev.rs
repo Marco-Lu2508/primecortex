@@ -300,8 +300,8 @@ impl ModelsDevCatalog {
         let mut bytes: Vec<u8> = Vec::new();
         let mut stream = Box::pin(resp.bytes_stream());
         while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|e| PrimeCortexError::Provider(format!("models.dev read failed: {e}")))?;
+            let chunk = chunk
+                .map_err(|e| PrimeCortexError::Provider(format!("models.dev read failed: {e}")))?;
             if bytes.len() + chunk.len() > MAX_MODELS_DEV_RESPONSE_BYTES {
                 return Err(PrimeCortexError::Provider(format!(
                     "models.dev response exceeds {MAX_MODELS_DEV_RESPONSE_BYTES} bytes"

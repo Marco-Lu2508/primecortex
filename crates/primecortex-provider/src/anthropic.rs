@@ -189,8 +189,8 @@ impl AnthropicProvider {
         // budget clamped (or thinking omitted when it cannot fit).
         // Unknown effort words error here (D4), never downgrade.
         let effort = parse_effort(&req.reasoning_effort)?;
-        let thinking = effort
-            .and_then(|level| anthropic_thinking(level, req.max_tokens, DEFAULT_MAX_TOKENS));
+        let thinking =
+            effort.and_then(|level| anthropic_thinking(level, req.max_tokens, DEFAULT_MAX_TOKENS));
         let effective_max = thinking.map_or_else(
             || req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             |(max, _budget)| max,
@@ -1098,7 +1098,9 @@ mod tests {
         assert_eq!(body["thinking"]["budget_tokens"], serde_json::json!(4096));
         assert_eq!(body["max_tokens"], serde_json::json!(8192));
         // Unknown effort word: builder errors, never downgrades (D4).
-        let err = p.build_body(&req("turbo", None)).expect_err("unknown effort");
+        let err = p
+            .build_body(&req("turbo", None))
+            .expect_err("unknown effort");
         assert!(matches!(err, PrimeCortexError::InvalidInput(_)));
     }
 
@@ -1136,7 +1138,10 @@ mod tests {
         };
         let wire = message_to_wire(&signed).expect("wire");
         assert_eq!(wire["content"][0]["type"], serde_json::json!("thinking"));
-        assert_eq!(wire["content"][0]["signature"], serde_json::json!("sig-abc"));
+        assert_eq!(
+            wire["content"][0]["signature"],
+            serde_json::json!("sig-abc")
+        );
         let unsigned = Message {
             role: Role::Assistant,
             content: vec![

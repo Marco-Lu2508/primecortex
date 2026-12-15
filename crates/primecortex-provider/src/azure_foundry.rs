@@ -392,10 +392,8 @@ impl AzureFoundryProvider {
         // D1/D4: shared anthropic table, max raised/clamped.
         let thinking = parse_effort(&req.reasoning_effort)?
             .and_then(|level| anthropic_thinking(level, req.max_tokens, 8192));
-        let max_tokens = thinking.map_or_else(
-            || req.max_tokens.unwrap_or(8192),
-            |(max, _budget)| max,
-        );
+        let max_tokens =
+            thinking.map_or_else(|| req.max_tokens.unwrap_or(8192), |(max, _budget)| max);
         let mut body = serde_json::json!({
             "model": short_model,
             "messages": messages,
@@ -769,10 +767,7 @@ impl AzureStreamState {
                             .and_then(|x| x.as_str())
                             .unwrap_or("az_fc")
                             .to_owned();
-                        let raw_args = item
-                            .get("arguments")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("");
+                        let raw_args = item.get("arguments").and_then(|x| x.as_str()).unwrap_or("");
                         let arguments = crate::parse_tool_arguments(raw_args);
                         out.push_back(ProviderEvent::ToolCall(ToolCallRequest {
                             id,
@@ -1170,8 +1165,7 @@ fn msg_to_anthropic(m: &Message) -> Option<serde_json::Value> {
         }
     }
     if !unsigned_thinking.is_empty() {
-        let drop: std::collections::HashSet<usize> =
-            unsigned_thinking.iter().copied().collect();
+        let drop: std::collections::HashSet<usize> = unsigned_thinking.iter().copied().collect();
         blocks = blocks
             .into_iter()
             .enumerate()

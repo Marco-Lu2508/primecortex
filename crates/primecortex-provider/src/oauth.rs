@@ -169,10 +169,7 @@ impl std::fmt::Debug for PkceSession {
         f.debug_struct("PkceSession")
             .field("provider_id", &self.provider_id)
             .field("state", &crate::redacted_debug(&self.state))
-            .field(
-                "code_verifier",
-                &crate::redacted_debug(&self.code_verifier),
-            )
+            .field("code_verifier", &crate::redacted_debug(&self.code_verifier))
             .field("code_challenge", &self.code_challenge)
             .field("authorize_url", &self.authorize_url)
             .field("redirect_uri", &self.redirect_uri)
@@ -183,10 +180,7 @@ impl std::fmt::Debug for PkceSession {
 impl std::fmt::Debug for StoredOAuthToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StoredOAuthToken")
-            .field(
-                "access_token",
-                &crate::redacted_debug(&self.access_token),
-            )
+            .field("access_token", &crate::redacted_debug(&self.access_token))
             .field(
                 "refresh_token",
                 &self.refresh_token.as_deref().map(crate::redacted_debug),
@@ -271,6 +265,7 @@ impl OAuthTokenStore {
         let path = Self::lock_path(data_dir);
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&path)
             .map_err(|e| PrimeCortexError::Storage(format!("open {}: {e}", path.display())))?;
@@ -541,14 +536,11 @@ pub async fn refresh_oauth_token_and_store(
 ) -> Result<StoredOAuthToken> {
     for _round in 0..2 {
         let mut store = OAuthTokenStore::load(data_dir)?;
-        let existing = store
-            .get(provider_id)
-            .cloned()
-            .ok_or_else(|| {
-                PrimeCortexError::Provider(format!(
-                    "no OAuth token saved for {provider_id}; run login first"
-                ))
-            })?;
+        let existing = store.get(provider_id).cloned().ok_or_else(|| {
+            PrimeCortexError::Provider(format!(
+                "no OAuth token saved for {provider_id}; run login first"
+            ))
+        })?;
         if !existing.is_expired() {
             return Ok(existing);
         }
@@ -636,9 +628,7 @@ fn random_urlsafe_token(bytes_len: usize) -> Result<String> {
     use ring::rand::SecureRandom as _;
     ring::rand::SystemRandom::new()
         .fill(&mut buf)
-        .map_err(|e| {
-            PrimeCortexError::Provider(format!("secure random generation failed: {e}"))
-        })?;
+        .map_err(|e| PrimeCortexError::Provider(format!("secure random generation failed: {e}")))?;
     Ok(base64url_encode(&buf))
 }
 

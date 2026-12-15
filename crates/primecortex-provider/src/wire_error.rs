@@ -6,7 +6,9 @@
 //! and only map to `PrimeCortexError` at the crate boundary via
 //! [`ProviderHttpError::into_prime`].
 
-use super::retry::{JitterSource, RetryConfig, Sleeper, is_retryable_status, is_transient_stream_error_message};
+use super::retry::{
+    JitterSource, RetryConfig, Sleeper, is_retryable_status, is_transient_stream_error_message,
+};
 use primecortex_types::{PrimeCortexError, Result};
 use std::future::Future;
 use std::sync::Arc;
@@ -121,7 +123,7 @@ pub fn parse_retry_after(value: &str, now_secs: u64) -> Option<Duration> {
 fn parse_http_date_secs(value: &str) -> Option<u64> {
     // `<wkday>, <day> <mon> <year> <hh>:<mm>:<ss> GMT`
     let (_, rest) = value.split_once(',')?;
-    let mut parts = rest.trim().split_whitespace();
+    let mut parts = rest.split_whitespace();
     let day: u64 = parts.next()?.parse().ok()?;
     let month = month_number(parts.next()?)?;
     let year: i64 = parts.next()?.parse().ok()?;
@@ -134,7 +136,8 @@ fn parse_http_date_secs(value: &str) -> Option<u64> {
         return None;
     }
     let days = days_from_civil(year, month, day)?;
-    Some(days.checked_mul(86_400)?.checked_add(hour * 3600 + minute * 60 + second)?)
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)
 }
 
 fn month_number(name: &str) -> Option<u64> {
@@ -229,15 +232,7 @@ mod tests {
         );
         assert_eq!(parse_retry_after("soon", 0), None);
         assert_eq!(parse_retry_after("-5", 0), None);
-        assert_eq!(
-            parse_retry_after("Wed, 99 Oct 2015 07:28:00 GMT", 0),
-            // Day 99 rolls over arithmetically; still a Some.
-            // (Servers are trusted for their own dates; the clamp
-            // above keeps absurd values from blocking forever in
-            // practice because callers cap via max_delay semantics
-            // elsewhere. Parsing itself stays total.)
-            parse_retry_after("Wed, 99 Oct 2015 07:28:00 GMT", 0)
-        );
+        assert!(parse_retry_after("Wed, 99 Oct 2015 07:28:00 GMT", 0).is_some());
     }
 
     #[test]
@@ -334,7 +329,10 @@ mod tests {
         .await;
         assert!(matches!(
             out,
-            Err(PrimeCortexError::ProviderDetailed { status: Some(400), .. })
+            Err(PrimeCortexError::ProviderDetailed {
+                status: Some(400),
+                ..
+            })
         ));
         assert_eq!(*calls.lock().expect("lock"), 1);
         assert!(sleeper.0.lock().expect("lock").is_empty());

@@ -199,7 +199,11 @@ impl OpenAiCompatibleProvider {
             .client
             .clone_client()
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
-        let send = client.post(url).bearer_auth(&self.cfg.api_key).json(body).send();
+        let send = client
+            .post(url)
+            .bearer_auth(&self.cfg.api_key)
+            .json(body)
+            .send();
         let resp = match self.cfg.retry.request_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
@@ -697,10 +701,7 @@ impl Provider for OpenAiCompatibleProvider {
             async move { self.post_once(&url, &body).await }
         })
         .await?;
-        Ok(sse_stream(
-            resp.bytes_stream(),
-            self.cfg.retry.idle_timeout,
-        ))
+        Ok(sse_stream(resp.bytes_stream(), self.cfg.retry.idle_timeout))
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -1287,10 +1288,7 @@ mod tests {
             .chunks(3)
             .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
             .collect();
-        let mut stream = sse_stream(
-            futures::stream::iter(chunks),
-            StdDuration::from_secs(5),
-        );
+        let mut stream = sse_stream(futures::stream::iter(chunks), StdDuration::from_secs(5));
         let mut texts = Vec::new();
         while let Some(ev) = stream.next().await {
             if let Ok(ProviderEvent::TextDelta(t)) = ev {

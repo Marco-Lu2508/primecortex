@@ -33,8 +33,8 @@ use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
 use super::{
-    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason, env_nonempty,
-    parse_tool_arguments,
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    env_nonempty, parse_tool_arguments,
 };
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
@@ -827,11 +827,7 @@ where
     Box::pin(stream::unfold(
         (
             Box::pin(byte_stream)
-                as Pin<
-                    Box<
-                        dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send,
-                    >,
-                >,
+                as Pin<Box<dyn Stream<Item = std::result::Result<bytes::Bytes, E>> + Send>>,
             Vec::<u8>::new(),
             ConverseState::default(),
             std::collections::VecDeque::new(),

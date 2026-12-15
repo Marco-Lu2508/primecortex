@@ -261,18 +261,21 @@ impl Embedder for OpenAiEmbedder {
             if !self.cfg.api_key.is_empty() {
                 req = req.bearer_auth(&self.cfg.api_key);
             }
-            let resp = req.send().await.map_err(|e| PrimeCortexError::ProviderDetailed {
-                status: None,
-                message: format!("embeddings request failed: {e}"),
-            })?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| PrimeCortexError::ProviderDetailed {
+                    status: None,
+                    message: format!("embeddings request failed: {e}"),
+                })?;
             let status = resp.status();
-            let text_body =
-                resp.text()
-                    .await
-                    .map_err(|e| PrimeCortexError::ProviderDetailed {
-                        status: Some(status.as_u16()),
-                        message: format!("embeddings response unreadable: {e}"),
-                    })?;
+            let text_body = resp
+                .text()
+                .await
+                .map_err(|e| PrimeCortexError::ProviderDetailed {
+                    status: Some(status.as_u16()),
+                    message: format!("embeddings response unreadable: {e}"),
+                })?;
             if !status.is_success() {
                 return Err(PrimeCortexError::ProviderDetailed {
                     status: Some(status.as_u16()),

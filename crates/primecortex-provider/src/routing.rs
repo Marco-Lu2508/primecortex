@@ -885,8 +885,8 @@ reasoning_effort = "low"
         // Empty chain fails honestly instead of panicking.
         let fb = FallbackProvider::new(Vec::new());
         assert_eq!(fb.slug(), "fallback");
-        assert!(fb
-            .stream(crate::CompletionRequest {
+        assert!(
+            fb.stream(crate::CompletionRequest {
                 system: String::new(),
                 messages: Vec::new(),
                 tools: Vec::new(),
@@ -895,6 +895,7 @@ reasoning_effort = "low"
                 response_format: None,
             })
             .await
-            .is_err());
+            .is_err()
+        );
     }
 }

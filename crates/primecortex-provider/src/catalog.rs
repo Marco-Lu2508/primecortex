@@ -1635,10 +1635,7 @@ pub fn build_provider_for_wire(
                     (crate::vertex::VertexAuth::StaticBearer(String::new()), None)
                 })
             } else if trimmed_key.is_empty() {
-                (
-                    crate::vertex::VertexAuth::StaticBearer(String::new()),
-                    None,
-                )
+                (crate::vertex::VertexAuth::StaticBearer(String::new()), None)
             } else {
                 (
                     crate::vertex::VertexAuth::StaticBearer(trimmed_key.to_owned()),

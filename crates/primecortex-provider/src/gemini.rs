@@ -31,7 +31,10 @@ use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
 use super::wire_error::{ProviderHttpError, retry_http, status_error_internal};
-use super::{CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason, env_nonempty};
+use super::{
+    CompletionRequest, Provider, ProviderEvent, ToolCallRequest, canonical_finish_reason,
+    env_nonempty,
+};
 use async_trait::async_trait;
 use futures::stream::{self, Stream, StreamExt};
 use primecortex_types::{ContentPart, Message, PrimeCortexError, Result, Role};
@@ -989,7 +992,11 @@ mod tests {
         let evts = parse_chunk(&payload, &mut state);
         assert!(evts.iter().any(|e| matches!(
             e,
-            Ok(ProviderEvent::Done { completion_tokens: Some(15), prompt_tokens: Some(7), .. })
+            Ok(ProviderEvent::Done {
+                completion_tokens: Some(15),
+                prompt_tokens: Some(7),
+                ..
+            })
         )));
     }
 

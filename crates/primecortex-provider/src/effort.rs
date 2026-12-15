@@ -187,8 +187,7 @@ mod tests {
         assert_eq!(max, 8192);
         assert!(budget < max);
         // Small caller max with a small budget still fits.
-        let (max, budget) =
-            anthropic_thinking(EffortLevel::Low, Some(8192), 8192).expect("fits");
+        let (max, budget) = anthropic_thinking(EffortLevel::Low, Some(8192), 8192).expect("fits");
         assert_eq!((max, budget), (8192, 2048));
         // Impossible fit: thinking is omitted (None), never an
         // invalid body with budget >= max.

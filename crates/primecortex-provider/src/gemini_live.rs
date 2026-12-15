@@ -189,8 +189,14 @@ impl std::fmt::Debug for GeminiLiveConfig {
             .field("system_instruction", &self.system_instruction)
             .field("vad_start_sensitivity", &self.vad_start_sensitivity)
             .field("vad_silence_duration_ms", &self.vad_silence_duration_ms)
-            .field("enable_input_transcription", &self.enable_input_transcription)
-            .field("enable_output_transcription", &self.enable_output_transcription)
+            .field(
+                "enable_input_transcription",
+                &self.enable_input_transcription,
+            )
+            .field(
+                "enable_output_transcription",
+                &self.enable_output_transcription,
+            )
             .field("tools", &self.tools)
             .field("ws_url_override", &self.ws_url_override)
             .finish()

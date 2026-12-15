@@ -196,14 +196,8 @@ impl std::fmt::Debug for VertexAuthorizedUser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VertexAuthorizedUser")
             .field("client_id", &self.client_id)
-            .field(
-                "client_secret",
-                &crate::redacted_debug(&self.client_secret),
-            )
-            .field(
-                "refresh_token",
-                &crate::redacted_debug(&self.refresh_token),
-            )
+            .field("client_secret", &crate::redacted_debug(&self.client_secret))
+            .field("refresh_token", &crate::redacted_debug(&self.refresh_token))
             .field("quota_project_id", &self.quota_project_id)
             .field("token_uri", &self.token_uri)
             .finish()
@@ -395,10 +389,7 @@ impl std::fmt::Debug for VertexConfig {
 impl std::fmt::Debug for CachedToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedToken")
-            .field(
-                "access_token",
-                &crate::redacted_debug(&self.access_token),
-            )
+            .field("access_token", &crate::redacted_debug(&self.access_token))
             .field("expires_at_unix", &self.expires_at_unix)
             .finish()
     }
@@ -556,7 +547,8 @@ impl VertexProvider {
                 return Ok(resp);
             }
             let is_401 = resp.status() == reqwest::StatusCode::UNAUTHORIZED;
-            if is_401 && refresh_round == 0 && !matches!(self.cfg.auth, VertexAuth::StaticBearer(_)) {
+            if is_401 && refresh_round == 0 && !matches!(self.cfg.auth, VertexAuth::StaticBearer(_))
+            {
                 self.invalidate_cached_token().await;
                 continue;
             }
@@ -775,10 +767,8 @@ impl VertexProvider {
         // max_tokens > budget_tokens always.
         let thinking = parse_effort(&req.reasoning_effort)?
             .and_then(|level| anthropic_thinking(level, req.max_tokens, 8192));
-        let max_tokens = thinking.map_or_else(
-            || req.max_tokens.unwrap_or(8192),
-            |(max, _budget)| max,
-        );
+        let max_tokens =
+            thinking.map_or_else(|| req.max_tokens.unwrap_or(8192), |(max, _budget)| max);
         let mut body = serde_json::json!({
             "anthropic_version": VERTEX_ANTHROPIC_VERSION,
             "messages": messages,
@@ -840,10 +830,7 @@ impl Provider for VertexProvider {
         let byte_stream = resp
             .bytes_stream()
             .map_err(|e| format!("Vertex stream: {e}"));
-        let frames = sse_frames(with_idle_timeout(
-            byte_stream,
-            self.cfg.retry.idle_timeout,
-        ));
+        let frames = sse_frames(with_idle_timeout(byte_stream, self.cfg.retry.idle_timeout));
         let mut state = VertexStreamState::new(wire);
         if wire == VertexWire::AnthropicClaude {
             for t in &req.tools {
@@ -944,20 +931,20 @@ impl Provider for VertexProvider {
                 .cloned()
                 .unwrap_or_default();
             for item in arr {
-            let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let id = raw_name
-                .rsplit("/models/")
-                .next()
-                .unwrap_or(raw_name)
-                .trim()
-                .to_owned();
-            if id.is_empty() {
-                continue;
-            }
-            out.push(crate::ModelInfo {
-                id,
-                owned_by: Some("google-vertex".to_owned()),
-            });
+                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let id = raw_name
+                    .rsplit("/models/")
+                    .next()
+                    .unwrap_or(raw_name)
+                    .trim()
+                    .to_owned();
+                if id.is_empty() {
+                    continue;
+                }
+                out.push(crate::ModelInfo {
+                    id,
+                    owned_by: Some("google-vertex".to_owned()),
+                });
             }
             page_token = body
                 .get("nextPageToken")
@@ -1042,8 +1029,7 @@ impl VertexStreamState {
                             .get("thoughtsTokenCount")
                             .and_then(|x| x.as_u64())
                             .unwrap_or(0);
-                        self.completion_tokens =
-                            u32::try_from(c.saturating_add(thoughts)).ok();
+                        self.completion_tokens = u32::try_from(c.saturating_add(thoughts)).ok();
                     }
                     if let Some(cr) = u.get("cachedContentTokenCount").and_then(|x| x.as_u64()) {
                         self.cache_read_tokens = u32::try_from(cr).ok();
@@ -1782,8 +1768,7 @@ fn message_to_anthropic_wire(m: &Message) -> Option<serde_json::Value> {
         }
     }
     if !unsigned_thinking.is_empty() {
-        let drop: std::collections::HashSet<usize> =
-            unsigned_thinking.iter().copied().collect();
+        let drop: std::collections::HashSet<usize> = unsigned_thinking.iter().copied().collect();
         blocks = blocks
             .into_iter()
             .enumerate()
@@ -1833,7 +1818,6 @@ fn unix_now_u64() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-
 
 fn b64_std_decode(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -2125,7 +2109,10 @@ mod tests {
             labels: BTreeMap::new(),
             retry: RetryConfig::default(),
         });
-        assert_eq!(mistral.build_body(&req).expect("body")["model"], "mistral-medium-3");
+        assert_eq!(
+            mistral.build_body(&req).expect("body")["model"],
+            "mistral-medium-3"
+        );
 
         let mut mst = VertexStreamState::new(VertexWire::MetaMuseResponses);
         let mut mout = std::collections::VecDeque::new();
@@ -2438,8 +2425,7 @@ mod tests {
         st.ingest(
             &SseFrame {
                 event: None,
-                data: r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#
-                    .to_owned(),
+                data: r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#.to_owned(),
             },
             &mut out,
         );

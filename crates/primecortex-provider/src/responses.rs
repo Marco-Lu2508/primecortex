@@ -160,7 +160,11 @@ impl ResponsesProvider {
             .client
             .clone_client()
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
-        let send = client.post(url).bearer_auth(&self.cfg.api_key).json(body).send();
+        let send = client
+            .post(url)
+            .bearer_auth(&self.cfg.api_key)
+            .json(body)
+            .send();
         let resp = match self.cfg.retry.request_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,

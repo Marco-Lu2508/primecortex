@@ -244,8 +244,7 @@ pub(crate) fn env_nonempty(name: &str) -> Option<String> {
 /// implementation shared by OAuth PKCE and Vertex JWT signing
 /// (D20 dedupe).
 pub(crate) fn base64url_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);

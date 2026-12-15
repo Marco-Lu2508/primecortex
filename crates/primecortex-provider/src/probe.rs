@@ -55,10 +55,13 @@ async fn get_json(
         if !api_key.is_empty() {
             req = req.bearer_auth(api_key);
         }
-        let resp = req.send().await.map_err(|e| PrimeCortexError::ProviderDetailed {
-            status: e.status().map(|s| s.as_u16()),
-            message: format!("{what} request failed: {e}"),
-        })?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PrimeCortexError::ProviderDetailed {
+                status: e.status().map(|s| s.as_u16()),
+                message: format!("{what} request failed: {e}"),
+            })?;
         if !resp.status().is_success() {
             return Err(status_error_internal(resp, what).await.into_prime());
         }
@@ -156,11 +159,9 @@ pub async fn probe_ollama(base_url: &str) -> Result<Vec<OllamaModelInfo>> {
                 _ => Vec::new(),
             }
         };
-        let capabilities =
-            match tokio::time::timeout(PROBE_TIMEOUT, show_attempt).await {
-                Ok(caps) => caps,
-                Err(_) => Vec::new(),
-            };
+        let capabilities: Vec<String> = tokio::time::timeout(PROBE_TIMEOUT, show_attempt)
+            .await
+            .unwrap_or_default();
         out.push(OllamaModelInfo { name, capabilities });
     }
     Ok(out)
