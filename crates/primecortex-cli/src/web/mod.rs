@@ -4619,7 +4619,19 @@ async fn discover_provider_models_handler(
         }
         WireKind::Vertex => {
             let loc = region.unwrap_or_else(|| "global".to_owned());
-            let host = primecortex_provider::vertex::vertex_host_for_location(&loc);
+            let host = format!(
+                "https://{}",
+                primecortex_provider::vertex::vertex_host_for_location(&loc)
+            );
+            let normalized_base = if base_url.trim().is_empty() {
+                host
+            } else if base_url.trim().starts_with("http://")
+                || base_url.trim().starts_with("https://")
+            {
+                base_url.trim().to_owned()
+            } else {
+                format!("https://{}", base_url.trim())
+            };
             let (auth, sa_project) =
                 if !api_key.trim().is_empty() && api_key.trim().starts_with('{') {
                     primecortex_provider::vertex::VertexAuth::from_json_str(&api_key)
@@ -4646,11 +4658,7 @@ async fn discover_provider_models_handler(
                     auth,
                     api_version: primecortex_provider::vertex::DEFAULT_VERTEX_API_VERSION
                         .to_owned(),
-                    endpoint_override: if base_url.trim().is_empty() {
-                        Some(host)
-                    } else {
-                        Some(base_url)
-                    },
+                    endpoint_override: Some(normalized_base),
                     labels: std::collections::BTreeMap::new(),
                     retry: primecortex_provider::retry::RetryConfig::default(),
                 },
@@ -6949,27 +6957,47 @@ struct SkillUpsertRequest {
     raw: String,
 }
 
+fn load_web_skills_registry(
+    state: &WebState,
+) -> Result<primecortex_skills::SkillRegistry, (StatusCode, Json<serde_json::Value>)> {
+    let personal_dir = state.skills_dir.clone().unwrap_or_default();
+    let ws_candidate = std::path::Path::new(&state.cwd)
+        .join(".primecortex")
+        .join("skills");
+    let ws_dir = ws_candidate.is_dir().then_some(ws_candidate);
+    let team_dir = std::env::var("PRIMECORTEX_TEAM_SKILLS_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir());
+    if !personal_dir.is_dir() && ws_dir.is_none() && team_dir.is_none() {
+        return Ok(primecortex_skills::SkillRegistry::new());
+    }
+    primecortex_skills::SkillRegistry::load_layered(
+        &personal_dir,
+        ws_dir.as_deref(),
+        team_dir.as_deref(),
+    )
+    .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
+}
+
 async fn list_skills(
     State(state): State<Arc<WebState>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let Some(dir) = &state.skills_dir else {
-        return Ok(Json(serde_json::json!({"skills": []})));
-    };
-    if !dir.exists() {
-        return Ok(Json(serde_json::json!({"skills": []})));
-    }
-    let reg = primecortex_skills::SkillRegistry::load_dir(dir)
-        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let reg = load_web_skills_registry(&state)?;
     let rows: Vec<serde_json::Value> = reg
         .names()
         .into_iter()
         .filter_map(|n| reg.get(&n))
         .map(|doc| {
+            let layer = format!("{:?}", reg.layer_of(&doc.name)).to_lowercase();
             serde_json::json!({
                 "name": doc.name,
                 "description": doc.description,
                 "status": format!("{:?}", doc.status).to_lowercase(),
                 "scope": doc.scope,
+                "layer": layer,
                 "eval_score": doc.eval_score,
             })
         })
@@ -6981,24 +7009,19 @@ async fn get_skill(
     State(state): State<Arc<WebState>>,
     AxPath(name): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let Some(dir) = &state.skills_dir else {
-        return Err(err_json(
-            StatusCode::NOT_FOUND,
-            "skills directory not attached",
-        ));
-    };
-    let reg = primecortex_skills::SkillRegistry::load_dir(dir)
-        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    let reg = load_web_skills_registry(&state)?;
     let Some(doc) = reg.get(&name) else {
         return Err(err_json(
             StatusCode::NOT_FOUND,
             &format!("unknown skill `{name}`"),
         ));
     };
+    let layer = format!("{:?}", reg.layer_of(&doc.name)).to_lowercase();
     Ok(Json(serde_json::json!({
         "name": doc.name,
         "description": doc.description,
         "status": format!("{:?}", doc.status).to_lowercase(),
+        "layer": layer,
         "raw": primecortex_skills::render_skill_md(doc),
     })))
 }
