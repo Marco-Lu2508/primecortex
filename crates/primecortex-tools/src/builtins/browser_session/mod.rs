@@ -1,0 +1,120 @@
+//! Persistent, ultra-fast pure-Rust CDP browser sessions: model-facing
+//! `browser.open` (ephemeral), `browser.open_profile` (persistent named
+//! profile), `browser.snapshot`, `browser.eval`, `browser.screenshot`,
+//! `browser.close` here (interaction goes through `browser.cua`); the internal
+//! `web_browser_*` functions serve the web UI route unchanged.
+//!
+//! Zero Playwright, zero Node.js: speaks Chrome DevTools Protocol directly over
+//! `tokio-tungstenite` WebSockets to a locally configured Chromium binary
+//! (`PRIMECORTEX_CHROMIUM`, or auto-detected `chromium`/`google-chrome`).
+//!
+//! Key upgrades over stateless `browser.fetch`/`click`:
+//! - **Stateful sessions** keyed by agent `session_id`: cookies, logins, tabs,
+//!   and optional persistent `profile_dir` survive across turns.
+//! - **Stealth CDP init script** (`Page.addScriptToEvaluateOnNewDocument`):
+//!   masks `navigator.webdriver`, sets realistic `navigator.languages`/`plugins`,
+//!   and normalizes headless automation fingerprints.
+//! - **Compact Accessibility-Tree snapshot with `@e1`, `@e2` refs**:
+//!   `browser.snapshot` returns interactive elements with refs and CSS-pixel
+//!   boxes (the `@eN` scheme of the session snapshot).
+//!
+//! Layout: `types` (wire types + stealth script), `conn`/`conn_api` (CDP
+//! actor), `session` (session state + registry), `launch`/`profile`
+//! (Chromium launch, Xvfb, profile dirs), `web_api`/`render`/`input`/
+//! `view`/`tabs` (`web_browser_*` surface), `tools`/`tools_extra` (Tool
+//! impls), `human` (paced input), `frames`/`banner` (OOPIF, consent, AX
+//! refs). Every name previously at `browser_session::*` is re-exported
+//! here unchanged.
+
+pub(crate) use futures::{SinkExt, StreamExt};
+pub(crate) use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
+pub(crate) use std::collections::HashMap;
+pub(crate) use std::path::PathBuf;
+pub(crate) use std::process::{Child, Command, Stdio};
+pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) use std::sync::{Arc, Mutex, OnceLock};
+pub(crate) use std::time::Duration;
+pub(crate) use tokio::net::TcpStream;
+pub(crate) use tokio::sync::{mpsc, oneshot, watch};
+pub(crate) use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+
+pub(crate) use super::browser_cdp::{
+    chromium_argv, chromium_env, discover_page, ephemeral_profile_dir, extract_rendered_text,
+    free_port,
+};
+pub(crate) use super::browser_guard::{box_from_content_quad, strip_control_chars};
+pub(crate) use super::path::{
+    optional_bool, optional_string, optional_usize, required_string, resolve_confined,
+};
+pub(crate) use super::web_http::{guard_url, parse_http_url};
+pub(crate) use crate::{Tool, ToolContext};
+
+mod banner;
+mod conn;
+mod conn_api;
+mod frames;
+mod human;
+mod input;
+mod launch;
+mod profile;
+mod render;
+mod session;
+mod tabs;
+mod tools;
+mod tools_extra;
+mod types;
+mod view;
+mod web_api;
+
+pub use frames::extract_interactive_ax_refs;
+pub use input::{
+    web_browser_action, web_browser_frame, web_browser_key, web_browser_key_fast,
+    web_browser_mouse, web_browser_mouse_fast, web_browser_navigate,
+};
+pub use launch::web_browser_available;
+pub use tabs::{
+    web_browser_close, web_browser_close_tab, web_browser_new_tab, web_browser_switch_tab,
+    web_browser_tabs,
+};
+pub use tools::{BrowserOpenProfileTool, BrowserOpenTool, BrowserSnapshotTool};
+pub use tools_extra::{BrowserCloseTool, BrowserEvalTool, BrowserScreenshotTool};
+pub use types::{
+    AxRef, BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket,
+    BrowserSessionInfo, BrowserTabInfo, STEALTH_INIT_SCRIPT,
+};
+pub use view::{
+    web_browser_cursor_at, web_browser_resize, web_browser_resize_dpr,
+    web_browser_subscribe_cursor, web_browser_subscribe_stream,
+};
+pub use web_api::{web_browser_list, web_browser_open};
+
+pub(crate) use banner::try_dismiss_consent_banner;
+pub(crate) use conn::CdpConn;
+pub(crate) use conn_api::{decode_base64_std, decode_base64_std_pub};
+pub(crate) use frames::{
+    collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset,
+    is_consent_accept_label,
+};
+pub(crate) use human::{
+    human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
+};
+pub(crate) use launch::{
+    ensure_x11_display, find_chromium_binary, launch_isolated_session, reclaim_stale_profile_locks,
+};
+#[cfg(test)]
+pub(crate) use profile::resolve_browser_data_dir;
+pub(crate) use profile::{browser_profile_data_dir, resolve_profile_dir, validate_profile_name};
+pub(crate) use render::fetch_rendered_via_session;
+pub(crate) use session::{
+    BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
+    session_key, sessions_table,
+};
+pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
+pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
+pub(crate) use view::{attach_session_to_target, fetch_page_targets};
+
+#[cfg(test)]
+pub(crate) use session::plant_fake_shared_session;
+
+#[cfg(test)]
+mod tests;
