@@ -72,6 +72,12 @@ pub struct RoutineSpec {
     /// Whether this routine is active.
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Opt-in only: also accept the legacy body-only HMAC form
+    /// (no timestamp, replayable forever). Default `false`: webhook
+    /// signatures must cover `timestamp.body` inside the ±300 s
+    /// window (see [`verify_webhook_hmac_at`]).
+    #[serde(default)]
+    pub legacy_signature: bool,
     /// Last execution timestamp (Unix seconds).
     #[serde(default)]
     pub last_run_at: Option<i64>,
@@ -223,8 +229,17 @@ impl RoutineStore {
 
 /// Constant-time HMAC-SHA256 verification for webhook signatures
 /// (`sha256=<hex>` or raw `<hex>`).
+///
+/// This is the *legacy* body-only form: signatures are replayable
+/// without expiry. Webhook endpoints must prefer
+/// [`verify_webhook_hmac_at`]; this entry point is kept for the
+/// explicit `legacy_signature = true` opt-in and direct callers.
 #[must_use]
 pub fn verify_webhook_hmac(secret: &str, body: &[u8], signature_header: &str) -> bool {
+    verify_hmac_bytes(secret, body, signature_header)
+}
+
+fn verify_hmac_bytes(secret: &str, payload: &[u8], signature_header: &str) -> bool {
     let hex_str = signature_header
         .trim()
         .strip_prefix("sha256=")
@@ -235,8 +250,64 @@ pub fn verify_webhook_hmac(secret: &str, body: &[u8], signature_header: &str) ->
     let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
         return false;
     };
-    mac.update(body);
+    mac.update(payload);
     mac.verify_slice(&sig_bytes).is_ok()
+}
+
+/// Maximum accepted clock skew (seconds) for webhook timestamps.
+pub const SIGNATURE_MAX_SKEW_SECS: i64 = 300;
+
+/// Timestamp-bound webhook verification: the signature must cover
+/// `"{timestamp}." + body` exactly, and `timestamp` (unix seconds,
+/// parsed from the `x-primecortex-timestamp` header value or a
+/// `t=…` entry) must lie within ±[`SIGNATURE_MAX_SKEW_SECS`] of
+/// `now_unix`. A missing/unparseable timestamp, an out-of-window
+/// timestamp, or a body-only (legacy) signature all fail when
+/// `legacy` is false.
+///
+/// Senders: `timestamp = <unix seconds>` header plus
+/// `x-hub-signature-256: sha256=<hex of HMAC(secret, "{ts}.{body}")>`.
+#[must_use]
+pub fn verify_webhook_hmac_at(
+    secret: &str,
+    body: &[u8],
+    signature_header: &str,
+    timestamp_header: Option<&str>,
+    now_unix: i64,
+    legacy: bool,
+) -> bool {
+    if legacy && verify_hmac_bytes(secret, body, signature_header) {
+        return true;
+    }
+    let Some(ts_raw) = timestamp_header else {
+        return false;
+    };
+    let Some(ts) = parse_signature_timestamp(ts_raw) else {
+        return false;
+    };
+    if ts.abs_diff(now_unix) > SIGNATURE_MAX_SKEW_SECS as u64 {
+        return false;
+    }
+    let mut payload = format!("{ts}.").into_bytes();
+    payload.extend_from_slice(body);
+    verify_hmac_bytes(secret, &payload, signature_header)
+}
+
+/// Parse a webhook timestamp header: either a bare unix-seconds
+/// integer or a `t=<unix>[,...]` form (Stripe-style).
+#[must_use]
+pub fn parse_signature_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        return Some(ts);
+    }
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("t=") {
+            return value.trim().parse::<i64>().ok();
+        }
+    }
+    None
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
@@ -580,6 +651,89 @@ mod tests {
         assert!(!verify_webhook_hmac(secret, body, "sha256=deadbeef"));
     }
 
+    fn sign(secret: &str, payload: &[u8]) -> String {
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(payload);
+        let sig_bytes = mac.finalize().into_bytes();
+        let hex: String = sig_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256={hex}")
+    }
+
+    #[test]
+    fn timestamp_bound_hmac_rejects_replay_and_outside_window() {
+        let secret = "super-secret-key";
+        let body = br#"{"event":"push"}"#;
+        let now: i64 = 1_700_000_000;
+
+        // Fresh timestamp-bound signature verifies.
+        let ts = now - 60;
+        let mut payload = format!("{ts}.").into_bytes();
+        payload.extend_from_slice(body);
+        let sig = sign(secret, &payload);
+        assert!(verify_webhook_hmac_at(
+            secret,
+            body,
+            &sig,
+            Some(&ts.to_string()),
+            now,
+            false
+        ));
+        // t=… header form parses too.
+        assert!(verify_webhook_hmac_at(
+            secret,
+            body,
+            &sig,
+            Some(&format!("t={ts}")),
+            now,
+            false
+        ));
+
+        // Replayed after the window closed: rejected.
+        assert!(!verify_webhook_hmac_at(
+            secret,
+            body,
+            &sig,
+            Some(&ts.to_string()),
+            now + 301,
+            false
+        ));
+        // Far-future timestamp: rejected.
+        assert!(!verify_webhook_hmac_at(
+            secret,
+            body,
+            &sig,
+            Some(&(now + 301).to_string()),
+            now,
+            false
+        ));
+        // Missing timestamp: rejected (the old body-only acceptance).
+        assert!(!verify_webhook_hmac_at(
+            secret, body, &sig, None, now, false
+        ));
+
+        // Legacy body-only signature: rejected by default, accepted
+        // only behind the explicit legacy opt-in.
+        let legacy_sig = sign(secret, body);
+        assert!(!verify_webhook_hmac_at(
+            secret,
+            body,
+            &legacy_sig,
+            None,
+            now,
+            false
+        ));
+        assert!(verify_webhook_hmac_at(
+            secret,
+            body,
+            &legacy_sig,
+            None,
+            now,
+            true
+        ));
+        // The legacy helper itself still verifies the old form.
+        assert!(verify_webhook_hmac(secret, body, &legacy_sig));
+    }
+
     #[test]
     fn routine_store_and_plugin_store_work_end_to_end() {
         let dir = std::env::temp_dir().join(format!("pc-routines-{}", uuid::Uuid::new_v4()));
@@ -596,6 +750,7 @@ mod tests {
                 prompt: "Summarize {{payload}}".into(),
                 cwd: None,
                 enabled: true,
+                legacy_signature: false,
                 last_run_at: None,
                 run_count: 0,
             })
