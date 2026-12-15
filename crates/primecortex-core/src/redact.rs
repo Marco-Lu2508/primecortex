@@ -28,6 +28,18 @@ pub const REDACTED: &str = "[REDACTED]";
 const PATTERNS: &[(&str, &str)] = &[
     (r#"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]{8,}"#, "$1[REDACTED]"),
     (
+        r#"(?i)(authorization\s*:\s*(?:basic|bearer)\s+)[^\s"',\]}]+"#,
+        "$1[REDACTED]",
+    ),
+    (
+        r#"(?i)((?:aws[_-]?secret(?:[_-]?access[_-]?key)?|aws[_-]?session[_-]?token)\s*[:=]\s*"?)[^\s"',\]}]+"#,
+        "$1[REDACTED]",
+    ),
+    (
+        r#"(?i)("(?:token|api[_-]?key|password|secret|access[_-]?token|refresh[_-]?token)"\s*:\s*")[^"]*"#,
+        "$1[REDACTED]",
+    ),
+    (
         r#"(?i)(api[_-]?key\s*[:=]\s*"?)[^\s"',\]}]+"#,
         "$1[REDACTED]",
     ),
@@ -75,7 +87,39 @@ pub fn redact_str(input: &str) -> String {
     out
 }
 
+/// JSON object keys whose bare string values are credentials by
+/// definition (spec T7B item 9: `token`, `api_key`, `password`,
+/// `secret`, `access_token`, `refresh_token` — `-`/`_` and case
+/// variants of the multi-word keys included). [`redact_value`]
+/// replaces the whole value for these keys instead of relying on
+/// assignment-shaped patterns inside the string.
+const SECRET_VALUE_KEYS: &[&str] = &[
+    "token",
+    "api_key",
+    "api-key",
+    "apikey",
+    "password",
+    "secret",
+    "access_token",
+    "access-token",
+    "accesstoken",
+    "refresh_token",
+    "refresh-token",
+    "refreshtoken",
+];
+
+fn is_secret_value_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SECRET_VALUE_KEYS.contains(&lower.as_str())
+}
+
 /// Recursively redact every string in a JSON value (object keys too).
+///
+/// For object keys in [`SECRET_VALUE_KEYS`], a string value is
+/// replaced wholesale with [`REDACTED`] — a bare JSON value under a
+/// known secret key is a credential even though it has no
+/// assignment shape. Non-string values under those keys are left
+/// untouched (a numeric `token: 3` is a counter, not a credential).
 #[must_use]
 pub fn redact_value(value: &Value) -> Value {
     match value {
@@ -83,7 +127,14 @@ pub fn redact_value(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(redact_value).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (redact_str(k), redact_value(v)))
+                .map(|(k, v)| {
+                    let v = if is_secret_value_key(k) && v.is_string() {
+                        Value::String(REDACTED.to_owned())
+                    } else {
+                        redact_value(v)
+                    };
+                    (redact_str(k), v)
+                })
                 .collect(),
         ),
         other => other.clone(),
@@ -117,7 +168,7 @@ mod tests {
         // Positive controls below would silently pass if a pattern failed
         // to compile and got dropped; pin the count instead.
         assert_eq!(compiled().len(), PATTERNS.len());
-        assert_eq!(PATTERNS.len(), 12);
+        assert_eq!(PATTERNS.len(), 15);
     }
 
     #[test]
@@ -167,9 +218,9 @@ mod tests {
     #[test]
     fn redact_value_recurses_objects_and_arrays() {
         // Assignment-shaped values are masked; object keys are redacted
-        // too, but a bare value under a "token" key is not an assignment
-        // shape — shape-based redaction is defence in depth, and this
-        // test pins exactly that boundary instead of overclaiming.
+        // too, and a bare value under a known secret key ("token") is a
+        // credential by definition — replaced wholesale (spec T7B item 9,
+        // previously pinned as a known gap).
         let v = serde_json::json!({
             "nested": [{"note": "token=abc-def-ghi-jkl"}, "plain", "api_key=fakevalue12345"],
             "count": 3,
@@ -179,13 +230,53 @@ mod tests {
         let text = out.to_string();
         assert!(!text.contains("abc-def-ghi-jkl"), "{text}");
         assert!(!text.contains("fakevalue12345"), "{text}");
+        assert!(!text.contains("barevalue-not-assignment-shape"), "{text}");
         assert!(text.contains("[REDACTED]"), "{text}");
         assert_eq!(out["count"], serde_json::json!(3));
         assert_eq!(out["nested"][1], serde_json::json!("plain"));
-        assert_eq!(
-            out["token"],
-            serde_json::json!("barevalue-not-assignment-shape")
-        );
+        assert_eq!(out["token"], serde_json::json!("[REDACTED]"));
+    }
+
+    #[test]
+    fn masks_aws_secret_assignments_and_basic_auth() {
+        let out = redact_str("AWS_SECRET_ACCESS_KEY=fake-aws-secret-value-123");
+        assert!(!out.contains("fake-aws-secret-value-123"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+
+        let out = redact_str("aws_secret_access_key: fake-aws-secret-value-456");
+        assert!(!out.contains("fake-aws-secret-value-456"), "{out}");
+
+        let out = redact_str("Authorization: Basic ZmFrZS1iYXNpYy1jcmVkcw==");
+        assert!(!out.contains("ZmFrZS1iYXNpYy1jcmVkcw"), "{out}");
+        assert!(out.contains("Basic [REDACTED]"), "{out}");
+    }
+
+    #[test]
+    fn bare_json_values_under_secret_keys_are_redacted() {
+        // In serialized JSON text the bare-value pattern keyed on the
+        // quoted key covers it; in a Value the key-based rule covers it.
+        let text = r#"{"token":"bare-json-secret-1","api_key":"bare-json-secret-2","note":"open"}"#;
+        let out = redact_str(text);
+        assert!(!out.contains("bare-json-secret-1"), "{out}");
+        assert!(!out.contains("bare-json-secret-2"), "{out}");
+        assert!(out.contains("\"open\""), "{out}");
+
+        let v = serde_json::json!({
+            "access_token": "bare-access-1",
+            "refresh_token": "bare-refresh-1",
+            "password": "bare-pass-1",
+            "secret": "bare-secret-1",
+            "API_KEY": "bare-upper-1",
+            "token_count": 42,
+            "nested": {"token": "bare-nested-1"},
+        });
+        let out = redact_value(&v);
+        let text = out.to_string();
+        for leaked in ["bare-access-1", "bare-refresh-1", "bare-pass-1", "bare-secret-1", "bare-upper-1", "bare-nested-1"] {
+            assert!(!text.contains(leaked), "secret key value must be redacted: {text}");
+        }
+        // Non-secret keys and non-string values are untouched.
+        assert_eq!(out["token_count"], serde_json::json!(42));
     }
 
     #[test]

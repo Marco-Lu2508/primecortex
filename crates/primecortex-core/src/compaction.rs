@@ -409,18 +409,18 @@ pub fn compact(history: Vec<Message>, target_messages: usize) -> Vec<Message> {
     }
     let keep_head = 1usize;
     let keep_tail = target_messages.saturating_sub(2).max(1);
-    let split = history.len().saturating_sub(keep_tail);
+    // Split only at a turn boundary: never orphan a ToolResult from
+    // the assistant message carrying its ToolCall (see
+    // `turn_boundary_start`).
+    let split = turn_boundary_start(&history, history.len().saturating_sub(keep_tail), keep_head);
     let (head, tail) = history.split_at(split.min(history.len()));
     let head = &head[..head.len().min(keep_head.max(1))];
     let middle = &history[head.len()..split];
     let mut summary = String::from("[context compacted]\n");
     for m in middle {
-        let text = m.plain_text();
+        let text = render_message_for_summary(m, 500);
         if !text.is_empty() {
-            // Cap one quoted turn so a huge tool result cannot make the
-            // "summary" larger than what it replaces.
-            let capped: String = text.chars().take(500).collect();
-            summary.push_str(&capped);
+            summary.push_str(&text);
             summary.push('\n');
         }
     }
@@ -442,12 +442,135 @@ fn split_history(
         head_end += 1;
     }
     // Never fold the head into the middle, and never let the tail eat
-    // the head: the middle is everything between them.
-    let tail_start = history.len().saturating_sub(keep_recent).max(head_end);
+    // the head: the middle is everything between them. The tail cut
+    // additionally snaps back to a turn boundary so a ToolResult is
+    // never separated from its ToolCall (see `turn_boundary_start`).
+    let tail_start_raw = history.len().saturating_sub(keep_recent).max(head_end);
+    let tail_start = turn_boundary_start(history, tail_start_raw, head_end);
     let head = history[..head_end].to_vec();
     let middle = history[head_end..tail_start].to_vec();
     let tail = history[tail_start..].to_vec();
     (head, middle, tail)
+}
+
+/// Per-part cap (chars) for the summarizer transcript and the quoted
+/// fallback summaries: one huge tool result must not blow up the
+/// summary that replaces it.
+const TRANSCRIPT_PART_CAP: usize = 500;
+
+fn cap_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// Render one content part for a compaction summary/transcript.
+///
+/// Every part type that carries meaning contributes: text and
+/// thinking verbatim (capped), tool calls as
+/// `[tool call <name> id=<id>] <redacted args JSON>` and tool results
+/// as `[tool result <name> id=<id> error=<bool>] <redacted content
+/// JSON>` (both capped per part; `_vision_image_data_url` base64 is
+/// dropped — it is transport payload, not transcript meaning).
+/// Media parts render as an honest placeholder; opaque thought
+/// signatures carry no summarizable meaning and render nothing.
+fn render_part_for_summary(part: &ContentPart) -> Option<String> {
+    match part {
+        ContentPart::Text { text } => Some(cap_chars(text, TRANSCRIPT_PART_CAP)),
+        ContentPart::Thinking { text } if !text.trim().is_empty() => Some(format!(
+            "[thinking] {}",
+            cap_chars(text, TRANSCRIPT_PART_CAP)
+        )),
+        ContentPart::Thinking { .. } => None,
+        ContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+        } => Some(format!(
+            "[tool call {name} id={id}] {}",
+            cap_chars(
+                &crate::redact::redact_value(arguments).to_string(),
+                TRANSCRIPT_PART_CAP
+            )
+        )),
+        ContentPart::ToolResult {
+            tool_call_id,
+            name,
+            content,
+            is_error,
+        } => {
+            let mut cleaned = content.clone();
+            if let Some(obj) = cleaned.as_object_mut() {
+                obj.remove("_vision_image_data_url");
+            }
+            Some(format!(
+                "[tool result {name} id={tool_call_id} error={is_error}] {}",
+                cap_chars(
+                    &crate::redact::redact_value(&cleaned).to_string(),
+                    TRANSCRIPT_PART_CAP
+                )
+            ))
+        }
+        ContentPart::Media { mime_type, .. } => {
+            Some(format!("[media {mime_type} omitted from summary]"))
+        }
+        ContentPart::ThoughtSignature { .. } => None,
+    }
+}
+
+/// Render one message (all parts) for a quoted summary, capped at
+/// `cap` chars total.
+fn render_message_for_summary(message: &Message, cap: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for part in &message.content {
+        if let Some(line) = render_part_for_summary(part)
+            && !line.trim().is_empty()
+        {
+            lines.push(line);
+        }
+    }
+    cap_chars(&lines.join("\n"), cap)
+}
+
+/// Snap a fold cut at `start` back/forward to a turn boundary.
+///
+/// A cut is boundary-safe when the tail does not start with a
+/// `Role::Tool` message: such a result belongs to the assistant
+/// message carrying its `ToolCall`, and separating the pair would
+/// orphan the result (providers reject or misread that shape).
+/// When the naive cut lands on a tool result, the cut moves back to
+/// the assistant message holding the matching call, so the pair
+/// stays verbatim together in the tail. When the input history is
+/// already orphaned (no matching call exists before the cut), the
+/// cut moves forward past the consecutive tool results instead, so
+/// they are folded into the middle rather than kept as orphans.
+/// `min_start` (the kept head) is never crossed downward.
+fn turn_boundary_start(history: &[Message], start: usize, min_start: usize) -> usize {
+    let start = start.min(history.len());
+    if start >= history.len() || history[start].role != Role::Tool {
+        return start.max(min_start).min(history.len());
+    }
+    let tool_call_id = history[start..].iter().find_map(|m| {
+        m.content.iter().find_map(|p| match p {
+            ContentPart::ToolResult { tool_call_id, .. } => Some(tool_call_id.clone()),
+            _ => None,
+        })
+    });
+    let call_idx = tool_call_id.and_then(|id| {
+        history[..start].iter().rposition(|m| {
+            m.content.iter().any(
+                |p| matches!(p, ContentPart::ToolCall { id: cid, .. } if *cid == id),
+            )
+        })
+    });
+    match call_idx {
+        Some(idx) if idx >= min_start => idx,
+        _ => {
+            let mut folded = start;
+            while folded < history.len() && history[folded].role == Role::Tool {
+                folded += 1;
+            }
+            folded
+        }
+    }
 }
 
 /// Render the middle turns as a plain-text transcript for the summarizer.
@@ -460,12 +583,15 @@ fn render_transcript(middle: &[Message]) -> String {
             Role::Assistant => "assistant",
             Role::Tool => "tool",
         };
-        let text = m.plain_text();
-        if !text.is_empty() {
-            out.push_str(role);
-            out.push_str(": ");
-            out.push_str(&text);
-            out.push('\n');
+        for part in &m.content {
+            if let Some(rendered) = render_part_for_summary(part)
+                && !rendered.trim().is_empty()
+            {
+                out.push_str(role);
+                out.push_str(": ");
+                out.push_str(&rendered);
+                out.push('\n');
+            }
         }
     }
     out
@@ -696,10 +822,9 @@ fn fallback_outcome(
         if summary.len() >= FALLBACK_SUMMARY_CAP {
             break;
         }
-        let text = m.plain_text();
+        let text = render_message_for_summary(m, FALLBACK_TURN_CAP);
         if !text.is_empty() {
-            let capped: String = text.chars().take(FALLBACK_TURN_CAP).collect();
-            summary.push_str(&capped);
+            summary.push_str(&text);
             summary.push('\n');
         }
     }
@@ -804,6 +929,45 @@ mod tests {
             Err(PrimeCortexError::Provider(
                 "boom: compactor down".to_owned(),
             ))
+        }
+    }
+
+    /// Provider that captures the joined request messages (the
+    /// summarizer transcript) and replies with fixed text.
+    struct CaptureProvider {
+        captured: Arc<std::sync::Mutex<Vec<String>>>,
+        reply: String,
+    }
+    #[async_trait]
+    impl Provider for CaptureProvider {
+        fn slug(&self) -> &str {
+            "capture"
+        }
+        fn default_model(&self) -> &str {
+            "capture-model"
+        }
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>>
+        {
+            let joined: String = req
+                .messages
+                .iter()
+                .map(|m| m.plain_text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Ok(mut g) = self.captured.lock() {
+                g.push(joined);
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(ProviderEvent::TextDelta(self.reply.clone())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ])))
         }
     }
 
@@ -1024,6 +1188,204 @@ mod tests {
         assert_eq!(cap_summary("abcdef", 3), "abc");
         assert_eq!(cap_summary("abcdef", 0), "");
         assert_eq!(cap_summary("abc", 10), "abc");
+    }
+
+    fn tool_call_message(id: &str, name: &str, arguments: serde_json::Value) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            }],
+        }
+    }
+
+    fn tool_result_message(
+        id: &str,
+        name: &str,
+        content: serde_json::Value,
+    ) -> Message {
+        Message {
+            role: Role::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: id.to_owned(),
+                name: name.to_owned(),
+                content,
+                is_error: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn transcript_sees_tool_calls_and_results_capped_and_redacted() {
+        let long_tail = format!("{}ENDMARKER", "y".repeat(2_000));
+        let middle = vec![
+            Message::user("read the file"),
+            tool_call_message(
+                "c1",
+                "fs.read",
+                serde_json::json!({"path": "keep.txt", "api_key": "fake-secret-value-123"}),
+            ),
+            tool_result_message(
+                "c1",
+                "fs.read",
+                serde_json::json!({
+                    "text": format!("RESULT-MARKER {long_tail}"),
+                    "_vision_image_data_url": "data:image/png;base64,QUJDREVGRw==",
+                }),
+            ),
+        ];
+        let rendered = render_transcript(&middle);
+        assert!(rendered.contains("[tool call fs.read id=c1]"), "{rendered}");
+        assert!(rendered.contains("keep.txt"), "{rendered}");
+        assert!(rendered.contains("[tool result fs.read id=c1"), "{rendered}");
+        assert!(rendered.contains("RESULT-MARKER"), "{rendered}");
+        assert!(
+            !rendered.contains("fake-secret-value-123"),
+            "secrets must be redacted before summarization: {rendered}"
+        );
+        assert!(
+            !rendered.contains("QUJDREVGRw=="),
+            "vision base64 must be dropped: {rendered}"
+        );
+        assert!(
+            !rendered.contains("ENDMARKER"),
+            "per-part cap must truncate the long result: {rendered}"
+        );
+    }
+
+    #[test]
+    fn split_history_never_orphans_a_tool_result() {
+        // Naive keep_recent=5 cut lands exactly on the tool result
+        // (index 3); the cut must snap back to its call (index 2).
+        let history = vec![
+            Message::system("s"),
+            Message::user("u1"),
+            tool_call_message("c1", "fs.read", serde_json::json!({"path": "a.txt"})),
+            tool_result_message("c1", "fs.read", serde_json::json!({"text": "body"})),
+            Message::user("u2"),
+            Message::user("a2"),
+            Message::user("u3"),
+            Message::user("a3"),
+        ];
+        let (_head, middle, tail) = split_history(&history, 5);
+        assert_eq!(middle.len(), 1, "only u1 folds");
+        assert_eq!(tail[0].role, Role::Assistant, "tail starts at the call");
+        assert!(
+            tail[0]
+                .content
+                .iter()
+                .any(|p| matches!(p, ContentPart::ToolCall { .. })),
+            "tail head must carry the call: {tail:?}"
+        );
+        assert_eq!(tail[1].role, Role::Tool, "result follows its call");
+
+        // Parallel calls: naive cut on the SECOND result still snaps
+        // back to the single assistant message holding both calls.
+        let history = vec![
+            Message::system("s"),
+            Message::user("u1"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentPart::ToolCall {
+                        id: "c1".to_owned(),
+                        name: "fs.read".to_owned(),
+                        arguments: serde_json::json!({"path": "a.txt"}),
+                    },
+                    ContentPart::ToolCall {
+                        id: "c2".to_owned(),
+                        name: "fs.read".to_owned(),
+                        arguments: serde_json::json!({"path": "b.txt"}),
+                    },
+                ],
+            },
+            tool_result_message("c1", "fs.read", serde_json::json!({"text": "a"})),
+            tool_result_message("c2", "fs.read", serde_json::json!({"text": "b"})),
+            Message::user("u2"),
+            Message::user("a2"),
+        ];
+        let (_head, _middle, tail) = split_history(&history, 3);
+        assert_eq!(tail[0].role, Role::Assistant, "tail starts at the calls");
+        assert_eq!(tail.len(), 5, "both results stay with their calls");
+    }
+
+    #[test]
+    fn legacy_compact_cut_between_call_and_result_snaps_back() {
+        // target 6 -> keep_tail 4 -> naive split at index 3, the tool
+        // result. The pair must stay together in the kept tail.
+        let history = vec![
+            Message::system("s"),
+            Message::user("u1"),
+            tool_call_message("c1", "fs.read", serde_json::json!({"path": "a.txt"})),
+            tool_result_message("c1", "fs.read", serde_json::json!({"text": "body"})),
+            Message::user("u2"),
+            Message::user("a2"),
+            Message::user("u3"),
+        ];
+        let out = compact(history, 6);
+        assert_eq!(out[0].role, Role::System);
+        assert_eq!(out[2].role, Role::Assistant, "call kept verbatim: {out:?}");
+        assert_eq!(out[3].role, Role::Tool, "result kept with its call");
+        assert!(
+            out[1].plain_text().contains("context compacted"),
+            "index 1 is the folded summary: {:?}",
+            out.iter().map(|m| m.plain_text()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn summarizer_transcript_includes_tool_parts_and_output_has_no_orphans() {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let compactor = Compactor::with_providers(
+            vec![Arc::new(CaptureProvider {
+                captured: Arc::clone(&captured),
+                reply: "folded summary".to_owned(),
+            })],
+            CompactionConfig::with_budget(200, 4),
+        );
+        let mut history = long_history(6, 30);
+        history.insert(
+            3,
+            tool_call_message(
+                "c9",
+                "fs.read",
+                serde_json::json!({"path": "keep.txt", "api_key": "fake-secret-value-123"}),
+            ),
+        );
+        history.insert(
+            4,
+            tool_result_message("c9", "fs.read", serde_json::json!({"text": "RESULT-MARKER"})),
+        );
+        let out = compactor.compact_if_needed(history).await;
+        assert_eq!(out.mode, CompactionMode::Summarized, "{out:?}");
+        let seen = captured.lock().expect("captured").clone();
+        assert_eq!(seen.len(), 1, "one summarizer call: {seen:?}");
+        assert!(seen[0].contains("[tool call fs.read id=c9]"), "{}", seen[0]);
+        assert!(seen[0].contains("RESULT-MARKER"), "{}", seen[0]);
+        assert!(
+            !seen[0].contains("fake-secret-value-123"),
+            "secret must not reach the summarizer: {}",
+            seen[0]
+        );
+        // No orphaned tool result anywhere in the output: every
+        // result's call appears earlier in the same history.
+        let mut call_ids: Vec<String> = Vec::new();
+        for m in &out.history {
+            for part in &m.content {
+                match part {
+                    ContentPart::ToolCall { id, .. } => call_ids.push(id.clone()),
+                    ContentPart::ToolResult { tool_call_id, .. } => {
+                        assert!(
+                            call_ids.contains(tool_call_id),
+                            "orphaned tool result {tool_call_id} in output"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     const SAFETY_SENTENCE: &str =

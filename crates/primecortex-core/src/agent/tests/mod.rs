@@ -10,6 +10,7 @@ mod learning;
 mod ledger;
 mod lessons;
 mod parallel_security;
+mod perf_probe;
 mod refine;
 mod stall;
 mod subtraj;
