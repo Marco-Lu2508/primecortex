@@ -35,7 +35,11 @@ function highlightCode(escaped) {
 
 function renderMarkdown(text) {
   const blocks = [];
-  let raw = escapeHtml(text || "");
+  // escapeHtml now escapes backticks (C11); fence/inline-code matching
+  // below needs literal backticks, so park them behind a private-use
+  // sentinel across the escape step and restore right after.
+  const BT = "\uE000";
+  let raw = escapeHtml((text || "").replace(/`/g, BT)).replaceAll(BT, "`");
   raw = raw.replace(/```([\w-]*)\n([\s\S]*?)```\n?/g, (_, lang, code) => {
     const idx = blocks.length;
     const label = lang || "code";
