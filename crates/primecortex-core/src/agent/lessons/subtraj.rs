@@ -51,10 +51,25 @@ pub(in crate::agent) fn is_check_tool(name: &str, arguments: &serde_json::Value)
     if lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.") {
         return true;
     }
-    lower.contains("verify")
-        || lower.contains("check")
-        || lower.contains("test")
-        || lower.contains("lint")
+    // Whole-word segments only (LEARN-1): a substring rule would
+    // count unrelated tools such as `latest_news` ("test" inside).
+    let segment_check = lower.split(|c: char| !c.is_alphanumeric()).any(|segment| {
+        matches!(
+            segment,
+            "verify"
+                | "verified"
+                | "verification"
+                | "check"
+                | "checks"
+                | "checking"
+                | "test"
+                | "tests"
+                | "testing"
+                | "lint"
+                | "linting"
+        )
+    });
+    segment_check
         || shell_check_programs(&arg_command(arguments))
             .iter()
             .any(|p| {

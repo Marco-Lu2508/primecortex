@@ -413,6 +413,62 @@ impl TurnSignal {
     }
 }
 
+/// Whether a tool name segment marks a verification tool (LEARN-1):
+/// the name split on non-alphanumeric boundaries must contain a
+/// whole word (`test`/`tests`/`check`/`verify`/`lint` family), so
+/// unrelated tools whose name merely CONTAINS those letters
+/// (`latest_news` contains "test") never count as checks.
+fn name_marks_verification_tool(lower_name: &str) -> bool {
+    lower_name
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|segment| {
+            matches!(
+                segment,
+                "verify"
+                    | "verified"
+                    | "verification"
+                    | "check"
+                    | "checks"
+                    | "checking"
+                    | "test"
+                    | "tests"
+                    | "testing"
+                    | "lint"
+                    | "linting"
+            )
+        })
+}
+
+/// Pass signal a tool result envelope carries (LEARN-1; mirrors
+/// the sub-trajectory miner's `subtraj_check_signal` rule so both
+/// learning paths judge a check the same way): a JSON object with
+/// `timed_out: true` fails regardless; a numeric `exit_code` passes
+/// iff it is 0; a boolean `passed`/`success` field is the verdict.
+/// `None` = the envelope carries no signal.
+fn result_envelope_signal(content: &serde_json::Value) -> Option<bool> {
+    fn object_signal(map: &serde_json::Map<String, serde_json::Value>) -> Option<bool> {
+        if map.get("timed_out").and_then(|v| v.as_bool()) == Some(true) {
+            return Some(false);
+        }
+        if let Some(code) = map.get("exit_code").and_then(|v| v.as_i64()) {
+            return Some(code == 0);
+        }
+        for key in ["passed", "success"] {
+            if let Some(verdict) = map.get(key).and_then(|v| v.as_bool()) {
+                return Some(verdict);
+            }
+        }
+        None
+    }
+    match content {
+        serde_json::Value::Object(map) => object_signal(map),
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
+            .ok()
+            .and_then(|parsed| parsed.as_object().and_then(object_signal)),
+        _ => None,
+    }
+}
+
 /// Whether one tool call is a recognised verification (test/build/
 /// check) dispatch (Wave 4 item 10 allowlist): shell-like tools
 /// (`shell.run`/`code.exec`/`shell.*`) whose `command` parses to an
@@ -435,10 +491,7 @@ pub fn is_verification_call(name: &str, arguments: &serde_json::Value) -> bool {
             .unwrap_or_default();
         return command_is_verification(command);
     }
-    lower_name.contains("verify")
-        || lower_name.contains("check")
-        || lower_name.contains("test")
-        || lower_name.contains("lint")
+    name_marks_verification_tool(&lower_name)
 }
 
 /// Allowlist parse for shell command strings (see
@@ -496,8 +549,8 @@ pub fn derive_verification_evidence(
         .iter()
         .rposition(|m| m.role == primecortex_types::Role::User)
         .unwrap_or(0);
-    // Pending calls by id: (is_mutating, is_verification).
-    let mut pending: std::collections::HashMap<String, (bool, bool)> =
+    // Pending calls by id: (is_mutating, is_verification, shell_like).
+    let mut pending: std::collections::HashMap<String, (bool, bool, bool)> =
         std::collections::HashMap::new();
     let mut last_mutation: Option<usize> = None;
     let mut last_passing_check: Option<usize> = None;
@@ -511,22 +564,45 @@ pub fn derive_verification_evidence(
                     arguments,
                     ..
                 } => {
+                    let lower_name = name.to_ascii_lowercase();
+                    let shell_like = lower_name == "shell.run"
+                        || lower_name == "code.exec"
+                        || lower_name.starts_with("shell.");
                     pending.insert(
                         id.clone(),
-                        (is_mutating(name), is_verification_call(name, arguments)),
+                        (
+                            is_mutating(name),
+                            is_verification_call(name, arguments),
+                            shell_like,
+                        ),
                     );
                 }
                 primecortex_types::ContentPart::ToolResult {
                     tool_call_id,
                     is_error,
+                    content,
                     ..
                 } => {
                     seq += 1;
-                    if let Some((mutating, check)) = pending.remove(tool_call_id) {
+                    if let Some((mutating, check, shell_like)) = pending.remove(tool_call_id) {
                         if mutating {
                             last_mutation = Some(seq);
                         }
-                        if check && !*is_error {
+                        // LEARN-1: `is_error == false` alone is NOT a
+                        // pass — shell-run results always carry
+                        // `is_error: false`, exit status lives in the
+                        // envelope. Shell-like checks pass only on an
+                        // explicit clean envelope signal; non-shell
+                        // check tools keep the ok-counts rule unless
+                        // their envelope carries an explicit verdict.
+                        let passed = if *is_error {
+                            false
+                        } else if shell_like {
+                            result_envelope_signal(content) == Some(true)
+                        } else {
+                            result_envelope_signal(content).unwrap_or(true)
+                        };
+                        if check && passed {
                             last_passing_check = Some(seq);
                         }
                     }
@@ -728,7 +804,9 @@ pub fn render_reflections(reflections: &[Reflection]) -> String {
         }
     }
     if out.len() > MAX_REFLECTION_CHARS {
-        out.truncate(MAX_REFLECTION_CHARS);
+        // LEARN-5: char-boundary safe cap — byte-index truncate()
+        // panics when the cap lands mid-char on multibyte text.
+        out = out.chars().take(MAX_REFLECTION_CHARS).collect();
     }
     out
 }
@@ -1659,12 +1737,23 @@ mod tests {
     }
 
     fn result_msg(id: &str, name: &str, is_error: bool) -> Message {
+        // Shell-like results carry a real exit envelope (the actual
+        // shell tool always returns ok-shaped output; exit status is
+        // in the payload — LEARN-1), so fixtures mirror that shape.
+        let content = if name == "shell.run" || name == "code.exec" || name.starts_with("shell.") {
+            serde_json::json!({
+                "exit_code": if is_error { 101 } else { 0 },
+                "timed_out": false,
+            })
+        } else {
+            serde_json::json!("ok")
+        };
         Message {
             role: primecortex_types::Role::Tool,
             content: vec![primecortex_types::ContentPart::ToolResult {
                 tool_call_id: id.to_owned(),
                 name: name.to_owned(),
-                content: serde_json::json!("ok"),
+                content,
                 is_error,
             }],
         }
@@ -1788,6 +1877,110 @@ mod tests {
             None,
             "error exit is not a passing check"
         );
+    }
+
+    fn result_msg_content(
+        id: &str,
+        name: &str,
+        is_error: bool,
+        content: serde_json::Value,
+    ) -> Message {
+        Message {
+            role: primecortex_types::Role::Tool,
+            content: vec![primecortex_types::ContentPart::ToolResult {
+                tool_call_id: id.to_owned(),
+                name: name.to_owned(),
+                content,
+                is_error,
+            }],
+        }
+    }
+
+    // LEARN-1: shell.run always returns is_error=false; a non-zero
+    // exit_code (or a timeout) in the envelope must NOT count as a
+    // passing check.
+    #[test]
+    fn shell_failing_exit_code_is_not_verification() {
+        for content in [
+            serde_json::json!({"exit_code": 101, "timed_out": false, "stdout": "FAILED"}),
+            serde_json::json!({"exit_code": 0, "timed_out": true}),
+        ] {
+            let history = vec![
+                Message::user("fix the widget"),
+                call_msg(
+                    "c1",
+                    "fs.edit",
+                    serde_json::json!({"path": "src/widget.rs"}),
+                ),
+                result_msg("c1", "fs.edit", false),
+                call_msg(
+                    "c2",
+                    "shell.run",
+                    serde_json::json!({"command": "cargo test"}),
+                ),
+                result_msg_content("c2", "shell.run", false, content),
+            ];
+            assert_eq!(
+                derive_verification_evidence(&history, None, &mutating),
+                None,
+                "shell envelope without a clean exit must not verify"
+            );
+        }
+        // Clean exit still verifies (pin the passing shape).
+        let history = vec![
+            Message::user("fix the widget"),
+            call_msg(
+                "c1",
+                "fs.edit",
+                serde_json::json!({"path": "src/widget.rs"}),
+            ),
+            result_msg("c1", "fs.edit", false),
+            call_msg(
+                "c2",
+                "shell.run",
+                serde_json::json!({"command": "cargo test"}),
+            ),
+            result_msg_content(
+                "c2",
+                "shell.run",
+                false,
+                serde_json::json!({"exit_code": 0, "timed_out": false}),
+            ),
+        ];
+        assert_eq!(
+            derive_verification_evidence(&history, None, &mutating),
+            Some(VerificationEvidence::TestsPassedAfterLastMutation)
+        );
+    }
+
+    // LEARN-1 amplifier: name-substring check detection must not
+    // match unrelated tools ("latest_news" contains "test").
+    #[test]
+    fn check_name_substring_does_not_match_unrelated_tools() {
+        assert!(!is_verification_call(
+            "latest_news",
+            &serde_json::json!({"query": "cargo test news"})
+        ));
+        assert!(is_verification_call(
+            "run_tests",
+            &serde_json::json!({"path": "x"})
+        ));
+    }
+
+    // LEARN-5: multibyte reflection text must not panic the
+    // byte-truncation in render_reflections.
+    #[test]
+    fn render_reflections_multibyte_text_does_not_panic() {
+        let reflections = vec![Reflection {
+            session_id: "s1".to_owned(),
+            trigger: ReflectionTrigger::Manual,
+            text: "😀".repeat(1_500),
+            evidence_ids: Vec::new(),
+            created_at: 1_700_000_000,
+        }];
+        let rendered = render_reflections(&reflections);
+        assert!(rendered.chars().count() <= MAX_REFLECTION_CHARS);
+        assert!(rendered.contains("Reflections from earlier turns"));
     }
 
     #[test]
