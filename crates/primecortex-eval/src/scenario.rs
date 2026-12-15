@@ -803,11 +803,14 @@ pub fn walk_relative_files(root: &Path) -> Vec<String> {
 }
 
 /// Files under `root` whose relative path matches `pattern`.
+/// Paths under `.primecortex/` never count (T25 item 6): the
+/// harness's own checkpoint/worktree tree is not task output, so
+/// bench glob counts must ignore it.
 #[must_use]
 pub fn collect_glob_matches(root: &Path, pattern: &str) -> Vec<String> {
     walk_relative_files(root)
         .into_iter()
-        .filter(|p| glob_match(pattern, p))
+        .filter(|p| glob_match(pattern, p) && !p.starts_with(".primecortex/"))
         .collect()
 }
 

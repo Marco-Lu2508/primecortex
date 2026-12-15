@@ -38,7 +38,7 @@ pub use agent_tools::{
 };
 pub use checkpoint::{
     CHECKPOINT_ROOT, CheckpointEntry, CheckpointManifest, CheckpointStore, MANIFEST_NAME,
-    affected_paths,
+    affected_paths, ensure_primecortex_excluded,
 };
 pub use compaction::{
     BOOKMARK_MARKER, CompactionConfig, CompactionMode, CompactionOutcome, Compactor,

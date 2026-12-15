@@ -516,3 +516,25 @@ async fn approval_auto_runs_gated_shell_and_deny_records_denial() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bench_glob_counts_ignore_primecortex_tree() {
+    // T25 item 6: harness-internal .primecortex/ files must not
+    // inflate bench glob counts.
+    let dir = std::env::temp_dir().join(format!(
+        "pc-glob-ignore-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join(".primecortex/checkpoints/s1")).expect("mkdir pc");
+    std::fs::write(dir.join("keep.txt"), "keep").expect("keep");
+    std::fs::write(dir.join(".primecortex/state.txt"), "internal").expect("state");
+    std::fs::write(dir.join(".primecortex/checkpoints/s1/snap.txt"), "snap").expect("snap");
+    let hits = primecortex_eval::collect_glob_matches(&dir, "**/*.txt");
+    assert_eq!(hits, vec!["keep.txt".to_owned()], "hits: {hits:?}");
+    assert!(
+        primecortex_eval::collect_glob_matches(&dir, ".primecortex/**/*.txt").is_empty(),
+        "explicit .primecortex patterns count nothing"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
