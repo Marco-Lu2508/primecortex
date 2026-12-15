@@ -1,10 +1,11 @@
-//! Agent tests: speculative-dispatch allowlist (T7B item 4),
-//! observer preview redaction, and shell-command fact redaction.
+//! Agent tests: capability-based speculative dispatch (W2 item 3,
+//! replacing the T7B name allowlist), observer preview redaction,
+//! and shell-command fact redaction.
 
 use async_trait::async_trait;
 use std::sync::Mutex;
 
-use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_tools::{ToolCapabilities, ToolContext, ToolRegistry};
 
 use super::super::turn::speculative_allowed;
 use super::super::*;
@@ -20,8 +21,13 @@ fn def(name: &str, mutates: bool, requires_approval: bool) -> primecortex_types:
     }
 }
 
+fn caps_of(d: &primecortex_types::ToolDefinition) -> ToolCapabilities {
+    ToolCapabilities::derive_from_definition(d)
+}
+
 #[test]
-fn speculative_allowlist_is_exactly_the_local_reads() {
+fn speculative_dispatch_uses_the_idempotent_read_capability() {
+    // Known local reads derive `idempotent_read` and pre-dispatch.
     for name in [
         "fs.read",
         "fs.grep",
@@ -33,11 +39,20 @@ fn speculative_allowlist_is_exactly_the_local_reads() {
         "diff.view",
         "todo.list",
     ] {
+        let d = def(name, false, false);
         assert!(
-            speculative_allowed(name, &def(name, false, false)),
-            "{name} must be allowlisted"
+            speculative_allowed(&d, caps_of(&d)),
+            "{name} must pre-dispatch via its capability"
         );
     }
+    // A tool the name table never knew, marked idempotent_read by
+    // its own capability override, pre-dispatches too — capability,
+    // not name, decides.
+    let custom = def("custom.read", false, false);
+    assert!(speculative_allowed(
+        &custom,
+        ToolCapabilities::new(false, false, true)
+    ));
     // External-effect and mutating tools never pre-dispatch, even
     // when their definitions claim to be read-only.
     for name in [
@@ -52,19 +67,34 @@ fn speculative_allowlist_is_exactly_the_local_reads() {
         "codemode.execute",
         "subagent.delegate",
     ] {
+        let d = def(name, false, false);
         assert!(
-            !speculative_allowed(name, &def(name, false, false)),
+            !speculative_allowed(&d, caps_of(&d)),
             "{name} must not pre-dispatch"
         );
     }
-    // Flags still gate allowlisted names.
+    // Unknown names get no capability grant by default.
+    let unknown = def("custom.unknown", false, false);
+    assert!(!speculative_allowed(&unknown, caps_of(&unknown)));
+    // Egress/interactive marks veto even an idempotent_read claim.
     assert!(!speculative_allowed(
-        "fs.read",
-        &def("fs.read", true, false)
+        &custom,
+        ToolCapabilities::new(true, false, true)
     ));
     assert!(!speculative_allowed(
-        "fs.read",
-        &def("fs.read", false, true)
+        &custom,
+        ToolCapabilities::new(false, true, true)
+    ));
+    // The definition flags still veto a capability claim: a
+    // mutating or approval-gated tool never pre-dispatches.
+    let read_caps = ToolCapabilities::new(false, false, true);
+    assert!(!speculative_allowed(
+        &def("fs.read", true, false),
+        read_caps
+    ));
+    assert!(!speculative_allowed(
+        &def("fs.read", false, true),
+        read_caps
     ));
 }
 
