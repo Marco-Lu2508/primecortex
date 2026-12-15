@@ -273,3 +273,42 @@ fn second_process_hits_visible_after_catch_up() {
     assert!(keys.contains(&b"parent".to_vec()), "{hits:?}");
     cleanup(&dir);
 }
+
+#[test]
+fn bulk_deletes_on_common_term_keep_results() {
+    let dir = temp_dir("bulkdel");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    // 240 docs share the common term; delete most of them (posting
+    // lists compact repeatedly), then revive a few.
+    for i in 0..240u64 {
+        db.put(
+            "docs",
+            format!("d{i:03}").as_bytes(),
+            format!("common topic number {i}").as_bytes(),
+        )
+        .unwrap();
+    }
+    for i in (0..240u64).filter(|i| i % 3 != 0) {
+        db.delete("docs", format!("d{i:03}").as_bytes()).unwrap();
+    }
+    for i in [1u64, 4, 7] {
+        db.put(
+            "docs",
+            format!("d{i:03}").as_bytes(),
+            format!("common revived {i}").as_bytes(),
+        )
+        .unwrap();
+    }
+    let hits = db
+        .search_text("docs", "common", FtsMode::Or, None, 1000)
+        .unwrap();
+    let mut keys = hit_keys(&hits);
+    keys.sort();
+    let expected: Vec<Vec<u8>> = (0..240u64)
+        .filter(|i| i % 3 == 0 || [1, 4, 7].contains(i))
+        .map(|i| format!("d{i:03}").into_bytes())
+        .collect();
+    assert_eq!(keys, expected);
+    cleanup(&dir);
+}
