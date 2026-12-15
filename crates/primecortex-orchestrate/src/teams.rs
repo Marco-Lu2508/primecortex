@@ -6,9 +6,9 @@
 //! unify their outputs into a single final answer.
 
 use crate::wave::{ChildOutcome, ChildTask, WaveConfig, run_wave_with};
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
-use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_tools::ToolRegistry;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -69,16 +69,28 @@ impl TeamStore {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join(TEAMS_FILE_NAME);
         let mut map = BTreeMap::new();
-        if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", path.display())))?;
-            if !raw.trim().is_empty() {
-                let list: Vec<BotTeam> = serde_json::from_str(&raw).map_err(|e| {
-                    PrimeCortexError::InvalidInput(format!("parse {}: {e}", path.display()))
-                })?;
-                for t in list {
-                    map.insert(t.name.clone(), t);
+        // Legacy tolerance kept: an empty/whitespace-only file reads
+        // as an empty store. Anything else goes through the shared
+        // fail-closed loader; parse errors keep this store's
+        // historical `InvalidInput` variant (same message text).
+        let empty_file = path.is_file()
+            && std::fs::read_to_string(&path)
+                .map(|raw| raw.trim().is_empty())
+                .unwrap_or(false);
+        if !empty_file {
+            let loaded = crate::store_json::load_json_file::<Vec<BotTeam>>(&path).map_err(|e| {
+                match e {
+                    // Only parse failures keep the historical
+                    // `InvalidInput` variant; read failures stay
+                    // `Storage`, as before.
+                    PrimeCortexError::Storage(msg) if msg.starts_with("parse ") => {
+                        PrimeCortexError::InvalidInput(msg)
+                    }
+                    other => other,
                 }
+            })?;
+            for t in loaded.unwrap_or_default() {
+                map.insert(t.name.clone(), t);
             }
         }
         Ok(Self {
@@ -147,17 +159,8 @@ impl TeamStore {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                PrimeCortexError::Storage(format!("mkdir {}: {e}", parent.display()))
-            })?;
-        }
         let list: Vec<&BotTeam> = map.values().collect();
-        let json = serde_json::to_string_pretty(&list)
-            .map_err(|e| PrimeCortexError::Storage(format!("serialize teams: {e}")))?;
-        std::fs::write(path, json)
-            .map_err(|e| PrimeCortexError::Storage(format!("write {}: {e}", path.display())))?;
-        Ok(())
+        crate::store_json::save_json_file_atomic(path, &list)
     }
 }
 
@@ -232,21 +235,35 @@ pub async fn run_team(
     );
 
     let synth_session_id = format!("team-{}-synth", team.name);
-    // Code Mode gate (A3): same policy surface as the wave members.
-    let synth_agent = Agent::new(provider, tools, cfg).with_codemode_gate(synth_session_id.clone());
-    let synth_ctx = ToolContext {
-        cwd: workdir,
-        session_id: synth_session_id,
-    };
+    // Synthesis runs on the same shared child-turn substrate as the
+    // members (gated agent, caller token honoured by the core loop).
     let mut synth_history = Vec::new();
-    let synth_out = synth_agent
-        .run_turn_cancellable(&mut synth_history, synth_prompt, &synth_ctx, cancel)
-        .await?;
+    let synth_text = match crate::delegation::spawn_child_turn(
+        provider,
+        tools,
+        cfg,
+        workdir,
+        synth_session_id,
+        synth_prompt,
+        &mut synth_history,
+        cancel,
+        None,
+    )
+    .await
+    {
+        crate::delegation::ChildTurnResult::Finished(Ok(out)) => out.text,
+        crate::delegation::ChildTurnResult::Finished(Err(e)) => return Err(e),
+        // No timeout is configured on this path; the arm stays
+        // honest instead of fabricating a synthesis.
+        crate::delegation::ChildTurnResult::TimedOut(_) => {
+            return Err(PrimeCortexError::Storage("team synthesis timed out".into()));
+        }
+    };
 
     Ok(TeamRunOutcome {
         team: team.name.clone(),
         member_outcomes,
-        synthesis: synth_out.text,
+        synthesis: synth_text,
     })
 }
 
@@ -295,5 +312,118 @@ mod tests {
         assert_eq!(out.member_outcomes.len(), 2);
         assert!(out.member_outcomes.iter().all(|o| o.status.is_ok()));
         assert_eq!(out.synthesis, "member/coordinator report");
+    }
+
+    fn golden_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-t14-teams-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn golden_teams_file_loads_identically() {
+        // Byte shape emitted by the pre-consolidation writer
+        // (`to_string_pretty` of the name-sorted team vec).
+        let dir = golden_dir();
+        let golden = "[\n  {\n    \"name\": \"golden-team\",\n    \"description\": \"Golden fixture team\",\n    \"members\": [\n      {\n        \"name\": \"sec\",\n        \"role\": \"Security reviewer\",\n        \"system_prompt\": \"Check auth.\"\n      }\n    ],\n    \"coordinator_prompt\": \"Merge reports.\",\n    \"created_at\": 1700000000\n  }\n]";
+        std::fs::write(dir.join("teams.json"), golden).expect("write golden");
+        let store = TeamStore::open(&dir).expect("open golden");
+        let team = store
+            .get("golden-team")
+            .expect("get golden")
+            .expect("present");
+        assert_eq!(team.description, "Golden fixture team");
+        assert_eq!(team.members.len(), 1);
+        assert_eq!(team.members[0].role, "Security reviewer");
+        assert_eq!(team.coordinator_prompt, "Merge reports.");
+        assert_eq!(team.created_at, 1_700_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_teams_file_fails_closed_and_empty_file_stays_empty() {
+        let dir = golden_dir();
+        let path = dir.join("teams.json");
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        let err = TeamStore::open(&dir).expect_err("corrupt must fail");
+        assert!(
+            matches!(err, PrimeCortexError::InvalidInput(_)),
+            "teams parse errors keep the historical variant, got: {err:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "{not json",
+            "failed open must never overwrite the corrupt file"
+        );
+        // Legacy tolerance: whitespace-only file = empty store.
+        std::fs::write(&path, "  \n").expect("write empty");
+        let store = TeamStore::open(&dir).expect("open empty");
+        assert!(store.list().expect("list").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Member turns run on the shared child-turn substrate, which
+    /// attaches the Code Mode gate and no approver: an inner gated
+    /// `shell.run` is refused by the gate's own denial (fail-closed,
+    /// nothing inherited silently), not by the tools-crate refusal.
+    #[tokio::test]
+    async fn team_member_turns_carry_the_shared_gate() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+
+        let dir = std::env::temp_dir().join(format!("pc-t14-teamgate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.canonicalize().expect("canonical");
+        let mut cfg = AgentConfig::default();
+        cfg.guardrails.trifecta = primecortex_core::guardrails::TrifectaMode::Off;
+        cfg.guardrails.rules = Some(
+            primecortex_core::PolicyRuleSet::from_toml(
+                "[[rule]]\ntool = \"codemode.execute\"\naction = \"allow\"\n",
+            )
+            .expect("rules"),
+        );
+        let team = BotTeam {
+            name: "gate-team".to_owned(),
+            description: "gate proof".to_owned(),
+            members: vec![TeamMember {
+                name: "sec".to_owned(),
+                role: "Security reviewer".to_owned(),
+                system_prompt: String::new(),
+            }],
+            coordinator_prompt: String::new(),
+            created_at: 0,
+        };
+        let provider: Arc<dyn primecortex_provider::Provider> =
+            Arc::new(ScriptedToolProvider::one_call(
+                "codemode.execute",
+                serde_json::json!({
+                    "code": r#"invoke("shell.run", #{ command: "printf via-gate > inner.txt" })"#
+                }),
+            ));
+        let out = run_team(
+            &team,
+            "write a file",
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            cfg,
+            cwd.to_string_lossy().into_owned(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("run_team");
+        assert_eq!(out.member_outcomes.len(), 1);
+        assert!(
+            !cwd.join("inner.txt").exists(),
+            "denied inner write must not land"
+        );
+        let summary = &out.member_outcomes[0].summary;
+        assert!(
+            summary.contains("requires approval but none was granted"),
+            "gate denial must decide the inner call (no approver on child turns): {summary}"
+        );
+        assert!(
+            !summary.contains("CodeModeExecuteTool::with_gate"),
+            "tools-crate refusal must not be what decided it: {summary}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

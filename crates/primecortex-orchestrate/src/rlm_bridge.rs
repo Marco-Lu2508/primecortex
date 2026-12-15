@@ -2,7 +2,7 @@
 //! `rlm.observe`, `rlm.list_agents` inside the Python REPL).
 
 use async_trait::async_trait;
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
 use primecortex_tools::{RlmSpawnBridge, ToolContext, ToolRegistry};
 use primecortex_types::Message;
@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 /// Maximum RLM nesting depth: a session already containing four
 /// `rlm-…` segments may not spawn further subagents.
@@ -88,17 +89,6 @@ impl OrchestratedRlmBridge {
         }
         cfg
     }
-
-    fn new_agent(&self, session_id: &str) -> Agent {
-        // Code Mode gate (A3): spawned turns run inner
-        // codemode.execute calls through guardrails.
-        Agent::new(
-            Arc::clone(&self.provider),
-            Arc::clone(&self.tools),
-            self.turn_cfg(),
-        )
-        .with_codemode_gate(session_id.to_owned())
-    }
 }
 
 #[async_trait]
@@ -118,29 +108,37 @@ impl RlmSpawnBridge for OrchestratedRlmBridge {
         }
         let agent_id = format!("rlm-{}", uuid::Uuid::new_v4());
         let child_session = format!("{}:{}", ctx.session_id, agent_id);
-        let child_ctx = ToolContext {
-            cwd: ctx.cwd.clone(),
-            session_id: child_session.clone(),
-        };
         let prompt = if kind.trim().is_empty() {
             task.to_owned()
         } else {
             format!("[Role: {}]\n{}", kind.trim(), task)
         };
         let mut history = Vec::new();
-        let agent = self.new_agent(&child_session);
-        let out = tokio::time::timeout(
-            self.spawn_timeout,
-            agent.run_turn(&mut history, prompt, &child_ctx),
+        // Shared child-turn substrate: gated agent + per-spawn timeout.
+        let out = match crate::delegation::spawn_child_turn(
+            Arc::clone(&self.provider),
+            Arc::clone(&self.tools),
+            self.turn_cfg(),
+            ctx.cwd.clone(),
+            child_session.clone(),
+            prompt,
+            &mut history,
+            CancellationToken::new(),
+            Some(self.spawn_timeout),
         )
         .await
-        .map_err(|_| {
-            format!(
-                "rlm.spawn timed out after {:?} (per-spawn timeout)",
-                self.spawn_timeout
-            )
-        })?
-        .map_err(|e| format!("rlm.spawn child failed: {e}"))?;
+        {
+            crate::delegation::ChildTurnResult::Finished(Ok(out)) => out,
+            crate::delegation::ChildTurnResult::Finished(Err(e)) => {
+                return Err(format!("rlm.spawn child failed: {e}"));
+            }
+            crate::delegation::ChildTurnResult::TimedOut(_) => {
+                return Err(format!(
+                    "rlm.spawn timed out after {:?} (per-spawn timeout)",
+                    self.spawn_timeout
+                ));
+            }
+        };
         let status = out.stop_reason().to_owned();
         let summary = out.text.clone();
         let depth = parent_depth + 1;
@@ -187,18 +185,28 @@ impl RlmSpawnBridge for OrchestratedRlmBridge {
                 "subagent `{agent_id}` belongs to a different session"
             ));
         }
-        let child_ctx = ToolContext {
-            cwd: ctx.cwd.clone(),
-            session_id: state.session_id.clone(),
-        };
-        let agent = self.new_agent(&state.session_id);
-        let out = tokio::time::timeout(
-            self.spawn_timeout,
-            agent.run_turn(&mut state.history, message.to_owned(), &child_ctx),
+        // Shared child-turn substrate on the persistent history.
+        let out = match crate::delegation::spawn_child_turn(
+            Arc::clone(&self.provider),
+            Arc::clone(&self.tools),
+            self.turn_cfg(),
+            ctx.cwd.clone(),
+            state.session_id.clone(),
+            message.to_owned(),
+            &mut state.history,
+            CancellationToken::new(),
+            Some(self.spawn_timeout),
         )
         .await
-        .map_err(|_| format!("rlm.send timed out after {:?}", self.spawn_timeout))?
-        .map_err(|e| format!("rlm.send failed: {e}"))?;
+        {
+            crate::delegation::ChildTurnResult::Finished(Ok(out)) => out,
+            crate::delegation::ChildTurnResult::Finished(Err(e)) => {
+                return Err(format!("rlm.send failed: {e}"));
+            }
+            crate::delegation::ChildTurnResult::TimedOut(_) => {
+                return Err(format!("rlm.send timed out after {:?}", self.spawn_timeout));
+            }
+        };
         state.status = out.stop_reason().to_owned();
         state.summary = out.text.clone();
         let result = serde_json::json!({

@@ -20,10 +20,11 @@
 //! [`run_wave_with`] entry points keep their exact signatures (an
 //! internal no-op bus is used).
 
+use crate::delegation::{ChildTurnResult, spawn_child_turn};
 use crate::messaging::{BusMessage, INBOX_CAPACITY, MessageBus};
-use primecortex_core::{Agent, AgentConfig};
+use primecortex_core::AgentConfig;
 use primecortex_provider::Provider;
-use primecortex_tools::{ToolContext, ToolRegistry};
+use primecortex_tools::ToolRegistry;
 use primecortex_types::Message;
 use std::sync::Arc;
 use std::time::Duration;
@@ -335,14 +336,6 @@ async fn run_child(
     _bus: MessageBus,
 ) -> ChildOutcome {
     let label = task.label.clone();
-    // Code Mode gate (A3): inner codemode.execute calls run through
-    // the child's guardrails (fail-closed without an approver)
-    // instead of being refused by the tools crate outright.
-    let agent = Agent::new(provider, tools, cfg).with_codemode_gate(label.clone());
-    let ctx = ToolContext {
-        cwd,
-        session_id: label.clone(),
-    };
     let mut history: Vec<Message> = Vec::new();
     // Fold queued steering notes into history (turn-boundary delivery).
     for note in MessageBus::drain_now(&mut inbox) {
@@ -351,12 +344,21 @@ async fn run_child(
             note.from, note.text
         )));
     }
-    let run = agent.run_turn(&mut history, task.goal, &ctx);
-    // Race the turn against cancellation and (optionally) the timeout.
-    // `tokio::select!` drops the losing future on completion — the
-    // provider stream is simply abandoned, which is exactly the
-    // cooperative-cancel contract of this layer.
-    let outcome = run_child_race(run, &cancel, wave.per_child_timeout).await;
+    // One shared child-turn substrate: builds the gated child agent,
+    // hands it the wave-derived token (core honours it and reports
+    // `cancelled` outcomes), and races the per-child timeout.
+    let outcome = spawn_child_turn(
+        provider,
+        tools,
+        cfg,
+        cwd,
+        label.clone(),
+        task.goal,
+        &mut history,
+        cancel,
+        wave.per_child_timeout,
+    )
+    .await;
     // Late notes (queued mid-turn) are drained for accounting: the bus
     // log already records them; the child itself reports them honestly
     // in its summary when it completed, instead of pretending delivery.
@@ -370,68 +372,32 @@ async fn run_child(
         )
     };
     match outcome {
-        ChildRace::Finished(result) => match result {
-            Ok(out) if out.finished_cleanly => ChildOutcome {
-                label,
-                summary: format!("{}{late_note}", out.text),
-                status: ChildStatus::Completed,
-            },
-            Ok(out) => ChildOutcome {
-                label,
-                summary: out.text,
-                status: ChildStatus::Incomplete("turn ended without a clean stop".to_owned()),
-            },
-            Err(e) => ChildOutcome {
-                label,
-                summary: format!("error: {e}"),
-                status: ChildStatus::Failed(e.to_string()),
-            },
-        },
-        ChildRace::Cancelled => ChildOutcome {
+        ChildTurnResult::Finished(Ok(out)) if out.cancelled => ChildOutcome {
             label,
             summary: "cancelled".to_owned(),
             status: ChildStatus::Cancelled,
         },
-        ChildRace::TimedOut(timeout) => ChildOutcome {
+        ChildTurnResult::Finished(Ok(out)) if out.finished_cleanly => ChildOutcome {
+            label,
+            summary: format!("{}{late_note}", out.text),
+            status: ChildStatus::Completed,
+        },
+        ChildTurnResult::Finished(Ok(out)) => ChildOutcome {
+            label,
+            summary: out.text,
+            status: ChildStatus::Incomplete("turn ended without a clean stop".to_owned()),
+        },
+        ChildTurnResult::Finished(Err(e)) => ChildOutcome {
+            label,
+            summary: format!("error: {e}"),
+            status: ChildStatus::Failed(e.to_string()),
+        },
+        ChildTurnResult::TimedOut(timeout) => ChildOutcome {
             label,
             summary: format!("timed out after {} ms", timeout.as_millis()),
             status: ChildStatus::TimedOut {
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             },
-        },
-    }
-}
-
-/// Result of racing one child turn against cancel/timeout.
-enum ChildRace<T> {
-    /// Turn finished (success or agent error).
-    Finished(T),
-    /// Wave token fired first.
-    Cancelled,
-    /// Per-child deadline fired first.
-    TimedOut(Duration),
-}
-
-/// Race `run` against `cancel` and an optional `timeout`.
-async fn run_child_race<F>(
-    run: F,
-    cancel: &CancellationToken,
-    timeout: Option<Duration>,
-) -> ChildRace<F::Output>
-where
-    F: std::future::Future,
-{
-    match timeout {
-        None => tokio::select! {
-            biased;
-            _ = cancel.cancelled() => ChildRace::Cancelled,
-            result = run => ChildRace::Finished(result),
-        },
-        Some(d) => tokio::select! {
-            biased;
-            _ = cancel.cancelled() => ChildRace::Cancelled,
-            _ = tokio::time::sleep(d) => ChildRace::TimedOut(d),
-            result = run => ChildRace::Finished(result),
         },
     }
 }
@@ -742,6 +708,182 @@ mod tests {
             crate::messaging::BusSend::Broadcast { delivered } => assert_eq!(delivered, 0),
             other => panic!("expected broadcast, got {other:?}"),
         }
+    }
+
+    /// Provider that records the last user text of every request —
+    /// proves child turns actually reach the provider through the
+    /// shared helper, and that a cancelled token stops them before
+    /// any provider call.
+    struct RecordingProvider {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        fn slug(&self) -> &str {
+            "recording"
+        }
+
+        fn default_model(&self) -> &str {
+            "recording-model"
+        }
+
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> PcResult<Pin<Box<dyn Stream<Item = PcResult<ProviderEvent>> + Send>>> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == primecortex_types::Role::User)
+                .map_or_else(String::new, |m| m.plain_text());
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(last_user);
+            let events = vec![
+                Ok(ProviderEvent::TextDelta("recorded".to_owned())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn wave_child_turns_pass_through_shared_helper() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(RecordingProvider {
+            seen: Arc::clone(&seen),
+        });
+        let out = run_wave(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("a"), task("b")],
+        )
+        .await;
+        assert!(out.iter().all(ChildOutcome::ok), "got: {out:?}");
+        let recorded = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "both child goals must reach the provider"
+        );
+        assert!(recorded.iter().any(|g| g.contains("do a")), "{recorded:?}");
+        assert!(recorded.iter().any(|g| g.contains("do b")), "{recorded:?}");
+
+        // The cancel token rides the same helper: a pre-cancelled
+        // wave reports Cancelled without ever calling the provider.
+        seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = run_wave_with(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("a")],
+            cancel,
+            WaveConfig::unbounded(),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, ChildStatus::Cancelled);
+        assert!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "cancelled child must not reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_of_two_and_wave_of_three_lose_no_children_on_cancel() {
+        use crate::teams::{BotTeam, TeamMember, run_team};
+
+        // Wave of 3 against a hanging provider, cancelled mid-flight:
+        // every child reports back, none vanishes.
+        let cancel = CancellationToken::new();
+        let wave_cancel = cancel.clone();
+        let wave_handle = tokio::spawn(async move {
+            run_wave_with(
+                Arc::new(HangingProvider),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                "/tmp",
+                vec![task("w1"), task("w2"), task("w3")],
+                wave_cancel,
+                WaveConfig::unbounded(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let wave_out = tokio::time::timeout(Duration::from_secs(5), wave_handle)
+            .await
+            .expect("wave must return after cancel")
+            .expect("wave handle");
+        assert_eq!(wave_out.len(), 3, "no wave child may be lost: {wave_out:?}");
+        assert!(wave_out.iter().all(|o| o.status == ChildStatus::Cancelled));
+
+        // Team of 2 on the same hanging provider: both members
+        // report Cancelled and the run still returns a full outcome.
+        let team = BotTeam {
+            name: "hang-team".to_owned(),
+            description: "cancel integration".to_owned(),
+            members: vec![
+                TeamMember {
+                    name: "m1".to_owned(),
+                    role: "Reviewer".to_owned(),
+                    system_prompt: String::new(),
+                },
+                TeamMember {
+                    name: "m2".to_owned(),
+                    role: "Coder".to_owned(),
+                    system_prompt: String::new(),
+                },
+            ],
+            coordinator_prompt: String::new(),
+            created_at: 0,
+        };
+        let team_cancel = CancellationToken::new();
+        let team_token = team_cancel.clone();
+        let team_handle = tokio::spawn(async move {
+            run_team(
+                &team,
+                "goal",
+                Arc::new(HangingProvider),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                "/tmp",
+                team_token,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        team_cancel.cancel();
+        let team_out = tokio::time::timeout(Duration::from_secs(5), team_handle)
+            .await
+            .expect("team must return after cancel")
+            .expect("team handle")
+            .expect("cancelled team still returns an outcome");
+        assert_eq!(team_out.team, "hang-team");
+        assert_eq!(
+            team_out.member_outcomes.len(),
+            2,
+            "no team member may be lost: {:?}",
+            team_out.member_outcomes
+        );
+        assert!(
+            team_out
+                .member_outcomes
+                .iter()
+                .all(|o| o.status == ChildStatus::Cancelled)
+        );
     }
 
     #[tokio::test]

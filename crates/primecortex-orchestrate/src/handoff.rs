@@ -92,16 +92,8 @@ impl HandoffStore {
     /// Open the store rooted at `data_dir` (missing files = empty).
     pub fn open(data_dir: &Path) -> Result<Self> {
         let records_path = data_dir.join(HANDOFFS_FILE_NAME);
-        let records = if records_path.is_file() {
-            let text = std::fs::read_to_string(&records_path).map_err(|e| {
-                PrimeCortexError::Storage(format!("read {}: {e}", records_path.display()))
-            })?;
-            serde_json::from_str(&text).map_err(|e| {
-                PrimeCortexError::Storage(format!("parse {}: {e}", records_path.display()))
-            })?
-        } else {
-            Vec::new()
-        };
+        let records = crate::store_json::load_json_file::<Vec<HandoffRecord>>(&records_path)?
+            .unwrap_or_default();
         Ok(Self {
             records_path,
             daemon_path: data_dir.join(DAEMON_STATUS_FILE_NAME),
@@ -217,18 +209,7 @@ impl HandoffStore {
         if self.daemon_path.as_os_str() == ":memory:-daemon" {
             return Ok(());
         }
-        if let Some(parent) = self.daemon_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                PrimeCortexError::Storage(format!("create {}: {e}", parent.display()))
-            })?;
-        }
-        let text = serde_json::to_string_pretty(status)
-            .map_err(|e| PrimeCortexError::Storage(format!("serialize daemon status: {e}")))?;
-        std::fs::write(&self.daemon_path, text).map_err(|e| {
-            PrimeCortexError::Storage(format!("write {}: {e}", self.daemon_path.display()))
-        })
+        crate::store_json::save_json_file_atomic(&self.daemon_path, status)
     }
 
     /// Read the daemon heartbeat (`None` when no daemon ever ran).
@@ -245,19 +226,8 @@ impl HandoffStore {
         if self.records_path.as_os_str() == ":memory:" {
             return Ok(());
         }
-        if let Some(parent) = self.records_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                PrimeCortexError::Storage(format!("create {}: {e}", parent.display()))
-            })?;
-        }
         let snapshot = self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let text = serde_json::to_string_pretty(&snapshot)
-            .map_err(|e| PrimeCortexError::Storage(format!("serialize handoffs: {e}")))?;
-        std::fs::write(&self.records_path, text).map_err(|e| {
-            PrimeCortexError::Storage(format!("write {}: {e}", self.records_path.display()))
-        })
+        crate::store_json::save_json_file_atomic(&self.records_path, &snapshot)
     }
 }
 
@@ -375,6 +345,46 @@ mod tests {
         let status = reopened.daemon_status().expect("heartbeat read");
         assert_eq!(status.pid, 4242);
         assert_eq!(status.handled, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn golden_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pc-t14-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn golden_handoffs_file_loads_identically() {
+        // Byte shape emitted by the pre-consolidation writer
+        // (`to_string_pretty` of the record vec).
+        let dir = golden_dir();
+        let golden = "[\n  {\n    \"id\": \"hoff-golden-1\",\n    \"session_id\": \"sess-1\",\n    \"message\": \"continue the refactor\",\n    \"status\": \"queued\",\n    \"daemon_pid\": null,\n    \"result\": null,\n    \"error\": null,\n    \"created_at\": 1700000000,\n    \"updated_at\": 1700000000\n  }\n]";
+        std::fs::write(dir.join("handoffs.json"), golden).expect("write golden");
+        let store = HandoffStore::open(&dir).expect("open golden");
+        let rec = store.get("hoff-golden-1").expect("get golden");
+        assert_eq!(rec.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(rec.message, "continue the refactor");
+        assert_eq!(rec.status, "queued");
+        assert_eq!(rec.created_at, 1_700_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_handoffs_file_fails_closed_without_overwrite() {
+        let dir = golden_dir();
+        let path = dir.join("handoffs.json");
+        std::fs::write(&path, "{not json").expect("write corrupt");
+        let err = match HandoffStore::open(&dir) {
+            Ok(_) => panic!("corrupt store must fail to open"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, PrimeCortexError::Storage(_)), "got: {err:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read back"),
+            "{not json",
+            "failed open must never overwrite the corrupt file"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
