@@ -169,7 +169,7 @@ fn report_renders_hermes_row_and_separates_fake() {
     assert!(text.contains("| hermes | live | 1/1 |"), "{text}");
     assert!(text.contains("| primecortex | live | 0/1 |"), "{text}");
     assert!(
-        text.contains("offline contract run — not model quality"),
+        text.contains("Offline contract run — not model quality"),
         "{text}"
     );
     // The fake block must not merge into the live aggregate: the
