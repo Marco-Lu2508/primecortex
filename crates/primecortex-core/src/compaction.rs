@@ -1405,7 +1405,7 @@ mod tests {
         let mut history = long_history(10, 30);
         history.insert(
             5,
-            Message::user(format!(
+            Message::system(format!(
                 "please note the rules below\n## Safety rules\n{SAFETY_SENTENCE}\nand keep this verbatim"
             )),
         );

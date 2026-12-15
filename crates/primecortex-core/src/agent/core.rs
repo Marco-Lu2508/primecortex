@@ -67,8 +67,7 @@ pub struct Agent {
     /// is capped at [`MAX_CONTEXT_CACHE_ENTRIES`] with oldest-first
     /// eviction, so a long-lived agent reused across thousands of
     /// sessions cannot retain context text forever.
-    pub(super) context_cache_order:
-        std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+    pub(super) context_cache_order: std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
     /// Sessions whose `session_start` hook already fired (CORE-5):
     /// configured `session_start` hooks run ONCE per session, not on
     /// every turn. Bounded by clearing when it grows past a cap.
@@ -161,7 +160,9 @@ impl Agent {
             }
         };
         if first {
-            self.hooks.session_start_blocking(session_id.to_owned()).await;
+            self.hooks
+                .session_start_blocking(session_id.to_owned())
+                .await;
         }
     }
 

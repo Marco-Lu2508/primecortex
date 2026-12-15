@@ -456,16 +456,14 @@ mod tests {
             });
             let has_result = page.messages.iter().any(|m| m.role == Role::Tool);
             assert_eq!(
-                has_call, has_result,
+                has_call,
+                has_result,
                 "call and result must share a page: {:?}",
                 page.messages.iter().map(|m| m.role).collect::<Vec<_>>()
             );
             if has_call {
                 assert!(
-                    matches!(
-                        page.messages.last().map(|m| m.role),
-                        Some(Role::Tool)
-                    ),
+                    matches!(page.messages.last().map(|m| m.role), Some(Role::Tool)),
                     "page must end with the tool result"
                 );
             }

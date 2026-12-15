@@ -258,11 +258,22 @@ mod tests {
         };
         let out = strip_media_for_storage(&[msg]);
         let rendered = serde_json::to_string(&out).expect("render");
-        assert!(!rendered.contains(PAYLOAD), "base64 frame must not persist: {rendered}");
-        assert!(!rendered.contains("_vision_image_data_url\":"),
-            "data-url key removed (marker key differs): {rendered}");
-        assert!(rendered.contains("vision_image_data_url_stripped"), "{rendered}");
-        assert!(rendered.contains("clicked"), "other keys survive: {rendered}");
+        assert!(
+            !rendered.contains(PAYLOAD),
+            "base64 frame must not persist: {rendered}"
+        );
+        assert!(
+            !rendered.contains("_vision_image_data_url\":"),
+            "data-url key removed (marker key differs): {rendered}"
+        );
+        assert!(
+            rendered.contains("vision_image_data_url_stripped"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("clicked"),
+            "other keys survive: {rendered}"
+        );
         assert_eq!(strip_media_for_storage(&out), out, "idempotent");
     }
 }

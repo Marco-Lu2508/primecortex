@@ -223,10 +223,16 @@ fn read_capped_text(path: &Path, budget: usize) -> Option<String> {
     let head_len = usable / 2;
     let tail_len = usable - head_len;
     let mut head = Vec::new();
-    file.by_ref().take(head_len as u64).read_to_end(&mut head).ok()?;
+    file.by_ref()
+        .take(head_len as u64)
+        .read_to_end(&mut head)
+        .ok()?;
     file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
     let mut tail = Vec::new();
-    file.by_ref().take(tail_len as u64).read_to_end(&mut tail).ok()?;
+    file.by_ref()
+        .take(tail_len as u64)
+        .read_to_end(&mut tail)
+        .ok()?;
     Some(format!(
         "{}{marker}{}",
         String::from_utf8_lossy(&head),
@@ -518,12 +524,8 @@ fn git_diff(cwd: &str) -> Result<String> {
             }
         }
     };
-    let out = out_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let err = err_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let out = out_reader.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&err);
         let first = stderr_text.lines().next().unwrap_or("git diff failed");
@@ -771,8 +773,11 @@ mod tests {
         // referenced file content stay verbatim data, and the
         // `[@file]` marker itself is never rescanned/mangled.
         let ws = temp_workspace("at-single-pass");
-        std::fs::write(ws.join("note.txt"), "line1\n@other.txt should-not-expand\nline3")
-            .expect("note");
+        std::fs::write(
+            ws.join("note.txt"),
+            "line1\n@other.txt should-not-expand\nline3",
+        )
+        .expect("note");
         std::fs::write(ws.join("other.txt"), "OTHER-CONTENT").expect("other");
         let expanded =
             expand_at_references("see @note.txt please", &ws.to_string_lossy(), None).await;

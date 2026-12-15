@@ -99,12 +99,9 @@ impl Agent {
             &self.cfg.system,
             &context,
         );
-        let expanded = crate::context::expand_at_references(
-            &user_text,
-            &ctx.cwd,
-            self.url_fetcher.as_deref(),
-        )
-        .await;
+        let expanded =
+            crate::context::expand_at_references(&user_text, &ctx.cwd, self.url_fetcher.as_deref())
+                .await;
         let turn_user_text = expanded.clone();
         if extra_parts.is_empty() {
             history.push(Message::user(expanded));

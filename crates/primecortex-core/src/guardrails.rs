@@ -1362,7 +1362,11 @@ mod tests {
         assert!(is_untrusted_tool_name("github.list_issues"));
         assert!(is_untrusted_tool_name("gmail.search"));
         assert!(is_untrusted_tool_name("a2a.send"));
-        assert!(is_untrusted_result_tool("github.list_issues", None, "/tmp/ws"));
+        assert!(is_untrusted_result_tool(
+            "github.list_issues",
+            None,
+            "/tmp/ws"
+        ));
         assert!(!is_untrusted_tool_name("fs.read"));
         assert!(!is_untrusted_tool_name("shell.run"));
 

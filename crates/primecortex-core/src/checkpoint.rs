@@ -164,12 +164,7 @@ impl CheckpointStore {
     /// `keep` remain (CORE-12), never removing `newest_id`. Ordering
     /// is by directory mtime (oldest first). Returns how many were
     /// removed.
-    pub fn prune_oldest(
-        &self,
-        session: &str,
-        newest_id: &str,
-        keep: usize,
-    ) -> Result<usize> {
+    pub fn prune_oldest(&self, session: &str, newest_id: &str, keep: usize) -> Result<usize> {
         let root = self.root(session);
         let read = match std::fs::read_dir(&root) {
             Ok(read) => read,
@@ -1606,9 +1601,7 @@ mod tests {
             );
         }
         let newest = manifests.last().expect("manifest").id.clone();
-        let removed = store
-            .prune_oldest("sess-prune", &newest, 2)
-            .expect("prune");
+        let removed = store.prune_oldest("sess-prune", &newest, 2).expect("prune");
         assert_eq!(removed, 1, "one oldest snapshot pruned past cap 2");
         let root = store.root("sess-prune");
         let remaining: Vec<String> = std::fs::read_dir(&root)

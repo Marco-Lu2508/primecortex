@@ -32,11 +32,7 @@ impl SessionStore {
     /// Crash-retry still dedups: a retry recomputes the same
     /// `history_count` from the restored transcript and the stored
     /// allocation equals it, so the same index is allocated again.
-    pub fn allocate_turn_index(
-        &self,
-        session_id: &str,
-        history_count: i64,
-    ) -> Result<i64> {
+    pub fn allocate_turn_index(&self, session_id: &str, history_count: i64) -> Result<i64> {
         if session_id.trim().is_empty() {
             return Err(PrimeCortexError::InvalidInput(
                 "allocate_turn_index: session_id must not be empty".to_owned(),

@@ -718,14 +718,18 @@ mod ledger_tests {
         let sid = s.id.to_string();
         assert_eq!(store.allocate_turn_index(&sid, 3).expect("alloc"), 3);
         assert_eq!(
-            store.allocate_turn_index(&sid, 2).expect("alloc after shrink"),
+            store
+                .allocate_turn_index(&sid, 2)
+                .expect("alloc after shrink"),
             3,
             "compaction shrink must not renumber backwards"
         );
         assert_eq!(store.allocate_turn_index(&sid, 3).expect("retry"), 3);
         assert_eq!(store.allocate_turn_index(&sid, 4).expect("alloc"), 4);
         assert_eq!(
-            store.allocate_turn_index("other-session", 1).expect("alloc"),
+            store
+                .allocate_turn_index("other-session", 1)
+                .expect("alloc"),
             1,
             "allocations are per-session"
         );

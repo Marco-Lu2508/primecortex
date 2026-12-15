@@ -238,16 +238,12 @@ impl HookNotifier {
     ) -> Value {
         let original = content.clone();
         let hooks = Arc::clone(&self.hooks);
-        let joined = tokio::task::spawn_blocking(move || {
-            hooks.post_tool_use(&call, &content, is_error)
-        });
+        let joined =
+            tokio::task::spawn_blocking(move || hooks.post_tool_use(&call, &content, is_error));
         let replaced = tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            joined = joined => match joined {
-                Ok(replaced) => replaced,
-                Err(_) => None,
-            },
+            joined = joined => joined.unwrap_or_default(),
         };
         crate::redact::redact_value(&replaced.unwrap_or(original))
     }
@@ -256,10 +252,9 @@ impl HookNotifier {
     /// failure yields `None` (no hook-driven compaction).
     pub async fn pre_compact_blocking(&self, message_count: usize) -> Option<usize> {
         let hooks = Arc::clone(&self.hooks);
-        match tokio::task::spawn_blocking(move || hooks.pre_compact(message_count)).await {
-            Ok(target) => target,
-            Err(_) => None,
-        }
+        tokio::task::spawn_blocking(move || hooks.pre_compact(message_count))
+            .await
+            .unwrap_or_default()
     }
 
     /// Forward `on_error` on a blocking thread (CORE-5).

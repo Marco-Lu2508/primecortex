@@ -380,8 +380,7 @@ impl SubagentManager {
             return;
         }
         let excess = finished.len() - MAX_RETAINED_FINISHED_SUBAGENTS;
-        let remove: std::collections::HashSet<String> =
-            finished.into_iter().take(excess).collect();
+        let remove: std::collections::HashSet<String> = finished.into_iter().take(excess).collect();
         inner.order.retain(|id| !remove.contains(id));
         for id in &remove {
             inner.records.remove(id);
@@ -887,8 +886,9 @@ impl SubagentManager {
                 && let Ok(mut guard) = sink.lock()
             {
                 guard.prompt_tokens = guard.prompt_tokens.saturating_add(usage.prompt_tokens);
-                guard.completion_tokens =
-                    guard.completion_tokens.saturating_add(usage.completion_tokens);
+                guard.completion_tokens = guard
+                    .completion_tokens
+                    .saturating_add(usage.completion_tokens);
                 guard.turns_reported = guard.turns_reported.saturating_add(usage.turns_reported);
                 guard.cache_read_input_tokens = guard
                     .cache_read_input_tokens
@@ -2273,13 +2273,7 @@ mod tests {
         );
         insert_fake(
             &mgr,
-            fake_record(
-                "grand",
-                Some("child"),
-                false,
-                SubagentStatus::Completed,
-                5,
-            ),
+            fake_record("grand", Some("child"), false, SubagentStatus::Completed, 5),
         );
         let err = mgr
             .check_budget(None)

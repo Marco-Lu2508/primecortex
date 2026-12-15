@@ -48,8 +48,11 @@ pub struct AgentCallGate {
     cwd: String,
     /// Per-gate (step, per-signature repeats) counters (CORE-13):
     /// inner calls get real step/repeat facts instead of `(0, 0)`.
-    gate_counts: Mutex<(usize, std::collections::HashMap<(String, String), usize>)>,
+    gate_counts: Mutex<GateCounts>,
 }
+
+/// `(next step, per-(tool, canonical-args) repeat counts)` for one gate.
+type GateCounts = (usize, std::collections::HashMap<(String, String), usize>);
 
 impl AgentCallGate {
     /// Build a gate snapshot from the agent's current policy wiring.
@@ -111,10 +114,7 @@ impl CallGate for AgentCallGate {
                 .gate_counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let sig = (
-                def.name.clone(),
-                crate::guardrails::canonical_args(args),
-            );
+            let sig = (def.name.clone(), crate::guardrails::canonical_args(args));
             let entry = counts.1.entry(sig).or_insert(0);
             let repeats = *entry;
             *entry += 1;
@@ -123,7 +123,9 @@ impl CallGate for AgentCallGate {
             (step, repeats)
         };
         // 1. Guardrails (rules + sensitive paths + approval floor).
-        let needs_approval = match self.guardrails.decide_with_args(def, Some(args), step, repeats)
+        let needs_approval = match self
+            .guardrails
+            .decide_with_args(def, Some(args), step, repeats)
         {
             GuardrailDecision::Deny => {
                 return GateVerdict::Deny(format!(

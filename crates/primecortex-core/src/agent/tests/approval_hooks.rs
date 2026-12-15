@@ -812,8 +812,7 @@ async fn session_start_hook_fires_once_per_session_not_per_turn() {
     // (`prepare_turn`), so side-effecting session hooks repeated per
     // user message. It must fire once per session.
     let recorder = Arc::new(Recorder::default());
-    let provider: Arc<dyn Provider> =
-        Arc::new(FakeProvider::text_only("ok"));
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ok"));
     let agent = Agent::new(provider, registry(), AgentConfig::default())
         .with_hooks(Arc::clone(&recorder) as Arc<dyn HookPipeline>);
     let ctx = ToolContext {

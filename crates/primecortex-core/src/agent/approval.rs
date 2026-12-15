@@ -706,8 +706,9 @@ impl Agent {
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard.prompt_tokens = guard.prompt_tokens.saturating_add(drained.prompt_tokens);
-            guard.completion_tokens =
-                guard.completion_tokens.saturating_add(drained.completion_tokens);
+            guard.completion_tokens = guard
+                .completion_tokens
+                .saturating_add(drained.completion_tokens);
             guard.turns_reported = guard.turns_reported.saturating_add(drained.turns_reported);
             guard.cache_read_input_tokens = guard
                 .cache_read_input_tokens
