@@ -400,3 +400,46 @@ fn periodic_snapshot_cadence_scales_with_last_snapshot_size() {
     assert!(taken, "no snapshot after the 4x cadence window");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// T1G: a periodic snapshot that becomes due inside a commit is
+/// armed by that commit and taken after the NEXT commit, never
+/// inside the triggering write (bulk-window cost). Data and
+/// reopen stay intact either way.
+#[test]
+fn periodic_snapshot_defers_to_next_commit() {
+    let dir = temp_dir("defer");
+    let opts = Options::default()
+        .segment_bytes(1 << 20)
+        .snapshot_every_bytes(1024);
+    let db = Db::open(&dir, opts).unwrap();
+    // One chunk appends ~23 KiB, far past the 1024-byte cadence on
+    // a fresh db: due fires inside this write's maintenance.
+    db.write(|tx| {
+        for i in 0..100u64 {
+            tx.put("t", format!("k{i:06}").as_bytes(), &[b'x'; 200])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        db.stats().unwrap().snapshots_taken,
+        0,
+        "triggering commit must not pay the snapshot"
+    );
+    // The next commit's maintenance takes the armed snapshot.
+    db.put("t", b"k000100", &[b'y'; 200]).unwrap();
+    assert_eq!(
+        db.stats().unwrap().snapshots_taken,
+        1,
+        "armed snapshot lands after the next commit"
+    );
+    assert_eq!(
+        db.get("t", b"k000042").unwrap(),
+        Some(vec![b'x'; 200]),
+        "values intact across the deferred snapshot"
+    );
+    drop(db);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_eq!(db.get("t", b"k000100").unwrap(), Some(vec![b'y'; 200]));
+    let _ = std::fs::remove_dir_all(&dir);
+}

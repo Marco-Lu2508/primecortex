@@ -289,10 +289,14 @@ fn scans(dir: &std::path::Path) -> ProfResult {
 }
 
 fn main() -> ProfResult {
+    let bulk_n: u64 = std::env::args()
+        .nth(1)
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(200_000);
     println!("PROFILE load1_before {}", load1().trim());
     let base = fresh_dir("all");
     single_put(&base.join("single"))?;
-    bulk(&base.join("bulk"), 200_000)?;
+    bulk(&base.join("bulk"), bulk_n)?;
     gets(&base.join("gets-200"), 200, 200_000, 50_000)?;
     gets(&base.join("gets-2k"), 2048, 50_000, 20_000)?;
     scans(&base.join("scans"))?;

@@ -130,6 +130,27 @@ fn main() -> ProfResult {
     }
     report("crc_232b", start.elapsed().as_nanos() as f64, enc_n as f64);
 
+    // T1G: encode + CRC at 20 KB (Full single-put large-value path).
+    let ops20k = vec![Op::put(1, key(42), value(42, 20_480))];
+    let mut out20: Vec<u8> = Vec::with_capacity(21_024);
+    let mut scratch20: Vec<u8> = Vec::with_capacity(21_024);
+    let start = Instant::now();
+    for _ in 0..enc_n {
+        out20.clear();
+        std::hint::black_box(encode_frame_into(&mut out20, &mut scratch20, 7, &ops20k)?);
+    }
+    report(
+        "encode_1op_20kb",
+        start.elapsed().as_nanos() as f64,
+        enc_n as f64,
+    );
+    let payload20 = vec![3u8; 20_480];
+    let start = Instant::now();
+    for _ in 0..enc_n {
+        std::hint::black_box(crc32c(&payload20));
+    }
+    report("crc_20kb", start.elapsed().as_nanos() as f64, enc_n as f64);
+
     let map_n = 200_000u64;
     let start = Instant::now();
     let mut tree: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
@@ -188,6 +209,57 @@ fn main() -> ProfResult {
         start.elapsed().as_nanos() as f64,
         sync_n as f64,
     );
+    // T1G: sequential positioned writes at advancing offsets (the
+    // real commit shape: each commit touches fresh preallocated
+    // territory) at 200 B and 20 KB, vs append-grown writes.
+    let frame20k = vec![11u8; 20_480];
+    let seq_n = 300u64;
+    let start = Instant::now();
+    for i in 0..seq_n {
+        pre.seek(SeekFrom::Start(1_000_000 + i * 232))?;
+        pre.write_all(&frame)?;
+        pre.sync_data()?;
+    }
+    report(
+        "prealloc_seq_write_sync_data_232b",
+        start.elapsed().as_nanos() as f64,
+        seq_n as f64,
+    );
+    let start = Instant::now();
+    for i in 0..seq_n {
+        pre.seek(SeekFrom::Start(8_000_000 + i * 20_480))?;
+        pre.write_all(&frame20k)?;
+        pre.sync_data()?;
+    }
+    report(
+        "prealloc_seq_write_sync_data_20kb",
+        start.elapsed().as_nanos() as f64,
+        seq_n as f64,
+    );
+    drop(pre);
+    let app_path = dir.join("append20k-probe.log");
+    let mut app = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&app_path)?;
+    let start = Instant::now();
+    for _ in 0..seq_n {
+        app.write_all(&frame20k)?;
+        app.sync_data()?;
+    }
+    report(
+        "append_write_sync_data_20kb",
+        start.elapsed().as_nanos() as f64,
+        seq_n as f64,
+    );
+    drop(app);
+    let _ = std::fs::remove_file(&app_path);
+    let mut pre = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pre_path)?;
     // pread loop vs mmap slice copy (closed-segment read path).
     pre.seek(SeekFrom::Start(4096))?;
     pre.write_all(&[9u8; 200])?;

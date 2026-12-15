@@ -6,7 +6,6 @@ use serde::de::DeserializeOwned;
 
 use super::DbShared;
 use crate::error::{Error, Result};
-use crate::state::ValueRef;
 
 /// Consistent read view handed to `Db::read` closures. All methods read
 /// the state as of the closure start (after catch-up, when enabled).
@@ -67,24 +66,20 @@ impl<'a> ReadView<'a> {
         let Some(tid) = self.table_id(table) else {
             return Ok(Vec::new());
         };
-        let mut rows: Vec<(&Vec<u8>, &ValueRef)> = Vec::new();
-        if let Some(map) = self.inner.state.data.get(&tid) {
-            let range: Box<dyn Iterator<Item = (&Vec<u8>, &ValueRef)>> = if end.is_empty() {
-                Box::new(map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)))
-            } else {
-                Box::new(map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))))
-            };
-            rows.extend(range);
+        let Some(map) = self.inner.state.data.get(&tid) else {
+            return Ok(Vec::new());
+        };
+        if end.is_empty() {
+            self.shared.materialize_scan_rows(
+                &self.inner.state,
+                map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)),
+            )
+        } else {
+            self.shared.materialize_scan_rows(
+                &self.inner.state,
+                map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))),
+            )
         }
-        let refs: Vec<&ValueRef> = rows.iter().map(|&(_, v)| v).collect();
-        let values = self
-            .shared
-            .materialize_refs_batch(&self.inner.state, &refs)?;
-        Ok(rows
-            .into_iter()
-            .map(|(k, _)| k.clone())
-            .zip(values)
-            .collect())
     }
 
     /// Number of keys with `prefix` (values are not read).
@@ -186,26 +181,16 @@ impl<'a> ReadView<'a> {
     }
 
     fn scan_keys(&self, tid: u64, prefix: &[u8], reverse: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut rows: Vec<(&Vec<u8>, &ValueRef)> = Vec::new();
-        if let Some(map) = self.inner.state.data.get(&tid) {
-            for (key, value_ref) in
-                map.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
-            {
-                if !key.starts_with(prefix) {
-                    break;
-                }
-                rows.push((key, value_ref));
+        let mut out = match self.inner.state.data.get(&tid) {
+            Some(map) => {
+                let range = map
+                    .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+                    .take_while(|(key, _)| key.starts_with(prefix));
+                self.shared
+                    .materialize_scan_rows(&self.inner.state, range)?
             }
-        }
-        let refs: Vec<&ValueRef> = rows.iter().map(|&(_, v)| v).collect();
-        let values = self
-            .shared
-            .materialize_refs_batch(&self.inner.state, &refs)?;
-        let mut out: Vec<(Vec<u8>, Vec<u8>)> = rows
-            .into_iter()
-            .map(|(k, _)| k.clone())
-            .zip(values)
-            .collect();
+            None => Vec::new(),
+        };
         if reverse {
             out.reverse();
         }

@@ -1,7 +1,7 @@
 //! Transaction closure handle: reads see own writes, queued
 //! generations, then applied state.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -17,10 +17,28 @@ use crate::state::State;
 pub struct Tx<'a> {
     pub(crate) shared: &'a DbShared,
     pub(crate) state: &'a State,
+    /// Tables with maintainers to notify, by id and by
+    /// pre-registration name (see `DbInner`): when neither names
+    /// this put's table, no pre-image is captured — apply's
+    /// notification gate would skip it anyway. Exactness: the
+    /// sets cannot change during the closure (state write lock
+    /// held) nor between closure and apply within the generation
+    /// (writer gate held; `define` queues behind it).
+    pub(crate) observed_tables: &'a std::collections::HashSet<u64>,
+    pub(crate) observed_names: &'a std::collections::HashSet<String>,
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
-    pub(crate) own_overlay: BTreeMap<u64, HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    pub(crate) own_overlay: OverlayMap,
+    /// This transaction's group generation, stamped on every
+    /// own-overlay entry at insert time so the group merge in
+    /// `write` can move whole per-table maps across when the
+    /// group overlay has no entry for the table yet.
+    pub(crate) generation: u64,
+    /// Last table resolved by `ensure_table` (name -> id): bulk
+    /// closures put to one table repeatedly, and name->id is
+    /// immutable within a transaction, so the cache is exact.
+    pub(crate) table_cache: Option<(String, u64)>,
     pub(crate) ops: Vec<FrameOp>,
     pub(crate) new_tables: Vec<(u64, String)>,
     pub(crate) index_maintainer: Arc<IndexMaintainer>,
@@ -46,28 +64,38 @@ impl<'a> Tx<'a> {
     /// Resolve or create `table`; a created table is registered in the
     /// same frame (`__tables` put) as its first write.
     pub fn ensure_table(&mut self, table: &str) -> Result<u64> {
-        validate_table_name(table)?;
-        if let Some(id) = self.resolve(table) {
-            return Ok(id);
+        if let Some((name, id)) = &self.table_cache
+            && name == table
+        {
+            return Ok(*id);
         }
-        let id = *self.next_table_id;
-        *self.next_table_id += 1;
-        self.new_tables.push((id, table.to_string()));
+        validate_table_name(table)?;
+        let id = match self.resolve(table) {
+            Some(id) => id,
+            None => {
+                let id = *self.next_table_id;
+                *self.next_table_id += 1;
+                self.new_tables.push((id, table.to_string()));
+                id
+            }
+        };
+        self.table_cache = Some((table.to_string(), id));
         Ok(id)
     }
 
     fn visible(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self
+        if let Some((_, value)) = self
             .own_overlay
             .get(&table_id)
             .and_then(|entries| entries.get(key))
         {
             return Ok(value.clone());
         }
-        if let Some((_, value)) = self
-            .group_overlay
-            .get(&table_id)
-            .and_then(|entries| entries.get(key))
+        if !self.group_overlay.is_empty()
+            && let Some((_, value)) = self
+                .group_overlay
+                .get(&table_id)
+                .and_then(|entries| entries.get(key))
         {
             return Ok(value.clone());
         }
@@ -80,17 +108,18 @@ impl<'a> Tx<'a> {
     /// `visible` does (maintainer notification in `apply` needs
     /// the old bytes for overwrites).
     fn put_old(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self
+        if let Some((_, value)) = self
             .own_overlay
             .get(&table_id)
             .and_then(|entries| entries.get(key))
         {
             return Ok(value.clone());
         }
-        if let Some((_, value)) = self
-            .group_overlay
-            .get(&table_id)
-            .and_then(|entries| entries.get(key))
+        if !self.group_overlay.is_empty()
+            && let Some((_, value)) = self
+                .group_overlay
+                .get(&table_id)
+                .and_then(|entries| entries.get(key))
         {
             return Ok(value.clone());
         }
@@ -104,7 +133,7 @@ impl<'a> Tx<'a> {
         self.own_overlay
             .entry(table_id)
             .or_default()
-            .insert(key.to_vec(), value);
+            .insert(key.to_vec(), (self.generation, value));
     }
 
     /// Fetch the visible value for `(table, key)`.
@@ -118,7 +147,16 @@ impl<'a> Tx<'a> {
     /// Insert or replace a value (creating the table on first write).
     pub fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
         let tid = self.ensure_table(table)?;
-        let old = self.put_old(tid, key)?;
+        // The pre-image is consumed only by maintainer
+        // notification, which apply gates on the observed sets
+        // (see the Tx field doc): for plain KV tables skip the
+        // overlay/state probes and record no pre-image.
+        let watched = self.observed_tables.contains(&tid) || self.observed_names.contains(table);
+        let old = if watched {
+            self.put_old(tid, key)?
+        } else {
+            None
+        };
         self.own_put(tid, key, Some(value.to_vec()));
         self.ops.push(FrameOp {
             op: Op::put(tid, key.to_vec(), value.to_vec()),
@@ -191,7 +229,7 @@ impl<'a> Tx<'a> {
             }
         }
         if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, value) in entries {
+            for (key, (_, value)) in entries {
                 if value.is_some() && key.starts_with(prefix) {
                     candidates.insert(key.clone());
                 }
@@ -241,7 +279,7 @@ impl<'a> Tx<'a> {
             }
         }
         if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, value) in entries {
+            for (key, (_, value)) in entries {
                 if key.starts_with(prefix) {
                     if value.is_some() {
                         keys.insert(key.clone());
@@ -312,7 +350,7 @@ impl<'a> Tx<'a> {
             }
         }
         if let Some(entries) = self.own_overlay.get(&tid) {
-            for (key, value) in entries {
+            for (key, (_, value)) in entries {
                 if value.is_some() {
                     candidates.insert(key.clone());
                 }

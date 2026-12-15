@@ -176,7 +176,12 @@ impl DbShared {
             return Ok(Vec::new());
         };
         let cache_key = (*segment, *offset, *len);
-        if let Some(cached) = self.cache.get(&cache_key) {
+        // Values at or below inline_max are never cached, and
+        // values above the admission cap are never admitted, so
+        // both skip the probe.
+        let cacheable = (*len as usize) > self.options.inline_max
+            && (*len as usize) <= crate::cache::MAX_CACHED_VALUE_BYTES;
+        if cacheable && let Some(cached) = self.cache.get(&cache_key) {
             return Ok(cached);
         }
         let Some(meta) = state.segments.get(*segment) else {
@@ -228,7 +233,7 @@ impl DbShared {
         } else {
             self.read_segment_value(*segment, &meta.name, *offset, *len)?
         };
-        if (*len as usize) > self.options.inline_max {
+        if cacheable {
             self.cache.put(cache_key, bytes.clone());
         }
         Ok(bytes)
@@ -256,9 +261,7 @@ impl DbShared {
         let Some(map) = state.data.get(&table_id) else {
             return Ok(Vec::new());
         };
-        let refs: Vec<&ValueRef> = map.values().collect();
-        let values = self.materialize_refs_batch(state, &refs)?;
-        Ok(map.keys().cloned().zip(values).collect())
+        self.materialize_scan_rows(state, map.iter())
     }
 }
 

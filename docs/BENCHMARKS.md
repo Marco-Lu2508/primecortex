@@ -666,3 +666,147 @@ Release builds ran only inside `bench/cortexdb-bench` and
   tick's agent-turn work; reproduced 1-in-6 standalone trials,
   ticker code in `primecortex-cli` untouched by T1E — see the
   final report). All other gate items pass.
+
+## CortexDB vs SQLite (T1G)
+
+T1G measured 2026-12-15 on the same shared Linux host
+(`Linux 6.8.0-151-generic x86_64`, Intel Core Ultra 5 235U,
+14 cores). Method: release binaries of integ `5415cad` (base)
+and the T1G branch tip (head), run interleaved A/B per group
+via `bench/cortexdb-bench/scripts/ab.sh` (3 outer rounds × the
+harness's 3 internal ABAB repeats = **9 samples per arm per
+row**; order alternates and rotates). Overall load1 across the
+run: min 1.50, median 2.37, max 6.10; per group medians —
+single 1.81, bulk 2.08, scan 2.39, gets 2.76, fts 3.37,
+open 5.58, contention 6.09. Every ratio below is computed
+within its own interleaved window (head-window SQLite arms).
+Raw data: `bench/cortexdb-bench/results/ab-t1g-summary.json`
+(per-invocation JSONL is reproducible with `scripts/ab.sh`).
+
+**Bisect first (commit `7d82906`):** the T1F prefix-scan
+regression (+56%, orchestrator A/B) is commit `cc56801`
+("batched scan materialization"). Bench medians over the T1F
+commits (n=9-18/arm, load1 5.1-8.1): T1E 0.1246, prealloc
+0.1022, bulk/put 0.1357 (overlapping noise, no read-path
+change), mmap 0.1175, **`cc56801` 0.1889 ms/op**. Mechanism,
+proven with `examples/profile_scan_t1g.rs` (non-overlapping
+6-round medians): the batch path re-touched every BTree node
+three times (rows vec → batch → zip) instead of cloning
+key+inline value while cache-hot — ~45 µs extra per 1k scan —
+and its File path re-pread verified frames whole, and frames
+over its 32 MiB budget per row (one 200 MB-frame scan shape
+did not finish a pass in 45 s at `cc56801`; T1E code: 2.84 ms/scan).
+
+### T1G A/B table (ms/op: median [min, max], n=9 per arm)
+
+Ratio = best SQLite (default/tuned) median ÷ CortexDB head
+median (>1 means CortexDB faster). "Best SQLite" is the
+smaller median of the two SQLite arms in the head window.
+
+| Row | 5415cad median [min, max] | HEAD median [min, max] | Best SQLite | HEAD vs SQLite |
+| --- | --- | --- | --- | --- |
+| single_put full 20B | 0.1621 [0.1531, 0.1856] | 0.1675 [0.1553, 0.1766] | 0.2601 | 1.55x |
+| single_put normal 20B | 0.0020 [0.0019, 0.0046] | 0.0019 [0.0018, 0.0043] | 0.0128 | 6.80x |
+| single_put full 200B | 0.1665 [0.1594, 0.1803] | 0.1678 [0.1592, 0.1811] | 0.2551 | 1.52x |
+| single_put normal 200B | 0.0025 [0.0022, 0.0037] | 0.0021 [0.0021, 0.0023] | 0.0153 | 7.21x |
+| single_put full 2048B | 0.2862 [0.2657, 0.3035] | 0.2725 [0.2580, 0.2975] | 0.2708 | 0.99x |
+| single_put normal 2048B | 0.0049 [0.0048, 0.0056] | 0.0055 [0.0047, 0.0198] | 0.0371 | 6.71x |
+| single_put full 20480B | 0.4387 [0.3852, 0.7037] | 0.4382 [0.4032, 1.5614] | 0.4090 | 0.93x |
+| single_put normal 20480B | 0.0310 [0.0291, 0.0578] | 0.0322 [0.0285, 0.0776] | 0.0813 | 2.52x |
+| bulk_tx 200B | 0.0037 [0.0031, 0.0041] | 0.0017 [0.0016, 0.0020] | 0.0013 | 0.75x |
+| point_get 20B | 0.0013 [0.0012, 0.0020] | 0.0013 [0.0012, 0.0018] | 0.0029 | 2.22x |
+| point_get 200B | 0.0018 [0.0017, 0.0022] | 0.0018 [0.0016, 0.0023] | 0.0038 | 2.08x |
+| point_get 2048B | 0.0026 [0.0020, 0.0077] | 0.0030 [0.0020, 0.0085] | 0.0050 | 1.66x |
+| point_get 20480B | 0.0073 [0.0062, 0.0568] | 0.0044 [0.0039, 0.0525] | 0.0088 | 1.98x |
+| prefix_scan_1k 200B | 0.1136 [0.1084, 0.1306] | 0.0721 [0.0658, 0.1447] | 0.1092 | 1.51x |
+| fts_top10 (ms/query) | 1.1825 [0.8231, 2.9038] | 1.3519 [0.7861, 1.7959] | 8.1440 | 6.02x |
+| open_1m snapshot (ms) | 172.8 [160.8, 207.2] | 216.2 [150.7, 268.0] | — | — |
+| open_1m replay (ms) | 595.1 [525.0, 1294.9] | 759.7 [612.1, 907.1] | — | — |
+| contention 4proc | 0.1345 [0.1282, 0.2829] | 0.1380 [0.1106, 0.2802] | 0.0366 | 0.26x |
+
+Ordering check for the scan item (exact T1G wording: HEAD
+median ≤ T1E median in an interleaved A/B against the T1E
+binary): HEAD 0.0693 [0.0658, 0.0730] vs T1E (`bc87345`)
+0.0720 [0.0689, 0.0745], n=9/arm, load1 median 5.72, SQLite
+flat (0.1320/0.1311 default, 0.1144/0.1161 tuned). **Met.**
+The regression is restored to the T1E class; it does not
+clearly beat T1E (distributions overlap).
+
+### Verdicts per DB-SPEC target (T1G numbers only)
+
+| # | Target | T1G verdict |
+| --- | --- | --- |
+| 1 | durable (`Full`) single-put ≥ SQLite `synchronous=FULL` | **met** at 20 B (1.55x) and 200 B (1.52x); parity at 2 KB (0.99x); **missed** at 20 KB (0.93x vs FULL-tuned, 0.98x vs FULL-default) |
+| 2 | `Normal` single-put ≥ 3× SQLite `NORMAL` | **met** at 20 B (6.80x), 200 B (7.21x), 2 KB (6.71x); **missed** at 20 KB (2.52x) |
+| 3 | 1M puts in one tx ≥ 2× (DB-SPEC) / ≥ 1.0× (T1G item 2) | **missed both**: 0.75x vs best SQLite (5415cad in the same window: 0.35x). Measured phases at 1M (1M-scale profile): closure ~1031 ns/op, encode+CRC ~209 ns/op, write+apply+merge the rest of ~2392 ns/op total pre-fix-window; fixes landed per contributor (snapshot deferral, overlay hasher/cache, pre-image skip, wholesale merge) with before/after A/Bs in each commit body |
+| 4 | random point gets ≥ 3× (≥200 B) | **missed**: 200 B 2.08x, 2 KB 1.66x, 20 KB 1.98x. The 8 KiB cache-admission cap (`7c0e520`) cut 20 KB gets 47% median (0.0083 → 0.0044 ms/op in its own A/B); the remainder is BTree descent + clone, unchanged by design |
+| 5 | 1k-row prefix scans ≥ 2× | **missed**: 1.51x vs tuned (1.70x vs default 0.1215). The T1G sub-target (≤ T1E median) is met above |
+| 6 | FTS top-10 over 100k docs ≥ 2× FTS5 | **met**: 6.02x (1.35 vs 8.14 ms/query; top-10 overlap assertion held in-harness) |
+| 7 | open 1M keys + snapshot < 300 ms | **met**: 216 ms median (max sample 268 ms) at batch load ~5.6 |
+| 8 | 4-process contention reported | CortexDB 0.138 [0.111, 0.280] ms/op vs SQLite 0.037 ms/op at load ~6.1; final counter exactly 2000 in all 54 contention rows (both engines) |
+
+Full 20 KB (item 3) profile: preallocated sequential
+write+`sync_data` 408-478 µs vs append-grown 396-459 µs
+(`profile_micro`, load ~3.2) — the same sync class as
+SQLite's WAL `fdatasync`; encode 11.8 µs and CRC32C 20 KB
+10.7-11.1 µs are ~3% of the 438 µs commit. No lever in the
+commit path moves this materially; it is reported missed at
+0.93x median with overlapping distributions.
+
+### Regression audit vs 5415cad (T1G item 5 rule)
+
+A row counts as a regression only if >5% slower with
+non-overlapping [min, max] distributions. **No row meets
+that bar.** Five rows have >5% slower medians with
+overlapping distributions (justified here, per spec):
+`fts_top10` +14% ([0.82, 2.90] → [0.79, 1.80]; FTS search
+code untouched), `open_1m` snapshot +25% and replay +28%
+(batch load median 5.58, the highest of the run; ranges
+overlap: snapshot [160.8, 207.2] → [150.7, 268.0]),
+`point_get` 2 KB +13% ([0.0020, 0.0077] → [0.0020, 0.0085]),
+`single_put normal` 2 KB +12% ([0.0048, 0.0056] →
+[0.0047, 0.0198]; the SQLite NORMAL-tuned arm moved +43%
+across the same windows). Everything else is within ±4% or
+faster; bulk (−54% time) and scans (−37%) lead the gains.
+
+### Invariants (T1G item 6)
+
+Torture suite after the last code change: kill-9 50/50,
+power-cut 36/36, multi-process contention pass (8000/8000),
+fuzz 200/200 with categories identical to T1F (52
+corruption-at-open / 48 lazy / 100 tail). `cargo test
+-p primecortex-db` 3× consecutive green (114 passed/run,
+0 failed); `-p primecortex-memory -p primecortex-core`
+468 passed. Cross-version compat (`examples/compat_probe.rs`,
+built at both ends): a directory written by `5415cad` opens
+and reads byte-identically on HEAD and vice versa (199 keys
+checked, identical scan checksum `0x39bfde8d94f67413`).
+Windows: `cargo check -p primecortex-db --target
+x86_64-pc-windows-gnu` passes locally (target installed via
+rustup for this run; MSVC check also passes). `cargo deny
+check` clean (root config). No on-disk format change;
+snapshot deferral only delays when the periodic snapshot
+artifact is written (one commit), never what is acked.
+Mappings are still cleared before unlink on every layout
+change (`clear_segment_readers` sites untouched).
+
+### Where SQLite still wins (T1G)
+
+- Bulk 1M-in-one-tx (0.75x): SQLite's single C B-tree insert
+  path + WAL append vs CortexDB's closure overlay (hash map)
+  + group merge + encode/CRC + BTree apply. The removable
+  contributors found by profiling were fixed (−54% time vs
+  5415cad in the final window); the floor is architectural.
+- Point gets at ≥200 B (1.66-2.08x, target 3x): std BTreeMap
+  random descent over separately allocated nodes vs
+  SQLite's compact cached B-tree pages.
+- Scans vs tuned SQLite (1.51x, target 2x): per-row
+  key/value allocation in the owned `Vec<(Vec<u8>, Vec<u8>)>`
+  return shape bounds both engines; the remaining gap is
+  SQLite's tuned page cache on this row.
+- `Full` single-put at 20 KB (0.93x) and `Normal` at 20 KB
+  (2.52x): sync-dominated / large-value copy paths at parity
+  class; see item 3 profile above.
+- Contention throughput at load ~6 (0.26x of SQLite's
+  ms/op): reported only, no target; correctness (final
+  counter 2000 everywhere) holds.
