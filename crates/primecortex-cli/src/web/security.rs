@@ -417,8 +417,7 @@ pub(crate) fn validate_provider_base_url(raw: &str) -> Result<String, String> {
         }
         if !ip.is_loopback() && ip_is_nonpublic(ip) {
             return Err(
-                "base_url must not point at a private, link-local, or reserved address"
-                    .to_owned(),
+                "base_url must not point at a private, link-local, or reserved address".to_owned(),
             );
         }
     }
@@ -444,7 +443,9 @@ pub(crate) async fn validate_provider_base_url_resolved(raw: &str) -> Result<Str
         return Ok(url);
     };
     let authority = rest.split('/').next().unwrap_or_default();
-    let host = host_of_authority(authority).trim_end_matches('.').to_owned();
+    let host = host_of_authority(authority)
+        .trim_end_matches('.')
+        .to_owned();
     if host == "localhost" || host.parse::<IpAddr>().is_ok() {
         return Ok(url);
     }
@@ -454,8 +455,7 @@ pub(crate) async fn validate_provider_base_url_resolved(raw: &str) -> Result<Str
             let resolved: Vec<SocketAddr> = addrs.collect();
             if provider_resolved_addrs_blocked(&resolved) {
                 return Err(
-                    "base_url host resolves to a private, loopback, or reserved address"
-                        .to_owned(),
+                    "base_url host resolves to a private, loopback, or reserved address".to_owned(),
                 );
             }
             Ok(url)
@@ -517,9 +517,15 @@ mod tests {
             "http://127.0.0.1:8765",
             "localhost:8765"
         ));
-        assert!(origin_matches_host("https://EXAMPLE.com", "example.com:443"));
+        assert!(origin_matches_host(
+            "https://EXAMPLE.com",
+            "example.com:443"
+        ));
         assert!(origin_matches_host("http://example.com", "example.com"));
-        assert!(!origin_matches_host("http://example.com:8080", "example.com"));
+        assert!(!origin_matches_host(
+            "http://example.com:8080",
+            "example.com"
+        ));
         assert!(!origin_matches_host("null", "example.com"));
         assert!(!origin_matches_host("http://[::1]:9000", "[::1]:8765"));
         assert!(origin_matches_host("http://[::1]:8765", "[::1]:8765"));

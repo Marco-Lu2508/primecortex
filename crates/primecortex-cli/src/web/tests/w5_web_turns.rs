@@ -11,11 +11,21 @@ fn base_state(token: Option<&str>) -> (Arc<WebState>, std::path::PathBuf) {
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
     let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
-    let runner: Arc<dyn TurnRunner> =
-        Arc::new(AgentTurnRunner::new(provider, Arc::new(ToolRegistry::new()), Default::default()));
+    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Default::default(),
+    ));
     let state = Arc::new(
-        WebState::new(store, runner, "fake", "m", token.map(ToOwned::to_owned), "/tmp")
-            .with_data_dir(tmp.clone()),
+        WebState::new(
+            store,
+            runner,
+            "fake",
+            "m",
+            token.map(ToOwned::to_owned),
+            "/tmp",
+        )
+        .with_data_dir(tmp.clone()),
     );
     (state, tmp)
 }
@@ -125,8 +135,11 @@ fn team_state() -> (Arc<WebState>, std::path::PathBuf) {
     .expect("peer tokens");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
     let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
-    let runner: Arc<dyn TurnRunner> =
-        Arc::new(AgentTurnRunner::new(provider, Arc::new(ToolRegistry::new()), Default::default()));
+    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Default::default(),
+    ));
     let state = Arc::new(
         WebState::new(store, runner, "fake", "m", None::<String>, "/tmp")
             .with_data_dir(tmp.clone())
@@ -167,7 +180,11 @@ async fn team_bound_peer_cannot_forge_author_single_entry() {
         .send()
         .await
         .expect("forged publish");
-    assert_eq!(forged.status(), 403, "bound peer forging author must be 403");
+    assert_eq!(
+        forged.status(),
+        403,
+        "bound peer forging author must be 403"
+    );
 
     let own = client
         .post(format!("{base}/api/team/knowledge"))
@@ -178,7 +195,10 @@ async fn team_bound_peer_cannot_forge_author_single_entry() {
         .expect("own publish");
     assert_eq!(own.status(), 200, "bound peer own publish must pass");
     let body: serde_json::Value = own.json().await.expect("json");
-    assert_eq!(body["entries"][0]["author"], "alice", "author forced to bound identity");
+    assert_eq!(
+        body["entries"][0]["author"], "alice",
+        "author forced to bound identity"
+    );
     abort.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -200,9 +220,7 @@ impl TurnRunner for HangingRunner {
         _persist: bool,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<TurnOutcome, String>> + Send + 'a>> {
         self.entered.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move {
-            std::future::pending::<Result<TurnOutcome, String>>().await
-        })
+        Box::pin(async move { std::future::pending::<Result<TurnOutcome, String>>().await })
     }
 }
 
@@ -240,7 +258,11 @@ async fn openai_turn_watchdog_stops_hanging_turn() {
         .expect("watchdog must answer within the client timeout");
     unsafe { std::env::remove_var("PRIMECORTEX_WEB_TURN_TIMEOUT_SECS") };
     unsafe { std::env::remove_var("PRIMECORTEX_WEB_TURN_IDLE_SECS") };
-    assert_eq!(resp.status(), 502, "stopped turn surfaces as a bad-gateway error");
+    assert_eq!(
+        resp.status(),
+        502,
+        "stopped turn surfaces as a bad-gateway error"
+    );
     abort.abort();
 }
 
@@ -277,7 +299,11 @@ async fn openai_concurrency_cap_rejects_excess() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(entered.load(Ordering::SeqCst), 4, "four turns should be running");
+    assert_eq!(
+        entered.load(Ordering::SeqCst),
+        4,
+        "four turns should be running"
+    );
     let excess = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&serde_json::json!({
@@ -286,7 +312,11 @@ async fn openai_concurrency_cap_rejects_excess() {
         .send()
         .await
         .expect("excess request must be answered promptly");
-    assert_eq!(excess.status(), 429, "excess stateless turn must be refused");
+    assert_eq!(
+        excess.status(),
+        429,
+        "excess stateless turn must be refused"
+    );
     for t in tasks {
         t.abort();
     }

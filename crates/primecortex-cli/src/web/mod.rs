@@ -119,8 +119,8 @@ pub use turn::{
 };
 
 pub(crate) use gate::{
-    HubApprover, PeerAddr, constant_time_eq, current_user_id, ephemeral_approvals, step_up_satisfied,
-    token_gate, token_matches, validate_ws_origin,
+    HubApprover, PeerAddr, constant_time_eq, current_user_id, ephemeral_approvals,
+    step_up_satisfied, token_gate, token_matches, validate_ws_origin,
 };
 pub(crate) use routes::err_json;
 pub(crate) use routes::providers::load_discovered_models;

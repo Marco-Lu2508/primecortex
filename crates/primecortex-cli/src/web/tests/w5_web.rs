@@ -10,8 +10,11 @@ fn base_state(token: Option<&str>, cwd: &str) -> (Arc<WebState>, std::path::Path
     std::fs::create_dir_all(&tmp).expect("mkdir");
     let store = Arc::new(SessionStore::in_memory().expect("store"));
     let provider = Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok"));
-    let runner: Arc<dyn TurnRunner> =
-        Arc::new(AgentTurnRunner::new(provider, Arc::new(ToolRegistry::new()), Default::default()));
+    let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        Default::default(),
+    ));
     let state = Arc::new(
         WebState::new(
             store,

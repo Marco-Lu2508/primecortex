@@ -66,9 +66,7 @@ impl primecortex_a2a::A2aTaskExecutor for WebA2aExecutor {
         let streamed = collect_handle.await.unwrap_or_default();
         match res {
             Ok(_) => Ok(streamed),
-            Err(TurnWatchdogError::Turn(e)) => {
-                Err(primecortex_types::PrimeCortexError::Tool(e))
-            }
+            Err(TurnWatchdogError::Turn(e)) => Err(primecortex_types::PrimeCortexError::Tool(e)),
             Err(TurnWatchdogError::Stopped(s)) => {
                 Err(primecortex_types::PrimeCortexError::Tool(s.message()))
             }

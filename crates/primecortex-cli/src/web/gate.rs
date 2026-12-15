@@ -557,7 +557,10 @@ mod gate_tests {
             &Method::POST,
             &format!("/api/sessions/{id}/steer")
         ));
-        assert!(device_credential_allowed(&Method::GET, "/api/remote/devices"));
+        assert!(device_credential_allowed(
+            &Method::GET,
+            "/api/remote/devices"
+        ));
         // Everything else (incl. the same paths with wrong verbs or
         // nested segments) is not a device surface.
         assert!(!device_credential_allowed(
@@ -584,7 +587,10 @@ mod gate_tests {
             &Method::GET,
             &format!("/api/sessions/{id}/extra/remote-stream")
         ));
-        assert!(!device_credential_allowed(&Method::GET, "/v1/chat/completions"));
+        assert!(!device_credential_allowed(
+            &Method::GET,
+            "/v1/chat/completions"
+        ));
     }
     #[tokio::test]
     async fn remembered_answer_saves_exact_args_rule_and_plain_answer_does_not() {

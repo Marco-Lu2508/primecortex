@@ -507,9 +507,7 @@ impl WebState {
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             proactive_ticker_started: std::sync::atomic::AtomicBool::new(false),
             auth: Arc::new(auth::AuthManager::disabled()),
-            stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                STATELESS_TURN_LIMIT,
-            )),
+            stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(STATELESS_TURN_LIMIT)),
         }
     }
 

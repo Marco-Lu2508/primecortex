@@ -472,7 +472,10 @@ mod tests {
     #[test]
     fn user_allowlist_parsing_and_authorization() {
         // Unset/empty = no user allowlist (not an error).
-        assert_eq!(parse_user_allowlist(None).expect("unset"), Vec::<i64>::new());
+        assert_eq!(
+            parse_user_allowlist(None).expect("unset"),
+            Vec::<i64>::new()
+        );
         assert_eq!(
             parse_user_allowlist(Some("  ")).expect("empty"),
             Vec::<i64>::new()

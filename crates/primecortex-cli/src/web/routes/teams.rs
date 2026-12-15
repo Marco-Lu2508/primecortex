@@ -155,10 +155,7 @@ pub(crate) async fn team_knowledge_post_handler(
                 // under its own author; a caller-supplied mismatching
                 // author is refused and a missing one is forced.
                 if let Some(bound_author) = identity.author.as_deref()
-                    && let Some(given) = req
-                        .author
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
+                    && let Some(given) = req.author.as_deref().filter(|s| !s.trim().is_empty())
                     && given.trim() != bound_author
                 {
                     return Err(err_json(
@@ -176,9 +173,7 @@ pub(crate) async fn team_knowledge_post_handler(
                 // title/body publish; peer ingest above stays
                 // bearer-only.
                 let peer_ip = peer.0;
-                let local_session = current_user_id(&state, &headers, peer_ip)
-                    .await
-                    .is_some()
+                let local_session = current_user_id(&state, &headers, peer_ip).await.is_some()
                     || !state.auth.is_auth_required(state.token.as_deref());
                 if !local_session {
                     return Err((

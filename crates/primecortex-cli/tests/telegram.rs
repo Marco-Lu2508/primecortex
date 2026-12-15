@@ -435,7 +435,10 @@ async fn group_chat_without_user_allowlist_is_refused() {
         matches!(handled, primecortex_cli::telegram::Handled::Unauthorized),
         "{handled:?}"
     );
-    assert!(driver.prompts().is_empty(), "group member must not drive the agent");
+    assert!(
+        driver.prompts().is_empty(),
+        "group member must not drive the agent"
+    );
     assert!(mock.sent().is_empty(), "refusal is silent (WEB-15)");
     handle.abort();
 }

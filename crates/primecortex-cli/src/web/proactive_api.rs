@@ -703,8 +703,7 @@ mod tests {
         {
             let text = self.text.clone();
             let fail = self.fail;
-            self.calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
                 if fail {
                     return Err("fake turn failure".to_owned());

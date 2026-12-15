@@ -809,7 +809,11 @@ mod tests {
             _req: primecortex_provider::CompletionRequest,
         ) -> primecortex_types::Result<
             std::pin::Pin<
-                Box<dyn futures::Stream<Item = primecortex_types::Result<primecortex_provider::ProviderEvent>> + Send>,
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
             >,
         > {
             Ok(Box::pin(futures::stream::pending()))
