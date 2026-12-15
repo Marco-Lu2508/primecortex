@@ -58,6 +58,8 @@ impl DbShared {
             segment,
             offset,
             len,
+            frame_offset,
+            frame_len,
             ..
         } = value_ref
         else {
@@ -73,7 +75,35 @@ impl DbShared {
                 offset: *offset,
             });
         };
-        let bytes = self.read_segment_value(&meta.name, *offset, *len)?;
+        // Lazy value CRC: re-read the containing frame and verify its
+        // header-inclusive CRC before returning any of its bytes. A
+        // mismatch is corruption, never silently returned data.
+        let bytes = if *frame_len > 0 {
+            let frame = self.read_segment_value(&meta.name, *frame_offset, *frame_len)?;
+            let corrupt = || Error::Corruption {
+                segment: meta.name.clone(),
+                offset: *frame_offset,
+            };
+            if frame.len() < 12 || frame[..4] != crate::codec::frame::MAGIC {
+                return Err(corrupt());
+            }
+            let payload_len = u32::from_le_bytes(frame[4..8].try_into().unwrap_or_default()) as u64;
+            if payload_len + 12 != *frame_len {
+                return Err(corrupt());
+            }
+            let stored = u32::from_le_bytes(frame[8..12].try_into().unwrap_or_default());
+            let mut hasher = crate::codec::crc::Crc32c::new();
+            hasher.update(&frame[4..8]);
+            hasher.update(&frame[12..]);
+            if hasher.finish() != stored {
+                return Err(corrupt());
+            }
+            let rel = offset.checked_sub(*frame_offset).ok_or_else(corrupt)? as usize;
+            let end = rel.checked_add(*len as usize).ok_or_else(corrupt)?;
+            frame.get(rel..end).ok_or_else(corrupt)?.to_vec()
+        } else {
+            self.read_segment_value(&meta.name, *offset, *len)?
+        };
         if (*len as usize) > self.options.inline_max {
             self.cache.put(cache_key, bytes.clone());
         }
@@ -212,6 +242,22 @@ impl Db {
             vector_bytes: inner.vector_maintainer.memory_bytes(),
             vector_wrong_dims: inner.vector_maintainer.wrong_dims(),
             vector_zero_vectors: inner.vector_maintainer.zero_vectors(),
+            snapshot_ignored: inner.snapshot_ignored,
+            trash_files: inner.manifest.trash.len(),
+            throttled_commits: self
+                .shared
+                .throttled_commits
+                .load(std::sync::atomic::Ordering::Relaxed),
+            compactions: self
+                .shared
+                .compactions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            snapshots_taken: self
+                .shared
+                .snapshots_taken
+                .load(std::sync::atomic::Ordering::Relaxed),
+            last_snapshot_bytes: inner.last_snapshot_size,
+            bytes_since_snapshot: inner.appended_since_snapshot,
         })
     }
 }

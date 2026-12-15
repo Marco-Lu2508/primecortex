@@ -1,0 +1,431 @@
+//! Compaction: seeded-workload round-trip, IoHook crash injection
+//! between every compaction step, second-process visibility,
+//! writer throttling, trash retry, and the soft watermark.
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use primecortex_db::{Db, IoHook, Options};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("pcx2-compact-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// SplitMix64 seeded RNG for deterministic workloads.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+type Model = BTreeMap<(String, Vec<u8>), Vec<u8>>;
+
+fn assert_model(db: &Db, model: &Model, tables: &[&str]) {
+    for table in tables {
+        let expected: Vec<(Vec<u8>, Vec<u8>)> = model
+            .iter()
+            .filter(|((t, _), _)| t == table)
+            .map(|((_, k), v)| (k.clone(), v.clone()))
+            .collect();
+        let got = db.scan_prefix(table, b"").unwrap();
+        assert_eq!(got, expected, "table {table}");
+    }
+}
+
+#[test]
+fn seeded_workload_values_identical_across_compaction() {
+    let dir = temp_dir("workload");
+    let opts = || Options::default().segment_bytes(4096).auto_compact(false);
+    let mut model: Model = BTreeMap::new();
+    let mut rng = Rng(0xC0FFEE);
+    let mut pool: Vec<Vec<u8>> = (0..240u64)
+        .map(|i| format!("k{i:04}").into_bytes())
+        .collect();
+    pool.extend((0..240u64).map(|i| format!("sess/{}/{i:03}", i % 4).into_bytes()));
+    let tables = ["t1", "t2"];
+    let db = Db::open(&dir, opts()).unwrap();
+    for _ in 0..1500 {
+        let table = tables[rng.below(2) as usize];
+        let key = pool[rng.below(pool.len() as u64) as usize].clone();
+        match rng.below(100) {
+            0..=69 => {
+                let len = rng.below(900) as usize;
+                let value = vec![(rng.next() & 0xFF) as u8; len];
+                db.put(table, &key, &value).unwrap();
+                model.insert((table.into(), key), value);
+            }
+            70..=84 => {
+                db.delete(table, &key).unwrap();
+                model.remove(&(table.into(), key));
+            }
+            _ => {
+                let prefix: &[u8] = match rng.below(3) {
+                    0 => b"sess/1/",
+                    1 => b"k01",
+                    _ => b"sess/3/",
+                };
+                db.delete_prefix(table, prefix).unwrap();
+                model.retain(|(t, k), _| !(t == table && k.starts_with(prefix)));
+            }
+        }
+    }
+    assert_model(&db, &model, &tables);
+    let generation = db.stats().unwrap().generation;
+    db.compact().unwrap();
+    assert_eq!(db.stats().unwrap().generation, generation + 1);
+    assert_model(&db, &model, &tables);
+    drop(db);
+
+    let db = Db::open(&dir, opts()).unwrap();
+    assert_model(&db, &model, &tables);
+    db.put("t1", b"after", b"compaction").unwrap();
+    assert_eq!(
+        db.get("t1", b"after").unwrap(),
+        Some(b"compaction".to_vec())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// IoHook that fails the k-th physical step (write/sync/rename/
+/// delete) once armed, recording step kinds in order.
+#[derive(Default)]
+struct StepHook {
+    armed: AtomicBool,
+    fail_at: AtomicU64,
+    count: AtomicU64,
+    kinds: Mutex<Vec<&'static str>>,
+}
+
+impl StepHook {
+    fn event(&self, kind: &'static str) -> std::io::Result<()> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let idx = self.count.fetch_add(1, Ordering::SeqCst);
+        self.kinds.lock().unwrap().push(kind);
+        if idx == self.fail_at.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(format!("injected {kind} failure")));
+        }
+        Ok(())
+    }
+}
+
+impl IoHook for StepHook {
+    fn on_write(&self, _segment: &Path, _offset: u64, _data: &[u8]) -> Option<std::io::Result<()>> {
+        let result = self.event("write");
+        if self.armed.load(Ordering::SeqCst) {
+            Some(result)
+        } else {
+            None
+        }
+    }
+
+    fn on_sync(&self, _segment: &Path) -> std::io::Result<()> {
+        self.event("sync")
+    }
+
+    fn on_rename(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
+        self.event("rename")
+    }
+
+    fn on_delete(&self, _path: &Path) -> std::io::Result<()> {
+        self.event("delete")
+    }
+}
+
+fn crash_fixture(dir: &Path, hook: Arc<StepHook>) -> (Db, Model) {
+    let mut opts = Options::default().segment_bytes(2048).auto_compact(false);
+    opts.io_hook = Some(hook);
+    let db = Db::open(dir, opts).unwrap();
+    let mut model: Model = BTreeMap::new();
+    for i in 0..180u64 {
+        let key = format!("k{i:04}").into_bytes();
+        let value = vec![(i % 251) as u8; 150];
+        db.put("t", &key, &value).unwrap();
+        model.insert(("t".into(), key), value);
+    }
+    for i in 0..60u64 {
+        let key = format!("k{i:04}").into_bytes();
+        let value = vec![0xEEu8; 90];
+        db.put("t", &key, &value).unwrap();
+        model.insert(("t".into(), key), value);
+    }
+    for i in (0..180u64).filter(|i| i % 3 == 0) {
+        let key = format!("k{i:04}").into_bytes();
+        db.delete("t", &key).unwrap();
+        model.remove(&("t".into(), key));
+    }
+    (db, model)
+}
+
+#[test]
+fn crash_injection_between_every_compaction_step() {
+    // Trial run: record every physical step kind compaction performs.
+    let hook = Arc::new(StepHook {
+        fail_at: AtomicU64::new(u64::MAX),
+        ..Default::default()
+    });
+    let dir = temp_dir("crash-trial");
+    let (db, model) = crash_fixture(&dir, hook.clone());
+    hook.armed.store(true, Ordering::SeqCst);
+    db.compact().unwrap();
+    let kinds = hook.kinds.lock().unwrap().clone();
+    drop(db);
+    for expected in ["write", "sync", "rename", "delete"] {
+        assert!(kinds.contains(&expected), "step {expected} in {kinds:?}");
+    }
+    let reopened = Db::open(&dir, Options::default()).unwrap();
+    assert_model(&reopened, &model, &["t"]);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Fail each step in turn; reopening must always be consistent
+    // and complete (old or new generation, same logical values).
+    for fail_at in 0..kinds.len() as u64 {
+        let hook = Arc::new(StepHook {
+            fail_at: AtomicU64::new(fail_at),
+            ..Default::default()
+        });
+        let dir = temp_dir("crash-step");
+        let (db, model) = crash_fixture(&dir, hook.clone());
+        hook.count.store(0, Ordering::SeqCst);
+        hook.armed.store(true, Ordering::SeqCst);
+        let _ = db.compact();
+        hook.armed.store(false, Ordering::SeqCst);
+        drop(db);
+        let db = Db::open(&dir, Options::default()).unwrap_or_else(|e| {
+            panic!(
+                "step {fail_at} ({}): reopen failed: {e:?}",
+                kinds[fail_at as usize]
+            )
+        });
+        assert_model(&db, &model, &["t"]);
+        db.put("t", b"probe", b"ok").unwrap();
+        assert_eq!(db.get("t", b"probe").unwrap(), Some(b"ok".to_vec()));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+const MP_KEYS: u64 = 6000;
+
+fn mp_value(i: u64) -> Vec<u8> {
+    let mut value = format!("v{i:06}-").into_bytes();
+    value.resize(200, b'x');
+    value
+}
+
+/// Child entry point: no-op unless PCX2_COMPACT_ROLE is set.
+#[test]
+fn compact_child_entry() {
+    let Ok(role) = std::env::var("PCX2_COMPACT_ROLE") else {
+        return;
+    };
+    let dir = std::env::var("PCX2_COMPACT_DIR").expect("child dir");
+    let db = Db::open(&dir, Options::default()).expect("child open");
+    match role.as_str() {
+        "reader" => {
+            let out = std::env::var("PCX2_COMPACT_OUT").expect("child out");
+            let iters: u64 = std::env::var("PCX2_COMPACT_ITERS")
+                .unwrap_or_else(|_| "500".into())
+                .parse()
+                .unwrap();
+            let mut prev_gen = db.stats().unwrap().generation;
+            for iter in 0..iters {
+                for skip in 0..3u64 {
+                    let i = (iter * 3 + skip) % MP_KEYS;
+                    let key = format!("k{i:06}");
+                    let value = db.get("t", key.as_bytes()).unwrap();
+                    assert_eq!(value, Some(mp_value(i)), "key {key} iter {iter}");
+                }
+                if iter % 20 == 0 {
+                    let generation = db.stats().unwrap().generation;
+                    assert!(generation >= prev_gen, "generation went backwards");
+                    prev_gen = generation;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut file = std::fs::File::create(&out).unwrap();
+            file.write_all(db.stats().unwrap().generation.to_string().as_bytes())
+                .unwrap();
+        }
+        other => panic!("unknown child role {other}"),
+    }
+}
+
+fn spawn_reader(dir: &Path, out: &Path) -> Child {
+    let exe = std::env::current_exe().expect("current exe");
+    Command::new(exe)
+        .arg("--exact")
+        .arg("compact_child_entry")
+        .arg("--nocapture")
+        .env("PCX2_COMPACT_ROLE", "reader")
+        .env("PCX2_COMPACT_DIR", dir)
+        .env("PCX2_COMPACT_OUT", out)
+        .env("PCX2_COMPACT_ITERS", "600")
+        .spawn()
+        .expect("spawn reader")
+}
+
+#[test]
+fn second_process_sees_new_generation_while_first_compacts() {
+    let dir = temp_dir("mp");
+    let db = Db::open(&dir, Options::default().auto_compact(false)).unwrap();
+    let mut i = 0;
+    while i < MP_KEYS {
+        let batch_end = (i + 500).min(MP_KEYS);
+        let start = i;
+        db.write(|tx| {
+            for j in start..batch_end {
+                tx.put("t", format!("k{j:06}").as_bytes(), &mp_value(j))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        i = batch_end;
+    }
+    let generation = db.stats().unwrap().generation;
+    let out = dir.join("reader-generation.txt");
+    let child = spawn_reader(&dir, &out);
+    std::thread::sleep(Duration::from_millis(50));
+    db.compact().unwrap();
+    let status = child.wait_with_output().unwrap();
+    assert!(
+        status.status.success(),
+        "reader failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let seen: u64 = std::fs::read_to_string(&out)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(seen > generation, "reader saw gen {seen}, was {generation}");
+    assert_eq!(seen, db.stats().unwrap().generation);
+    for j in (0..MP_KEYS).step_by(997) {
+        assert_eq!(
+            db.get("t", format!("k{j:06}").as_bytes()).unwrap(),
+            Some(mp_value(j))
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hook that fails segment deletes while armed (trash injection).
+#[derive(Default)]
+struct DeleteHook {
+    fail: AtomicBool,
+}
+
+impl IoHook for DeleteHook {
+    fn on_delete(&self, _path: &Path) -> std::io::Result<()> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected delete failure"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn trash_list_retried_on_reopen() {
+    let dir = temp_dir("trash");
+    let hook = Arc::new(DeleteHook::default());
+    let mut opts = Options::default().segment_bytes(2048).auto_compact(false);
+    opts.io_hook = Some(hook.clone());
+    let db = Db::open(&dir, opts.clone()).unwrap();
+    for i in 0..120u64 {
+        db.put("t", format!("k{i:03}").as_bytes(), &[b'v'; 120])
+            .unwrap();
+    }
+    hook.fail.store(true, Ordering::SeqCst);
+    db.compact().unwrap();
+    let stats = db.stats().unwrap();
+    assert!(stats.trash_files > 0, "failed deletes recorded: {stats:?}");
+    assert_eq!(db.get("t", b"k007").unwrap(), Some(vec![b'v'; 120]));
+    drop(db);
+
+    hook.fail.store(false, Ordering::SeqCst);
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(db.stats().unwrap().trash_files, 0);
+    assert_eq!(db.get("t", b"k007").unwrap(), Some(vec![b'v'; 120]));
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.starts_with("seg-000001-"), "old segment left: {name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn writer_throttle_engages_and_never_errors() {
+    let dir = temp_dir("throttle");
+    let opts = Options::default()
+        .segment_bytes(4096)
+        .auto_compact(false)
+        .compact_hard_bytes(1024)
+        .writer_throttle_ms(5);
+    let db = Db::open(&dir, opts).unwrap();
+    // Overwrite one key until the log is almost all dead bytes.
+    for i in 0..200u64 {
+        db.put("t", b"hot", &vec![(i % 251) as u8; 500]).unwrap();
+    }
+    let stats = db.stats().unwrap();
+    assert!(
+        stats.dead_bytes * 100 > stats.total_bytes * 75,
+        "fixture over hard watermark: {stats:?}"
+    );
+    let before = stats.throttled_commits;
+    let start = Instant::now();
+    for i in 0..5u64 {
+        db.put("t", b"hot", &vec![i as u8; 500]).unwrap();
+    }
+    let elapsed = start.elapsed();
+    let after = db.stats().unwrap().throttled_commits;
+    assert!(after >= before + 3, "throttle engaged: {before} -> {after}");
+    assert!(elapsed >= Duration::from_millis(10), "slept: {elapsed:?}");
+    assert_eq!(db.get("t", b"hot").unwrap(), Some(vec![4u8; 500]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn soft_watermark_compacts_at_commit_time() {
+    let dir = temp_dir("soft");
+    let opts = Options::default()
+        .segment_bytes(4096)
+        .compact_soft_bytes(2048);
+    let db = Db::open(&dir, opts).unwrap();
+    db.put("t", b"k", b"seed").unwrap();
+    let generation = db.stats().unwrap().generation;
+    let mut compacted = false;
+    for i in 0..300u64 {
+        db.put("t", b"k", &vec![(i % 251) as u8; 300]).unwrap();
+        if db.stats().unwrap().generation > generation {
+            compacted = true;
+            break;
+        }
+    }
+    assert!(compacted, "soft watermark compacted at commit time");
+    assert!(db.stats().unwrap().compactions >= 1);
+    assert_eq!(db.get("t", b"k").unwrap().map(|v| v.len()), Some(300));
+    let _ = std::fs::remove_dir_all(&dir);
+}

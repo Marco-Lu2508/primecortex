@@ -37,6 +37,11 @@ pub enum ValueRef {
         len: u64,
         /// Encoded op length in the segment (live accounting).
         record_len: u64,
+        /// Absolute offset of the containing frame header (lazy CRC:
+        /// the frame is re-read and verified on first materialization).
+        frame_offset: u64,
+        /// Total containing frame length including the 12-byte header.
+        frame_len: u64,
     },
 }
 
@@ -65,6 +70,40 @@ impl ValueRef {
             Self::File { .. } => None,
         }
     }
+}
+
+/// One applied op captured during replay for maintainer delivery
+/// after snapshot restore (old value materialized pre-apply).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedOp {
+    /// Numeric table id.
+    pub table_id: u64,
+    /// Operation kind.
+    pub kind: OpKind,
+    /// Key bytes (or prefix for delete-prefix).
+    pub key: Vec<u8>,
+    /// Value before this op, if any.
+    pub old: Option<Vec<u8>>,
+    /// New value for puts, if any.
+    pub new_value: Option<Vec<u8>>,
+    /// `(key, old value)` pairs removed by a delete-prefix.
+    pub removed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn read_segment_at(
+    dir: &std::path::Path,
+    name: &str,
+    offset: u64,
+    len: u64,
+) -> crate::error::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = usize::try_from(len)
+        .map_err(|_| crate::error::Error::Codec("value length overflow".into()))?;
+    let mut file = std::fs::File::open(dir.join(name))?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 /// Full in-memory view of the database at `applied_*`.
@@ -168,6 +207,7 @@ impl State {
         loc: &OpLoc,
         segment: usize,
         frame_offset: u64,
+        frame_len: u64,
         inline_max: usize,
     ) -> ValueRef {
         if value.len() <= inline_max {
@@ -183,6 +223,8 @@ impl State {
                 offset: value_offset,
                 len: value.len() as u64,
                 record_len: loc.record_len,
+                frame_offset,
+                frame_len,
             }
         }
     }
@@ -196,16 +238,18 @@ impl State {
         }
     }
 
-    /// Apply one op to the state. `seg_idx`/`frame_offset` locate the op's
-    /// frame; `loc` gives payload-relative value/record locations.
-    /// Maintainer notification is the caller's job (it needs the old value
-    /// bytes materialized before this mutation).
+    /// Apply one op to the state. `seg_idx`/`frame_offset`/`frame_len`
+    /// locate the op's frame; `loc` gives payload-relative
+    /// value/record locations. Maintainer notification is the caller's
+    /// job (it needs the old value bytes materialized before this
+    /// mutation).
     pub fn apply_op(
         &mut self,
         op: &Op,
         loc: &OpLoc,
         seg_idx: usize,
         frame_offset: u64,
+        frame_len: u64,
         inline_max: usize,
     ) {
         match op.kind {
@@ -216,7 +260,8 @@ impl State {
                 if op.table_id == SYSTEM_TABLE_ID {
                     self.register_system_entry(&op.key, value);
                 }
-                let new_ref = Self::make_ref(value, loc, seg_idx, frame_offset, inline_max);
+                let new_ref =
+                    Self::make_ref(value, loc, seg_idx, frame_offset, frame_len, inline_max);
                 let map = self.data.entry(op.table_id).or_default();
                 if let Some(old) = map.insert(op.key.clone(), new_ref) {
                     let (seg, len) = (old.segment(), old.record_len());
@@ -238,6 +283,113 @@ impl State {
                 };
                 for key in keys {
                     self.remove_key(op.table_id, &key);
+                }
+            }
+        }
+    }
+
+    /// Materialize one current value from a ref (for replay capture).
+    pub(crate) fn value_at(
+        &self,
+        dir: &std::path::Path,
+        table_id: u64,
+        key: &[u8],
+    ) -> crate::error::Result<Option<Vec<u8>>> {
+        match self.get_ref(table_id, key) {
+            None => Ok(None),
+            Some(ValueRef::Inline { bytes, .. }) => Ok(Some(bytes.clone())),
+            Some(ValueRef::File {
+                segment,
+                offset,
+                len,
+                ..
+            }) => {
+                let name = self
+                    .segments
+                    .get(*segment)
+                    .map(|m| m.name.clone())
+                    .ok_or_else(|| crate::error::Error::Corruption {
+                        segment: format!("<segment {segment}>"),
+                        offset: *offset,
+                    })?;
+                Ok(Some(read_segment_at(dir, &name, *offset, *len)?))
+            }
+        }
+    }
+
+    /// Capture the op about to be applied (pre-images for maintainer
+    /// delivery after snapshot restore). `new_value` is the put value.
+    pub(crate) fn capture_op(
+        &self,
+        dir: &std::path::Path,
+        table_id: u64,
+        kind: OpKind,
+        key: &[u8],
+        new_value: Option<Vec<u8>>,
+    ) -> crate::error::Result<AppliedOp> {
+        let (old, removed) = match kind {
+            OpKind::DeletePrefix => {
+                let mut removed = Vec::new();
+                if let Some(map) = self.data.get(&table_id) {
+                    for existing in map.keys().filter(|k| k.starts_with(key)) {
+                        if let Some(value) = self.value_at(dir, table_id, existing)? {
+                            removed.push((existing.clone(), value));
+                        }
+                    }
+                }
+                (None, removed)
+            }
+            _ => (self.value_at(dir, table_id, key)?, Vec::new()),
+        };
+        Ok(AppliedOp {
+            table_id,
+            kind,
+            key: key.to_vec(),
+            old,
+            new_value,
+            removed,
+        })
+    }
+
+    /// Apply one hint-file entry (recovered without decoding frames).
+    /// `kind` is the op kind byte; for puts `new_ref` is the file ref
+    /// and `system_value` carries the value bytes for `__tables`
+    /// entries (needed to rebuild table name/id maps). Live-byte
+    /// accounting matches [`Self::apply_op`].
+    pub(crate) fn apply_hint_op(
+        &mut self,
+        table_id: u64,
+        kind: OpKind,
+        key: &[u8],
+        new_ref: Option<ValueRef>,
+        system_value: Option<&[u8]>,
+    ) {
+        match kind {
+            OpKind::Put => {
+                let Some(new_ref) = new_ref else {
+                    return;
+                };
+                if table_id == SYSTEM_TABLE_ID
+                    && let Some(value) = system_value
+                {
+                    self.register_system_entry(key, value);
+                }
+                let (seg, record_len) = (new_ref.segment(), new_ref.record_len());
+                let map = self.data.entry(table_id).or_default();
+                if let Some(old) = map.insert(key.to_vec(), new_ref) {
+                    let (old_seg, old_len) = (old.segment(), old.record_len());
+                    self.adjust_live(old_seg, -(old_len as i64));
+                }
+                self.adjust_live(seg, record_len as i64);
+            }
+            OpKind::Delete => self.remove_key(table_id, key),
+            OpKind::DeletePrefix => {
+                let keys: Vec<Vec<u8>> = match self.data.get(&table_id) {
+                    Some(map) => map.keys().filter(|k| k.starts_with(key)).cloned().collect(),
+                    None => Vec::new(),
+                };
+                for key in keys {
+                    self.remove_key(table_id, &key);
                 }
             }
         }

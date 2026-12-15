@@ -100,6 +100,7 @@ pub(crate) fn catch_up_inner(
             }
             apply_peer_frame(shared, inner, frame, seg_idx)?;
             inner.state.last_txid = frame.txid;
+            inner.appended_since_snapshot += frame.frame_len;
             offset = frame.offset + frame.frame_len;
             inner.state.applied_segment = seg_idx;
             inner.state.applied_offset = offset;
@@ -180,7 +181,15 @@ fn apply_peer_frame(
                 }
             }
         };
-        super::apply::apply_one(shared, inner, &fop, loc, seg_idx, frame.offset);
+        super::apply::apply_one(
+            shared,
+            inner,
+            &fop,
+            loc,
+            seg_idx,
+            frame.offset,
+            frame.frame_len,
+        );
     }
     Ok(())
 }
@@ -189,8 +198,19 @@ fn apply_peer_frame(
 /// rebuilds. Only runs when no local generation is in flight.
 fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Result<()> {
     let outcome = crate::recovery::load(&shared.dir, &shared.options, false)?;
+    let restore_head = if outcome.snapshot_size > 0 {
+        Some(outcome.state.last_txid)
+    } else {
+        None
+    };
     inner.state = outcome.state;
     inner.manifest = outcome.manifest;
+    inner.appended_since_snapshot = outcome.bytes_since_snapshot;
+    inner.last_snapshot_size = outcome.snapshot_size;
+    inner.snapshot_ignored = outcome.snapshot_ignored;
+    inner.pending_maintainer_snapshots = outcome.maintainer_snapshots;
+    inner.pending_tail_ops = outcome.tail_ops;
+    inner.maintainer_restore_head = restore_head;
     shared.cache.clear();
     {
         let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,7 +246,20 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     }
     let maintainers: Vec<(String, std::sync::Arc<dyn crate::maintainer::Maintainer>)> =
         inner.maintainers.clone();
+    let mut ordinals: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for (name, maintainer) in &maintainers {
+        let ordinal = {
+            let entry = ordinals.entry(name.clone()).or_insert(0);
+            let current = *entry;
+            *entry += 1;
+            current
+        };
+        // Snapshot hooks first (plus post-snapshot tail ops);
+        // rebuild from values when declined.
+        if DbShared::try_restore_maintainer(inner, name, ordinal, maintainer.as_ref()) {
+            DbShared::deliver_tail_ops(inner, name, maintainer.as_ref());
+            continue;
+        }
         let entries = match inner.state.table_id(name) {
             Some(tid) => shared.table_entries(&inner.state, tid)?,
             None => Vec::new(),

@@ -19,6 +19,7 @@ pub mod write;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use tx::Tx;
@@ -125,6 +126,24 @@ pub struct DbInner {
     pub maintainers: Vec<(String, Arc<dyn Maintainer>)>,
     /// Registered table definitions (for rebuilds after reload).
     pub table_defs: HashMap<String, TableDef>,
+    /// Log bytes appended since the last snapshot this process wrote
+    /// or loaded (periodic snapshot cadence accounting).
+    pub appended_since_snapshot: u64,
+    /// Size of the last snapshot written or loaded (0 = none).
+    pub last_snapshot_size: u64,
+    /// A recorded snapshot was ignored at load (corrupt or unknown
+    /// version); the log replayed in full instead.
+    pub snapshot_ignored: bool,
+    /// Maintainer blobs from the loaded snapshot awaiting delivery
+    /// to maintainers as they register: `(table, ordinal, blob)`.
+    pub pending_maintainer_snapshots: Vec<(String, u64, Vec<u8>)>,
+    /// Ops replayed after that snapshot, for delivery to restored
+    /// maintainers (see [`crate::state::AppliedOp`]).
+    pub pending_tail_ops: Vec<crate::state::AppliedOp>,
+    /// `last_txid` at the moment the pending blobs/tail were
+    /// captured; snapshot restore is only exact while the state
+    /// head still equals it (otherwise maintainers rebuild).
+    pub maintainer_restore_head: Option<u64>,
 }
 
 /// All shared database state. `Db` clones are cheap `Arc` handles.
@@ -155,6 +174,12 @@ pub struct DbShared {
     pub seg_readers: Mutex<HashMap<String, File>>,
     /// Bytes dropped by recovery during `open` (torn tail or repair).
     pub repaired_bytes: u64,
+    /// Commits delayed by the hard-watermark writer throttle.
+    pub throttled_commits: AtomicU64,
+    /// Compactions completed by this handle.
+    pub compactions: AtomicU64,
+    /// Snapshots written by this handle.
+    pub snapshots_taken: AtomicU64,
 }
 
 /// CortexDB handle. Cloneable; all clones share one database.
@@ -204,6 +229,21 @@ pub struct Stats {
     pub vector_wrong_dims: u64,
     /// Values rejected from vector indexing as zero/non-finite vectors.
     pub vector_zero_vectors: u64,
+    /// A recorded snapshot was ignored at load (corrupt/unknown
+    /// version) and the full log replayed instead.
+    pub snapshot_ignored: bool,
+    /// Segment files awaiting deletion (manifest trash list).
+    pub trash_files: usize,
+    /// Commits delayed by the hard-watermark writer throttle.
+    pub throttled_commits: u64,
+    /// Compactions completed by this handle.
+    pub compactions: u64,
+    /// Snapshots written by this handle.
+    pub snapshots_taken: u64,
+    /// Size of the last snapshot written or loaded (0 = none).
+    pub last_snapshot_bytes: u64,
+    /// Log bytes appended since that snapshot.
+    pub bytes_since_snapshot: u64,
 }
 
 /// Validate a user table name (system tables use the `__` prefix).
@@ -253,6 +293,77 @@ impl DbShared {
     pub(crate) fn refresh_stamp(&self, inner: &mut DbInner) {
         inner.manifest_stamp = manifest_stamp_of(&self.dir);
     }
+
+    /// Ordinal of a maintainer among those registered for `table`
+    /// (registration order), matching snapshot blob ordinals.
+    pub(crate) fn maintainer_ordinal(inner: &DbInner, table: &str) -> u64 {
+        inner
+            .maintainers
+            .iter()
+            .filter(|(name, _)| name == table)
+            .count() as u64
+    }
+
+    /// Deliver a pending snapshot blob for `(table, ordinal)` to a
+    /// maintainer. The blob is consumed whether or not `restore`
+    /// accepts it; returns the `restore` verdict (false = rebuild
+    /// from values, as when no blob exists).
+    pub(crate) fn try_restore_maintainer(
+        inner: &mut DbInner,
+        table: &str,
+        ordinal: u64,
+        maintainer: &dyn Maintainer,
+    ) -> bool {
+        let Some(pos) = inner
+            .pending_maintainer_snapshots
+            .iter()
+            .position(|(t, o, _)| t == table && *o == ordinal)
+        else {
+            return false;
+        };
+        let (_, _, blob) = inner.pending_maintainer_snapshots.remove(pos);
+        maintainer.restore(table, &blob)
+    }
+
+    /// Drop a pending blob without delivering it (stale head).
+    pub(crate) fn discard_pending(inner: &mut DbInner, table: &str, ordinal: u64) {
+        inner
+            .pending_maintainer_snapshots
+            .retain(|(t, o, _)| !(t == table && *o == ordinal));
+    }
+
+    /// Deliver captured post-snapshot ops for `table` to a maintainer
+    /// that just restored its snapshot blob, in replay order.
+    pub(crate) fn deliver_tail_ops(inner: &DbInner, table: &str, maintainer: &dyn Maintainer) {
+        use crate::codec::frame::OpKind;
+        for op in &inner.pending_tail_ops {
+            if inner.state.table_name(op.table_id) != Some(table) {
+                continue;
+            }
+            match op.kind {
+                OpKind::Put => {
+                    if let Some(new) = &op.new_value {
+                        maintainer.on_put(table, &op.key, op.old.as_deref(), new);
+                    }
+                }
+                OpKind::Delete => {
+                    if let Some(old) = &op.old {
+                        maintainer.on_delete(table, &op.key, old);
+                    }
+                }
+                OpKind::DeletePrefix => {
+                    maintainer.on_delete_prefix(table, &op.key, &op.removed);
+                }
+            }
+        }
+    }
+
+    /// Total valid log bytes and live bytes across segments.
+    pub(crate) fn totals(state: &State) -> (u64, u64) {
+        let total: u64 = state.segments.iter().map(|m| m.len).sum();
+        let live: u64 = state.segments.iter().map(|m| m.live_bytes).sum();
+        (total, live)
+    }
 }
 
 impl Db {
@@ -274,6 +385,11 @@ impl Db {
             crate::recovery::load(&dir, &options, true)?
         };
         let stamp = manifest_stamp_of(&dir);
+        let restore_head = if outcome.snapshot_size > 0 {
+            Some(outcome.state.last_txid)
+        } else {
+            None
+        };
         let shared = Arc::new(DbShared {
             group: Mutex::new(GroupInner {
                 overlay: BTreeMap::new(),
@@ -297,6 +413,12 @@ impl Db {
                 vector_maintainer: Arc::new(crate::vector::VectorMaintainer::new()),
                 maintainers: Vec::new(),
                 table_defs: HashMap::new(),
+                appended_since_snapshot: outcome.bytes_since_snapshot,
+                last_snapshot_size: outcome.snapshot_size,
+                snapshot_ignored: outcome.snapshot_ignored,
+                pending_maintainer_snapshots: outcome.maintainer_snapshots,
+                pending_tail_ops: outcome.tail_ops,
+                maintainer_restore_head: restore_head,
             }),
             commit_serial: Mutex::new(()),
             admin: Mutex::new(()),
@@ -305,6 +427,9 @@ impl Db {
             cache: ShardedCache::new(options.cache_bytes),
             seg_readers: Mutex::new(HashMap::new()),
             repaired_bytes: outcome.repaired_bytes,
+            throttled_commits: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            snapshots_taken: AtomicU64::new(0),
             dir,
             options,
             lock_file,
@@ -316,6 +441,11 @@ impl Db {
     #[must_use]
     pub fn dir(&self) -> &Path {
         &self.shared.dir
+    }
+
+    /// Shared internals for crate-internal maintenance modules.
+    pub(crate) fn shared_ref(&self) -> &DbShared {
+        &self.shared
     }
 
     /// Bytes dropped by recovery during `open`.

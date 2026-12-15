@@ -15,7 +15,7 @@ use std::sync::mpsc;
 
 use super::commit::{abort_if_generator, run_leader, take_current};
 use super::tx::Tx;
-use super::{Db, FrameOp, GroupInner, PreparedFrame, validate_table_name};
+use super::{Db, DbShared, FrameOp, GroupInner, PreparedFrame, validate_table_name};
 use crate::codec::frame::Op;
 use crate::codec::varint::encoded_len;
 use crate::error::{Error, Result};
@@ -51,6 +51,9 @@ impl Db {
     {
         let shared = &self.shared;
         let (sender, receiver) = mpsc::channel::<std::result::Result<(), String>>();
+        // Hard-watermark throttle: bounded sleep before encoding,
+        // based on the currently applied state. Never fails a write.
+        crate::compaction::throttle_if_needed(self);
 
         // Phase A: become the generator (writer gate + file lock) or
         // wait until the current generator holds the file lock.
@@ -189,7 +192,13 @@ impl Db {
             return Ok(value);
         }
         match receiver.recv() {
-            Ok(Ok(())) => Ok(value),
+            Ok(Ok(())) => {
+                // Commit-time maintenance (soft compaction / periodic
+                // snapshot). The commit has landed, so a maintenance
+                // failure never fails this write.
+                let _ = crate::compaction::maybe_maintain(self);
+                Ok(value)
+            }
             Ok(Err(message)) => Err(Error::Codec(format!("group commit failed: {message}"))),
             Err(_) => Err(Error::Codec("group commit leader disappeared".into())),
         }
@@ -244,11 +253,26 @@ impl Db {
         let mut group = shared.lock_group();
         let mut inner = shared.lock_state_write();
         super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
-        let entries = match inner.state.table_id(table) {
-            Some(tid) => shared.table_entries(&inner.state, tid)?,
-            None => Vec::new(),
-        };
-        maintainer.rebuild(table, Box::new(entries.into_iter()));
+        let ordinal = DbShared::maintainer_ordinal(&inner, table);
+        // Snapshot hooks: a blob from the loaded snapshot restores
+        // the maintainer (exact only while the state head is still
+        // the load-time head, with post-snapshot tail ops delivered
+        // after it); otherwise rebuild from current values.
+        let at_restore_head = inner.maintainer_restore_head == Some(inner.state.last_txid);
+        let restored = at_restore_head
+            && DbShared::try_restore_maintainer(&mut inner, table, ordinal, maintainer.as_ref());
+        if restored {
+            DbShared::deliver_tail_ops(&inner, table, maintainer.as_ref());
+        } else {
+            if !at_restore_head {
+                DbShared::discard_pending(&mut inner, table, ordinal);
+            }
+            let entries = match inner.state.table_id(table) {
+                Some(tid) => shared.table_entries(&inner.state, tid)?,
+                None => Vec::new(),
+            };
+            maintainer.rebuild(table, Box::new(entries.into_iter()));
+        }
         inner.maintainers.push((table.to_string(), maintainer));
         Ok(())
     }

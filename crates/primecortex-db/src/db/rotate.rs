@@ -38,6 +38,9 @@ pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str
                 inner.state.register_segment(name.clone());
                 inner.manifest = new_manifest;
                 shared.refresh_stamp(&mut inner);
+                // The previous segment is now closed: write its hint
+                // (best effort — a failed hint just means scan-on-open).
+                let _ = crate::hint::write_hint(&shared.dir, current);
                 created.push(name.clone());
                 return open_append(shared, &name);
             }
@@ -61,6 +64,7 @@ pub(crate) fn rollback(
 ) {
     for name in created {
         let _ = std::fs::remove_file(shared.dir.join(name));
+        crate::hint::remove_hint(&shared.dir, name);
     }
     if let Ok(file) = OpenOptions::new()
         .write(true)

@@ -72,6 +72,59 @@ fn main() {
         rows_total
     );
 
+    // Open time with 100k keys: snapshot vs full replay (debug smoke).
+    let open_dir =
+        std::env::temp_dir().join(format!("pcx2-quickbench-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&open_dir);
+    let keys = 100_000u64;
+    {
+        let db = Db::open(&open_dir, Options::default().auto_compact(false)).expect("open 100k db");
+        let mut done = 0u64;
+        while done < keys {
+            let end = (done + 5_000).min(keys);
+            let from = done;
+            db.write(|tx| {
+                for i in from..end {
+                    tx.put("bench", format!("k{i:08}").as_bytes(), &[b'v'; 200])?;
+                }
+                Ok(())
+            })
+            .expect("seed 100k");
+            done = end;
+        }
+        db.snapshot().expect("snapshot 100k");
+    }
+    let snapshot_open = {
+        let start = Instant::now();
+        let db =
+            Db::open(&open_dir, Options::default().auto_compact(false)).expect("snapshot open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
+    for entry in std::fs::read_dir(&open_dir).expect("read open dir") {
+        let path = entry.expect("entry").path();
+        if path.to_string_lossy().ends_with(".idx") {
+            std::fs::remove_file(&path).expect("remove snapshot");
+        }
+    }
+    let replay_open = {
+        let start = Instant::now();
+        let db = Db::open(&open_dir, Options::default().auto_compact(false)).expect("replay open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
+    println!(
+        "open_snapshot(100k): {:.1} ms",
+        snapshot_open.as_secs_f64() * 1000.0
+    );
+    println!(
+        "open_replay(100k): {:.1} ms",
+        replay_open.as_secs_f64() * 1000.0
+    );
+    let _ = std::fs::remove_dir_all(&open_dir);
+
     // CRC-32C throughput (slicing-by-8).
     let mut buffer = vec![0u8; 16 * 1024 * 1024];
     for (i, byte) in buffer.iter_mut().enumerate() {

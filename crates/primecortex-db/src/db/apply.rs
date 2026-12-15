@@ -112,6 +112,7 @@ pub(crate) fn apply_one(
     loc: &crate::codec::frame::OpLoc,
     seg_idx: usize,
     frame_offset: u64,
+    frame_len: u64,
 ) {
     for key in stale_cache_keys(&inner.state, fop) {
         shared.cache.invalidate(&key);
@@ -126,6 +127,7 @@ pub(crate) fn apply_one(
         loc,
         seg_idx,
         frame_offset,
+        frame_len,
         shared.options.inline_max,
     );
     if let Some(name) = &table_name {
