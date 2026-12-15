@@ -312,3 +312,123 @@ fn bulk_deletes_on_common_term_keep_results() {
     assert_eq!(keys, expected);
     cleanup(&dir);
 }
+
+#[test]
+fn term_prefix_expands_last_term() {
+    let dir = temp_dir("prefix");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"d1", b"the config file".as_ref()).unwrap();
+    db.put("docs", b"d2", b"configure the server".as_ref())
+        .unwrap();
+    db.put("docs", b"d3", b"unrelated words".as_ref()).unwrap();
+    db.put("docs", b"d4", b"my configuration".as_ref()).unwrap();
+
+    // Exact "conf" matches nothing (no such dictionary term).
+    let hits = db
+        .search_text("docs", "conf", FtsMode::Or, None, 10)
+        .unwrap();
+    assert!(hits.is_empty(), "{hits:?}");
+
+    // Prefix expansion finds config/configure/configuration.
+    let hits = db
+        .search_text_term_prefix("docs", "conf", FtsMode::Or, None, 10, 32)
+        .unwrap();
+    let mut keys = hit_keys(&hits);
+    keys.sort();
+    assert_eq!(keys, vec![b"d1".to_vec(), b"d2".to_vec(), b"d4".to_vec()]);
+
+    // AND: the exact term plus the prefix group (d4 lacks "the").
+    let hits = db
+        .search_text_term_prefix("docs", "the conf", FtsMode::And, None, 10, 32)
+        .unwrap();
+    let mut keys = hit_keys(&hits);
+    keys.sort();
+    assert_eq!(keys, vec![b"d1".to_vec(), b"d2".to_vec()]);
+
+    // AND with an unmatched prefix group is empty.
+    let hits = db
+        .search_text_term_prefix("docs", "the zzz", FtsMode::And, None, 10, 32)
+        .unwrap();
+    assert!(hits.is_empty(), "{hits:?}");
+    cleanup(&dir);
+}
+
+#[test]
+fn term_prefix_folding() {
+    let dir = temp_dir("prefix-fold");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"street", "Die Straße ist lang".as_bytes())
+        .unwrap();
+    db.put("docs", b"other", b"plain text here").unwrap();
+
+    // "straße" folds to "strasse"; the query prefix "stra" is
+    // folded the same way and range-matches it.
+    for query in ["stra", "stras", "strasse"] {
+        let hits = db
+            .search_text_term_prefix("docs", query, FtsMode::Or, None, 10, 32)
+            .unwrap();
+        assert_eq!(hit_keys(&hits), vec![b"street".to_vec()], "{query}");
+    }
+    // Exact search for the bare prefix still finds nothing.
+    let hits = db
+        .search_text("docs", "stra", FtsMode::Or, None, 10)
+        .unwrap();
+    assert!(hits.is_empty(), "{hits:?}");
+    cleanup(&dir);
+}
+
+#[test]
+fn term_prefix_expansion_cap() {
+    let dir = temp_dir("prefix-cap");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"c1", b"confetti party").unwrap();
+    db.put("docs", b"c2", b"config file").unwrap();
+    db.put("docs", b"c3", b"configure server").unwrap();
+    // Dictionary order for prefix "conf": confetti < config < configure.
+    let hits = db
+        .search_text_term_prefix("docs", "conf", FtsMode::Or, None, 10, 1)
+        .unwrap();
+    assert_eq!(hit_keys(&hits), vec![b"c1".to_vec()]);
+    let hits = db
+        .search_text_term_prefix("docs", "conf", FtsMode::Or, None, 10, 2)
+        .unwrap();
+    let mut keys = hit_keys(&hits);
+    keys.sort();
+    assert_eq!(keys, vec![b"c1".to_vec(), b"c2".to_vec()]);
+    // Cap 0 means exact-only, and "conf" is not a dictionary term.
+    let hits = db
+        .search_text_term_prefix("docs", "conf", FtsMode::Or, None, 10, 0)
+        .unwrap();
+    assert!(hits.is_empty(), "{hits:?}");
+    // Cap 0 with the full term behaves like exact search.
+    let exact = db
+        .search_text("docs", "config", FtsMode::Or, None, 10)
+        .unwrap();
+    let capped = db
+        .search_text_term_prefix("docs", "config", FtsMode::Or, None, 10, 0)
+        .unwrap();
+    assert_eq!(capped, exact);
+    cleanup(&dir);
+}
+
+#[test]
+fn term_prefix_or_matches_expanded_exact_query() {
+    let dir = temp_dir("prefix-or");
+    let db = Db::open(&dir, Options::default()).unwrap();
+    define_docs(&db);
+    db.put("docs", b"d1", b"alpha alpine mountains").unwrap();
+    db.put("docs", b"d2", b"alpha only here").unwrap();
+    db.put("docs", b"d3", b"alpine only here").unwrap();
+    db.put("docs", b"d4", b"nothing relevant").unwrap();
+    let expanded = db
+        .search_text_term_prefix("docs", "alp", FtsMode::Or, None, 10, 32)
+        .unwrap();
+    let exact = db
+        .search_text("docs", "alpha alpine", FtsMode::Or, None, 10)
+        .unwrap();
+    assert_eq!(expanded, exact);
+    cleanup(&dir);
+}

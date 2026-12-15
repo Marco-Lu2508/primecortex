@@ -241,6 +241,22 @@ impl Db {
         self.read_with_retry(|r| r.search_text(table, query, mode, prefix, k))
     }
 
+    /// Full-text BM25 search with last-term prefix expansion (see
+    /// [`ReadView::search_text_term_prefix`]).
+    pub fn search_text_term_prefix(
+        &self,
+        table: &str,
+        query: &str,
+        mode: crate::fts::FtsMode,
+        prefix: Option<&[u8]>,
+        k: usize,
+        max_expanded_terms: usize,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        self.read_with_retry(|r| {
+            r.search_text_term_prefix(table, query, mode, prefix, k, max_expanded_terms)
+        })
+    }
+
     /// Brute-force cosine vector search (see
     /// [`ReadView::search_vector`]).
     pub fn search_vector(

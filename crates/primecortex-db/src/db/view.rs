@@ -142,6 +142,26 @@ impl<'a> ReadView<'a> {
             .ok_or_else(|| Error::IndexNotFound(format!("{table}/fts")))
     }
 
+    /// Full-text BM25 search with last-term prefix expansion (see
+    /// [`crate::FtsMaintainer::search_term_prefix`]).
+    pub fn search_text_term_prefix(
+        &self,
+        table: &str,
+        query: &str,
+        mode: crate::fts::FtsMode,
+        prefix: Option<&[u8]>,
+        k: usize,
+        max_expanded_terms: usize,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        if self.table_id(table).is_none() {
+            return Err(Error::TableNotFound(table.to_string()));
+        }
+        self.inner
+            .fts_maintainer
+            .search_term_prefix(table, query, mode, prefix, k, max_expanded_terms)
+            .ok_or_else(|| Error::IndexNotFound(format!("{table}/fts")))
+    }
+
     /// Brute-force cosine vector search: `(primary_key, score)` by
     /// score descending, then key. `prefix` optionally restricts
     /// results to primary keys starting with it. A wrong-dimension or
