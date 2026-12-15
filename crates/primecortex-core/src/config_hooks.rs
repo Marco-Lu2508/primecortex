@@ -195,10 +195,7 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> HookOutcom
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            return HookOutcome::Failed(format!(
-                "hook `{}` could not start: {e}",
-                hook.command
-            ));
+            return HookOutcome::Failed(format!("hook `{}` could not start: {e}", hook.command));
         }
     };
     if let Some(mut stdin) = child.stdin.take() {

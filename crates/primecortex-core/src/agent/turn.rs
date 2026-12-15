@@ -950,9 +950,10 @@ impl Agent {
                 // interactive loop counts for other signatures while
                 // still catching genuine back-to-back stuck repetitions
                 // (finding A16: keyed on the capability, not the name).
-                let call_caps = self.tools.capabilities(&call.name).unwrap_or_else(|| {
-                    crate::guardrails::capabilities_for_name(&call.name, None)
-                });
+                let call_caps = self
+                    .tools
+                    .capabilities(&call.name)
+                    .unwrap_or_else(|| crate::guardrails::capabilities_for_name(&call.name, None));
                 let is_interactive = call_caps.interactive;
                 if is_interactive {
                     loop_counts.retain(|k, _| {
@@ -1005,9 +1006,7 @@ impl Agent {
                 // Hook verdicts compose with guardrails: a hook Block wins
                 // over everything; RequireApproval forces the human path.
                 // Reuse the cached verdict when pre-dispatch already ran it.
-                let hook_verdict = match pre_hook_verdicts
-                    .get_mut(call_idx)
-                    .and_then(Option::take)
+                let hook_verdict = match pre_hook_verdicts.get_mut(call_idx).and_then(Option::take)
                 {
                     Some(cached) => cached,
                     None => {
@@ -1063,8 +1062,7 @@ impl Agent {
                         &tentative_provenance,
                         &call.name,
                         call_caps,
-                    )
-                    {
+                    ) {
                         crate::guardrails::TrifectaAction::Allow => {}
                         crate::guardrails::TrifectaAction::Confirm
                             if decision == GuardrailDecision::Allow =>

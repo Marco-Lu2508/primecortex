@@ -542,9 +542,8 @@ impl SubagentManager {
             session_id: format!("{session_id}-{run_id}"),
         };
         tokio::spawn(async move {
-            let agent = approvers.apply_to(
-                Agent::new(provider, child_tools, cfg).with_steer_queue(steer_queue),
-            );
+            let agent = approvers
+                .apply_to(Agent::new(provider, child_tools, cfg).with_steer_queue(steer_queue));
             let mut history = Vec::new();
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, child_cancel.clone())
@@ -599,7 +598,6 @@ impl SubagentManager {
         Ok(())
     }
 
-
     /// Resume a finished subagent with a follow-up prompt in its preserved conversation history.
     pub fn continue_subagent(
         self: &Arc<Self>,
@@ -650,8 +648,8 @@ impl SubagentManager {
         tokio::spawn(async move {
             // A resumed child keeps the approvers it was spawned
             // with (finding A5) — continue never widens its rights.
-            let agent = approvers
-                .apply_to(Agent::new(provider, tools, cfg).with_steer_queue(steer_queue));
+            let agent =
+                approvers.apply_to(Agent::new(provider, tools, cfg).with_steer_queue(steer_queue));
             let mut history = history;
             let result = agent
                 .run_turn_cancellable(&mut history, prompt, &child_ctx, cancel)
@@ -1673,12 +1671,18 @@ mod tests {
             .expect("refused spawn is a tool error, not a panic");
         assert!(err.is_error, "expected budget refusal: {:?}", err.content);
         assert!(
-            err.content["error"].as_str().expect("error text").contains("budget"),
+            err.content["error"]
+                .as_str()
+                .expect("error text")
+                .contains("budget"),
             "refusal must name the budget: {:?}",
             err.content
         );
         // Stop the slow child so the runtime can drop it.
-        let sid = bg.content["subagent_ids"][0].as_str().expect("sid").to_owned();
+        let sid = bg.content["subagent_ids"][0]
+            .as_str()
+            .expect("sid")
+            .to_owned();
         let _ = mgr.stop(&sid);
     }
 
@@ -1686,9 +1690,10 @@ mod tests {
     async fn step_budget_counts_finished_children() {
         // Step budget: after one finished child, a zero-step budget
         // for the parent's next spawn refuses immediately.
-        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider::new(vec![vec![
-            ProviderEvent::TextDelta("done".to_owned()),
-        ]]));
+        let provider: Arc<dyn Provider> =
+            Arc::new(ScriptedProvider::new(vec![vec![ProviderEvent::TextDelta(
+                "done".to_owned(),
+            )]]));
         let mgr = SubagentManager::with_budget(SubagentBudget {
             max_live_children: 8,
             max_total_child_steps: 0,
@@ -1716,7 +1721,11 @@ mod tests {
             )
             .await
             .expect("delegate run");
-        assert!(out.is_error, "zero step budget must refuse: {:?}", out.content);
+        assert!(
+            out.is_error,
+            "zero step budget must refuse: {:?}",
+            out.content
+        );
         assert_eq!(mgr.list().len(), 0, "nothing may spawn past the budget");
     }
 
@@ -1749,13 +1758,18 @@ mod tests {
             )
             .await
             .expect("spawn");
-        let sid = bg.content["subagent_ids"][0].as_str().expect("sid").to_owned();
+        let sid = bg.content["subagent_ids"][0]
+            .as_str()
+            .expect("sid")
+            .to_owned();
         assert_eq!(mgr.active_count(), 1);
         // Parent turn cancels.
         cell.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .cancel();
-        let (snaps, timed_out) = mgr.wait(&[sid.clone()], Duration::from_secs(5)).await;
+        let (snaps, timed_out) = mgr
+            .wait(std::slice::from_ref(&sid), Duration::from_secs(5))
+            .await;
         assert!(!timed_out, "child must observe parent cancel promptly");
         assert_eq!(snaps[0].status, SubagentStatus::Stopped);
     }
@@ -1827,7 +1841,11 @@ mod tests {
             )
             .await
             .expect("delegate run");
-        assert_eq!(seen.load(Ordering::SeqCst), 1, "parent approver must be asked");
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            1,
+            "parent approver must be asked"
+        );
         assert_eq!(out.content["results"][0]["summary"], "finished");
         assert_eq!(mgr.list()[0].status, SubagentStatus::Completed);
     }
@@ -1903,7 +1921,10 @@ mod tests {
                 SubagentApprovers::default(),
             )
             .expect("spawn within budget");
-        let guard = mgr.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = mgr
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rec = guard.records.get(&id).expect("record");
         assert!(
             rec.tools.get("fs.read").is_some(),

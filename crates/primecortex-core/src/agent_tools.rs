@@ -1094,9 +1094,19 @@ mod tests {
             .map(|d| (d.name, d.mutates))
             .collect();
         for name in ["memory.add", "memory.forget", "memory.link", "skill.manage"] {
-            assert_eq!(defs.get(name), Some(&true), "{name} must report mutates=true");
+            assert_eq!(
+                defs.get(name),
+                Some(&true),
+                "{name} must report mutates=true"
+            );
         }
-        for name in ["memory.recall", "memory.graph", "skill.list", "skill.view", "clarify"] {
+        for name in [
+            "memory.recall",
+            "memory.graph",
+            "skill.list",
+            "skill.view",
+            "clarify",
+        ] {
             assert_eq!(defs.get(name), Some(&false), "{name} stays read-only");
         }
         // Paging tools mutate the paged history (same finding).

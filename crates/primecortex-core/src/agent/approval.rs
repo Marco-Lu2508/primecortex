@@ -546,10 +546,7 @@ impl Agent {
             _ = cancel.cancelled() => return false,
             joined = tokio::task::spawn_blocking(move || approver(&tool, &args)) => joined,
         };
-        match joined {
-            Ok(verdict) => verdict,
-            Err(_) => false,
-        }
+        joined.unwrap_or_default()
     }
 
     pub(super) fn notify_sink(
@@ -577,7 +574,10 @@ impl Agent {
     /// already returned land in the NEXT turn's outcome on the same
     /// agent (documented attribution limit; the snapshot always
     /// carries the child's own numbers immediately).
-    pub(super) fn fold_subagent_usage(&self, base: primecortex_provider::Usage) -> primecortex_provider::Usage {
+    pub(super) fn fold_subagent_usage(
+        &self,
+        base: primecortex_provider::Usage,
+    ) -> primecortex_provider::Usage {
         let mut usage = base;
         let Ok(mut sink) = self.subagent_usage_sink.lock() else {
             return usage;

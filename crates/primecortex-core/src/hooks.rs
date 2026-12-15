@@ -197,10 +197,8 @@ impl HookNotifier {
     /// failure fails closed (`Block` aborts the turn).
     pub async fn pre_model_call_blocking(&self, step: usize, message_count: usize) -> HookVerdict {
         let hooks = Arc::clone(&self.hooks);
-        let joined = tokio::task::spawn_blocking(move || {
-            hooks.pre_model_call(step, message_count)
-        })
-        .await;
+        let joined =
+            tokio::task::spawn_blocking(move || hooks.pre_model_call(step, message_count)).await;
         match joined {
             Ok(verdict) => verdict,
             Err(e) => HookVerdict::Block {

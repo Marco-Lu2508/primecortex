@@ -189,7 +189,9 @@ impl PolicyRuleSet {
                 let text = std::fs::read_to_string(&p)
                     .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", p.display())))?;
                 let parsed = Self::from_toml(&text)?;
-                combined.sources.extend(vec![RuleSource::DataDir; parsed.rules.len()]);
+                combined
+                    .sources
+                    .extend(vec![RuleSource::DataDir; parsed.rules.len()]);
                 combined.rules.extend(parsed.rules);
             }
         }
@@ -221,7 +223,9 @@ impl PolicyRuleSet {
                         );
                     }
                 } else {
-                    combined.sources.extend(vec![RuleSource::Workspace; parsed.rules.len()]);
+                    combined
+                        .sources
+                        .extend(vec![RuleSource::Workspace; parsed.rules.len()]);
                     combined.rules.extend(parsed.rules);
                 }
             }
@@ -323,9 +327,7 @@ impl PolicyRuleSet {
                     found.has_allow = true;
                     let entitled = match self.source_of(index) {
                         RuleSource::DataDir => true,
-                        RuleSource::Workspace => {
-                            self.workspace_trusted && rule.override_approval
-                        }
+                        RuleSource::Workspace => self.workspace_trusted && rule.override_approval,
                     };
                     found.has_entitled_allow |= entitled;
                 }
@@ -501,7 +503,10 @@ action = "ask"
         // No floor to lower: an unentitled workspace allow is a no-op
         // (None — the guardrails' own default decides), not an ask.
         let set = sourced(allow_rule(false), RuleSource::Workspace, false);
-        assert_eq!(set.evaluate_for_decision("shell.run", Some(&args), false), None);
+        assert_eq!(
+            set.evaluate_for_decision("shell.run", Some(&args), false),
+            None
+        );
     }
 
     #[test]
@@ -529,7 +534,8 @@ action = "ask"
         }
         // Deny beats an entitled operator allow.
         let mut set = sourced(allow_rule(false), RuleSource::DataDir, false);
-        set.rules.push(PolicyRule::new("shell.run", RuleAction::Deny));
+        set.rules
+            .push(PolicyRule::new("shell.run", RuleAction::Deny));
         set.sources.push(RuleSource::Workspace);
         assert_eq!(
             set.evaluate_for_decision("shell.run", Some(&args), true),
@@ -569,8 +575,12 @@ action = "ask"
         assert_eq!(set.source_of(0), RuleSource::DataDir);
         assert_eq!(set.source_of(1), RuleSource::Workspace);
         assert_eq!(set.source_of(2), RuleSource::Workspace);
-        assert!(set.rules.iter().all(|r| r.action != RuleAction::Allow
-            || r.pattern.as_deref() == Some("cargo test*")));
+        assert!(
+            set.rules
+                .iter()
+                .all(|r| r.action != RuleAction::Allow
+                    || r.pattern.as_deref() == Some("cargo test*"))
+        );
         // The kept workspace deny still bites.
         assert_eq!(
             set.evaluate_for_decision(

@@ -228,7 +228,6 @@ mod turn_setup;
 mod vision;
 
 use approval::dispatch_tool_speculative;
-pub use gate::AgentCallGate;
 pub use config::{AgentConfig, ConfigHashInputs, compute_config_hash};
 use config::{MAX_PROFILE_PREFS_IN_PROMPT, verify_filter_enabled_from_env};
 pub use core::Agent;
@@ -238,6 +237,7 @@ pub use dynamic_context::{
     MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE,
     estimate_learned_context_tokens,
 };
+pub use gate::AgentCallGate;
 use guards::*;
 pub use guards::{
     CACHE_KEEPALIVE_THRESHOLD, LOOP_GUARD_ABORT_AT, LOOP_GUARD_NUDGE_AT,

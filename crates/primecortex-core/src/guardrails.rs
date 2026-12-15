@@ -967,7 +967,11 @@ mod tests {
             .expect("rules")
             .rules
             .push(rule("shell.run", RuleAction::Deny, false));
-        g.rules.as_mut().expect("rules").sources.push(RuleSource::Workspace);
+        g.rules
+            .as_mut()
+            .expect("rules")
+            .sources
+            .push(RuleSource::Workspace);
         assert_eq!(
             g.decide_with_args(&shell, Some(&args), 0, 0),
             GuardrailDecision::Deny
@@ -1012,11 +1016,18 @@ mod tests {
         };
         // A tool whose name the old prefix list missed (codemode,
         // subagent, native plugin) gates on its capability egress flag.
-        for name in ["codemode.execute", "subagent.delegate", "github.create_issue"] {
-            assert!(matches!(
-                p.action_for_caps(name, caps(true), TrifectaMode::Block),
-                TrifectaAction::Block(_)
-            ), "{name} egress caps must gate");
+        for name in [
+            "codemode.execute",
+            "subagent.delegate",
+            "github.create_issue",
+        ] {
+            assert!(
+                matches!(
+                    p.action_for_caps(name, caps(true), TrifectaMode::Block),
+                    TrifectaAction::Block(_)
+                ),
+                "{name} egress caps must gate"
+            );
             assert_eq!(
                 p.action_for_caps(name, caps(false), TrifectaMode::Block),
                 TrifectaAction::Allow,

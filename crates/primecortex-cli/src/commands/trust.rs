@@ -33,9 +33,8 @@ fn trust_target(args: &[String]) -> (PathBuf, PathBuf, bool) {
         ..Default::default()
     };
     let data = data_dir(&synthetic);
-    let ws = positional.unwrap_or_else(|| {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-    });
+    let ws = positional
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     (data, ws, list)
 }
 
@@ -45,8 +44,8 @@ fn trust_target(args: &[String]) -> (PathBuf, PathBuf, bool) {
 pub(crate) fn cmd_trust(args: &[String]) -> anyhow::Result<()> {
     let (data, ws, list) = trust_target(args);
     if list {
-        let keys = primecortex_core::list_trusted_workspaces(&data)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let keys =
+            primecortex_core::list_trusted_workspaces(&data).map_err(|e| anyhow::anyhow!("{e}"))?;
         if keys.is_empty() {
             println!("(no trusted workspaces)");
         } else {
@@ -56,8 +55,7 @@ pub(crate) fn cmd_trust(args: &[String]) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let key = primecortex_core::trust_workspace(&data, &ws)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let key = primecortex_core::trust_workspace(&data, &ws).map_err(|e| anyhow::anyhow!("{e}"))?;
     println!("trusted {key}");
     Ok(())
 }
@@ -66,8 +64,8 @@ pub(crate) fn cmd_trust(args: &[String]) -> anyhow::Result<()> {
 /// store (its hooks stop loading; its rules tighten-only again).
 pub(crate) fn cmd_untrust(args: &[String]) -> anyhow::Result<()> {
     let (data, ws, _list) = trust_target(args);
-    let removed = primecortex_core::untrust_workspace(&data, &ws)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let removed =
+        primecortex_core::untrust_workspace(&data, &ws).map_err(|e| anyhow::anyhow!("{e}"))?;
     let key = primecortex_core::canonical_workspace_key(&ws);
     if removed {
         println!("untrusted {key}");
@@ -116,12 +114,18 @@ mod tests {
         cmd_trust(&args).expect("trust");
         let keys = primecortex_core::list_trusted_workspaces(&data).expect("list");
         assert_eq!(keys.len(), 1);
-        let list_args = vec!["--data-dir".to_owned(), data.display().to_string(), "--list".to_owned()];
+        let list_args = vec![
+            "--data-dir".to_owned(),
+            data.display().to_string(),
+            "--list".to_owned(),
+        ];
         cmd_trust(&list_args).expect("list");
         cmd_untrust(&args).expect("untrust");
-        assert!(primecortex_core::list_trusted_workspaces(&data)
-            .expect("list")
-            .is_empty());
+        assert!(
+            primecortex_core::list_trusted_workspaces(&data)
+                .expect("list")
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -153,16 +153,23 @@ mod tests {
     fn trust_roundtrip_and_untrust() {
         let data = temp_data("store");
         let ws = temp_data("ws");
-        assert!(!is_trusted_workspace(&data, &ws), "fresh store trusts nothing");
+        assert!(
+            !is_trusted_workspace(&data, &ws),
+            "fresh store trusts nothing"
+        );
         assert!(list_trusted_workspaces(&data).expect("list").is_empty());
 
         // Trust via a non-canonical spelling (`..` + trailing slash):
         // the key is canonical, and lookups match any spelling.
+        std::fs::create_dir_all(ws.join("sub")).expect("sub dir");
         let spelled = ws.join("sub").join("..");
         let key = trust_workspace(&data, &spelled).expect("trust");
         assert!(key.ends_with(ws.file_name().expect("name").to_str().expect("str")));
         assert!(is_trusted_workspace(&data, &ws));
-        assert_eq!(list_trusted_workspaces(&data).expect("list"), vec![key.clone()]);
+        assert_eq!(
+            list_trusted_workspaces(&data).expect("list"),
+            vec![key.clone()]
+        );
 
         // Idempotent re-trust, then untrust removes it exactly once.
         assert_eq!(trust_workspace(&data, &ws).expect("re-trust"), key);

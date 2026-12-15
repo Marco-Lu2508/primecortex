@@ -27,7 +27,6 @@ use primecortex_types::{ToolCall, ToolDefinition};
 use std::sync::{Arc, Mutex};
 
 use super::*;
-    use crate::GuardrailDecision;
 
 /// [`CallGate`] over one agent's guardrails, hooks and approvers.
 pub struct AgentCallGate {
@@ -59,17 +58,11 @@ impl AgentCallGate {
     }
 
     async fn ask_approvers(&self, def: &ToolDefinition, args: &serde_json::Value) -> bool {
-        if self
-            .guardrails
-            .approvals
-            .consume_now(&def.name, args)
-        {
+        if self.guardrails.approvals.consume_now(&def.name, args) {
             return true;
         }
         if let Some(approver) = &self.async_approver {
-            return approver
-                .approve(&self.session_id, &def.name, args)
-                .await;
+            return approver.approve(&self.session_id, &def.name, args).await;
         }
         let Some(approver) = &self.approver else {
             return false;
@@ -167,10 +160,9 @@ impl CallGate for AgentCallGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GuardrailDecision;
     use crate::agent::AgentConfig;
-    use primecortex_provider::fake::FakeProvider;
     use primecortex_provider::Provider;
+    use primecortex_provider::fake::FakeProvider;
     use primecortex_tools::{Tool, ToolContext, ToolRegistry};
     use primecortex_types::{Result, ToolOutput};
     use std::sync::Arc;
@@ -236,7 +228,10 @@ mod tests {
             mutates: true,
         };
         let verdict = gate.authorize(&def, &serde_json::json!({})).await;
-        assert!(!verdict.is_allow(), "gated inner call must be refused: {verdict:?}");
+        assert!(
+            !verdict.is_allow(),
+            "gated inner call must be refused: {verdict:?}"
+        );
         // Ungated read passes.
         let read_def = ToolDefinition {
             name: "fs.read".to_owned(),
@@ -245,10 +240,11 @@ mod tests {
             requires_approval: false,
             mutates: false,
         };
-        assert!(gate
-            .authorize(&read_def, &serde_json::json!({"path": "a.txt"}))
-            .await
-            .is_allow());
+        assert!(
+            gate.authorize(&read_def, &serde_json::json!({"path": "a.txt"}))
+                .await
+                .is_allow()
+        );
     }
 
     #[tokio::test]
@@ -260,8 +256,8 @@ mod tests {
             asked_clone.fetch_add(1, Ordering::SeqCst);
             true
         });
-        let agent = agent_with(registry_with_inner(), AgentConfig::default())
-            .with_approver(approver);
+        let agent =
+            agent_with(registry_with_inner(), AgentConfig::default()).with_approver(approver);
         let gate = AgentCallGate::new(&agent, "sess-gate");
         let def = ToolDefinition {
             name: "gated.act".to_owned(),
@@ -270,17 +266,22 @@ mod tests {
             requires_approval: true,
             mutates: true,
         };
-        assert!(gate.authorize(&def, &serde_json::json!({})).await.is_allow());
+        assert!(
+            gate.authorize(&def, &serde_json::json!({}))
+                .await
+                .is_allow()
+        );
         assert_eq!(asked.load(Ordering::SeqCst), 1);
 
         // Rules deny beats an approving human.
         let mut cfg = AgentConfig::default();
-        cfg.guardrails.rules = Some(crate::rules::PolicyRuleSet::from_toml(
-            "[[rule]]\ntool = \"gated.act\"\naction = \"deny\"\n",
-        )
-        .expect("rules"));
-        let agent = agent_with(registry_with_inner(), cfg)
-            .with_approver(Arc::new(|_, _| true));
+        cfg.guardrails.rules = Some(
+            crate::rules::PolicyRuleSet::from_toml(
+                "[[rule]]\ntool = \"gated.act\"\naction = \"deny\"\n",
+            )
+            .expect("rules"),
+        );
+        let agent = agent_with(registry_with_inner(), cfg).with_approver(Arc::new(|_, _| true));
         let gate = AgentCallGate::new(&agent, "sess-gate");
         let verdict = gate.authorize(&def, &serde_json::json!({})).await;
         assert!(!verdict.is_allow(), "rules deny must win: {verdict:?}");
@@ -309,18 +310,26 @@ mod tests {
 
     #[tokio::test]
     async fn builder_installs_gate_on_codemode_execute_end_to_end() {
-        // End-to-end (A3): a Rhai script calling a gated inner tool
-        // is refused inner execution when no approver is wired, and
-        // the refusal surfaces as a script error — the gated tool
-        // never runs.
+        // End-to-end (A3): a Rhai script calling an inner tool that
+        // the agent's RULES deny must be refused through the gate —
+        // without the gate the tools crate would happily run this
+        // (approval-free, non-mutating) inner read. The refusal
+        // surfaces as a script error; the inner tool never runs.
         let mut reg = registry_with_inner();
         primecortex_tools::register_codemode_tools(&mut reg);
-        let agent = agent_with(reg, AgentConfig::default()).with_codemode_gate("sess-e2e");
+        let mut cfg = AgentConfig::default();
+        cfg.guardrails.rules = Some(
+            crate::rules::PolicyRuleSet::from_toml(
+                "[[rule]]\ntool = \"fs.read\"\npattern = \"secret*\"\naction = \"deny\"\n",
+            )
+            .expect("rules"),
+        );
+        let agent = agent_with(reg, cfg).with_codemode_gate("sess-e2e");
         let ctx = ToolContext {
             cwd: "/tmp".to_owned(),
             session_id: "sess-e2e".to_owned(),
         };
-        let out = agent
+        let dispatched = agent
             .tools
             .dispatch(
                 &ctx,
@@ -328,16 +337,21 @@ mod tests {
                     id: "1".to_owned(),
                     name: "codemode.execute".to_owned(),
                     arguments: serde_json::json!({
-                        "code": "invoke(\"gated.act\", #{})"
+                        "code": "invoke(\"fs.read\", #{path: \"secret.txt\"})"
                     }),
                 },
             )
-            .await
-            .expect("dispatch returns");
-        let text = serde_json::to_string(&out.content).unwrap_or_default();
+            .await;
+        let text = match &dispatched {
+            Ok(out) => serde_json::to_string(&out.content).unwrap_or_default(),
+            Err(e) => e.to_string(),
+        };
         assert!(
-            out.is_error || text.contains("denied") || text.contains("requires approval"),
-            "gated inner call must be refused end-to-end: {text}"
+            text.contains("denied") || text.contains("guardrails"),
+            "rules-denied inner call must be refused end-to-end: {text}"
         );
+        if let Ok(out) = &dispatched {
+            assert!(out.is_error, "refusal must not look like success: {text}");
+        }
     }
 }

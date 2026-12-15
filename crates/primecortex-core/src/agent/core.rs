@@ -223,7 +223,9 @@ impl Agent {
         };
         let was_deferred = existing.is_deferred_proxy();
         let defer_store = if was_deferred {
-            self.tools.get("tool_search").and_then(|t| t.deferred_store())
+            self.tools
+                .get("tool_search")
+                .and_then(|t| t.deferred_store())
         } else {
             None
         };
@@ -233,9 +235,8 @@ impl Agent {
         let snapshot = Arc::clone(&self.tools);
         let gate: Arc<dyn primecortex_tools::CallGate> =
             Arc::new(crate::agent::gate::AgentCallGate::new(&self, session_id));
-        let gated: Arc<dyn primecortex_tools::Tool> = Arc::new(
-            primecortex_tools::CodeModeExecuteTool::new(snapshot).with_gate(gate),
-        );
+        let gated: Arc<dyn primecortex_tools::Tool> =
+            Arc::new(primecortex_tools::CodeModeExecuteTool::new(snapshot).with_gate(gate));
         let gated = match defer_store {
             Some(store) => Arc::new(primecortex_tools::DeferredBuiltinTool::new(gated, store))
                 as Arc<dyn primecortex_tools::Tool>,

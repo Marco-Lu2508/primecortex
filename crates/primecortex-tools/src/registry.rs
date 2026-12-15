@@ -89,10 +89,9 @@ impl ToolCapabilities {
     #[must_use]
     pub fn derive_from_definition(def: &ToolDefinition) -> Self {
         let name = def.name.as_str();
-        let mut caps = Self::default();
         // Egress: network-reaching families and exact tools that can
         // act on the outside world.
-        caps.egress = name.starts_with("web.")
+        let egress = name.starts_with("web.")
             || name.starts_with("browser.")
             || name.starts_with("mcp.")
             || name.starts_with("a2a.")
@@ -113,15 +112,21 @@ impl ToolCapabilities {
                 .any(|p| name.starts_with(p))
             || is_git_network_tool(name);
         // Interactive: live surfaces whose state moves between calls.
-        caps.interactive = name.starts_with("browser.")
+        let interactive = name.starts_with("browser.")
             || name.starts_with("shell.")
-            || matches!(name, "programmatic" | "computer.click" | "computer.type" | "clarify");
+            || matches!(
+                name,
+                "programmatic" | "computer.click" | "computer.type" | "clarify"
+            );
         // Idempotent local reads: known read-only tools whose repeat
         // with identical arguments changes nothing.
-        caps.idempotent_read = !def.mutates
-            && !def.requires_approval
-            && IDEMPOTENT_READ_TOOLS.contains(&name);
-        caps
+        let idempotent_read =
+            !def.mutates && !def.requires_approval && IDEMPOTENT_READ_TOOLS.contains(&name);
+        Self {
+            egress,
+            interactive,
+            idempotent_read,
+        }
     }
 }
 
@@ -540,7 +545,8 @@ mod tests {
 
     #[test]
     fn capabilities_classify_known_families_by_definition() {
-        let caps = |name: &str| ToolCapabilities::derive_from_definition(&def_named(name, false, false));
+        let caps =
+            |name: &str| ToolCapabilities::derive_from_definition(&def_named(name, false, false));
         // Egress families (A6): web/browser/mcp plus the exact tools
         // the old prefix list missed.
         for name in [
@@ -560,7 +566,13 @@ mod tests {
             assert!(caps(name).egress, "{name} must classify as egress");
         }
         // Local tools stay non-egress.
-        for name in ["fs.read", "fs.write", "git.status", "git.commit", "memory.add"] {
+        for name in [
+            "fs.read",
+            "fs.write",
+            "git.status",
+            "git.commit",
+            "memory.add",
+        ] {
             assert!(!caps(name).egress, "{name} must not classify as egress");
         }
         // Interactive surfaces.
@@ -573,10 +585,18 @@ mod tests {
         assert!(caps("fs.read").idempotent_read);
         assert!(caps("fs.grep").idempotent_read);
         assert!(!caps("fs.write").idempotent_read);
-        let mutating_read = ToolCapabilities::derive_from_definition(&def_named("fs.read", true, false));
-        assert!(!mutating_read.idempotent_read, "mutating defs never idempotent");
-        let gated_read = ToolCapabilities::derive_from_definition(&def_named("fs.read", false, true));
-        assert!(!gated_read.idempotent_read, "approval-gated defs never idempotent");
+        let mutating_read =
+            ToolCapabilities::derive_from_definition(&def_named("fs.read", true, false));
+        assert!(
+            !mutating_read.idempotent_read,
+            "mutating defs never idempotent"
+        );
+        let gated_read =
+            ToolCapabilities::derive_from_definition(&def_named("fs.read", false, true));
+        assert!(
+            !gated_read.idempotent_read,
+            "approval-gated defs never idempotent"
+        );
         // Unknown names get the conservative local default.
         assert_eq!(
             caps("totally.custom.tool"),
