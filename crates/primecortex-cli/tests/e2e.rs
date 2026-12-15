@@ -398,6 +398,57 @@ fn memory_add_recall_lessons_round_trip() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// `run --mode json`: every stdout line parses as JSON and the
+/// stream ends with the `done` object (T17A-4). Fake provider
+/// only — no model, no network.
+#[test]
+fn run_json_mode_emits_jsonl_ending_with_done() {
+    let data = temp_data("run-json");
+    let out = run(
+        &data,
+        &["run", "--fake", "--mode", "json", "sag hallo json"],
+    );
+    assert!(
+        out.status.success(),
+        "run --mode json failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    let mut lines = text.lines().filter(|l| !l.is_empty());
+    let first = lines.next().expect("at least one JSONL line");
+    let first_json: serde_json::Value =
+        serde_json::from_str(first).expect("first line parses as JSON");
+    assert_eq!(first_json["type"], "text", "first line: {first}");
+    let mut last = first_json;
+    for line in lines {
+        last = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("line must parse as JSON: {line} ({e})"));
+    }
+    assert_eq!(last["type"], "done", "last line must be done: {last}");
+    assert_eq!(last["finish_reason"], "end_turn");
+    assert!(
+        last["session_id"].is_string(),
+        "done carries session: {last}"
+    );
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// Unknown `--mode` exits 2 naming the flag, before any turn.
+#[test]
+fn run_unknown_mode_exits_2_naming_flag() {
+    let data = temp_data("run-mode-bad");
+    let out = run(&data, &["run", "--fake", "--mode", "yaml", "hi"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--mode"), "stderr names --mode: {stderr}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// skills list/select/promote against a pre-seeded SKILL.md.
 #[test]
 fn skills_list_select_promote_round_trip() {

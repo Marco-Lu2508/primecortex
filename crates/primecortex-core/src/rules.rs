@@ -56,6 +56,16 @@ pub struct PolicyRule {
     /// Optional glob matched against extracted command/path/url or canonical args JSON.
     #[serde(default)]
     pub pattern: Option<String>,
+    /// Exact-args binding (saved approvals, item T17A-1): when
+    /// `Some`, the rule matches iff
+    /// `canonical_args(arguments) == exact_args` and `pattern` is
+    /// ignored — a glob built from JSON text would widen on
+    /// `*`/`?` inside argument values, which is exactly what a
+    /// saved "always allow this exact call" approval must not do.
+    /// `None` (serde default) keeps today's glob behaviour for
+    /// every existing rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_args: Option<String>,
     /// Decision when matched.
     pub action: RuleAction,
     /// May this (workspace) rule lower a tool's `requires_approval`
@@ -73,7 +83,25 @@ impl PolicyRule {
         Self {
             tool: tool.into(),
             pattern: None,
+            exact_args: None,
             action,
+            override_approval: false,
+        }
+    }
+
+    /// Saved-approval rule for exactly one call: matches only when
+    /// `canonical_args(arguments)` equals the canonical rendering
+    /// of `arguments` captured here. `pattern` stays `None` and
+    /// `override_approval` stays `false` (data-dir rules never
+    /// need the flag). The tool name is matched as a plain name —
+    /// callers pass the concrete tool, never a glob.
+    #[must_use]
+    pub fn exact_args_for(tool: impl Into<String>, arguments: &serde_json::Value) -> Self {
+        Self {
+            tool: tool.into(),
+            pattern: None,
+            exact_args: Some(canonical_args(arguments)),
+            action: RuleAction::Allow,
             override_approval: false,
         }
     }
@@ -147,6 +175,68 @@ impl PolicyRuleSet {
                 source: self.source_of(i),
             })
             .collect()
+    }
+
+    /// Return a copy with `rule` appended as an operator
+    /// (data-dir) rule. This is the write path for saved
+    /// approvals: the appended rule is always [`RuleSource::DataDir`],
+    /// so it can never enter the set as a workspace rule. The
+    /// receiver is unchanged.
+    #[must_use]
+    pub fn append_rule(&self, rule: PolicyRule) -> Self {
+        let mut next = self.clone();
+        next.rules.push(rule);
+        next.sources.push(RuleSource::DataDir);
+        next
+    }
+
+    /// The one path the saved-approval write path may target:
+    /// `<data_dir>/rules.toml`. Workspace rule files
+    /// (`<cwd>/.primecortex/rules.toml`) are never constructed
+    /// here — a cloned repository can therefore never be written
+    /// to by an approval prompt.
+    #[must_use]
+    pub fn data_dir_rules_path(data_dir: &Path) -> std::path::PathBuf {
+        data_dir.join("rules.toml")
+    }
+
+    /// Save this set to `<data_dir>/rules.toml` (atomic write).
+    /// Only call on a set whose rules are operator-owned (loaded
+    /// from the data-dir file alone, or built by hand via
+    /// [`PolicyRuleSet::append_rule`]); [`PolicyRuleSet::save`]
+    /// writes exactly the rules in `self`.
+    pub fn save_to_data_dir(&self, data_dir: &Path) -> Result<()> {
+        self.save(&Self::data_dir_rules_path(data_dir))
+    }
+
+    /// Atomically write this set as `rules.toml` at `path`
+    /// (temp file `0600` on Unix + `sync_all` + rename, parent
+    /// created when missing — the `store_json` style). The TOML
+    /// round-trips through [`PolicyRuleSet::from_toml`]; rules
+    /// without `exact_args` serialize exactly as before.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string(self)
+            .map_err(|e| PrimeCortexError::Storage(format!("serialize {}: {e}", path.display())))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                PrimeCortexError::Storage(format!("create {}: {e}", parent.display()))
+            })?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+        let write_result = write_rules_tmp_sync(&tmp, text.as_bytes());
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PrimeCortexError::Storage(format!(
+                "write {}: {e}",
+                path.display()
+            )));
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            PrimeCortexError::Storage(format!("write {}: {e}", path.display()))
+        })
     }
 
     /// Load rules from `<data_dir>/rules.toml` and `<cwd>/.primecortex/rules.toml`
@@ -311,7 +401,16 @@ impl PolicyRuleSet {
             if !glob_match(&rule.tool, tool_name) {
                 continue;
             }
-            if let Some(pat) = rule
+            if let Some(exact) = rule.exact_args.as_deref() {
+                // Saved-approval rule: match ONLY the identical
+                // call. `pattern` is ignored on purpose — a glob
+                // rendering of JSON text would widen on `*`/`?`
+                // inside argument values.
+                let identical = arguments.is_some_and(|v| canonical_args(v) == exact);
+                if !identical {
+                    continue;
+                }
+            } else if let Some(pat) = rule
                 .pattern
                 .as_deref()
                 .map(str::trim)
@@ -335,6 +434,32 @@ impl PolicyRuleSet {
         }
         found
     }
+}
+
+/// Write `bytes` to a fresh temp file (`0600` on Unix) and flush
+/// it to disk (`sync_all`) before the rename in
+/// [`PolicyRuleSet::save`].
+fn write_rules_tmp_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Matching-rule facts gathered by
@@ -462,6 +587,7 @@ action = "ask"
         PolicyRule {
             tool: "shell.run".to_owned(),
             pattern: None,
+            exact_args: None,
             action: RuleAction::Allow,
             override_approval,
         }
@@ -520,6 +646,7 @@ action = "ask"
                 PolicyRule {
                     tool: "shell.run".to_owned(),
                     pattern: None,
+                    exact_args: None,
                     action,
                     override_approval: false,
                 },
@@ -604,6 +731,116 @@ action = "ask"
                 true
             ),
             Some(GuardrailDecision::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exact_args_rule_allows_only_the_identical_call() {
+        // T17A-1 regression: a saved approval must match ONLY the
+        // identical call. The argument value deliberately contains
+        // `*` — a glob built from the JSON text would widen and
+        // also allow the `rm` variant; the exact binding must not.
+        let saved_args = serde_json::json!({"command": "echo *"});
+        let set = PolicyRuleSet::default()
+            .append_rule(PolicyRule::exact_args_for("shell.run", &saved_args));
+        assert_eq!(set.source_of(0), RuleSource::DataDir);
+        assert_eq!(
+            set.evaluate_for_decision("shell.run", Some(&saved_args), true),
+            Some(GuardrailDecision::Allow),
+            "identical call must be allowed"
+        );
+        // Key order in the JSON object must not matter (canonical
+        // rendering sorts keys), values must.
+        let reordered = serde_json::json!({"command": "echo *"});
+        assert_eq!(
+            set.evaluate_for_decision("shell.run", Some(&reordered), true),
+            Some(GuardrailDecision::Allow)
+        );
+        for other in [
+            serde_json::json!({"command": "echo anything-at-all"}),
+            serde_json::json!({"command": "echo *; rm -rf /"}),
+            serde_json::json!({"command": "echo ?"}),
+        ] {
+            assert_eq!(
+                set.evaluate_for_decision("shell.run", Some(&other), true),
+                Some(GuardrailDecision::NeedsApproval),
+                "different-args call must not inherit the saved approval: {other}"
+            );
+        }
+        // No arguments at all can never satisfy an exact binding.
+        assert_eq!(
+            set.evaluate_for_decision("shell.run", None, true),
+            Some(GuardrailDecision::NeedsApproval)
+        );
+        // A different tool with identical args is not covered.
+        assert_eq!(
+            set.evaluate_for_decision("fs.read", Some(&saved_args), true),
+            Some(GuardrailDecision::NeedsApproval)
+        );
+    }
+
+    #[test]
+    fn exact_args_rule_ignores_pattern_field() {
+        // Even if a pattern is set alongside exact_args, matching
+        // is by canonical equality only (pattern ignored).
+        let args = serde_json::json!({"command": "cargo test"});
+        let mut rule = PolicyRule::exact_args_for("shell.run", &args);
+        rule.pattern = Some("*".to_owned());
+        let set = PolicyRuleSet::default().append_rule(rule);
+        assert_eq!(
+            set.evaluate_for_decision(
+                "shell.run",
+                Some(&serde_json::json!({"command": "cargo build"})),
+                true
+            ),
+            Some(GuardrailDecision::NeedsApproval),
+            "pattern `*` must not widen an exact-args rule"
+        );
+    }
+
+    #[test]
+    fn saved_exact_rule_round_trips_through_data_dir_save_and_load() {
+        let base = std::env::temp_dir().join(format!(
+            "pcx4-saved-rules-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data = base.join("data");
+        let args = serde_json::json!({"command": "cargo test *"});
+        let set = PolicyRuleSet::default()
+            .append_rule(PolicyRule::new("fs.*", RuleAction::Ask))
+            .append_rule(PolicyRule::exact_args_for("shell.run", &args));
+        set.save_to_data_dir(&data).expect("save to data dir");
+        // The save target construction is data-dir only: the file
+        // lands at <data>/rules.toml, never in a workspace.
+        let path = PolicyRuleSet::data_dir_rules_path(&data);
+        assert_eq!(path, data.join("rules.toml"));
+        assert!(path.is_file(), "saved rules file must exist at {path:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "saved rules file must be 0600");
+        }
+        let loaded = PolicyRuleSet::load_default(Some(&data), None).expect("load saved rules");
+        assert_eq!(loaded.rules.len(), 2);
+        assert_eq!(
+            loaded.rules[1].exact_args.as_deref(),
+            set.rules[1].exact_args.as_deref()
+        );
+        assert_eq!(
+            loaded.evaluate_for_decision("shell.run", Some(&args), true),
+            Some(GuardrailDecision::Allow),
+            "round-tripped saved rule still allows the identical call"
+        );
+        assert_eq!(
+            loaded.evaluate_for_decision(
+                "shell.run",
+                Some(&serde_json::json!({"command": "cargo test --all"})),
+                true
+            ),
+            Some(GuardrailDecision::NeedsApproval)
         );
         let _ = std::fs::remove_dir_all(&base);
     }

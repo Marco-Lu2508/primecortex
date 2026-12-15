@@ -231,6 +231,9 @@ pub fn apply_smart_deferral(
 ///   computer/PTY/CDP/REPL built-ins deferred behind `tool_search`.
 /// - [`HarnessProfile::Minimal`]: coding core only ([`MINIMAL_PROFILE_TOOLS`]).
 /// - [`HarnessProfile::BashOnly`]: only `shell.run`.
+/// - [`HarnessProfile::Plan`]: read-only planning tools only
+///   ([`PLAN_PROFILE_TOOLS`]) — zero mutating or approval-gated tools.
+///
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HarnessProfile {
     /// All built-ins (historical behaviour).
@@ -242,6 +245,8 @@ pub enum HarnessProfile {
     Minimal,
     /// Only `shell.run`.
     BashOnly,
+    /// Read-only plan mode ([`PLAN_PROFILE_TOOLS`]).
+    Plan,
 }
 
 /// Tool names the [`HarnessProfile::Minimal`] profile allows. Names
@@ -266,8 +271,39 @@ pub const MINIMAL_PROFILE_TOOLS: &[&str] = &[
 /// Tool names the [`HarnessProfile::BashOnly`] profile allows.
 pub const BASH_ONLY_PROFILE_TOOLS: &[&str] = &["shell.run"];
 
+/// Tool names the [`HarnessProfile::Plan`] profile allows:
+/// read-only inspection, search and recall tools only. Every
+/// name here is picked by `mutates == false` (and
+/// `requires_approval == false`) in `builtin_registry()` —
+/// `shell.run`, `code.exec`, all `fs.write`/`fs.edit`/`fs.mkdir`,
+/// mutating `browser.*` tools and `memory.add` are excluded by
+/// construction. `memory.recall`/`session.search` are listed so
+/// registries that wire them outside the built-ins keep them
+/// (same pattern as [`MINIMAL_PROFILE_TOOLS`]). The fence test
+/// (`plan_profile_has_zero_mutating_or_gated_tools`) pins the
+/// invariant against the real registry.
+pub const PLAN_PROFILE_TOOLS: &[&str] = &[
+    "fs.read",
+    "fs.ls",
+    "fs.grep",
+    "repo.map",
+    "web.fetch",
+    "web.search",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "lsp.diagnostics",
+    "diff.view",
+    "todo.list",
+    "codemode.search",
+    "image.read",
+    "vision.analyze",
+    "memory.recall",
+    "session.search",
+];
+
 impl HarnessProfile {
-    /// Stable CLI/env name (`rich` | `smart` | `minimal` | `bash-only`).
+    /// Stable CLI/env name (`rich` | `smart` | `minimal` | `bash-only` | `plan`).
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
         match self {
@@ -275,11 +311,12 @@ impl HarnessProfile {
             Self::Smart => "smart",
             Self::Minimal => "minimal",
             Self::BashOnly => "bash-only",
+            Self::Plan => "plan",
         }
     }
 
     /// All stable names, for `--profile` error messages.
-    pub const NAMES: [&'static str; 4] = ["rich", "smart", "minimal", "bash-only"];
+    pub const NAMES: [&'static str; 5] = ["rich", "smart", "minimal", "bash-only", "plan"];
 
     /// Parse a CLI/env profile name (case-insensitive; `bash_only`
     /// accepted as an alias of the canonical `bash-only`). `None`
@@ -292,6 +329,7 @@ impl HarnessProfile {
             "smart" => Some(Self::Smart),
             "minimal" => Some(Self::Minimal),
             "bash-only" | "bash_only" => Some(Self::BashOnly),
+            "plan" => Some(Self::Plan),
             _ => None,
         }
     }
@@ -304,6 +342,7 @@ impl HarnessProfile {
             Self::Rich | Self::Smart => true,
             Self::Minimal => MINIMAL_PROFILE_TOOLS.contains(&name),
             Self::BashOnly => BASH_ONLY_PROFILE_TOOLS.contains(&name),
+            Self::Plan => PLAN_PROFILE_TOOLS.contains(&name),
         }
     }
 }
@@ -545,6 +584,49 @@ mod tests {
         assert_eq!(names(&bash), ["shell.run"]);
     }
 
+    #[test]
+    fn plan_profile_has_zero_mutating_or_gated_tools() {
+        // T17A-2 fence: plan mode offers read-only tools only.
+        // Every tool in the plan registry must have
+        // mutates == false AND requires_approval == false in its
+        // real builtin definition; the named mutators/gated
+        // tools must be absent entirely.
+        let builtins = builtin_registry();
+        let plan = profiled_registry(&builtins, HarnessProfile::Plan);
+        let defs = plan.definitions();
+        assert!(!defs.is_empty(), "plan profile must keep read-only tools");
+        for def in &defs {
+            assert!(
+                !def.mutates && !def.requires_approval,
+                "plan profile must contain zero mutating/gated tools, found {:?} \
+                 (mutates={}, requires_approval={})",
+                def.name,
+                def.mutates,
+                def.requires_approval
+            );
+            assert!(
+                PLAN_PROFILE_TOOLS.contains(&def.name.as_str()),
+                "plan registry leaked non-allowlisted tool {}",
+                def.name
+            );
+        }
+        for absent in [
+            "shell.run",
+            "code.exec",
+            "fs.write",
+            "fs.edit",
+            "fs.mkdir",
+            "memory.add",
+            "codemode.execute",
+        ] {
+            assert!(!plan.contains(absent), "plan must exclude {absent}");
+        }
+        assert!(HarnessProfile::Plan.allows("fs.read"));
+        assert!(HarnessProfile::Plan.allows("memory.recall"));
+        assert!(!HarnessProfile::Plan.allows("shell.run"));
+        assert!(!HarnessProfile::Plan.allows("fs.write"));
+    }
+
     /// Minimal named tool for synthetic-registry tests.
     struct NamedTool(&'static str);
     #[async_trait]
@@ -588,6 +670,7 @@ mod tests {
             HarnessProfile::Smart,
             HarnessProfile::Minimal,
             HarnessProfile::BashOnly,
+            HarnessProfile::Plan,
         ] {
             assert_eq!(HarnessProfile::parse(profile.as_str()), Some(profile));
         }

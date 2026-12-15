@@ -894,6 +894,7 @@ mod tests {
         crate::rules::PolicyRule {
             tool: tool.to_owned(),
             pattern: None,
+            exact_args: None,
             action,
             override_approval,
         }

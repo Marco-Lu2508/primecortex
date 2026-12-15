@@ -133,6 +133,13 @@ pub(crate) struct Flags {
     /// (`--insecure-no-auth`): the bind guard refuses to start
     /// without some auth method unless this is set.
     pub(crate) insecure_no_auth: bool,
+    /// Output mode for `run` (`--mode text|json`, default `text`):
+    /// raw string here; validated by `cmd_run` (unknown values
+    /// exit 2 naming `--mode`).
+    pub(crate) mode: Option<String>,
+    /// Conservative auto-review approver opt-in (`--auto-review`
+    /// or `PRIMECORTEX_AUTO_REVIEW=1` at agent build time).
+    pub(crate) auto_review: bool,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -291,6 +298,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.profile = args.get(i).cloned();
             }
+            "--mode" => {
+                i += 1;
+                flags.mode = args.get(i).cloned();
+            }
             "--session" => {
                 i += 1;
                 flags.session = args.get(i).cloned();
@@ -301,6 +312,7 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             "--external" => flags.external = true,
             "--probe-only" => flags.probe_only = true,
             "--approve-all" => flags.approve_all = true,
+            "--auto-review" => flags.auto_review = true,
             "--deny-gated" => flags.deny_gated = true,
             "--vector" => flags.vector = true,
             "--fake" => flags.fake = true,
@@ -441,6 +453,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.otel = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--profile=") {
                     flags.profile = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--mode=") {
+                    flags.mode = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
                     flags.session = Some(v.to_owned());
                 } else if other == "--" {

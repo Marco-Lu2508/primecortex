@@ -549,6 +549,9 @@ impl WebState {
             let saved = ApprovalMode::from_str_lossy(&raw);
             self.approvals.set_mode(saved);
         }
+        // T17A: remembered ("always allow this exact call")
+        // approval answers save exact-args rules into this dir.
+        self.approvals.set_remember_dir(data_dir.clone());
         if let Ok(pstore) = primecortex_orchestrate::ProactiveStore::open(&data_dir) {
             self.proactive = Arc::new(pstore);
         }

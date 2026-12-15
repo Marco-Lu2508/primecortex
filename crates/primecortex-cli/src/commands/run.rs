@@ -56,6 +56,7 @@ pub(crate) fn build_agent(
     });
     let data = data_dir(flags);
     let reviewer = pick_provider_for_review(flags);
+    let reviewer_for_auto = Arc::clone(&reviewer);
     let mut agent_cfg = flags_agent_config(flags);
     let plugin_addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(&data);
     let vault_addendum = vault_prompt_addendum(&data);
@@ -109,10 +110,31 @@ pub(crate) fn build_agent(
     } else {
         tools
     };
+    let sync_approver =
+        approver_for_with_remember(flags.approve_all, flags.deny_gated, Some(data.clone()));
+    let registry_for_auto = Arc::clone(&tools);
+    let fallback_sync = Arc::clone(&sync_approver);
     let mut agent = Agent::new(provider, tools, agent_cfg)
         .with_subagents()
         .with_sink(sink)
-        .with_approver(approver_for(flags.approve_all, flags.deny_gated));
+        .with_approver(sync_approver);
+    // Conservative auto-review (T17A-9, opt-in): model verdicts
+    // may auto-allow confirmed non-mutating tools only; mutating
+    // tools / errors / timeouts / garbage escalate to the sync
+    // approver above. Attached before the codemode gate so inner
+    // calls get the same conservatism.
+    if primecortex_cli::auto_review::auto_review_enabled(flags.auto_review) {
+        let fallback: primecortex_core::SharedAsyncApprover = Arc::new(
+            primecortex_cli::auto_review::SyncApproverAdapter(fallback_sync),
+        );
+        agent = agent.with_async_approver(Arc::new(
+            primecortex_cli::auto_review::AutoReviewApprover::new(
+                reviewer_for_auto,
+                fallback,
+                registry_for_auto,
+            ),
+        ));
+    }
     if let Ok(hooks_cfg) =
         primecortex_core::HooksConfig::load_default(Some(&data), Some(Path::new(&session.cwd)))
         && !hooks_cfg.hooks.is_empty()
@@ -170,11 +192,21 @@ pub(crate) fn print_turn(out: &primecortex_core::TurnOutcome) {
 
 pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
+    // `--mode` validated before anything runs: unknown values
+    // exit 2 naming the flag (T17A-4).
+    let mode = match resolve_run_mode(flags.mode.as_deref()) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("error: {message}");
+            std::process::exit(2);
+        }
+    };
+    let json_mode = mode == RunMode::Json;
     // Unknown --profile/$PRIMECORTEX_PROFILE: exit 2 with the list.
     let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
         eprintln!(
-            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|minimal|bash-only] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }
@@ -189,6 +221,14 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let cwd = cwd(&flags);
     let session = new_session(&provider, &cwd);
     let agent = build_agent(provider, tools, &flags, &store, &session).with_reflect_async(false);
+    // JSON mode: stream turn events as JSONL on stdout. Text
+    // mode attaches no observer, so its output is unchanged.
+    let agent = if json_mode {
+        agent
+            .with_observer(Arc::new(JsonRunObserver::new()) as primecortex_core::SharedTurnObserver)
+    } else {
+        agent
+    };
     let ctx = ToolContext {
         cwd: cwd.clone(),
         session_id: session.id.to_string(),
@@ -217,11 +257,6 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             flags.gate_cmd.clone(),
         )
         .await;
-        if !out.last_text.is_empty() {
-            println!("{}", out.last_text);
-        }
-        print_autonomous(&out);
-        println!("session: {}", session.id);
         // Exit codes stay honest: budget stop / failed gate are not
         // success. Completed without a gate still exits 0 (the run
         // itself finished cleanly; the gate line above says so).
@@ -229,6 +264,15 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             out.gate,
             primecortex_orchestrate::GateOutcome::Failed { .. }
         );
+        if json_mode {
+            print_json_done_autonomous(out.completed(), gate_failed, &session.id.to_string());
+        } else {
+            if !out.last_text.is_empty() {
+                println!("{}", out.last_text);
+            }
+            print_autonomous(&out);
+            println!("session: {}", session.id);
+        }
         if !out.completed() || gate_failed {
             std::process::exit(1);
         }
@@ -236,8 +280,12 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     }
     match agent.run_turn(&mut history, prompt, &ctx).await {
         Ok(out) => {
-            print_turn(&out);
-            println!("session: {}", session.id);
+            if json_mode {
+                print_json_done(&out, &session.id.to_string());
+            } else {
+                print_turn(&out);
+                println!("session: {}", session.id);
+            }
             // Honest exit codes: a loop-guard abort or a quiet stop
             // is not a successful run (repl keeps the session alive;
             // one-shot `run` reports the failure to the caller).
