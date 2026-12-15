@@ -408,6 +408,11 @@ pub struct WebState {
     pub bind_addr: Option<SocketAddr>,
     /// Per-IP rate limiter for remote pairing completion attempts.
     pub pair_limiter: Arc<super::ratelimit::IpRateLimiter>,
+    /// Operator allowance for privileged step-up actions
+    /// (`PRIMECORTEX_ALLOW_FULL_AUTO=1` baked in by the builder, or
+    /// set in tests). Production with no auth method configured
+    /// never satisfies step-up through this flag alone.
+    pub allow_privileged: bool,
     /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
     /// Opt-in Web Auth manager (HttpOnly session cookies, PBKDF2 password, OIDC/SSO, trusted proxy).
@@ -459,6 +464,7 @@ impl WebState {
             ws_tickets: Arc::new(Mutex::new(HashMap::new())),
             bind_addr: None,
             pair_limiter: Arc::new(super::ratelimit::IpRateLimiter::new()),
+            allow_privileged: std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1"),
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             auth: Arc::new(auth::AuthManager::disabled()),
         }
@@ -468,6 +474,14 @@ impl WebState {
     #[must_use]
     pub fn with_auth(mut self, auth: Arc<auth::AuthManager>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Allow privileged step-up actions without re-authentication
+    /// (test/operator opt-in; see `allow_privileged`).
+    #[must_use]
+    pub fn with_allow_privileged(mut self, allow: bool) -> Self {
+        self.allow_privileged = allow;
         self
     }
 

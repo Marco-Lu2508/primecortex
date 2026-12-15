@@ -332,7 +332,7 @@ pub(crate) async fn step_up_satisfied(
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
 ) -> bool {
-    if std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1") {
+    if state.allow_privileged {
         return true;
     }
     match current_user_id(state, headers, peer_ip).await {

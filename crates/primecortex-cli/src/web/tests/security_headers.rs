@@ -133,7 +133,7 @@ async fn ws_without_origin_rejected_when_cookie_authenticated() {
         .next()
         .expect("pair")
         .to_owned();
-    let ws = format!("{}/api/terminal/ws/term-x", base.replace("http://", "ws://"));
+    let ws = format!("{base}/api/terminal/ws/term-x");
     let resp = client
         .get(&ws)
         .header(reqwest::header::COOKIE, &cookie)

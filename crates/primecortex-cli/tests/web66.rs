@@ -68,7 +68,7 @@ async fn pair_device(client: &reqwest::Client, base: &str, label: &str) -> (Stri
         .await
         .expect("pair start json");
     let code = start["pairing_code"].as_str().expect("code").to_owned();
-    assert_eq!(code.len(), 6, "one-time code is 6 digits: {code}");
+    assert_eq!(code.len(), 10, "one-time code is 10 CSPRNG chars: {code}");
     let done: serde_json::Value = client
         .post(format!("{base}/api/remote/pair/complete"))
         .json(&serde_json::json!({"code": code, "label": label}))

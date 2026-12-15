@@ -98,6 +98,7 @@ async fn cookie_auth_login_protected_route_and_logout_flow() {
     // 5. Logout revokes session -> subsequent request returns 401
     let logout = client
         .post(format!("{base}/api/auth/logout"))
+        .header(reqwest::header::ORIGIN, &base)
         .header(reqwest::header::COOKIE, &cookie_pair)
         .send()
         .await

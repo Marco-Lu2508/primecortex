@@ -55,6 +55,7 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
 
     let audit: serde_json::Value = client
         .get(format!("{base}/api/audit?days=90&limit=10"))
+        .bearer_auth("hook-token")
         .send()
         .await
         .unwrap()
@@ -65,6 +66,7 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
 
     let otel: serde_json::Value = client
         .get(format!("{base}/api/sessions/{}/otel", s.id))
+        .bearer_auth("hook-token")
         .send()
         .await
         .unwrap()
@@ -75,6 +77,7 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
 
     let plugins: serde_json::Value = client
         .get(format!("{base}/api/plugins"))
+        .bearer_auth("hook-token")
         .send()
         .await
         .unwrap()
