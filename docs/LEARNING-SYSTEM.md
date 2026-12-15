@@ -169,9 +169,13 @@ paging budget when explicitly requested (below).
 - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
   (estimated tokens, > 0). Composes BEFORE compaction folding;
   compaction signatures are unchanged.
-- **Opt-out**: `PRIMECORTEX_LEARNING=0|false|off|no` (case-insensitive)
-  disables reflections, playbook, skills injection, ExpeL pooling,
-  curation and paging for the invocation.
+- **Opt-in (default off)**: `--learning`, `PRIMECORTEX_LEARNING=1|true|on|yes`, or config `learning = true`; `PRIMECORTEX_LEARNING=0|false|off|no` forces off. Reflection fires only on verified signals and never persists fake/heuristic text.
+  disables reflections, playbook, ExpeL pooling,
+  curation and paging for the invocation. Skill *injection* is
+  not learning output and stays on regardless: the registry from
+  `<data>/skills` attaches whenever it is non-empty (skill
+  distillation/creation via `skills extract` stays behind the
+  opt-in paths that already gate it).
 - **Eval exception**: `primecortex eval` stays bit-stable by default
   (no reflections/playbook — scores must not depend on run history);
   it only applies a paging budget when one is explicitly configured.
@@ -357,8 +361,10 @@ by fake-provider tests only.
   chars) for all three, full instructions only for a top-1 with
   score ≥ 0.5, whole section hard-capped at 6000 chars. Empty
   selection → no section (bit-stable). The registry comes from
-  `attach_learning` (`<data>/skills`); `PRIMECORTEX_LEARNING=0`
-  leaves it `None`.
+  `attach_learning` (`<data>/skills`) and attaches whenever it is
+  non-empty, independent of the learning opt-in (G1):
+  `PRIMECORTEX_LEARNING=0` leaves the learning layer off but
+  user-installed skills still inject.
 - **`skills extract` (wired)**: `primecortex skills extract
   <name> [--text TEXT|--file PATH]` (transcript from stdin
   otherwise; role-tagged lines `[user]/[assistant]/user:/### …`)
@@ -368,6 +374,26 @@ by fake-provider tests only.
   heuristic otherwise (the fake wire maps to the heuristic
   honestly). The candidate is written **inactive**; promotion
   stays eval-gated via `skills promote`. No auto-activation.
+- **Promotion evidence (G2)**: `skills promote <name> --run <id>`
+  accepts only a recorded **live** run **bound to that skill**:
+  the record carries the skill name, the SHA-256 of the exact
+  `SKILL.md` bytes evaluated, arm A (no skills) and arm B (only
+  this skill) means, the task count and task ids — all covered by
+  the record content hash. The producer is
+  `primecortex eval bench --skill <name>`: it selects the bench
+  tasks the registry's own selection picks for this skill (none →
+  nothing recorded, said out loud), runs both arms with the same
+  provider and no rig fake scripts, labels the kind from the
+  provider slug (`fake`/`echo` → `contract`, else `live` — never
+  a flag), and prints n, A and B with "no significance test yet"
+  (statistics are T16). Promotion requires B >= threshold (0.7)
+  AND B strictly above A, and the recorded hash must still match
+  the current `SKILL.md` bytes. Refusals name their reason:
+  contract runs, runs without a skill binding, runs bound to
+  another skill, and "skill changed since the eval run" — each
+  exits non-zero and writes nothing. `--force-unverified` is the
+  only bypass; it still writes `unverified: true`. Old records
+  without a binding still load (and never promote).
 
 ## 5. Generative-agents memory stream
 
@@ -609,8 +635,9 @@ lesson-signature map is built from what this session's
 transcript can still resolve.
 
 Pre-registered split and decision rules (Opus Q4, also in the
-`primecortex_core::agent` module docs): H = 50 for the first
-~400 sessions, then drop to 20. At n = 200, if the repeat-rate
+`primecortex_core::agent` module docs): the default split is now
+0% (holdout is opt-in via `PRIMECORTEX_HOLDOUT_PCT`, T9); when an
+operator enables a split, read it with `primecortex learning report`. At n = 200, if the repeat-rate
 CI includes zero: point estimate ≤ 0 (or new-signature rate up
 by more than 2 points) → learning layer off by default (writes
 and shadow retrieval keep running; stop building on it);

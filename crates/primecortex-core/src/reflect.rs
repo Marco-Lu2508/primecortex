@@ -48,6 +48,9 @@ pub const MAX_REFLECTION_CHARS: usize = 4_000;
 /// yet below the default step budget (25), so long-but-successful
 /// episodes are caught without narrating every routine success.
 pub const COSTLY_SUCCESS_FALLBACK_MIN_STEPS: usize = 15;
+/// Hard `max_tokens` cap for reflector Reviewer calls (T9): reflection
+/// is a short narrating call; unbounded output is never requested.
+pub const MAX_REFLECTION_TOKENS: u32 = 400;
 /// Minimum historical samples before a task-class median counts as
 /// history at all: below this the fallback threshold above applies
 /// instead of a 1–2-sample "median".
@@ -421,27 +424,36 @@ pub fn is_costly_success(signal: &TurnSignal) -> bool {
     !costly_success_reasons(signal).is_empty()
 }
 
-/// Whether a post-turn reflection is due for this signal. Reflection
-/// is an expensive Reviewer call and fires ONLY on real signal: a
-/// failure outcome, any tool error, a loop-guard abort, a quiet
-/// stop, a user correction at turn start, or a costly success
-/// (pc12: verified success with steps over the task-class p50 /
-/// fallback, a recovered tool error, a user correction, or a
-/// loop-guard nudge — see [`costly_success_reasons`]). Cancelled
-/// turns never fire. A normal cheap clean turn (even a `success`
-/// with executed tools) triggers NO reflector call — success is
-/// recorded (ExpeL pool / playbook counters) but not narrated.
+/// Verified-signal gate for post-turn reflection (T9/E13): only
+/// real, checkable signals justify a Reviewer call and a persisted
+/// reflection — a tool error that was later recovered (clean finish
+/// after an error), a user correction at turn start, or a failed
+/// check (explicit failure signal / non-clean failure finish).
+/// Quiet stops, loop-guard repeats and step exhaustion alone are
+/// NOT verified signals: persisting a narrative about them taught
+/// the loop from unverified outcomes.
 #[must_use]
-pub fn reflection_needed(signal: &TurnSignal) -> bool {
+pub fn has_verified_reflection_signal(signal: &TurnSignal) -> bool {
     if signal.cancelled {
         return false;
     }
-    signal.label() == "failure"
-        || signal.tool_errors
-        || signal.loop_guard_stopped
-        || signal.quiet_stop
-        || signal.user_correction
-        || is_costly_success(signal)
+    signal.user_correction
+        || signal.explicit_outcome == Some(false)
+        || (signal.tool_errors && (signal.finished_cleanly || signal.label() == "failure"))
+}
+
+/// Whether a post-turn reflection is due for this signal: the
+/// verified-signal gate ([`has_verified_reflection_signal`]) — a
+/// recovered tool error on a verified success (costly success), a
+/// user correction, a failed check (explicit failure), or a failure
+/// finish carrying tool errors. Cancelled turns never fire; a cheap
+/// clean turn never fires. A costly success via steps-over-p50 alone
+/// (no error/correction) does NOT persist a reflection — it is
+/// measured by the holdout report instead (T9: no narrative from
+/// unverified outcomes).
+#[must_use]
+pub fn reflection_needed(signal: &TurnSignal) -> bool {
+    has_verified_reflection_signal(signal)
 }
 
 /// Whether a user message OPENS with a correction marker (`nein`,
@@ -524,8 +536,9 @@ pub fn render_reflections(reflections: &[Reflection]) -> String {
 }
 
 /// The reflector: writes verbal reflections via a provider and
-/// persists them. Provider failure falls back to a deterministic
-/// template (honest: labelled as such in the text).
+/// persists them. Provider failure, empty output, or a fake
+/// provider persists NOTHING (T9: no heuristic templates or fake
+/// text are ever stored as reflections).
 pub struct Reflector {
     provider: Arc<dyn primecortex_provider::Provider>,
     /// Reasoning effort for Reviewer calls. Empty (the default) =
@@ -651,6 +664,11 @@ impl Reflector {
              and the concrete adjustment for next time. Output only \
              the reflection text."
         };
+        if self.provider.slug() == "fake" {
+            return Err(reflection_error(
+                "reflector provider is the deterministic fake; nothing persisted",
+            ));
+        }
         let req = primecortex_provider::CompletionRequest {
             system: system_prompt.to_owned(),
             messages: vec![Message::user(format!(
@@ -658,7 +676,7 @@ impl Reflector {
             ))],
             tools: Vec::new(),
             reasoning_effort: self.reasoning_effort.clone(),
-            max_tokens: None,
+            max_tokens: Some(MAX_REFLECTION_TOKENS),
             response_format: None,
         };
         let text = match self.provider.stream(req).await {
@@ -679,27 +697,15 @@ impl Reflector {
             }
             Err(_) => String::new(),
         };
-        let text = if text.trim().is_empty() {
-            match &trigger {
-                ReflectionTrigger::CostlySuccess { reasons } => {
-                    let joined = reasons
-                        .iter()
-                        .map(|r| r.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!(
-                        "[heuristic reflection] costly success ({joined}); distil what \
-                         worked and the cheaper next move from the transcript tail."
-                    )
-                }
-                _ => format!(
-                    "[heuristic reflection] turn outcome={outcome}; review the transcript tail \
-                     and avoid repeating the failing move."
-                ),
-            }
-        } else {
-            text.trim().chars().take(2_000).collect()
-        };
+        if text.trim().is_empty() {
+            // Provider failure / empty reply: persist NOTHING (T9).
+            // A labelled heuristic template is not a reflection and
+            // must never reach the store or a distilled lesson.
+            return Err(reflection_error(
+                "reflector provider returned no text; nothing persisted",
+            ));
+        }
+        let text: String = text.trim().chars().take(2_000).collect();
         let reflection = Reflection {
             session_id: session_id.to_owned(),
             trigger,
@@ -736,6 +742,9 @@ impl Reflector {
             ));
             evidence.push(entry.id.to_string());
         }
+        if self.provider.slug() == "fake" {
+            return Ok(None);
+        }
         let req = primecortex_provider::CompletionRequest {
             system: "You write short episodic reflections (Generative Agents style) over \
                      recent memories. Name the 2-3 most important patterns and what to \
@@ -744,7 +753,7 @@ impl Reflector {
             messages: vec![Message::user(format!("Recent memories:\n{body}"))],
             tools: Vec::new(),
             reasoning_effort: self.reasoning_effort.clone(),
-            max_tokens: None,
+            max_tokens: Some(MAX_REFLECTION_TOKENS),
             response_format: None,
         };
         let text = match self.provider.stream(req).await {
@@ -765,15 +774,11 @@ impl Reflector {
             }
             Err(_) => String::new(),
         };
-        let text = if text.trim().is_empty() {
-            let label = trigger.label();
-            format!(
-                "[heuristic reflection:{label}] reviewed {} recent memories; highest-importance entries should shape the next turns.",
-                recent.len()
-            )
-        } else {
-            text.trim().chars().take(2_000).collect()
-        };
+        if text.trim().is_empty() {
+            // Provider failure/empty: persist nothing (T9).
+            return Ok(None);
+        }
+        let text: String = text.trim().chars().take(2_000).collect();
         let reflection = Reflection {
             session_id: session_id.to_owned(),
             trigger,
@@ -1008,6 +1013,69 @@ pub fn reflection_error(message: impl Into<String>) -> PrimeCortexError {
 mod tests {
     use super::*;
     use primecortex_provider::fake::FakeProvider;
+
+    /// Non-fake scripted reviewer for reflector tests (slug != "fake"
+    /// so the T9 fake guard does not skip persistence).
+    struct ScriptedReviewer {
+        reply: String,
+        fail: bool,
+        captured: std::sync::Arc<std::sync::Mutex<Vec<primecortex_provider::CompletionRequest>>>,
+    }
+
+    impl ScriptedReviewer {
+        fn new(reply: &str) -> Arc<Self> {
+            Arc::new(Self {
+                reply: reply.to_owned(),
+                fail: false,
+                captured: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            })
+        }
+        fn failing() -> Arc<Self> {
+            Arc::new(Self {
+                reply: String::new(),
+                fail: true,
+                captured: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for ScriptedReviewer {
+        fn slug(&self) -> &str {
+            "scripted-reviewer"
+        }
+        fn default_model(&self) -> &str {
+            "scripted-model"
+        }
+        async fn stream(
+            &self,
+            req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            self.captured.lock().expect("capture lock").push(req);
+            if self.fail {
+                return Err(PrimeCortexError::Storage("scripted failure".into()));
+            }
+            let events = vec![
+                Ok(primecortex_provider::ProviderEvent::TextDelta(
+                    self.reply.clone(),
+                )),
+                Ok(primecortex_provider::ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
     use primecortex_types::{MemoryEntry, MemoryKind};
 
     #[tokio::test]
@@ -1015,9 +1083,9 @@ mod tests {
         let store = crate::session_store::SessionStore::in_memory().expect("store");
         let session = primecortex_types::Session::new_draft("fake", "fake-model", "/tmp");
         store.save(&session, &[Message::user("hi")]).expect("save");
-        let reflector = Reflector::new(Arc::new(FakeProvider::text_only(
+        let reflector = Reflector::new(ScriptedReviewer::new(
             "Reproduce races before patching; blind fixes failed twice.",
-        )));
+        ) as Arc<dyn primecortex_provider::Provider>);
         let history = vec![
             Message::user("fix the flaky test"),
             Message {
@@ -1080,9 +1148,9 @@ mod tests {
         let mut e = MemoryEntry::new(MemoryKind::Lesson, "always run clippy first");
         e.importance = Some(9);
         let kept = memory.upsert(&e).expect("upsert");
-        let reflector = Reflector::new(Arc::new(FakeProvider::text_only(
+        let reflector = Reflector::new(ScriptedReviewer::new(
             "Clippy-first is the dominant pattern; keep it.",
-        )));
+        ) as Arc<dyn primecortex_provider::Provider>);
         let reflection = reflector
             .reflect_on_memories(
                 &store,
@@ -1205,12 +1273,18 @@ mod tests {
             quiet_stop: true,
             ..Default::default()
         };
-        assert!(reflection_needed(&quiet));
+        assert!(
+            !reflection_needed(&quiet),
+            "quiet stop alone is unverified (T9)"
+        );
         let loop_guard = TurnSignal {
             loop_guard_stopped: true,
             ..Default::default()
         };
-        assert!(reflection_needed(&loop_guard));
+        assert!(
+            !reflection_needed(&loop_guard),
+            "loop-guard repeat alone is unverified (T9)"
+        );
         let correction = TurnSignal {
             finished_cleanly: true,
             tools_executed: 1,
@@ -1223,7 +1297,15 @@ mod tests {
         );
         let failure = TurnSignal::default();
         assert_eq!(failure.label(), "failure");
-        assert!(reflection_needed(&failure));
+        assert!(
+            !reflection_needed(&failure),
+            "failure finish without tool errors / failed check is unverified (T9)"
+        );
+        let checked_failure = TurnSignal {
+            explicit_outcome: Some(false),
+            ..Default::default()
+        };
+        assert!(reflection_needed(&checked_failure), "failed check fires");
     }
 
     fn verified_signal() -> TurnSignal {
@@ -1247,7 +1329,10 @@ mod tests {
             vec![CostlySuccessReason::StepsOverP50],
             "(a) fallback steps>=15"
         );
-        assert!(reflection_needed(&a));
+        assert!(
+            !reflection_needed(&a),
+            "steps-over-p50 alone no longer narrates (T9 verified-signal gate)"
+        );
         // (b) recovered tool error on a clean finish.
         let b = TurnSignal {
             tool_errors: true,
@@ -1448,9 +1533,9 @@ mod tests {
     #[tokio::test]
     async fn costly_success_reflection_persists_marked_trigger_not_failure() {
         let store = crate::session_store::SessionStore::in_memory().expect("store");
-        let reflector = Reflector::new(Arc::new(FakeProvider::text_only(
+        let reflector = Reflector::new(ScriptedReviewer::new(
             "Recovered by switching tools after the denied call; next time check the registry first.",
-        )));
+        ) as Arc<dyn primecortex_provider::Provider>);
         let history = vec![Message::user("fix it")];
         let reflection = reflector
             .reflect_costly_success_on_turn(
@@ -1557,5 +1642,98 @@ mod tests {
             .expect("reflect");
         let seen = cap.0.lock().expect("lock").clone();
         assert_eq!(seen, vec![String::new(), "low".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn fake_or_failing_reviewer_persists_nothing() {
+        let store = crate::session_store::SessionStore::in_memory().expect("store");
+        let history = vec![Message::user("fix it")];
+        // Fake provider: guarded, nothing persisted.
+        let fake = Reflector::new(Arc::new(FakeProvider::text_only("fake reflection text")));
+        let res = fake
+            .reflect_on_turn(&store, "s-fake", "failure", &history, Vec::new())
+            .await;
+        assert!(res.is_err(), "fake reviewer must be refused");
+        assert_eq!(
+            store.list_reflections("s-fake", 10).expect("list").len(),
+            0,
+            "fake text never persisted"
+        );
+        // Failing provider: nothing persisted (no heuristic template).
+        let failing = Reflector::new(ScriptedReviewer::failing());
+        let res = failing
+            .reflect_on_turn(&store, "s-fail", "failure", &history, Vec::new())
+            .await;
+        assert!(res.is_err(), "provider failure must error, not template");
+        assert_eq!(store.list_reflections("s-fail", 10).expect("list").len(), 0);
+        // Empty reply: nothing persisted.
+        let empty = Reflector::new(ScriptedReviewer::new(""));
+        let res = empty
+            .reflect_on_turn(&store, "s-empty", "failure", &history, Vec::new())
+            .await;
+        assert!(res.is_err());
+        assert_eq!(
+            store.list_reflections("s-empty", 10).expect("list").len(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn reflector_call_caps_max_tokens() {
+        let store = crate::session_store::SessionStore::in_memory().expect("store");
+        let reviewer = ScriptedReviewer::new("one concrete lesson text");
+        let captured = Arc::clone(&reviewer.captured);
+        let reflector = Reflector::new(reviewer as Arc<dyn primecortex_provider::Provider>);
+        let history = vec![Message::user("fix it")];
+        reflector
+            .reflect_on_turn(&store, "s-cap", "failure", &history, Vec::new())
+            .await
+            .expect("reflect");
+        let reqs = captured.lock().expect("lock");
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].max_tokens, Some(MAX_REFLECTION_TOKENS));
+    }
+
+    #[test]
+    fn reflection_needed_only_on_verified_signals() {
+        let base = TurnSignal {
+            finished_cleanly: true,
+            tools_executed: 1,
+            ..TurnSignal::default()
+        };
+        // Cheap clean success: no reflection.
+        assert!(!reflection_needed(&base));
+        // Recovered tool error on verified success: reflection.
+        let recovered = TurnSignal {
+            recovered_tool_error: true,
+            tool_errors: true,
+            ..base
+        };
+        assert!(reflection_needed(&recovered));
+        // User correction: reflection.
+        assert!(reflection_needed(&TurnSignal {
+            user_correction: true,
+            ..base
+        }));
+        // Failed check (explicit failure): reflection.
+        assert!(reflection_needed(&TurnSignal {
+            explicit_outcome: Some(false),
+            ..base
+        }));
+        // Quiet stop alone: NO reflection (unverified outcome).
+        assert!(!reflection_needed(&TurnSignal {
+            quiet_stop: true,
+            finished_cleanly: false,
+            tools_executed: 0,
+            ..TurnSignal::default()
+        }));
+        // Steps-over-p50 alone (costly but no error/correction): none.
+        assert!(!reflection_needed(&TurnSignal { steps: 40, ..base }));
+        // Cancelled: never.
+        assert!(!reflection_needed(&TurnSignal {
+            cancelled: true,
+            user_correction: true,
+            ..base
+        }));
     }
 }

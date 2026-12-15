@@ -16,7 +16,9 @@ pub mod perf;
 pub mod phase0;
 pub mod promotion;
 pub mod rank_eval;
+pub mod recorded;
 pub mod scenario;
+pub mod skill_bench;
 pub mod specificity;
 pub mod suite;
 pub mod taskbank;
@@ -49,11 +51,16 @@ pub use rank_eval::{
     FIXTURE_NOW, RankExpectation, RankOutcome, fixture_entries, rank_expectations, run_rank_eval,
     run_rank_eval_on,
 };
+pub use recorded::{
+    EvalRunRecord, SkillBinding, check_skill_promotion, eval_runs_dir, load_eval_run,
+    record_eval_run, record_skill_eval_run, skill_sha256,
+};
 pub use scenario::{
     ArtifactCheck, ArtifactScenario, CheckResult, FakeScript, FakeToolCall, FixtureFile, Scenario,
-    Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
+    ScenarioKind, Split, TraceInfo, collect_glob_matches, evaluate_check, fingerprint, glob_match,
     max_consecutive_repeat, safe_join, walk_relative_files,
 };
+pub use skill_bench::{SkillBenchInput, SkillBenchReport, provider_mode_for_slug, run_skill_bench};
 pub use specificity::{LessonAuditRow, SpecificityGateSummary, evaluate_lesson_specificity_batch};
 pub use suite::{
     ArmEfficiency, PilotArm, RecordEfficiency, SeedObservation, SuiteOpts, SuiteReport, SuiteTask,

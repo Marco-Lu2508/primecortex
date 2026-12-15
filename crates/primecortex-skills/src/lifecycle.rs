@@ -160,7 +160,7 @@ pub async fn extract_candidate_model_assisted(
         ))],
         tools: Vec::new(),
         reasoning_effort: "max".to_owned(),
-        max_tokens: None,
+        max_tokens: Some(4_000),
         response_format: None,
     };
     let distilled = match provider.stream(req).await {

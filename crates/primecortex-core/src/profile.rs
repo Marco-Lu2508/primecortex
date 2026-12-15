@@ -58,6 +58,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Cap on extracted facts per turn (keeps one chatty model reply from
+/// Hard `max_tokens` cap for profile-extraction calls (T9).
+pub const MAX_PROFILE_TOKENS: u32 = 1_000;
 /// flooding the profile).
 pub const MAX_PROFILE_FACTS_PER_TURN: usize = 8;
 /// Char cap per extracted fact text (after trimming).
@@ -622,7 +624,7 @@ impl ProfileExtractor {
             ))],
             tools: Vec::new(),
             reasoning_effort,
-            max_tokens: None,
+            max_tokens: Some(MAX_PROFILE_TOKENS),
             response_format: Some(profile_facts_response_format()),
         };
         let text = match self.provider.stream(req).await {

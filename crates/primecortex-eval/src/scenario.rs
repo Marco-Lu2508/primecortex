@@ -15,6 +15,36 @@ pub struct Scenario {
     pub must_run_tools: Vec<String>,
     /// Expected transcript length lower bound (user + assistant [+ tools]).
     pub min_messages: usize,
+    /// Kind of evidence this scenario produces: `contract` when it
+    /// only exercises the fake-provider harness contract (eval
+    /// honesty labelling): such scores never claim live-model
+    /// quality. [`Scenario::builtin`] and promotion scenarios are
+    /// `contract`.
+    pub kind: ScenarioKind,
+}
+
+/// Evidence kind of a [`Scenario`]: `contract` scenarios test only
+/// the harness/fake-provider mechanics; `live` scenarios measure a
+/// real provider's behaviour. Output labels carry this verbatim so a
+/// contract score is never read as a capability score.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScenarioKind {
+    /// Fake-provider contract only (scripted text/tool calls).
+    #[default]
+    Contract,
+    /// Real-provider behaviour scenario.
+    Live,
+}
+
+impl ScenarioKind {
+    /// Stable wire label (`contract` / `live`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contract => "contract",
+            Self::Live => "live",
+        }
+    }
 }
 
 impl Scenario {
@@ -33,6 +63,7 @@ impl Scenario {
             must_contain: vec!["ready".to_owned()],
             must_run_tools: Vec::new(),
             min_messages: 2,
+            kind: ScenarioKind::Contract,
         }]
     }
 

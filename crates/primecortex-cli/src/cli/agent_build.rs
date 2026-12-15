@@ -6,11 +6,16 @@ use super::*;
 /// Attach the learning layer (Reflexion buffer + ACE playbook +
 /// MemGPT paging) to an [`AgentConfig`] for one invocation.
 ///
-/// - **Opt-out**: `PRIMECORTEX_LEARNING=0` (or `false`/`off`) disables
-///   everything; default ON. Existing tests stay green because the
-///   defaults only *add* context (newest 3 reflections, playbook
-///   section when entries exist) and a paging budget only when
-///   `--page-budget` / `$PRIMECORTEX_PAGE_BUDGET` is set (> 0).
+/// - **Opt-in only (T9)**: the learning layer (reflections, profile
+///   extraction, playbook, harness prompt notes, lessons, skill
+///   *distillation/creation*, paging) attaches only when enabled by
+///   `--learning`, `PRIMECORTEX_LEARNING=1|true|on|yes`, or the
+///   routing-config key `learning = true` (precedence in that
+///   order; `PRIMECORTEX_LEARNING=0|false|off|no` forces off).
+///   Default OFF — no learning output without an explicit opt-in.
+///   The skill *registry* is the exception (see Skills below):
+///   user-installed skills are capabilities, not learning output,
+///   and attach regardless of this opt-in.
 /// - **Reflections**: the invocation's session store (shared with
 ///   persistence) becomes the episodic reflection buffer; the
 ///   reflector provider is the Reviewer role through the SAME
@@ -42,14 +47,17 @@ use super::*;
 ///   bit-stable). A broken SKILL.md is skipped with a stderr
 ///   warning (counted) — valid skills still inject (`skills list`
 ///   reports the same warnings). Attach never fails the turn path.
-///   Opt-out above leaves it `None`.
+///   This attach is independent of the learning opt-in above:
+///   skills are user-provided capabilities, so the registry loads
+///   whenever it is non-empty, learning on or off.
 /// - **Paging**: `--page-budget N` / `$PRIMECORTEX_PAGE_BUDGET`
 ///   (estimated tokens). Composes BEFORE compaction folding and is
 ///   reversible (`memory.page_in`); compaction signatures unchanged.
 /// - **Production holdout (Opus Runde 6 Q4)**: `build_agent` runs
 ///   the per-session assignment (`apply_holdout_assignment`) after
 ///   this attach, with the session id known; split knobs come from
-///   `PRIMECORTEX_HOLDOUT_PCT` (digits, 0..=100, default 50) and
+///   `PRIMECORTEX_HOLDOUT_PCT` (digits, 0..=100, default 0 — holdout
+///   is opt-in, T9) and
 ///   `PRIMECORTEX_HOLDOUT_SALT` (default `primecortex-holdout-v1`,
 ///   fixed in code). Env tunes the SPLIT only — the arm itself is
 ///   the deterministic per-(session, project) hash draw persisted
@@ -80,7 +88,20 @@ pub(crate) fn attach_learning(
     {
         cfg.costly_success_p50_override = Some(p50);
     }
-    if learning_disabled() {
+    // Skills registry (same unified store as the `skills` commands
+    // and the harness K component: `<data>/skills`). Loaded BEFORE
+    // the learning opt-in gate: skills are user-provided
+    // capabilities, not learning output, so they inject whether
+    // learning is on or off (G1 — moving this below the gate
+    // silently dropped every user skill in default-off surfaces).
+    // Broken files are skipped with warnings (see `load_skills`) —
+    // one bad SKILL.md never disables injection for valid skills.
+    if let Ok(registry) = load_skills(data)
+        && !registry.is_empty()
+    {
+        cfg.skill_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
+    }
+    if !learning_enabled(flags) {
         return;
     }
     cfg.reflections = Some(Arc::clone(sessions));
@@ -121,15 +142,8 @@ pub(crate) fn attach_learning(
             cfg.playbook = Some(entries);
         }
     }
-    // Skills registry (same unified store as the `skills` commands
-    // and the harness K component: `<data>/skills`). Broken files
-    // are skipped with warnings (see `load_skills`) — one bad
-    // SKILL.md never disables injection for the valid skills.
-    if let Ok(registry) = load_skills(data)
-        && !registry.is_empty()
-    {
-        cfg.skill_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
-    }
+    // (Skill registry already attached above, before the opt-in
+    // gate — user skills inject independent of learning.)
     let paging_budget = flags.page_budget.filter(|b| *b > 0).or_else(|| {
         env_nonempty("PRIMECORTEX_PAGE_BUDGET")
             .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
@@ -170,6 +184,68 @@ pub(crate) fn learning_disabled() -> bool {
             .map(str::to_ascii_lowercase)
             .as_deref(),
         Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether learning is explicitly enabled by env
+/// (`PRIMECORTEX_LEARNING=1|true|on|yes`, case-insensitive).
+pub(crate) fn learning_env_enabled() -> bool {
+    matches!(
+        env_nonempty("PRIMECORTEX_LEARNING")
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+/// `learning` config key from routing-config TOML text: top-level
+/// boolean `learning = true|false`. Anything else (missing key,
+/// non-boolean, unparsable text) is `None` (no opinion).
+pub(crate) fn learning_from_config_text(text: &str) -> Option<bool> {
+    let value: toml::Value = toml::from_str(text).ok()?;
+    value.get("learning")?.as_bool()
+}
+
+/// Learning config key from the invocation's routing config file
+/// (`--config` / `$PRIMECORTEX_CONFIG`); unreadable/missing = `None`.
+pub(crate) fn learning_from_config(flags: &Flags) -> Option<bool> {
+    let path = routing_source(flags)?;
+    let text = std::fs::read_to_string(path).ok()?;
+    learning_from_config_text(&text)
+}
+
+/// Effective learning mode for one invocation (T9 opt-in):
+/// `--learning` flag > `PRIMECORTEX_LEARNING` env (explicit on or
+/// off) > routing-config `learning` key > off. Pure precedence over
+/// the three [`learning_from_config_text`]-style inputs plus env;
+/// [`learning_enabled`] layers the live env/file reads on top.
+pub(crate) fn learning_enabled_from(
+    flag: bool,
+    env_enabled: bool,
+    env_disabled: bool,
+    config: Option<bool>,
+) -> bool {
+    if flag {
+        return true;
+    }
+    if env_disabled {
+        return false;
+    }
+    if env_enabled {
+        return true;
+    }
+    config.unwrap_or(false)
+}
+
+/// [`learning_enabled_from`] for one invocation's flags + env +
+/// routing config.
+pub(crate) fn learning_enabled(flags: &Flags) -> bool {
+    learning_enabled_from(
+        flags.learning,
+        learning_env_enabled(),
+        learning_disabled(),
+        learning_from_config(flags),
     )
 }
 

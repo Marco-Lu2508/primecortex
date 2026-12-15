@@ -110,6 +110,17 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "lessons" => {
+            // Explicit retention consumer (T9/E5): `memory lessons
+            // --force` runs the lesson retention rules (negative
+            // attribution after >=10 injections, or 90d unused) and
+            // reports how many lessons were deleted. Plain listing
+            // stays read-only.
+            if flags.force {
+                match store.prune_lessons() {
+                    Ok(removed) => println!("pruned {removed} lesson(s)"),
+                    Err(e) => println!("prune failed: {e}"),
+                }
+            }
             // ExpeL insights first (kind=insight, with importance count),
             // then lesson-kind entries. Both are "lessons" for the user;
             // the insight count is the ExpeL importance signal.
@@ -299,6 +310,10 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
                 ),
             };
             let provider = pick_provider_for_review(&flags);
+            if provider.slug() == "fake" {
+                println!("no reviewer configured (fake provider): nothing reflected or persisted");
+                return Ok(());
+            }
             let reflector = primecortex_core::Reflector::new(provider);
             let sessions = primecortex_core::SessionStore::open(dir.join(SESSION_DB_NAME))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;

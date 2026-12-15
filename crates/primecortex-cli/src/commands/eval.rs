@@ -136,6 +136,9 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
     let mut include_held_out = false;
     let mut json = false;
     let mut profile_name = "rich".to_owned();
+    // Skill bench (G2): `--skill NAME` runs the bound A/B producer
+    // instead of the plain rig (see `cmd_eval_bench_skill`).
+    let mut skill_name: Option<String> = None;
     // Pilot flags (pc20): peeled like the bench flags above; invalid
     // numeric values exit 2 here, before any run starts.
     let mut pilot = false;
@@ -154,6 +157,16 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         match args[i].as_str() {
             "--held-out" => include_held_out = true,
             "--json" => json = true,
+            "--skill" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => skill_name = Some(v.clone()),
+                    None => {
+                        eprintln!("invalid --skill (expected a skill name)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--pilot" => pilot = true,
             "--screen" => {
                 // Screening runs on the pilot flag surface; it
@@ -246,6 +259,8 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             other => {
                 if let Some(v) = other.strip_prefix("--profile=") {
                     profile_name = v.to_owned();
+                } else if let Some(v) = other.strip_prefix("--skill=") {
+                    skill_name = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--pilot-tasks=") {
                     match v.parse::<usize>() {
                         Ok(parsed) => pilot_tasks = parsed,
@@ -292,6 +307,10 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         eprintln!("unknown --profile {profile_name:?} (expected rich|minimal|bash-only)");
         std::process::exit(2);
     };
+    if pilot && skill_name.is_some() {
+        eprintln!("--skill cannot be combined with --pilot (skill bench is its own A/B producer)");
+        std::process::exit(2);
+    }
     if pilot {
         let flags = parse_flags(&rest)?;
         let pilot_opts = PilotCliOpts {
@@ -310,6 +329,10 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         return cmd_eval_bench_pilot(flags, &profile_name, json, pilot_opts).await;
     }
     let flags = parse_flags(&rest)?;
+    if let Some(skill) = skill_name {
+        return cmd_eval_bench_skill(flags, profile, include_held_out, skill).await;
+    }
+    let dir = data_dir(&flags);
     // Base provider is the deterministic fake; scenarios carrying a
     // fake script override it per run inside the rig. Either way this
     // command calls no live model (see BENCHMARKS.md, rig v2 section).
@@ -352,9 +375,10 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
         }
         for run in &report.runs {
             println!(
-                "{} [{}]: score={:.3} checks={}/{} {} ({} ms) agent_exit={}{}",
+                "{} [{}] [{}]: score={:.3} checks={}/{} {} ({} ms) agent_exit={}{}",
                 run.name,
                 run.split,
+                run.kind.as_str(),
                 run.check_score,
                 run.checks_passed,
                 run.checks_total,
@@ -385,6 +409,32 @@ pub(crate) async fn cmd_eval_bench(args: &[String]) -> anyhow::Result<()> {
             "mean_check_score: {:.3}  cheat_flags: {}",
             report.mean_check_score, report.cheat_flags_total
         );
+        // Record this run as promotion evidence (T9): skills promote
+        // --run consumes it; contract (fake-scripted) runs stay
+        // labelled contract in the record.
+        {
+            let run_id = format!("bench-{}", chrono::Utc::now().timestamp());
+            let scores: std::collections::BTreeMap<String, f32> = report
+                .runs
+                .iter()
+                .map(|r| (r.name.clone(), r.check_score))
+                .collect();
+            let mode = if report.runs.iter().all(|r| r.fake_scripted) {
+                "contract"
+            } else {
+                "live"
+            };
+            match primecortex_eval::record_eval_run(
+                &dir,
+                &run_id,
+                chrono::Utc::now().timestamp(),
+                mode,
+                scores,
+            ) {
+                Ok(_) => eprintln!("recorded eval run: {run_id}"),
+                Err(e) => eprintln!("warning: could not record eval run: {e}"),
+            }
+        }
     }
     if !report.profile_supported {
         std::process::exit(2);
@@ -408,9 +458,10 @@ pub(crate) async fn cmd_eval_legacy(args: &[String]) -> anyhow::Result<()> {
     let mut cfg = agent_config(flags.reasoning.as_deref());
     cfg.profile = profile;
     // Eval stays bit-stable by default; the learning layer
-    // joins only with an explicit paging budget (reflections
-    // off in eval — scores must not depend on run history).
-    if !learning_disabled()
+    // joins only when learning is explicitly enabled (T9 opt-in)
+    // AND a paging budget is set (scores must not depend on run
+    // history).
+    if learning_enabled(&flags)
         && let Some(budget) = flags.page_budget.filter(|b| *b > 0).or_else(|| {
             env_nonempty("PRIMECORTEX_PAGE_BUDGET")
                 .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
@@ -421,11 +472,44 @@ pub(crate) async fn cmd_eval_legacy(args: &[String]) -> anyhow::Result<()> {
     let cwd = cwd(&flags);
     let scenarios = Scenario::builtin();
     let eval_tools = Arc::new(profiled_registry(&registry(), profile));
+    let provider_mode = if provider.slug() == "fake" {
+        "contract"
+    } else {
+        "live"
+    };
     let report = run_scenarios(provider, eval_tools, cfg, cwd, &scenarios).await;
     for s in &report.scores {
-        println!("{}: score={:.3} ({} ms)", s.name, s.score, s.millis);
+        println!(
+            "{} [{}]: score={:.3} ({} ms)",
+            s.name,
+            s.kind.as_str(),
+            s.score,
+            s.millis
+        );
     }
     println!("mean: {:.3}", report.mean);
+    println!(
+        "kind: contract scenarios test the fake-provider harness only (not model quality); live scenarios measure a real provider"
+    );
+    {
+        let run_id = format!("eval-{}", chrono::Utc::now().timestamp());
+        let scores: std::collections::BTreeMap<String, f32> = report
+            .scores
+            .iter()
+            .map(|s| (s.name.clone(), s.score))
+            .collect();
+        let dir = data_dir(&flags);
+        match primecortex_eval::record_eval_run(
+            &dir,
+            &run_id,
+            chrono::Utc::now().timestamp(),
+            provider_mode,
+            scores,
+        ) {
+            Ok(_) => eprintln!("recorded eval run: {run_id}"),
+            Err(e) => eprintln!("warning: could not record eval run: {e}"),
+        }
+    }
     if report.mean < 0.5 {
         std::process::exit(1);
     }
@@ -486,6 +570,9 @@ pub(crate) async fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
         rows.iter().map(|r| r.score).sum::<f32>() / rows.len() as f32
     };
     println!("mean: {mean:.3}");
+    println!(
+        "kind: contract (fake-provider scenarios — harness mechanics only, not model quality)"
+    );
     if flags.external {
         for harness in primecortex_eval::ExternalHarness::known() {
             match harness.probe() {

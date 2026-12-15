@@ -205,9 +205,8 @@ pub struct AgentConfig {
     pub lesson_store_mode: LessonStoreMode,
     /// Production-holdout assignment knobs (Opus Runde 6 Q4): the
     /// per-session arm split `hash(session_id + cwd + salt) mod 100
-    /// < holdout_pct` → holdout. Default `holdout_pct = 50` (H = 50
-    /// for the first ~400 sessions, then drop to 20 — pre-registered
-    /// in the module docs) and `holdout_salt =
+    /// < holdout_pct` → holdout. Default `holdout_pct = 0` (holdout
+    /// is opt-in via `PRIMECORTEX_HOLDOUT_PCT`, T9) and `holdout_salt =
     /// DEFAULT_HOLDOUT_SALT`. The CLI factory reads the env
     /// overrides `PRIMECORTEX_HOLDOUT_PCT` / `PRIMECORTEX_HOLDOUT_SALT`
     /// through [`apply_holdout_assignment`]; env only tunes the

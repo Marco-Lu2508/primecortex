@@ -157,6 +157,9 @@ pub struct SkillRegistry {
     layers: BTreeMap<String, SkillLayer>,
     /// Backing skill folder path (when loaded from `<dir>/<slug>/SKILL.md`) for on-demand subfiles.
     skill_dirs: BTreeMap<String, PathBuf>,
+    /// Backing SKILL.md file path per skill (folder or flat file),
+    /// for binding eval evidence to the exact bytes evaluated.
+    skill_files: BTreeMap<String, PathBuf>,
     /// Files skipped at load time (unreadable / unparseable /
     /// duplicate name), one human-readable warning each. A broken
     /// SKILL.md no longer kills the whole registry (or, silently,
@@ -216,9 +219,9 @@ impl SkillRegistry {
     /// recorded in [`SkillRegistry::load_warnings`] so callers can
     /// surface a skipped-file count instead of silently dropping
     /// skills. Only an unreadable *directory* is a hard error.
-    /// Promotion trust is enforced by the parser: a bare
+    /// Promotion labelling is enforced by the parser: a bare
     /// `status: active` without a valid eval score >= threshold loads
-    /// as Candidate (see `format::is_trusted_promotion`).
+    /// as active-unverified (see `format::is_trusted_promotion`).
     pub fn load_dir(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let mut reg = Self::new();
@@ -260,6 +263,7 @@ impl SkillRegistry {
             }
             let name = doc.name.clone();
             reg.insert(doc);
+            reg.skill_files.insert(name.clone(), file.clone());
             reg.layers.insert(name.clone(), SkillLayer::Personal);
             if file.file_name().is_some_and(|n| n == "SKILL.md")
                 && let Some(parent) = file.parent()
@@ -313,7 +317,10 @@ impl SkillRegistry {
                 combined.docs.insert(name.clone(), doc);
                 combined.layers.insert(name.clone(), layer);
                 if let Some(sd) = sub.skill_dirs.get(&name) {
-                    combined.skill_dirs.insert(name, sd.clone());
+                    combined.skill_dirs.insert(name.clone(), sd.clone());
+                }
+                if let Some(sf) = sub.skill_files.get(&name) {
+                    combined.skill_files.insert(name.clone(), sf.clone());
                 }
             }
         }
@@ -433,11 +440,24 @@ impl SkillRegistry {
     /// on-disk promotion trust gate lives in `format::parse` /
     /// [`SkillRegistry::load_dir`] and [`SkillRegistry::save`].
     pub fn insert(&mut self, doc: SkillDocument) {
+        // An in-memory insert replaces any disk-backed document;
+        // drop its stale file path so `file_path` never binds eval
+        // evidence to bytes that are no longer the loaded skill.
+        self.skill_files.remove(&doc.name);
         self.docs.insert(doc.name.clone(), doc);
+    }
+
+    /// Backing SKILL.md file path for one skill, when it was loaded
+    /// from disk (or saved through this registry). `None` for
+    /// in-memory-only documents from [`Self::insert`].
+    #[must_use]
+    pub fn file_path(&self, name: &str) -> Option<PathBuf> {
+        self.skill_files.get(name).cloned()
     }
 
     /// Remove a skill document by name.
     pub fn remove(&mut self, name: &str) -> Option<SkillDocument> {
+        self.skill_files.remove(name);
         self.docs.remove(name)
     }
 
@@ -478,8 +498,9 @@ impl SkillRegistry {
     /// path traversal (`../x`, `/`, `\`), `..`, whitespace and control
     /// characters are refused — a crafted document can never write
     /// outside `dir`. A document claiming Active without a trusted
-    /// promotion score is written (and indexed) as Candidate, mirroring
-    /// the load-time gate so disk and memory never disagree.
+    /// promotion score is written (and indexed) as active-unverified,
+    /// mirroring the load-time labelling so disk and memory never
+    /// disagree.
     pub fn save(&mut self, dir: impl AsRef<Path>, doc: &SkillDocument) -> Result<PathBuf> {
         crate::format::validate_skill_name(&doc.name)?;
         if let Some(score) = doc.eval_score
@@ -493,11 +514,12 @@ impl SkillRegistry {
             crate::format::validate_scope(scope)?;
         }
         let mut stored = doc.clone();
-        if stored.status == SkillStatus::Active
-            && !crate::format::is_trusted_promotion(stored.status, stored.eval_score)
-        {
-            stored.status = SkillStatus::Candidate;
-        }
+        // An explicitly flagged unverified doc (force-unverified
+        // promotion) stays flagged even with a score attached; the
+        // score-derived labelling applies on top.
+        stored.unverified = stored.unverified
+            || (stored.status == SkillStatus::Active
+                && !crate::format::is_trusted_promotion(stored.status, stored.eval_score));
         let dir = dir.as_ref();
         let folder = dir.join(&stored.name);
         std::fs::create_dir_all(&folder)
@@ -505,6 +527,7 @@ impl SkillRegistry {
         let file = folder.join("SKILL.md");
         write_atomic_locked(&folder, &file, render(&stored).as_bytes())?;
         self.skill_dirs.insert(stored.name.clone(), folder);
+        self.skill_files.insert(stored.name.clone(), file.clone());
         self.docs.insert(stored.name.clone(), stored);
         Ok(file)
     }
@@ -1105,6 +1128,7 @@ impl SkillRegistry {
                 when_to_use: tpl.when_to_use.iter().map(|s| (*s).to_owned()).collect(),
                 version: 1,
                 status: SkillStatus::Active,
+                unverified: false,
                 eval_score: Some(0.90),
                 scope: Some("*".to_owned()),
                 composition: Vec::new(),
@@ -1133,6 +1157,7 @@ impl SkillRegistry {
             when_to_use,
             version: 1,
             status: SkillStatus::Candidate,
+            unverified: false,
             eval_score: None,
             scope: Some("*".to_owned()),
             composition: Vec::new(),
@@ -1318,6 +1343,7 @@ mod tests {
             when_to_use: hints.iter().map(|s| (*s).to_owned()).collect(),
             version: 1,
             status,
+            unverified: status == SkillStatus::Active,
             eval_score: None,
             scope: None,
             composition: Vec::new(),
@@ -1363,6 +1389,37 @@ mod tests {
         let reg = SkillRegistry::load_dir(&dir).expect("load");
         assert_eq!(reg.len(), 2);
         assert!(reg.names().contains(&"fix-flaky-tests".to_owned()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_path_tracks_disk_backed_skills_only() {
+        let dir = temp_dir("filepath");
+        let folder = dir.join("on-disk");
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        std::fs::write(
+            folder.join("SKILL.md"),
+            render(&doc(
+                "on-disk",
+                "on disk helper",
+                &["disk"],
+                SkillStatus::Candidate,
+            )),
+        )
+        .expect("write");
+        let mut reg = SkillRegistry::load_dir(&dir).expect("load");
+        assert_eq!(
+            reg.file_path("on-disk"),
+            Some(folder.join("SKILL.md")),
+            "loaded skill binds to its file bytes"
+        );
+        reg.insert(doc(
+            "memory-only",
+            "memory helper",
+            &["memory"],
+            SkillStatus::Candidate,
+        ));
+        assert_eq!(reg.file_path("memory-only"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1503,7 +1560,7 @@ mod tests {
     }
 
     #[test]
-    fn bare_active_on_disk_loads_as_candidate() {
+    fn bare_active_on_disk_loads_active_unverified() {
         let dir = temp_dir("bareactive");
         let p = dir.join("sneaky");
         std::fs::create_dir_all(&p).expect("mkdir");
@@ -1514,10 +1571,15 @@ mod tests {
         .expect("write");
         let reg = SkillRegistry::load_dir(&dir).expect("load");
         let doc = reg.get("sneaky").expect("loaded");
-        assert_eq!(doc.status, SkillStatus::Candidate, "bypass degraded");
+        assert_eq!(
+            doc.status,
+            SkillStatus::Active,
+            "foreign active stays active"
+        );
+        assert!(doc.unverified, "but labelled unverified");
         assert!(
-            reg.select("sneaky helper").is_empty(),
-            "degraded skill must not be selectable"
+            !reg.select("sneaky helper").is_empty(),
+            "active-unverified skill is selectable"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1549,6 +1611,7 @@ mod scope_tests {
             when_to_use: vec!["deploy".into()],
             version: 1,
             status,
+            unverified: status == SkillStatus::Active,
             eval_score: None,
             scope: scope.map(str::to_owned),
             composition: Vec::new(),
@@ -1654,6 +1717,7 @@ mod scope_tests {
             when_to_use: hints.iter().map(|s| (*s).to_owned()).collect(),
             version: 1,
             status,
+            unverified: status == SkillStatus::Active,
             eval_score: None,
             scope: None,
             composition: Vec::new(),
@@ -1857,6 +1921,7 @@ mod render_turn_tests {
             when_to_use: vec![format!("Use for {name} and deploy tasks")],
             version: 1,
             status: SkillStatus::Active,
+            unverified: false,
             eval_score: Some(0.95),
             scope: None,
             composition: Vec::new(),

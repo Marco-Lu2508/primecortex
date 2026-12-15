@@ -416,18 +416,80 @@ fn skills_list_select_promote_round_trip() {
         stdout(&out)
     );
 
-    // Promotion below threshold is refused honestly.
-    let out = run(
-        &data,
-        &["skills", "promote", "fix-flaky-tests", "--score", "0.5"],
-    );
-    assert!(out.status.success());
-    assert!(stdout(&out).contains("not promoted"));
-
-    // Promotion at/above threshold flips status on disk.
+    // A manual --score alone no longer promotes (T9): refused.
     let out = run(
         &data,
         &["skills", "promote", "fix-flaky-tests", "--score", "0.9"],
+    );
+    assert!(!out.status.success(), "manual score must refuse");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not promotion evidence"),
+        "refusal named: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Below-threshold manual score even with --force-unverified: not promoted.
+    let out = run(
+        &data,
+        &[
+            "skills",
+            "promote",
+            "fix-flaky-tests",
+            "--score",
+            "0.5",
+            "--force-unverified",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout(&out).contains("not promoted"));
+
+    // Verified path (G2): a CONTRACT run never promotes, even at
+    // score 0.9 — contract measures harness mechanics only.
+    let scores = std::collections::BTreeMap::from([("text-turn".to_owned(), 0.9_f32)]);
+    primecortex_eval::record_eval_run(&data, "run-1", 1_700_000_000, "contract", scores)
+        .expect("record eval run");
+    let out = run(
+        &data,
+        &["skills", "promote", "fix-flaky-tests", "--run", "run-1"],
+    );
+    assert!(!out.status.success(), "contract run must refuse promotion");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("contract run"),
+        "refusal names contract: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    assert!(
+        on_disk.contains("status: candidate"),
+        "contract refusal keeps candidate: {on_disk}"
+    );
+    // A LIVE run bound to this skill's current SKILL.md bytes, with
+    // arm B above arm A and the threshold, promotes.
+    let skill_bytes = std::fs::read(skill_root.join("SKILL.md")).expect("read skill bytes");
+    let binding = primecortex_eval::SkillBinding {
+        skill_name: "fix-flaky-tests".to_owned(),
+        skill_sha256: primecortex_eval::skill_sha256(&skill_bytes),
+        arm_a_mean: 0.4,
+        arm_b_mean: 0.9,
+        task_count: 1,
+        task_ids: vec!["text-turn".to_owned()],
+    };
+    let scores = std::collections::BTreeMap::from([("text-turn".to_owned(), 0.9_f32)]);
+    primecortex_eval::record_skill_eval_run(
+        &data,
+        "run-live",
+        1_700_000_000,
+        "live",
+        scores,
+        binding,
+    )
+    .expect("record bound live run");
+    let out = run(
+        &data,
+        &["skills", "promote", "fix-flaky-tests", "--run", "run-live"],
     );
     assert!(
         out.status.success(),
@@ -435,8 +497,14 @@ fn skills_list_select_promote_round_trip() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout(&out).contains("promoted"));
+    assert!(
+        stdout(&out).contains("eval run run-live"),
+        "{}",
+        stdout(&out)
+    );
     let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
     assert!(on_disk.contains("status: active"), "got: {on_disk}");
+    assert!(on_disk.contains("run-live"), "eval run stamped: {on_disk}");
 
     // Now selectable.
     let out = run(
@@ -450,6 +518,208 @@ fn skills_list_select_promote_round_trip() {
         stdout(&out)
     );
 
+    // Edit the skill after the eval run: the recorded hash no
+    // longer matches the current bytes, so re-promoting from the
+    // same run is refused by name.
+    let mut edited = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    edited.push_str("Edited after the eval run.\n");
+    std::fs::write(skill_root.join("SKILL.md"), edited).expect("edit skill");
+    let out = run(
+        &data,
+        &["skills", "promote", "fix-flaky-tests", "--run", "run-live"],
+    );
+    assert!(!out.status.success(), "stale-bytes run must refuse");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("skill changed since the eval run"),
+        "refusal names the change: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// G2 refusal paths at the CLI: an unbound run, a run bound to
+/// another skill, and a bound contract run all refuse promotion by
+/// name; `--force-unverified` remains the only bypass and writes
+/// `unverified: true`.
+#[test]
+fn skills_promote_refuses_unbound_other_and_contract_bound_runs() {
+    let data = temp_data("promote-refusals");
+    let skill_root = data.join("skills").join("refusal-skill");
+    std::fs::create_dir_all(&skill_root).expect("mkdir skill");
+    std::fs::write(
+        skill_root.join("SKILL.md"),
+        "---\nname: refusal-skill\ndescription: stabilize flaky tests\nwhen_to_use: flaky\nversion: 1\nstatus: candidate\n---\nReproduce races before patching.\n",
+    )
+    .expect("write skill");
+    let sha = primecortex_eval::skill_sha256(
+        &std::fs::read(skill_root.join("SKILL.md")).expect("read skill bytes"),
+    );
+    let binding = |name: &str, hash: &str| primecortex_eval::SkillBinding {
+        skill_name: name.to_owned(),
+        skill_sha256: hash.to_owned(),
+        arm_a_mean: 0.4,
+        arm_b_mean: 0.9,
+        task_count: 1,
+        task_ids: vec!["write-file-content".to_owned()],
+    };
+    let scores = || std::collections::BTreeMap::from([("write-file-content".to_owned(), 0.9_f32)]);
+    // Unbound live run.
+    primecortex_eval::record_eval_run(&data, "unbound-1", 1_700_000_000, "live", scores())
+        .expect("record unbound");
+    // Bound to another skill.
+    primecortex_eval::record_skill_eval_run(
+        &data,
+        "other-1",
+        1_700_000_000,
+        "live",
+        scores(),
+        binding(
+            "other-skill",
+            &primecortex_eval::skill_sha256(b"other skill bytes"),
+        ),
+    )
+    .expect("record other-skill run");
+    // Bound contract run for THIS skill with matching bytes.
+    primecortex_eval::record_skill_eval_run(
+        &data,
+        "contract-1",
+        1_700_000_000,
+        "contract",
+        scores(),
+        binding("refusal-skill", &sha),
+    )
+    .expect("record contract run");
+    for (run_id, needle) in [
+        ("unbound-1", "no skill binding"),
+        ("other-1", "bound to another skill"),
+        ("contract-1", "contract run"),
+    ] {
+        let out = run(
+            &data,
+            &["skills", "promote", "refusal-skill", "--run", run_id],
+        );
+        assert!(!out.status.success(), "run {run_id} must refuse");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "run {run_id} refusal names {needle:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    assert!(
+        on_disk.contains("status: candidate"),
+        "refusals keep candidate: {on_disk}"
+    );
+    // The only bypass: --force-unverified promotes unverified.
+    let out = run(
+        &data,
+        &[
+            "skills",
+            "promote",
+            "refusal-skill",
+            "--run",
+            "contract-1",
+            "--force-unverified",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "force-unverified bypass: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let on_disk = std::fs::read_to_string(skill_root.join("SKILL.md")).expect("read skill");
+    assert!(on_disk.contains("status: active"), "got: {on_disk}");
+    assert!(on_disk.contains("unverified: true"), "got: {on_disk}");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// `eval bench --fake --skill NAME` records a bound CONTRACT run
+/// (kind from the fake provider slug, never a flag), prints the
+/// A/B summary with the statistics note, and promotion from that
+/// record refuses. A skill applying to no task records nothing.
+#[test]
+fn eval_bench_skill_fake_records_contract_and_promote_refuses() {
+    let data = temp_data("skill-bench-fake");
+    let greeting_root = data.join("skills").join("greeting-helper");
+    std::fs::create_dir_all(&greeting_root).expect("mkdir greeting skill");
+    std::fs::write(
+        greeting_root.join("SKILL.md"),
+        "---\nname: greeting-helper\ndescription: create greeting hello artifact short\nwhen_to_use: greeting, artifact\nversion: 1\nstatus: candidate\n---\nCreate greeting.txt containing a short hello artifact.\n",
+    )
+    .expect("write greeting skill");
+    let out = run(
+        &data,
+        &["eval", "bench", "--skill", "greeting-helper", "--fake"],
+    );
+    assert!(
+        out.status.success(),
+        "fake skill bench: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("skill bench greeting-helper"), "got: {text}");
+    assert!(text.contains("no significance test yet"), "got: {text}");
+    assert!(text.contains("n=1"), "got: {text}");
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let run_id = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("recorded eval run: "))
+        .expect("recorded run id on stderr")
+        .trim()
+        .to_owned();
+    let record = primecortex_eval::load_eval_run(&data, &run_id).expect("load recorded run");
+    assert_eq!(record.provider_mode, "contract", "fake provider → contract");
+    let binding = record.skill.as_ref().expect("bound record");
+    assert_eq!(binding.skill_name, "greeting-helper");
+    assert_eq!(binding.task_ids, vec!["write-file-content".to_owned()]);
+    // Promotion from the contract record refuses by name.
+    let out = run(
+        &data,
+        &["skills", "promote", "greeting-helper", "--run", &run_id],
+    );
+    assert!(!out.status.success(), "contract skill run must refuse");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("contract run"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let on_disk =
+        std::fs::read_to_string(greeting_root.join("SKILL.md")).expect("read greeting skill");
+    assert!(on_disk.contains("status: candidate"), "got: {on_disk}");
+    // No applicable task → nothing recorded, said out loud.
+    let cooking_root = data.join("skills").join("cooking-helper");
+    std::fs::create_dir_all(&cooking_root).expect("mkdir cooking skill");
+    std::fs::write(
+        cooking_root.join("SKILL.md"),
+        "---\nname: cooking-helper\ndescription: bake sourdough bread at home\nwhen_to_use: sourdough, baking\nversion: 1\nstatus: candidate\n---\nKnead the dough.\n",
+    )
+    .expect("write cooking skill");
+    let count_runs = |dir: &Path| {
+        std::fs::read_dir(dir.join("eval-runs"))
+            .map(|rd| rd.count())
+            .unwrap_or(0)
+    };
+    let before = count_runs(&data);
+    let out = run(
+        &data,
+        &["eval", "bench", "--skill", "cooking-helper", "--fake"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout(&out).contains("applies to no bench task"),
+        "got: {}",
+        stdout(&out)
+    );
+    assert_eq!(
+        count_runs(&data),
+        before,
+        "nothing recorded for no-task skill"
+    );
     let _ = std::fs::remove_dir_all(&data);
 }
 
@@ -2019,62 +2289,37 @@ fn stdout2(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Learning systems E2E: a `run` turn writes a reflection (fake
-/// reflector), `reflect list|show` reads it back, `memory insight`
-/// manages ExpeL insights, `playbook` lists/prunes, and
-/// `memory reflect --force` writes a memory reflection with evidence.
+/// Learning systems E2E (T9 semantics): with the fake provider no
+/// reflection is EVER persisted (learning is opt-in AND the fake
+/// reviewer is refused), `memory insight` manages ExpeL insights,
+/// `playbook` lists/prunes, and `memory reflect --force --fake`
+/// honestly refuses.
 #[test]
 fn learning_systems_cli_round_trip() {
     let data = temp_data("learning");
 
-    // 1) run turn -> post-turn reflection persisted (fake reviewer).
-    // Reflection is gated (Neon fix): it fires on a user-correction
-    // signal, a tool error, or a non-clean finish — a plain clean
-    // fake turn writes none, by design.
-    let out = run(
-        &data,
-        &[
-            "run",
-            "--fake",
-            "no, that is wrong: fix the flaky thing properly",
-        ],
-    );
-    assert!(
-        out.status.success(),
-        "run failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = stdout(&out);
-    assert!(text.contains("ready"), "fake reply expected: {text}");
-
-    // 2) reflect list shows it; show 0 prints the full record.
-    let out = run(&data, &["reflect", "list"]);
-    assert!(
-        out.status.success(),
-        "reflect list: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let listed = stdout(&out);
-    assert!(listed.contains("trigger=turn_outcome"), "list: {listed}");
-    assert!(
-        listed.contains("evidence=0"),
-        "deterministic empty evidence: {listed}"
-    );
-
-    let out = run(&data, &["reflect", "show", "0"]);
-    assert!(
-        out.status.success(),
-        "reflect show: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let shown = stdout(&out);
-    assert!(shown.contains("trigger: turn_outcome"), "show: {shown}");
-    // The fake reviewer's "ready" text IS the reflection (honest: the
-    // fake wire echoes its scripted reply for every role).
-    assert!(
-        shown.contains("ready"),
-        "reflection text (fake reviewer): {shown}"
-    );
+    // 1) run turn with a correction prompt: under --fake no
+    // reflection is persisted (default-off learning + fake guard),
+    // even with --learning opted in.
+    for extra in [&[][..], &["--learning"][..]] {
+        let mut args: Vec<&str> = vec!["run", "--fake"];
+        args.extend_from_slice(extra);
+        args.push("no, that is wrong: fix the flaky thing properly");
+        let out = run(&data, &args);
+        assert!(
+            out.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = stdout(&out);
+        assert!(text.contains("ready"), "fake reply expected: {text}");
+        let out = run(&data, &["reflect", "list"]);
+        assert!(
+            stdout(&out).contains("no reflections stored"),
+            "fake reviewer must persist nothing: {}",
+            stdout(&out)
+        );
+    }
 
     // 3) memory insight lifecycle: add(2) -> upvote(3) -> edit -> downvote x3 deletes.
     let out = run(
@@ -2200,7 +2445,8 @@ fn learning_systems_cli_round_trip() {
         "harmful gone: {pb_after}"
     );
 
-    // 5) memory reflect --force writes a reflection citing evidence.
+    // 5) memory reflect --force --fake: honestly refuses (no fake
+    // persistence), nothing new stored.
     let out = run(&data, &["memory", "reflect", "--force", "--fake"]);
     assert!(
         out.status.success(),
@@ -2209,77 +2455,60 @@ fn learning_systems_cli_round_trip() {
     );
     let refl = stdout(&out);
     assert!(
-        refl.contains("reflection written"),
-        "memory reflect: {refl}"
+        refl.contains("no reviewer configured"),
+        "memory reflect must refuse fake reviewer: {refl}"
     );
-    assert!(refl.contains("evidence="), "evidence cited: {refl}");
+    let out = run(&data, &["reflect", "list"]);
+    assert!(stdout(&out).contains("no reflections stored"));
 
     let _ = std::fs::remove_dir_all(&data);
 }
 
-/// Learning opt-out / paging wiring at the CLI surface: with a page
-/// budget the turn still runs offline (fake) and the session persists;
-/// with PRIMECORTEX_LEARNING=0 no reflection is written (opt-out works).
+/// Learning opt-in / paging wiring at the CLI surface (T9): the
+/// turn runs offline (fake) with a page budget and the session
+/// persists; no reflection is written with learning default-off,
+/// with PRIMECORTEX_LEARNING unset, or with =1 under --fake (fake
+/// reviewer refused).
 #[test]
 fn learning_opt_out_and_page_budget_cli() {
     let data = temp_data("learning-optout");
 
-    // Paging budget set -> turn runs, reflection still written (learning on).
-    // The prompt opens with a correction marker: reflection is gated
-    // on failure/correction signals, not fired per clean turn.
-    let mut cmd = Command::new(bin());
-    cmd.env_remove("PRIMECORTEX_API_KEY")
-        .env_remove("PRIMECORTEX_DATA_DIR")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("PRIMECORTEX_LEARNING")
-        .args([
-            "run",
-            "--fake",
-            "--page-budget",
-            "200",
-            "no, wrong approach: paged turn",
-        ])
-        .args(["--data-dir", data.to_str().expect("utf8")])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let out = cmd.output().expect("spawn paged run");
-    assert!(
-        out.status.success(),
-        "paged run: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let out = run(&data, &["reflect", "list"]);
-    assert!(
-        stdout(&out).contains("turn_outcome"),
-        "learning on writes reflection: {}",
-        stdout(&out)
-    );
-
-    // Opt-out -> new turn writes NO new reflection (count stays 1).
-    let mut cmd = Command::new(bin());
-    cmd.env_remove("PRIMECORTEX_API_KEY")
-        .env_remove("PRIMECORTEX_DATA_DIR")
-        .env_remove("XDG_DATA_HOME")
-        .env("PRIMECORTEX_LEARNING", "0")
-        .args(["run", "--fake", "second turn optout"])
-        .args(["--data-dir", data.to_str().expect("utf8")])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let out = cmd.output().expect("spawn optout run");
-    assert!(
-        out.status.success(),
-        "optout run: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let out = run(&data, &["reflect", "list"]);
-    let listed = stdout(&out);
-    let count = listed
-        .lines()
-        .filter(|l| l.contains("trigger=turn_outcome"))
-        .count();
-    assert_eq!(count, 1, "opt-out must not write reflections: {listed}");
+    for env_val in [None, Some("1"), Some("0")] {
+        let mut cmd = Command::new(bin());
+        cmd.env_remove("PRIMECORTEX_API_KEY")
+            .env_remove("PRIMECORTEX_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .args([
+                "run",
+                "--fake",
+                "--page-budget",
+                "200",
+                "no, wrong approach: paged turn",
+            ])
+            .args(["--data-dir", data.to_str().expect("utf8")])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        match env_val {
+            Some(v) => {
+                cmd.env("PRIMECORTEX_LEARNING", v);
+            }
+            None => {
+                cmd.env_remove("PRIMECORTEX_LEARNING");
+            }
+        }
+        let out = cmd.output().expect("spawn paged run");
+        assert!(
+            out.status.success(),
+            "paged run: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = run(&data, &["reflect", "list"]);
+        assert!(
+            stdout(&out).contains("no reflections stored"),
+            "fake/off learning must write no reflection (env={env_val:?}): {}",
+            stdout(&out)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -2478,11 +2707,38 @@ fn skills_promote_rejects_bad_scores_and_evil_frontmatter() {
     );
     assert!(stdout(&out).contains("prompt-override"), "{}", stdout(&out));
 
-    let out = run(&data, &["skills", "promote", "evil-one", "--score", "0.9"]);
+    let out = run(
+        &data,
+        &[
+            "skills",
+            "promote",
+            "evil-one",
+            "--score",
+            "0.9",
+            "--force-unverified",
+        ],
+    );
     assert_eq!(
         out.status.code(),
         Some(1),
         "audit-high promote must be refused"
+    );
+    // A recorded run with a tampered score fails integrity and refuses.
+    let scores = std::collections::BTreeMap::from([("t".to_owned(), 0.95_f32)]);
+    primecortex_eval::record_eval_run(&data, "run-evil", 1_700_000_000, "contract", scores)
+        .expect("record");
+    let run_path = data.join("eval-runs/run-evil.json");
+    let text = std::fs::read_to_string(&run_path).expect("read run");
+    std::fs::write(&run_path, text.replace("0.95", "0.10")).expect("tamper");
+    let out = run(
+        &data,
+        &["skills", "promote", "candidate-one", "--run", "run-evil"],
+    );
+    assert!(!out.status.success(), "tampered run must refuse promotion");
+    let on_disk = std::fs::read_to_string(root.join("SKILL.md")).expect("read");
+    assert!(
+        on_disk.contains("status: candidate"),
+        "tamper keeps candidate"
     );
     let on_disk = std::fs::read_to_string(evil_root.join("SKILL.md")).expect("read");
     assert!(
@@ -2495,7 +2751,7 @@ fn skills_promote_rejects_bad_scores_and_evil_frontmatter() {
 
 /// `skills extract` never overwrites an ACTIVE skill; `skills list`
 /// survives one broken SKILL.md (valid skill still listed, warning
-/// on stderr); a bare `status: active` file loads as candidate.
+/// on stderr); a bare `status: active` file loads active-unverified.
 #[test]
 fn skills_extract_refuses_active_overwrite_and_list_isolates_broken() {
     let data = temp_data("extract-guard");
@@ -2552,8 +2808,8 @@ fn skills_extract_refuses_active_overwrite_and_list_isolates_broken() {
     let text = stdout(&out);
     assert!(text.contains("victim"), "valid skill listed: {text}");
     assert!(
-        text.contains("bare-active [candidate]"),
-        "bare status:active degraded to candidate in list: {text}"
+        text.contains("bare-active [active]") && text.contains("active-unverified"),
+        "bare status:active loads active-unverified in list: {text}"
     );
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("skipped 1 invalid skill file"),

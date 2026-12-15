@@ -428,13 +428,15 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             );
             let _ = store_for_factory_learning.set_holdout_arm(&holdout_session_id, holdout_arm);
             // OPT-OUT: learning disabled via env -> Felder leeren.
+            // The skill registry stays: user skills are capabilities,
+            // not learning output, and inject independent of the
+            // learning opt-in (G1).
             if learning_disabled() {
                 agent_cfg.reflections = None;
                 agent_cfg.reflector_provider = None;
                 agent_cfg.side_provider = None;
                 agent_cfg.playbook = None;
                 agent_cfg.profile_store = None;
-                agent_cfg.skill_registry = None;
                 agent_cfg.paging_budget = None;
             }
             let mut agent = Agent::new(turn_provider, registry, agent_cfg);

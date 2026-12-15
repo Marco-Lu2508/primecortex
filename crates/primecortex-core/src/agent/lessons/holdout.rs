@@ -2,11 +2,11 @@
 
 use super::super::*;
 
-/// Default holdout split in percent (Opus Runde 6 Q4): H = 50 for
-/// the first ~400 sessions, then drop to 20 (pre-registered; see
-/// module docs). `PRIMECORTEX_HOLDOUT_PCT` overrides at factory
-/// time only.
-pub const DEFAULT_HOLDOUT_PCT: u32 = 50;
+/// Default holdout split in percent: 0 (T9) — holdout is opt-in
+/// via `PRIMECORTEX_HOLDOUT_PCT`; the default never puts real
+/// sessions in the holdout arm. `primecortex learning report`
+/// reads the accumulated arms when an operator enables a split.
+pub const DEFAULT_HOLDOUT_PCT: u32 = 0;
 
 /// Default holdout salt (fixed in code, documented here and in
 /// `docs/LEARNING-SYSTEM.md`): changing it re-randomises every

@@ -281,18 +281,21 @@ async fn costly_success_steps_over_fallback_fires() {
     assert!(out.finished_cleanly, "{out:?}");
     assert!(out.steps >= 15, "steps={}", out.steps);
     assert_eq!(out.tools_run.len(), 15);
+    // T9 verified-signal gate: steps-over-p50 ALONE (no error, no
+    // correction) persists NO reflection and makes NO reviewer call;
+    // the episode is measured by the holdout report instead. The
+    // costly REASONS classification itself is unchanged (checked in
+    // reflect::tests) — only narration is gated.
     let stored = store.list_reflections("s-costly-steps", 10).expect("list");
-    assert_eq!(stored.len(), 1, "one costly reflection: {stored:?}");
     assert_eq!(
-        stored[0].trigger,
-        crate::reflect::ReflectionTrigger::CostlySuccess {
-            reasons: vec![crate::reflect::CostlySuccessReason::StepsOverP50]
-        }
+        stored.len(),
+        0,
+        "steps-alone costly must not narrate: {stored:?}"
     );
-    assert!(stored[0].text.contains("COSTLY-DISTILLED"));
-    assert!(
-        reviewer.calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "same Reflector path ran"
+    assert_eq!(
+        reviewer.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no reviewer call for steps-alone costly"
     );
 }
 
@@ -543,26 +546,32 @@ async fn costly_success_cancel_never_fires() {
 
 #[tokio::test]
 async fn reflect_async_learning_lands_after_the_turn_returns() {
-    use primecortex_provider::fake::FakeProvider;
     let store =
         Arc::new(crate::session_store::SessionStore::in_memory().expect("reflection store"));
+    let reviewer = Arc::new(CountingProvider {
+        text: "ASYNC-MARKER reflection text".to_owned(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
     let cfg = AgentConfig {
         reflections: Some(Arc::clone(&store)),
-        reflector_provider: Some(Arc::new(FakeProvider::text_only(
-            "ASYNC-MARKER reflection text",
-        ))),
+        reflector_provider: Some(reviewer),
         reflect_async: true,
         ..AgentConfig::default()
     };
-    // Quiet turn (empty reply) is the reflection trigger.
-    let agent = Agent::new(Arc::new(FakeProvider::text_only("")), registry(), cfg);
+    // User correction (verified signal) is the reflection trigger;
+    // the worker reply is a quiet empty turn.
+    let agent = Agent::new(
+        Arc::new(primecortex_provider::fake::FakeProvider::text_only("")),
+        registry(),
+        cfg,
+    );
     let ctx = ToolContext {
         cwd: "/tmp".into(),
         session_id: "s-async-reflect".into(),
     };
     let mut history = Vec::new();
     let out = agent
-        .run_turn(&mut history, "do something", &ctx)
+        .run_turn(&mut history, "no, do it differently", &ctx)
         .await
         .expect("turn returns without waiting for learning");
     assert!(out.quiet_stop, "{out:?}");

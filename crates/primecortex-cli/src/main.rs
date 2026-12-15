@@ -111,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
         "goal" => cmd_goal(args).await?,
         "rollback" => cmd_rollback(args).await?,
         "reflect" => cmd_reflect(args).await?,
+        "learning" => cmd_learning(args).await?,
         "playbook" => cmd_playbook(args).await?,
         "teams" => cmd_teams(args).await?,
         "team" | "team-sync" => cmd_team_sync(args).await?,
