@@ -95,6 +95,13 @@ pub struct Options {
     /// snapshots after they land. Explicit `compact()`/`snapshot()`
     /// always run regardless.
     pub auto_compact: bool,
+    /// Byte budget per automatic (soft-watermark) compaction run:
+    /// only closed segments at least 25% dead are rewritten, worst
+    /// first, until the cumulative rewritten segment bytes would
+    /// exceed this budget (the single worst segment always runs).
+    /// `0` means no per-run byte limit. Explicit `Db::compact()`
+    /// always rewrites the whole log regardless of this budget.
+    pub compact_max_bytes_per_run: u64,
 }
 
 impl std::fmt::Debug for Options {
@@ -112,6 +119,7 @@ impl std::fmt::Debug for Options {
             .field("compact_hard_bytes", &self.compact_hard_bytes)
             .field("writer_throttle_ms", &self.writer_throttle_ms)
             .field("auto_compact", &self.auto_compact)
+            .field("compact_max_bytes_per_run", &self.compact_max_bytes_per_run)
             .finish()
     }
 }
@@ -131,6 +139,7 @@ impl Default for Options {
             compact_hard_bytes: 256 * 1024 * 1024,
             writer_throttle_ms: 2,
             auto_compact: true,
+            compact_max_bytes_per_run: 32 * 1024 * 1024,
         }
     }
 }
@@ -223,6 +232,14 @@ impl Options {
     #[must_use]
     pub fn snapshot_every_bytes(mut self, value: u64) -> Self {
         self.snapshot_every_bytes = value;
+        self
+    }
+
+    /// Set the per-run byte budget for automatic segment-selective
+    /// compaction (`0` = no per-run limit).
+    #[must_use]
+    pub fn compact_max_bytes_per_run(mut self, value: u64) -> Self {
+        self.compact_max_bytes_per_run = value;
         self
     }
 }

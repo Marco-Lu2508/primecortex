@@ -115,11 +115,21 @@ struct StepHook {
     fail_at: AtomicU64,
     count: AtomicU64,
     kinds: Mutex<Vec<&'static str>>,
+    /// When true, only selective-compaction steps count: writes and
+    /// syncs to generation-2 segments, snapshot/MANIFEST renames for
+    /// generation 2, and deletion of the replaced first segment.
+    only_selective: AtomicBool,
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl StepHook {
-    fn event(&self, kind: &'static str) -> std::io::Result<()> {
-        if !self.armed.load(Ordering::SeqCst) {
+    fn event(&self, kind: &'static str, relevant: bool) -> std::io::Result<()> {
+        if !self.armed.load(Ordering::SeqCst) || !relevant {
             return Ok(());
         }
         let idx = self.count.fetch_add(1, Ordering::SeqCst);
@@ -129,28 +139,40 @@ impl StepHook {
         }
         Ok(())
     }
+
+    fn relevant(&self, path: &Path) -> bool {
+        if !self.only_selective.load(Ordering::SeqCst) {
+            return true;
+        }
+        let name = file_name(path);
+        name.starts_with("seg-000002-")
+            || name == "MANIFEST"
+            || name.starts_with("snap-000002-")
+            || name == "seg-000001-000001.log"
+    }
 }
 
 impl IoHook for StepHook {
-    fn on_write(&self, _segment: &Path, _offset: u64, _data: &[u8]) -> Option<std::io::Result<()>> {
-        let result = self.event("write");
-        if self.armed.load(Ordering::SeqCst) {
+    fn on_write(&self, segment: &Path, _offset: u64, _data: &[u8]) -> Option<std::io::Result<()>> {
+        let relevant = self.relevant(segment);
+        let result = self.event("write", relevant);
+        if self.armed.load(Ordering::SeqCst) && relevant {
             Some(result)
         } else {
             None
         }
     }
 
-    fn on_sync(&self, _segment: &Path) -> std::io::Result<()> {
-        self.event("sync")
+    fn on_sync(&self, segment: &Path) -> std::io::Result<()> {
+        self.event("sync", self.relevant(segment))
     }
 
-    fn on_rename(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
-        self.event("rename")
+    fn on_rename(&self, _from: &Path, to: &Path) -> std::io::Result<()> {
+        self.event("rename", self.relevant(to))
     }
 
-    fn on_delete(&self, _path: &Path) -> std::io::Result<()> {
-        self.event("delete")
+    fn on_delete(&self, path: &Path) -> std::io::Result<()> {
+        self.event("delete", self.relevant(path))
     }
 }
 
@@ -545,25 +567,139 @@ fn writer_throttle_engages_and_never_errors() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn soft_watermark_compacts_at_commit_time() {
-    let dir = temp_dir("soft");
-    let opts = Options::default()
-        .segment_bytes(4096)
-        .compact_soft_bytes(2048);
-    let db = Db::open(&dir, opts).unwrap();
-    db.put("t", b"k", b"seed").unwrap();
-    let generation = db.stats().unwrap().generation;
-    let mut compacted = false;
-    for i in 0..300u64 {
-        db.put("t", b"k", &vec![(i % 251) as u8; 300]).unwrap();
-        if db.stats().unwrap().generation > generation {
-            compacted = true;
-            break;
-        }
+/// Seed four segments, then churn segment 1 (50% dead) and segment 2
+/// (25% dead) via overwrites. Returns the model plus the first two
+/// segment sizes.
+fn selective_seed(dir: &Path) -> (Model, u64, u64) {
+    let db = Db::open(
+        dir,
+        Options::default().segment_bytes(2048).auto_compact(false),
+    )
+    .unwrap();
+    let mut model: Model = BTreeMap::new();
+    for i in 0..48u64 {
+        let key = format!("k{i:02}").into_bytes();
+        let value = vec![i as u8; 150];
+        db.put("t", &key, &value).unwrap();
+        model.insert(("t".into(), key), value);
     }
-    assert!(compacted, "soft watermark compacted at commit time");
+    for i in 0..6u64 {
+        let key = format!("k{i:02}").into_bytes();
+        let value = vec![0xEEu8; 150];
+        db.put("t", &key, &value).unwrap();
+        model.insert(("t".into(), key), value);
+    }
+    for i in 12..15u64 {
+        let key = format!("k{i:02}").into_bytes();
+        let value = vec![0xDDu8; 150];
+        db.put("t", &key, &value).unwrap();
+        model.insert(("t".into(), key), value);
+    }
+    drop(db);
+    let seg1_len = std::fs::metadata(dir.join("seg-000001-000001.log"))
+        .unwrap()
+        .len();
+    let seg2_len = std::fs::metadata(dir.join("seg-000001-000002.log"))
+        .unwrap()
+        .len();
+    (model, seg1_len, seg2_len)
+}
+
+fn selective_handle(dir: &Path, budget: u64, hook: Option<Arc<StepHook>>) -> Db {
+    let mut opts = Options::default()
+        .segment_bytes(2048)
+        .compact_soft_bytes(1024)
+        .compact_max_bytes_per_run(budget);
+    opts.io_hook = hook.map(|h| h as Arc<dyn IoHook>);
+    Db::open(dir, opts).unwrap()
+}
+
+#[test]
+fn selective_rewrites_only_worst_segment_within_budget() {
+    let dir = temp_dir("selective");
+    let (mut model, seg1_len, _seg2_len) = selective_seed(&dir);
+    let seg2_path = dir.join("seg-000001-000002.log");
+    let seg2_before = std::fs::read(&seg2_path).unwrap();
+
+    let db = selective_handle(&dir, seg1_len, None);
+    assert_eq!(db.stats().unwrap().generation, 1);
+    db.put("t", b"probe", b"trigger").unwrap();
+    model.insert(("t".into(), b"probe".to_vec()), b"trigger".to_vec());
+    // The commit-time selective run rewrote segment 1 only.
+    assert_eq!(db.stats().unwrap().generation, 2);
     assert!(db.stats().unwrap().compactions >= 1);
-    assert_eq!(db.get("t", b"k").unwrap().map(|v| v.len()), Some(300));
+    assert!(
+        dir.join("seg-000002-000001.log").exists(),
+        "rewritten segment exists"
+    );
+    assert!(
+        !dir.join("seg-000001-000001.log").exists(),
+        "replaced segment deleted"
+    );
+    assert_eq!(
+        std::fs::read(&seg2_path).unwrap(),
+        seg2_before,
+        "segment 2 untouched within budget"
+    );
+    assert_model(&db, &model, &["t"]);
+    drop(db);
+
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_model(&db, &model, &["t"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn selective_crash_injection_between_every_step() {
+    // Trial: record the selective run's physical steps.
+    let hook = Arc::new(StepHook {
+        fail_at: AtomicU64::new(u64::MAX),
+        only_selective: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let dir = temp_dir("selcrash-trial");
+    let (mut model, seg1_len, _) = selective_seed(&dir);
+    let db = selective_handle(&dir, seg1_len, Some(hook.clone()));
+    hook.armed.store(true, Ordering::SeqCst);
+    db.put("t", b"probe", b"trigger").unwrap();
+    model.insert(("t".into(), b"probe".to_vec()), b"trigger".to_vec());
+    let kinds = hook.kinds.lock().unwrap().clone();
+    assert_eq!(db.stats().unwrap().generation, 2, "trial selective ran");
+    drop(db);
+    for expected in ["write", "sync", "rename", "delete"] {
+        assert!(kinds.contains(&expected), "step {expected} in {kinds:?}");
+    }
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_model(&db, &model, &["t"]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    for fail_at in 0..kinds.len() as u64 {
+        let hook = Arc::new(StepHook {
+            fail_at: AtomicU64::new(fail_at),
+            only_selective: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let dir = temp_dir("selcrash-step");
+        let (mut model, seg1_len, _) = selective_seed(&dir);
+        let db = selective_handle(&dir, seg1_len, Some(hook.clone()));
+        hook.count.store(0, Ordering::SeqCst);
+        hook.armed.store(true, Ordering::SeqCst);
+        // The trigger commit lands even when maintenance fails.
+        db.put("t", b"probe", b"trigger").unwrap();
+        model.insert(("t".into(), b"probe".to_vec()), b"trigger".to_vec());
+        hook.armed.store(false, Ordering::SeqCst);
+        drop(db);
+        let db = Db::open(&dir, Options::default()).unwrap_or_else(|e| {
+            panic!(
+                "step {fail_at} ({}): reopen failed: {e:?}",
+                kinds[fail_at as usize]
+            )
+        });
+        assert_model(&db, &model, &["t"]);
+        db.put("t", b"probe2", b"ok").unwrap();
+        assert_eq!(db.get("t", b"probe2").unwrap(), Some(b"ok".to_vec()));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

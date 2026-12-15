@@ -12,27 +12,32 @@
 //!
 //! Policy (evaluated at commit time): soft watermark — worst
 //! segment at least 25% dead, or total dead above 50%, with the
-//! total above `Options::compact_soft_bytes` either way — compacts
+//! total above `Options::compact_soft_bytes` either way — runs a
+//! segment-selective compaction (closed segments at least 25% dead,
+//! worst first, bounded by `Options::compact_max_bytes_per_run`)
 //! without blocking readers (it runs after the triggering commit
 //! lands, under the admin+gate locks readers never take). Hard
 //! watermark — dead bytes above 75% of total with total above
 //! `Options::compact_hard_bytes` — throttles writers with a bounded
 //! sleep per commit; it never fails a write. `Db::compact()` forces
-//! a full compaction.
+//! a full rewrite of every live record.
 
 pub mod run;
+pub mod selective;
 
 pub(crate) use run::compact_locked;
+pub(crate) use selective::selective_locked;
 
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::codec::frame::Op;
 use crate::db::catch_up::catch_up_inner;
 use crate::db::{Db, DbInner, DbShared};
 use crate::error::Result;
 use crate::hint;
 use crate::lock::ExclusiveLock;
-use crate::manifest::write_atomic;
+use crate::manifest::{retry_trash, write_atomic};
 use crate::options::Options;
 use crate::snapshot::{build_snapshot, encode_snapshot, snapshot_name};
 use crate::state::State;
@@ -67,6 +72,79 @@ pub(crate) fn snapshot_due(inner: &DbInner, options: &Options) -> bool {
     options.snapshot_every_bytes > 0
         && inner.appended_since_snapshot
             >= options.snapshot_every_bytes.max(inner.last_snapshot_size)
+}
+
+/// Plan a segment-selective compaction run: closed segments (never
+/// the active last segment) whose dead ratio is at least 25%, worst
+/// (highest dead ratio, then most dead bytes) first, bounded by
+/// `Options::compact_max_bytes_per_run` cumulative segment bytes
+/// (the single worst segment always runs; 0 = no byte limit).
+/// Returns segment indexes in ascending order for the rewrite.
+pub(crate) fn plan_selective(state: &State, options: &Options) -> Vec<usize> {
+    let closed = state.segments.len().saturating_sub(1);
+    let mut candidates: Vec<usize> = (0..closed)
+        .filter(|&i| {
+            let meta = &state.segments[i];
+            meta.len > 0 && meta.dead_bytes().saturating_mul(100) >= meta.len.saturating_mul(25)
+        })
+        .collect();
+    candidates.sort_by(|&a, &b| {
+        let (ma, mb) = (&state.segments[a], &state.segments[b]);
+        let lhs = mb.dead_bytes().saturating_mul(ma.len);
+        let rhs = ma.dead_bytes().saturating_mul(mb.len);
+        lhs.cmp(&rhs)
+            .then_with(|| mb.dead_bytes().cmp(&ma.dead_bytes()))
+    });
+    if options.compact_max_bytes_per_run == 0 {
+        candidates.sort_unstable();
+        return candidates;
+    }
+    let mut plan: Vec<usize> = Vec::new();
+    let mut total: u64 = 0;
+    for idx in candidates {
+        let len = state.segments[idx].len;
+        if !plan.is_empty() && total.saturating_add(len) > options.compact_max_bytes_per_run {
+            break;
+        }
+        plan.push(idx);
+        total = total.saturating_add(len);
+    }
+    plan.sort_unstable();
+    plan
+}
+
+/// Chunk ops into frames of at most ~1 MiB / 1024 ops.
+pub(crate) fn chunk_ops(ops: Vec<Op>) -> Vec<Vec<Op>> {
+    let mut frames: Vec<Vec<Op>> = Vec::new();
+    let mut cur_est: usize = 0;
+    for op in ops {
+        let est = op.key.len() + op.value.as_ref().map_or(0, Vec::len) + 16;
+        let fits = match frames.last() {
+            Some(last) => last.len() < 1024 && cur_est + est <= 1024 * 1024,
+            None => false,
+        };
+        if !fits {
+            frames.push(Vec::new());
+            cur_est = 0;
+        }
+        if let Some(last) = frames.last_mut() {
+            last.push(op);
+        }
+        cur_est += est;
+    }
+    frames
+}
+
+/// Retry deferred segment deletions at compaction start, persisting
+/// the shrunk trash list. Returns the remaining trash.
+pub(crate) fn retry_trash_persist(shared: &DbShared, inner: &mut DbInner) -> Vec<String> {
+    let mut trash = inner.manifest.trash.clone();
+    if retry_trash(&shared.dir, &mut trash, shared.hook()) {
+        inner.manifest.trash = trash.clone();
+        let _ = inner.manifest.store(&shared.dir, shared.hook());
+        shared.refresh_stamp(inner);
+    }
+    trash
 }
 
 fn collect_blobs(inner: &DbInner) -> Vec<(String, u64, Vec<u8>)> {
@@ -177,14 +255,19 @@ pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     let _file = ExclusiveLock::acquire(&shared.lock_file)?;
     catch_up_locked(shared)?;
     enum Action {
-        Compact,
+        Selective(Vec<usize>),
         Snapshot,
         None,
     }
     let action = {
         let inner = shared.lock_state_read();
-        if soft_needed(&inner.state, &shared.options) {
-            Action::Compact
+        let plan = if soft_needed(&inner.state, &shared.options) {
+            plan_selective(&inner.state, &shared.options)
+        } else {
+            Vec::new()
+        };
+        if !plan.is_empty() {
+            Action::Selective(plan)
         } else if snapshot_due(&inner, &shared.options) {
             Action::Snapshot
         } else {
@@ -193,7 +276,7 @@ pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     };
     let mut inner = shared.lock_state_write();
     match action {
-        Action::Compact => compact_locked(shared, &mut inner),
+        Action::Selective(plan) => selective_locked(shared, &mut inner, &plan),
         Action::Snapshot => write_snapshot_locked(shared, &mut inner),
         Action::None => Ok(()),
     }

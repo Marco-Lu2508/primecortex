@@ -7,12 +7,12 @@ use crate::codec::frame::{HEADER_LEN, Op, encode_frame_into};
 use crate::db::{DbInner, DbShared};
 use crate::error::{Error, Result};
 use crate::hint;
-use crate::manifest::{Manifest, retry_trash, sync_dir, write_atomic};
+use crate::manifest::{Manifest, sync_dir, write_atomic};
 use crate::options::FORMAT_VERSION;
 use crate::snapshot::{build_snapshot, encode_snapshot, snapshot_name};
 use crate::state::{State, ValueRef};
 
-use super::{collect_blobs, delete_one, remove_files};
+use super::{chunk_ops, collect_blobs, delete_one, remove_files, retry_trash_persist};
 
 /// Full compaction. Caller holds admin+gate+file locks and has
 /// caught up with no local generation in flight.
@@ -21,12 +21,7 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
     let hook = shared.hook();
     // Retry deferred deletions first; persist the shrunk list even
     // if the compaction itself later aborts.
-    let mut trash = inner.manifest.trash.clone();
-    if retry_trash(dir, &mut trash, hook) {
-        inner.manifest.trash = trash.clone();
-        let _ = inner.manifest.store(dir, hook);
-        shared.refresh_stamp(inner);
-    }
+    let trash = retry_trash_persist(shared, inner);
     // Collect live records (materializing verifies lazy frame CRCs).
     let mut ops: Vec<Op> = Vec::new();
     let mut table_ids: Vec<u64> = inner.state.data.keys().copied().collect();
@@ -39,25 +34,7 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
             }
         }
     }
-    // Chunk ops into frames of at most ~1 MiB / 1024 ops.
-    let mut frame_ops: Vec<Vec<Op>> = Vec::new();
-    for op in ops {
-        let est = op.key.len() + op.value.as_ref().map_or(0, Vec::len) + 16;
-        match frame_ops.last_mut() {
-            Some(last) if last.len() < 1024 => {
-                let cur: usize = last
-                    .iter()
-                    .map(|o| o.key.len() + o.value.as_ref().map_or(0, Vec::len) + 16)
-                    .sum();
-                if cur + est <= 1024 * 1024 {
-                    last.push(op);
-                    continue;
-                }
-                frame_ops.push(vec![op]);
-            }
-            _ => frame_ops.push(vec![op]),
-        }
-    }
+    let frame_ops = chunk_ops(ops);
     let new_generation = inner.manifest.generation + 1;
     let old_segments = inner.state.segments_names();
     let old_snapshot = inner.manifest.snapshot.clone();
