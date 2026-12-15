@@ -28,6 +28,7 @@
 //!   marker instead of failing the turn.
 
 use primecortex_types::{PrimeCortexError, Result};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Context file names collected at session start, in injection order.
@@ -161,16 +162,19 @@ pub fn collect_context_files(cwd: &str) -> SessionContext {
         if remaining == 0 {
             break;
         }
-        if let Some(path) = find_upward(start, name)
-            && let Ok(raw) = std::fs::read_to_string(&path)
-        {
-            let (text, used) = cap_bytes(&raw, remaining.min(MAX_CONTEXT_FILE_BYTES));
-            remaining = remaining.saturating_sub(used);
-            found.push(ContextFile {
-                name: name.to_owned(),
-                path,
-                text,
-            });
+        if let Some(path) = find_upward(start, name) {
+            // CORE-9: capped read (head+tail window) — never load a
+            // potentially huge context file whole into memory.
+            let budget = remaining.min(MAX_CONTEXT_FILE_BYTES);
+            if let Some(raw) = read_capped_text(&path, budget) {
+                let used = raw.len();
+                remaining = remaining.saturating_sub(used);
+                found.push(ContextFile {
+                    name: name.to_owned(),
+                    path,
+                    text: raw,
+                });
+            }
         }
     }
     SessionContext { files: found }
@@ -199,25 +203,47 @@ fn find_upward(start: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn cap_bytes(text: &str, budget: usize) -> (String, usize) {
-    if text.len() <= budget {
-        return (text.to_owned(), text.len());
+/// Read at most `budget` bytes of `path` (CORE-9): for oversized
+/// files read a head+tail window via seek instead of loading the
+/// whole file into memory. The returned text is at most ~`budget`
+/// bytes (plus the truncation marker); unreadable files yield `None`.
+fn read_capped_text(path: &Path, budget: usize) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= budget as u64 {
+        let mut buf = Vec::new();
+        file.by_ref()
+            .take((budget as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .ok()?;
+        return Some(String::from_utf8_lossy(&buf).into_owned());
     }
     let marker = "\n[... context truncated ...]\n";
     let usable = budget.saturating_sub(marker.len());
-    let head = usable / 2;
-    let tail = usable - head;
-    let head_text: String = text.chars().take(head).collect();
-    let tail_text: String = text
-        .chars()
-        .rev()
-        .take(tail)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    let truncated = format!("{head_text}{marker}{tail_text}");
-    (truncated.clone(), truncated.len())
+    let head_len = usable / 2;
+    let tail_len = usable - head_len;
+    let mut head = Vec::new();
+    file.by_ref().take(head_len as u64).read_to_end(&mut head).ok()?;
+    file.seek(SeekFrom::End(-(tail_len as i64))).ok()?;
+    let mut tail = Vec::new();
+    file.by_ref().take(tail_len as u64).read_to_end(&mut tail).ok()?;
+    Some(format!(
+        "{}{marker}{}",
+        String::from_utf8_lossy(&head),
+        String::from_utf8_lossy(&tail)
+    ))
+}
+
+/// Read at most `byte_limit` leading bytes of `path` as lossy text
+/// (CORE-9 `@file` expansion: never read the whole target first).
+fn read_prefix_text(path: &Path, byte_limit: usize) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(byte_limit as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Resolve a personality preset to its system-prompt prefix.
@@ -236,11 +262,11 @@ pub fn resolve_personality(preset: &str, default_system: &str) -> (String, Strin
         return (default_system.to_owned(), "default".to_owned());
     }
     let path = personality_file_path();
-    match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-        Some(raw) if !raw.trim().is_empty() => {
-            let (text, _) = cap_bytes(&raw, MAX_CONTEXT_FILE_BYTES);
-            (text, format!("custom:{preset}"))
-        }
+    match path
+        .as_ref()
+        .and_then(|p| read_capped_text(p, MAX_CONTEXT_FILE_BYTES))
+    {
+        Some(raw) if !raw.trim().is_empty() => (raw, format!("custom:{preset}")),
         _ => (
             default_system.to_owned(),
             format!("custom:{preset} (file missing/unreadable — default applied)"),
@@ -364,10 +390,25 @@ pub async fn expand_at_references(
 
 async fn expand_one(body: &str, cwd: &str, fetcher: Option<&dyn UrlFetcher>) -> String {
     if body == "git-diff" {
-        return match git_diff(cwd) {
-            Ok(diff) if diff.trim().is_empty() => "[@git-diff: no working-copy diff]".to_owned(),
-            Ok(diff) => format!("[@git-diff]\n{}", truncate_chars(&diff, MAX_GIT_DIFF_CHARS)),
-            Err(e) => format!("[unresolved @git-diff: {e}]"),
+        // CORE-9: `git diff` runs off-thread (`spawn_blocking`),
+        // timed out, and output-capped — never synchronously on a
+        // runtime worker with unbounded capture.
+        let cwd_owned = cwd.to_owned();
+        let joined = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || git_diff(&cwd_owned)),
+        )
+        .await;
+        return match joined {
+            Ok(Ok(Ok(diff))) if diff.trim().is_empty() => {
+                "[@git-diff: no working-copy diff]".to_owned()
+            }
+            Ok(Ok(Ok(diff))) => {
+                format!("[@git-diff]\n{}", truncate_chars(&diff, MAX_GIT_DIFF_CHARS))
+            }
+            Ok(Ok(Err(e))) => format!("[unresolved @git-diff: {e}]"),
+            Ok(Err(e)) => format!("[unresolved @git-diff: git diff task failed: {e}]"),
+            Err(_) => "[unresolved @git-diff: git diff timed out after 10s]".to_owned(),
         };
     }
     if let Some(url) = body.strip_prefix("url:") {
@@ -393,11 +434,15 @@ async fn expand_one(body: &str, cwd: &str, fetcher: Option<&dyn UrlFetcher>) -> 
             let listing = list_dir_bounded(&target, MAX_AT_DIR_ENTRIES);
             format!("[@{body}]\n{listing}")
         }
-        Some(_) => match std::fs::read_to_string(&target) {
-            Ok(text) => format!("[@{body}]\n{}", truncate_chars(&text, MAX_AT_FILE_CHARS)),
-            Err(e) => {
+        Some(_) => match read_prefix_text(&target, MAX_AT_FILE_CHARS.saturating_mul(4)) {
+            // CORE-9: bounded prefix read; `truncate_chars` applies
+            // the exact character cap afterwards.
+            Some(text) => {
+                format!("[@{body}]\n{}", truncate_chars(&text, MAX_AT_FILE_CHARS))
+            }
+            None => {
                 let _ = is_dir_hint;
-                format!("[unresolved @{body}: {e}]")
+                format!("[unresolved @{body}: cannot read file]")
             }
         },
         None => format!("[unresolved @{body}: not found]"),
@@ -426,20 +471,65 @@ fn list_dir_bounded(dir: &Path, limit: usize) -> String {
 }
 
 fn git_diff(cwd: &str) -> Result<String> {
-    let output = std::process::Command::new("git")
+    // CORE-9: spawn + poll with a deadline and capped captures.
+    // Runs inside `spawn_blocking` (see `expand_one`); the deadline
+    // here bounds a thread the async timeout can no longer reap.
+    let mut child = std::process::Command::new("git")
         .args(["diff"])
         .current_dir(Path::new(cwd))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .spawn()
         .map_err(|e| PrimeCortexError::Tool(format!("git diff: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let first = stderr.lines().next().unwrap_or("git diff failed");
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_reader = stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let cap = (MAX_GIT_DIFF_CHARS.saturating_mul(4)) as u64;
+            let _ = s.by_ref().take(cap).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_reader = stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.by_ref().take(8 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PrimeCortexError::Tool(
+                        "git diff timed out after 10s".to_owned(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => {
+                return Err(PrimeCortexError::Tool(format!("git diff: {e}")));
+            }
+        }
+    };
+    let out = out_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let err = err_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&err);
+        let first = stderr_text.lines().next().unwrap_or("git diff failed");
         return Err(PrimeCortexError::Tool(format!("git diff: {first}")));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -647,6 +737,46 @@ mod tests {
         assert!(
             prompt.find("BASE-PROMPT").expect("base") < prompt.find("SOUL-TEXT").expect("soul")
         );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn huge_context_file_is_capped_via_head_tail_window() {
+        // CORE-9: an oversized AGENTS.md must be read through the
+        // capped head+tail window, never whole into memory; the
+        // injected text stays within the per-file byte cap and
+        // keeps both ends of the file.
+        let ws = temp_workspace("ctx-huge");
+        let mut body = String::from("HEADMARK-START ");
+        body.push_str(&"filler ".repeat(200_000));
+        body.push_str(" TAILMARK-END");
+        std::fs::write(ws.join("AGENTS.md"), &body).expect("huge agents");
+        let ctx = collect_context_files(&ws.to_string_lossy());
+        assert_eq!(ctx.files.len(), 1);
+        let text = &ctx.files[0].text;
+        assert!(
+            text.len() <= MAX_CONTEXT_FILE_BYTES,
+            "capped at per-file budget, got {} bytes",
+            text.len()
+        );
+        assert!(text.contains("HEADMARK-START"), "head preserved");
+        assert!(text.contains("TAILMARK-END"), "tail preserved");
+        assert!(text.contains("context truncated"), "truncation marked");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn huge_at_file_expansion_is_char_capped() {
+        let ws = temp_workspace("at-huge");
+        std::fs::write(ws.join("big.txt"), "y".repeat(500_000)).expect("big file");
+        let expanded =
+            expand_at_references("see @big.txt please", &ws.to_string_lossy(), None).await;
+        assert!(
+            expanded.chars().count() <= MAX_AT_FILE_CHARS + 200,
+            "expansion must stay near the char cap, got {}",
+            expanded.chars().count()
+        );
+        assert!(expanded.contains("[@big.txt]"), "{expanded:.80}");
         let _ = std::fs::remove_dir_all(&ws);
     }
 }

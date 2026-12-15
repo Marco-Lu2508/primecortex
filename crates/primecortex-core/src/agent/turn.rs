@@ -233,23 +233,21 @@ impl Agent {
                     self.cfg.page_size
                 };
                 let mut paged = crate::paging::PagedHistory::pageify(history, size);
-                // Preserve prior page_out decisions across steps:
-                // match by content-hash id first; when compaction
-                // re-chunked the history (ids shifted), fall back to
-                // the same page index so an explicit page_out is not
-                // silently lost.
+                // Preserve prior page_out decisions across steps by
+                // content-hash id ONLY (CORE-8): the old positional
+                // fallback re-applied a page-out to whatever different
+                // content sat at that index after compaction
+                // re-chunking. A shifted page simply re-pages by the
+                // budget rule below.
                 if let Ok(guard) = self.paged_state.lock()
                     && let Some(prev) = guard.as_ref()
                 {
-                    for (idx, prev_page) in prev.pages().iter().enumerate() {
+                    for prev_page in prev.pages() {
                         if prev_page.status != crate::paging::PageStatus::Out {
                             continue;
                         }
                         if paged.get(&prev_page.id).is_some() {
                             let _ = paged.page_out(&prev_page.id);
-                        } else if let Some(current) = paged.pages().get(idx) {
-                            let current_id = current.id.clone();
-                            let _ = paged.page_out(&current_id);
                         }
                     }
                 }
@@ -1231,12 +1229,12 @@ impl Agent {
                     .capabilities(&call.name)
                     .unwrap_or_else(|| crate::guardrails::capabilities_for_name(&call.name, None));
                 let is_interactive = call_caps.interactive;
-                if is_interactive {
-                    loop_counts.retain(|k, _| {
-                        !crate::guardrails::capabilities_for_name(&k.0, None).interactive
-                            || *k == sig
-                    });
-                }
+                // A16 residual (CORE): interactive signatures are NOT
+                // reset here. The old retain() deleted every OTHER
+                // interactive signature's count, so alternating
+                // A/B/A/B interactive calls never tripped the guard.
+                // Whole-turn counting applies to interactive tools too
+                // (with their raised thresholds below).
                 let loop_count = {
                     let entry = loop_counts.entry(sig).or_insert(0);
                     *entry += 1;
@@ -1406,17 +1404,22 @@ impl Agent {
                             paths_len,
                         });
                     }
-                    // Parallel-eligible: read-only by definition
-                    // (`!mutates && !requires_approval`), composed
+                    // Parallel-eligible: the same capability test as
+                    // speculative dispatch (CORE-4) — registry-resolved
+                    // `idempotent_read && !egress && !interactive` plus
+                    // a non-mutating, approval-free definition — composed
                     // decision Allow (no hook/trifecta approval or
                     // block), and not an agent-local paging tool
                     // (those mutate paged_state under a lock — the
                     // lock serialises them anyway, and their order
-                    // vs. page rendering must stay exact).
+                    // vs. page rendering must stay exact). Interactive/
+                    // stateful tools (PTY shells, clarify, browser
+                    // sessions) therefore always run serially in batch
+                    // order instead of racing via `join_all`.
                     GuardrailDecision::Allow
                         if def
                             .as_ref()
-                            .is_some_and(|d| !d.mutates && !d.requires_approval)
+                            .is_some_and(|d| speculative_allowed(d, call_caps))
                             && !matches!(
                                 call.name.as_str(),
                                 "memory.page_in" | "memory.page_out"
@@ -1754,42 +1757,41 @@ impl Agent {
                         let mut executed = false;
                         let mut tool_latency = std::time::Duration::ZERO;
                         // Fail-closed checkpoint gate (item 3): the
-                        // snapshot outcome is resolved ONCE, before any
-                        // approval ask or dispatch. `Err` blocks the
-                        // mutating call outright (its error becomes the
-                        // tool result; nothing is dispatched). `Ok(false)`
-                        // means the turn was cancelled mid-snapshot and
-                        // flows into the cancel close below. The snapshot
-                        // runs before approval by design: it is read-only
-                        // w.r.t. the workspace and pre-approval is the
-                        // only point where a blocked call has not yet
-                        // asked the user anything.
-                        let snapshot_outcome = self
-                            .snapshot_before_dispatch(ctx, call, *mutates, &cancel)
-                            .await;
-                        let snapshot_error = match &snapshot_outcome {
-                            Err(message) => Some(message.clone()),
-                            _ => None,
-                        };
-                        let output = if let Some(message) = &snapshot_error {
-                            primecortex_types::ToolOutput::error(message.clone())
-                        } else {
+                        // CORE-12: the checkpoint snapshot runs only
+                        // on paths that actually dispatch, AFTER
+                        // approval resolves — never for denied calls
+                        // (which used to snapshot up to 64 MB, then
+                        // throw the copy away). `Err` blocks the
+                        // mutating call outright (its error becomes
+                        // the tool result; nothing is dispatched);
+                        // the snapshot still precedes the mutation.
+                        let output = {
                             match decision {
                                 GuardrailDecision::Allow => {
-                                    let (out, ran, latency) = self
-                                        .dispatch_with_ledger(
-                                            ctx,
-                                            call,
-                                            &cancel,
-                                            *mutates,
-                                            ledger_turn_index,
-                                            &mut ledger_call_index,
-                                        )
-                                        .await;
-                                    dispatched = ran;
-                                    executed = ran;
-                                    tool_latency = latency;
-                                    out
+                                    match self
+                                        .snapshot_before_dispatch(ctx, call, *mutates, &cancel)
+                                        .await
+                                    {
+                                        Err(message) => {
+                                            primecortex_types::ToolOutput::error(message)
+                                        }
+                                        _ => {
+                                            let (out, ran, latency) = self
+                                                .dispatch_with_ledger(
+                                                    ctx,
+                                                    call,
+                                                    &cancel,
+                                                    *mutates,
+                                                    ledger_turn_index,
+                                                    &mut ledger_call_index,
+                                                )
+                                                .await;
+                                            dispatched = ran;
+                                            executed = ran;
+                                            tool_latency = latency;
+                                            out
+                                        }
+                                    }
                                 }
                                 GuardrailDecision::NeedsApproval => {
                                     // Headless denial cache (T25 item
@@ -1835,20 +1837,33 @@ impl Agent {
                                         });
                                     }
                                     if approved {
-                                        let (out, ran, latency) = self
-                                            .dispatch_with_ledger(
-                                                ctx,
-                                                call,
-                                                &cancel,
-                                                *mutates,
-                                                ledger_turn_index,
-                                                &mut ledger_call_index,
-                                            )
-                                            .await;
-                                        dispatched = ran;
-                                        executed = ran;
-                                        tool_latency = latency;
-                                        out
+                                        // CORE-12: snapshot only now
+                                        // that approval granted, still
+                                        // before the mutation dispatches.
+                                        match self
+                                            .snapshot_before_dispatch(ctx, call, *mutates, &cancel)
+                                            .await
+                                        {
+                                            Err(message) => {
+                                                primecortex_types::ToolOutput::error(message)
+                                            }
+                                            _ => {
+                                                let (out, ran, latency) = self
+                                                    .dispatch_with_ledger(
+                                                        ctx,
+                                                        call,
+                                                        &cancel,
+                                                        *mutates,
+                                                        ledger_turn_index,
+                                                        &mut ledger_call_index,
+                                                    )
+                                                    .await;
+                                                dispatched = ran;
+                                                executed = ran;
+                                                tool_latency = latency;
+                                                out
+                                            }
+                                        }
                                     } else if already_headless_denied || !self.approvals_can_ask() {
                                         headless_denied_tools.insert(call.name.clone());
                                         primecortex_types::ToolOutput::error(

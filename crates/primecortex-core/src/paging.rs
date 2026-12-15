@@ -84,14 +84,25 @@ pub struct PagedHistory {
 }
 
 impl PagedHistory {
-    /// Split `history` into pages of `page_size` messages (the head
-    /// system messages form the first page and are never paged out
-    /// by the default `page_out_oldest`, only by explicit id).
+    /// Split `history` into pages of roughly `page_size` messages,
+    /// breaking ONLY at turn boundaries (CORE-8): a page never ends
+    /// between an assistant tool call and its tool results, so a
+    /// page-out can never orphan a tool result from its call. The
+    /// head system messages form the first page and are never paged
+    /// out by the default `page_out_oldest`, only by explicit id.
     #[must_use]
     pub fn pageify(history: &[Message], page_size: usize) -> Self {
         let size = page_size.max(1);
         let mut pages = Vec::new();
-        for chunk in history.chunks(size) {
+        let mut start = 0usize;
+        while start < history.len() {
+            let mut end = (start + size).min(history.len());
+            // Extend past any tool-result run so call+results stay
+            // in the same page (boundary = next non-Tool message).
+            while end < history.len() && history[end].role == Role::Tool {
+                end += 1;
+            }
+            let chunk = &history[start..end];
             pages.push(Page {
                 id: content_page_id(chunk),
                 messages: chunk.to_vec(),
@@ -101,6 +112,7 @@ impl PagedHistory {
                     .sum(),
                 status: PageStatus::InContext,
             });
+            start = end;
         }
         Self { pages }
     }
@@ -406,5 +418,57 @@ mod tests {
         let c = PagedHistory::pageify(&changed, 4);
         assert_eq!(c.pages()[0].id, a.pages()[0].id, "untouched page keeps id");
         assert_ne!(c.pages()[1].id, a.pages()[1].id, "changed page rehashes");
+    }
+
+    #[test]
+    fn page_boundaries_never_split_tool_call_from_results() {
+        // CORE-8: with page size 2, blind chunking would put the
+        // assistant ToolCall in one page and its ToolResult in the
+        // next. Pages must break only at turn boundaries.
+        let hist = vec![
+            Message::system("sys"),
+            Message::user("do it"),
+            Message {
+                role: Role::Assistant,
+                content: vec![primecortex_types::ContentPart::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "fs.read".to_owned(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                }],
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![primecortex_types::ContentPart::ToolResult {
+                    tool_call_id: "c1".to_owned(),
+                    name: "fs.read".to_owned(),
+                    content: serde_json::json!({"ok": true}),
+                    is_error: false,
+                }],
+            },
+            Message::user("next turn"),
+        ];
+        let paged = PagedHistory::pageify(&hist, 2);
+        for page in paged.pages() {
+            let has_call = page.messages.iter().any(|m| {
+                m.content
+                    .iter()
+                    .any(|p| matches!(p, primecortex_types::ContentPart::ToolCall { .. }))
+            });
+            let has_result = page.messages.iter().any(|m| m.role == Role::Tool);
+            assert_eq!(
+                has_call, has_result,
+                "call and result must share a page: {:?}",
+                page.messages.iter().map(|m| m.role).collect::<Vec<_>>()
+            );
+            if has_call {
+                assert!(
+                    matches!(
+                        page.messages.last().map(|m| m.role),
+                        Some(Role::Tool)
+                    ),
+                    "page must end with the tool result"
+                );
+            }
+        }
     }
 }

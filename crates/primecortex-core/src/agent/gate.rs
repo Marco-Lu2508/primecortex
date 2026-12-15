@@ -36,6 +36,19 @@ pub struct AgentCallGate {
     async_approver: Option<SharedAsyncApprover>,
     session_id: String,
     provenance: Mutex<crate::guardrails::TurnProvenance>,
+    /// Registry snapshot for per-tool capability overrides (CORE-13):
+    /// inner calls resolve caps exactly like direct calls in the
+    /// turn loop, not from the bare definition.
+    tools: Arc<primecortex_tools::ToolRegistry>,
+    /// Workspace cwd for provenance path classification (CORE-13):
+    /// the process cwd at gate construction (the gate is built per
+    /// agent, avenues that know a per-turn cwd cannot retarget it —
+    /// still strictly better than `""`, against which every path
+    /// classified as inside).
+    cwd: String,
+    /// Per-gate (step, per-signature repeats) counters (CORE-13):
+    /// inner calls get real step/repeat facts instead of `(0, 0)`.
+    gate_counts: Mutex<(usize, std::collections::HashMap<(String, String), usize>)>,
 }
 
 impl AgentCallGate {
@@ -54,6 +67,11 @@ impl AgentCallGate {
             async_approver: agent.async_approver.clone(),
             session_id: session_id.into(),
             provenance: Mutex::new(provenance),
+            tools: Arc::clone(&agent.tools),
+            cwd: std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            gate_counts: Mutex::new((0, std::collections::HashMap::new())),
         }
     }
 
@@ -80,9 +98,33 @@ impl AgentCallGate {
 #[async_trait::async_trait]
 impl CallGate for AgentCallGate {
     async fn authorize(&self, def: &ToolDefinition, args: &serde_json::Value) -> GateVerdict {
-        let caps = primecortex_tools::ToolCapabilities::derive_from_definition(def);
+        // CORE-13: registry-resolved capabilities (per-tool overrides
+        // honored, like the turn loop), falling back to the
+        // definition-derived class.
+        let caps = self
+            .tools
+            .capabilities(&def.name)
+            .unwrap_or_else(|| primecortex_tools::ToolCapabilities::derive_from_definition(def));
+        // CORE-13: real step/repeat facts for inner calls.
+        let (step, repeats) = {
+            let mut counts = self
+                .gate_counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sig = (
+                def.name.clone(),
+                crate::guardrails::canonical_args(args),
+            );
+            let entry = counts.1.entry(sig).or_insert(0);
+            let repeats = *entry;
+            *entry += 1;
+            let step = counts.0;
+            counts.0 += 1;
+            (step, repeats)
+        };
         // 1. Guardrails (rules + sensitive paths + approval floor).
-        let needs_approval = match self.guardrails.decide_with_args(def, Some(args), 0, 0) {
+        let needs_approval = match self.guardrails.decide_with_args(def, Some(args), step, repeats)
+        {
             GuardrailDecision::Deny => {
                 return GateVerdict::Deny(format!(
                     "denied by guardrails (rules/budget) for `{}`",
@@ -143,7 +185,7 @@ impl CallGate for AgentCallGate {
                 .provenance
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            provenance.note_tool_result_with_caps(&def.name, Some(args), "", caps);
+            provenance.note_tool_result_with_caps(&def.name, Some(args), &self.cwd, caps);
         }
         // 4. Approval (fail-closed without an approver).
         if approval_required && !self.ask_approvers(def, args).await {
@@ -358,5 +400,39 @@ mod tests {
         if let Ok(out) = &dispatched {
             assert!(out.is_error, "refusal must not look like success: {text}");
         }
+    }
+
+    #[tokio::test]
+    async fn gate_applies_repeat_limit_to_inner_calls() {
+        // CORE-13 regression: the gate decided with (step=0, repeats=0)
+        // forever, so a script could repeat the same inner call up to
+        // the script cap with no repeat guard. With max_repeats=2 the
+        // third identical inner call must be denied.
+        let mut cfg = AgentConfig::default();
+        cfg.guardrails.max_repeats = 2;
+        let agent = agent_with(registry_with_inner(), cfg);
+        let gate = AgentCallGate::new(&agent, "sess-repeat");
+        let read_def = ToolDefinition {
+            name: "fs.read".to_owned(),
+            description: "d".to_owned(),
+            parameters: serde_json::json!({}),
+            requires_approval: false,
+            mutates: false,
+        };
+        for i in 0..2 {
+            assert!(
+                gate.authorize(&read_def, &serde_json::json!({"path": "a.txt"}))
+                    .await
+                    .is_allow(),
+                "call {i} within repeat limit must pass"
+            );
+        }
+        let third = gate
+            .authorize(&read_def, &serde_json::json!({"path": "a.txt"}))
+            .await;
+        assert!(
+            !third.is_allow(),
+            "third identical inner call must hit the repeat limit: {third:?}"
+        );
     }
 }

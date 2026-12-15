@@ -718,9 +718,22 @@ impl Agent {
         // `session:turn:index` — a post-crash retry of this same turn
         // (transcript restored to its pre-turn state) regenerates the
         // same keys and is refused instead of re-executing.
-        let ledger_turn_index =
+        // Effect-ledger turn coordinates (CORE-16): the counted
+        // index is only a floor — with a ledger store attached the
+        // persisted per-session allocation keeps numbering monotonic
+        // even after compaction shrank the transcript. Allocation
+        // failure falls back to the counted index (the ledger write
+        // itself then still fails closed at dispatch if the store
+        // is unreachable).
+        let history_turn_count =
             i64::try_from(history.iter().filter(|m| m.role == Role::User).count())
                 .unwrap_or(i64::MAX);
+        let ledger_turn_index = match self.effect_ledger_store() {
+            Some(store) => store
+                .allocate_turn_index(&ctx.session_id, history_turn_count)
+                .unwrap_or(history_turn_count),
+            None => history_turn_count,
+        };
         let ledger_call_index: i64 = 0;
         let last_call_sig: Option<(String, String)> = None;
         let repeats = 0usize;
