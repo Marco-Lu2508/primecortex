@@ -35,7 +35,8 @@ pub use assistants::{
     ASSISTANTS_FILE_NAME, AssistantStore, PersonalAssistant, assistants_path, open_assistant_store,
 };
 pub use autonomous::{
-    AutonomousBudget, AutonomousOutcome, AutonomousStop, GateOutcome, run_autonomous,
+    AutonomousBudget, AutonomousOutcome, AutonomousStop, DEFAULT_GATE_TIMEOUT, GateOutcome,
+    run_autonomous,
 };
 pub use catalog::{
     AcpProbe, AgentEntry, AgentLaunch, CatalogResult, PRIMECORTEX_BIN_ENV, catalog_entry,

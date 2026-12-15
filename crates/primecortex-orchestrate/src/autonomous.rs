@@ -160,6 +160,9 @@ impl AutonomousOutcome {
 
 const GATE_TAIL_CHARS: usize = 4_000;
 
+/// Default wall-clock bound for the quality-gate command.
+pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Run `goals` as successive turns of one conversation under `budget`,
 /// then (only on clean completion) the optional quality `gate_command`
 /// in `cwd` (`sh -c`; exit 0 = passed).
@@ -212,7 +215,31 @@ pub async fn run_autonomous(
             break;
         }
 
-        match agent.run_turn(history, goal, ctx).await {
+        // One turn, bounded by the *remaining* time budget: a turn
+        // that outlives the budget is cut off and reported as a time
+        // limit stop, never left to hang the whole run.
+        let turn_fut = agent.run_turn(history, goal, ctx);
+        let turn_result = match budget.max_duration {
+            Some(max) => {
+                let remaining = max.saturating_sub(start.elapsed());
+                match tokio::time::timeout(remaining, turn_fut).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        stop = AutonomousStop::BudgetExhausted {
+                            dimension: "time",
+                            detail: format!(
+                                "time budget {}s exhausted during turn {} (turn timed out)",
+                                max.as_secs(),
+                                turn
+                            ),
+                        };
+                        break 'goals;
+                    }
+                }
+            }
+            None => turn_fut.await,
+        };
+        match turn_result {
             Ok(out) => {
                 turns_run += 1;
                 total_tokens = total_tokens.saturating_add(out.usage.total());
@@ -221,18 +248,34 @@ pub async fn run_autonomous(
                     stop = AutonomousStop::IncompleteTurn { turn };
                     break 'goals;
                 }
-                // Post-turn token/time checks: if this turn pushed us
-                // over budget, stop here (the turn itself completed —
-                // the stop is a limit, reported honestly).
+                // Post-turn budget checks: a turn that pushed tokens
+                // or time over budget stops the run here as a limit —
+                // even on the last goal. An exhausted budget is never
+                // reported as completion (and never runs the gate).
                 if let Some(max) = budget.max_tokens
                     && total_tokens >= max
-                    && turn + 1 < usize::MAX
                 {
-                    // Only stop if there are more goals queued; the
-                    // loop-top check handles the next iteration, so
-                    // record nothing here.
+                    stop = AutonomousStop::BudgetExhausted {
+                        dimension: "tokens",
+                        detail: format!(
+                            "token budget {max} exhausted at {total_tokens} reported tokens"
+                        ),
+                    };
+                    break 'goals;
                 }
-                let _ = &out;
+                if let Some(max) = budget.max_duration
+                    && start.elapsed() >= max
+                {
+                    stop = AutonomousStop::BudgetExhausted {
+                        dimension: "time",
+                        detail: format!(
+                            "time budget {}s exhausted after {}s",
+                            max.as_secs(),
+                            start.elapsed().as_secs()
+                        ),
+                    };
+                    break 'goals;
+                }
             }
             Err(e) => {
                 stop = AutonomousStop::FailedTurn {
@@ -248,7 +291,7 @@ pub async fn run_autonomous(
     let gate = if matches!(stop, AutonomousStop::Completed)
         && let Some(command) = gate_command
     {
-        run_gate(&command, &ctx.cwd).await
+        run_gate(&command, &ctx.cwd, DEFAULT_GATE_TIMEOUT).await
     } else {
         GateOutcome::NotConfigured
     };
@@ -263,44 +306,65 @@ pub async fn run_autonomous(
     }
 }
 
-/// Run the quality-gate command (`sh -c`) in `cwd`; exit 0 = passed.
-async fn run_gate(command: &str, cwd: &str) -> GateOutcome {
-    let output = tokio::process::Command::new("sh")
-        .args(["-c", command])
+/// Run the quality-gate command (`sh -c`) in `cwd`, bounded by
+/// `timeout`; exit 0 = passed. On timeout the child is killed
+/// (`kill_on_drop`) and the outcome is an honest `Failed`.
+async fn run_gate(command: &str, cwd: &str, timeout: Duration) -> GateOutcome {
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.args(["-c", command])
         .current_dir(if cwd.is_empty() { "." } else { cwd })
         .stdin(std::process::Stdio::null())
-        .output()
-        .await;
-    match output {
-        Ok(out) => {
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            let tail: String = combined
-                .chars()
-                .rev()
-                .take(GATE_TAIL_CHARS)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if out.status.success() {
-                GateOutcome::Passed {
-                    command: command.to_owned(),
-                    output_tail: tail,
-                }
-            } else {
-                GateOutcome::Failed {
-                    command: command.to_owned(),
-                    exit_code: out.status.code(),
-                    output_tail: tail,
-                }
-            }
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return GateOutcome::Failed {
+                command: command.to_owned(),
+                exit_code: None,
+                output_tail: format!("gate spawn failed: {e}"),
+            };
         }
-        Err(e) => GateOutcome::Failed {
+    };
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            return GateOutcome::Failed {
+                command: command.to_owned(),
+                exit_code: None,
+                output_tail: format!("gate spawn failed: {e}"),
+            };
+        }
+        Err(_) => {
+            return GateOutcome::Failed {
+                command: command.to_owned(),
+                exit_code: None,
+                output_tail: format!("gate timed out after {timeout:?}"),
+            };
+        }
+    };
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    let tail: String = combined
+        .chars()
+        .rev()
+        .take(GATE_TAIL_CHARS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if output.status.success() {
+        GateOutcome::Passed {
             command: command.to_owned(),
-            exit_code: None,
-            output_tail: format!("gate spawn failed: {e}"),
-        },
+            output_tail: tail,
+        }
+    } else {
+        GateOutcome::Failed {
+            command: command.to_owned(),
+            exit_code: output.status.code(),
+            output_tail: tail,
+        }
     }
 }
 
@@ -453,5 +517,155 @@ mod tests {
         // Completion without a passing gate is still just "completed":
         // the gate verdict stays separate and honest.
         assert!(failed.completed());
+    }
+
+    /// Provider reporting a fixed token usage per turn.
+    struct UsageProvider {
+        total_per_turn: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for UsageProvider {
+        fn slug(&self) -> &str {
+            "usage-fake"
+        }
+        fn default_model(&self) -> &str {
+            "usage-fake-model"
+        }
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            use primecortex_provider::ProviderEvent;
+            let half = self.total_per_turn / 2;
+            let events = vec![
+                Ok(ProviderEvent::TextDelta("usage done".to_owned())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(u32::try_from(half).expect("fits u32")),
+                    completion_tokens: Some(
+                        u32::try_from(self.total_per_turn - half).expect("fits u32"),
+                    ),
+                }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    fn usage_agent(total_per_turn: u64) -> Agent {
+        Agent::new(
+            std::sync::Arc::new(UsageProvider { total_per_turn }),
+            std::sync::Arc::new(ToolRegistry::new()),
+            primecortex_core::AgentConfig::default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn token_budget_exhausted_by_last_turn_is_limit_not_success() {
+        // One goal, 80 tokens reported, budget 50: the post-turn
+        // check must stop as budget_exhausted (old code reported
+        // Completed and even ran the gate).
+        let agent = usage_agent(80);
+        let mut history = Vec::new();
+        let out = run_autonomous(
+            &agent,
+            &mut history,
+            vec!["only goal".into()],
+            &ctx(),
+            AutonomousBudget {
+                max_tokens: Some(50),
+                ..AutonomousBudget::unbounded()
+            },
+            Some("true".into()),
+        )
+        .await;
+        assert!(!out.completed(), "got: {:?}", out.stop);
+        assert_eq!(out.stop.kind(), "budget_exhausted");
+        assert_eq!(out.turns_run, 1);
+        assert_eq!(
+            out.gate,
+            GateOutcome::NotConfigured,
+            "budget stop must never run the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_is_cut_off_by_remaining_time_budget() {
+        use primecortex_provider::ProviderEvent;
+
+        struct Hanging;
+        #[async_trait::async_trait]
+        impl primecortex_provider::Provider for Hanging {
+            fn slug(&self) -> &str {
+                "hanging"
+            }
+            fn default_model(&self) -> &str {
+                "hanging-model"
+            }
+            async fn stream(
+                &self,
+                _req: primecortex_provider::CompletionRequest,
+            ) -> primecortex_types::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send,
+                    >,
+                >,
+            > {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        let agent = Agent::new(
+            std::sync::Arc::new(Hanging),
+            std::sync::Arc::new(ToolRegistry::new()),
+            primecortex_core::AgentConfig::default(),
+        );
+        let mut history = Vec::new();
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_autonomous(
+                &agent,
+                &mut history,
+                vec!["hang".into()],
+                &ctx(),
+                AutonomousBudget {
+                    max_duration: Some(Duration::from_millis(50)),
+                    ..AutonomousBudget::unbounded()
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("run must return at the time budget, not hang");
+        assert_eq!(out.stop.kind(), "budget_exhausted");
+        assert_eq!(out.turns_run, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate_command_is_bounded_by_timeout() {
+        let started = Instant::now();
+        let outcome = run_gate("sleep 2; echo late", "/tmp", Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+        match outcome {
+            GateOutcome::Failed {
+                exit_code,
+                output_tail,
+                ..
+            } => {
+                assert_eq!(exit_code, None);
+                assert!(output_tail.contains("timed out"), "{output_tail}");
+            }
+            other => panic!("expected timed-out Failed gate, got {other:?}"),
+        }
     }
 }
