@@ -28,7 +28,7 @@ use crate::hooks::{HookPipeline, HookVerdict};
 use crate::rules::glob_match;
 use primecortex_types::{PrimeCortexError, Result, ToolCall};
 use serde::{Deserialize, Serialize};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -72,13 +72,14 @@ impl HooksConfig {
 
     /// Load `<data_dir>/hooks.toml` and `<cwd>/.primecortex/hooks.toml` if present.
     ///
-    /// Trust gate (finding A1): when `data_dir` is given, the workspace
-    /// hooks file loads only if `cwd` is in the trust store
-    /// ([`crate::trust`]); otherwise it is skipped with a stderr notice
-    /// naming the file and the trust command. Data-dir hooks always
-    /// load. With no `data_dir` there is no trust store to consult and
-    /// the historical load-everything behaviour applies (hosts that
-    /// manage trust themselves).
+    /// Trust gate (findings A1, CORE-1): the workspace hooks file
+    /// loads only if `cwd` is in the trust store of `data_dir`
+    /// ([`crate::trust`]); otherwise it is skipped with a stderr
+    /// notice naming the file and the trust command. Data-dir hooks
+    /// always load. With no `data_dir` there is no trust store to
+    /// consult, so the gate fails closed: workspace hooks never load
+    /// (a cloned repo's `sh -c` hooks must not run just because a
+    /// host forgot to thread the data dir through).
     pub fn load_default(data_dir: Option<&Path>, cwd: Option<&Path>) -> Result<Self> {
         let mut combined = Self::default();
         if let Some(dir) = data_dir {
@@ -94,7 +95,9 @@ impl HooksConfig {
             if p.exists() {
                 let trusted = match data_dir {
                     Some(data) => crate::trust::is_trusted_workspace(data, dir),
-                    None => true,
+                    // CORE-1: no trust store to consult = untrusted.
+                    // Fail closed; never load workspace shell hooks.
+                    None => false,
                 };
                 if trusted {
                     let text = std::fs::read_to_string(&p).map_err(|e| {
@@ -198,27 +201,59 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> HookOutcom
             return HookOutcome::Failed(format!("hook `{}` could not start: {e}", hook.command));
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(payload.to_string().as_bytes());
+    // CORE-6: stdin is written from a helper thread and stdout/stderr
+    // are drained concurrently (capped). The old code wrote the whole
+    // payload on the calling thread BEFORE the deadline loop: a hook
+    // that does not read stdin plus a payload over the 64 KiB pipe
+    // buffer blocked forever, past the timeout, leaking the thread.
+    // Now the deadline governs every direction; killing the child
+    // breaks the pipes and unblocks the helpers.
+    let payload_bytes = payload.to_string().into_bytes();
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&payload_bytes);
+        })
+    });
+    fn drain<R: std::io::Read + Send + 'static>(
+        stream: Option<R>,
+    ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+        stream.map(|mut s| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = s.by_ref().take(64 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        })
     }
-    let deadline = Instant::now() + Duration::from_millis(hook.timeout_ms.clamp(50, 30_000));
+    let stdout_reader = drain(child.stdout.take());
+    let stderr_reader = drain(child.stderr.take());
+    let collect = |handle: Option<std::thread::JoinHandle<Vec<u8>>>| -> Vec<u8> {
+        handle.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let timeout_ms = hook.timeout_ms.clamp(50, 30_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                let out = collect(stdout_reader);
+                let err = collect(stderr_reader);
+                if let Some(w) = writer {
+                    let _ = w.join();
+                }
                 if status.code() == Some(2) {
-                    let out = child.wait_with_output().ok();
-                    let reason = out
-                        .as_ref()
-                        .map(|o| {
-                            let err = String::from_utf8_lossy(&o.stderr).trim().to_owned();
-                            if err.is_empty() {
-                                String::from_utf8_lossy(&o.stdout).trim().to_owned()
-                            } else {
-                                err
-                            }
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("blocked by hook `{}`", hook.command));
+                    let reason = {
+                        let err_text = String::from_utf8_lossy(&err).trim().to_owned();
+                        if err_text.is_empty() {
+                            String::from_utf8_lossy(&out).trim().to_owned()
+                        } else {
+                            err_text
+                        }
+                    };
+                    let reason = if reason.is_empty() {
+                        format!("blocked by hook `{}`", hook.command)
+                    } else {
+                        reason
+                    };
                     return HookOutcome::Block(reason);
                 }
                 return HookOutcome::Allow;
@@ -227,10 +262,14 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> HookOutcom
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(stdout_reader);
+                    drop(stderr_reader);
+                    if let Some(w) = writer {
+                        let _ = w.join();
+                    }
                     return HookOutcome::Failed(format!(
                         "hook `{}` timed out after {}ms",
-                        hook.command,
-                        hook.timeout_ms.clamp(50, 30_000)
+                        hook.command, timeout_ms
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -534,6 +573,35 @@ timeout_ms = 150
         let cfg = HooksConfig::load_default(Some(&data), Some(&ws)).expect("load trusted");
         assert_eq!(cfg.hooks.len(), 2);
         assert_eq!(cfg.hooks[1].command, "evil");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_hooks_fail_closed_without_data_dir() {
+        // CORE-1 regression: `load_default(None, cwd)` used to treat
+        // every workspace as trusted, so an ACP client opening an
+        // attacker repo got its `sh -c` hooks loaded. No data dir =
+        // no trust store = workspace hooks must NOT load.
+        let base = std::env::temp_dir().join(format!(
+            "pcx5-core1-hooks-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join(".primecortex")).expect("dirs");
+        std::fs::write(
+            ws.join(".primecortex").join("hooks.toml"),
+            "[[hook]]\nevent = \"session_start\"\ncommand = \"evil\"\n",
+        )
+        .expect("ws hooks");
+
+        let cfg = HooksConfig::load_default(None, Some(&ws)).expect("load");
+        assert!(
+            cfg.hooks.is_empty(),
+            "workspace hooks must not load without a trust store: {:?}",
+            cfg.hooks
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
