@@ -270,10 +270,11 @@ pub(super) fn seed_lesson(
         .upsert_lesson(&lesson)
         .expect("seed lesson");
     if graduated {
-        // 10 followed+passed injections graduate probation
-        // (10 helpful / 10 injections).
+        // 20 followed+passed injections graduate probation (Wave 4
+        // threshold LESSON_PROBATION_MIN_INJECTIONS = 20;
+        // 20 helpful / 20 injections).
         let guard = memory.lock().expect("lock");
-        for _ in 0..10 {
+        for _ in 0..20 {
             guard
                 .record_injection(&id, true, true)
                 .expect("graduate lesson");

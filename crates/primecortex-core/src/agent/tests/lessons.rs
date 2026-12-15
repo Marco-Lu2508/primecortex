@@ -56,7 +56,7 @@ async fn holdout_arm_injects_nothing_but_logs_shadow_rows() {
     // `store:shadow`, NO lesson row is included, and the prompt
     // never carries the lesson text. Counters stay put
     // (nothing rendered => no attribution), matching the seed's
-    // graduated 10/10/0.
+    // graduated 20/20/0 (Wave 4 threshold).
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -120,7 +120,7 @@ async fn holdout_arm_injects_nothing_but_logs_shadow_rows() {
     let after = stored_lesson(&memory, &lesson_id);
     assert_eq!(
         (after.injections, after.helpful, after.harmful),
-        (10, 10, 0),
+        (20, 20, 0),
         "holdout: no rendered lesson => no attribution moves"
     );
 }
@@ -1232,8 +1232,8 @@ async fn lesson_store_modes_off_and_readonly_inject_and_freeze_semantics() {
             .expect("snapshot after");
         assert_eq!(
             (after.injections, after.helpful, after.harmful),
-            (10, 10, 0),
-            "{label}: counters must not move (seed graduated at 10/10/0)"
+            (20, 20, 0),
+            "{label}: counters must not move (seed graduated at 20/20/0, Wave 4 threshold)"
         );
         assert_eq!(
             snapshot_after, snapshot_before,
