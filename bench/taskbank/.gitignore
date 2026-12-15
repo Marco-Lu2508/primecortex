@@ -1,0 +1,4 @@
+# Task-bank seeds are fixtures: keep every file, even ones the root
+# .gitignore excludes elsewhere (for example *.log seeds of the
+# grep and cleanup tasks).
+!*.log
