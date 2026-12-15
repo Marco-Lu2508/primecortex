@@ -410,17 +410,17 @@ pub fn stop_daemon(paths: &DaemonPaths) -> std::io::Result<Option<u32>> {
             // SAFETY: SIGKILL (9) to the same recorded PID.
             let _ = unsafe { kill(pid as i32, 9) };
         }
+        let _ = std::fs::remove_file(paths.pid_file());
+        Ok(Some(pid))
     }
     #[cfg(not(unix))]
     {
-        return Err(std::io::Error::new(
+        Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "daemon stop is supported on Unix (SIGTERM); on this platform \
              stop the daemon process manually (remove daemon.pid afterwards)",
-        ));
+        ))
     }
-    let _ = std::fs::remove_file(paths.pid_file());
-    Ok(Some(pid))
 }
 
 /// The keep-alive loop body (run by the detached `daemon run` child).
