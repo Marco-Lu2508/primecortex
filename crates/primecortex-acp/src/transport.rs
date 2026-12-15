@@ -43,8 +43,12 @@ pub struct TransportLimits {
     /// Maximum request tasks running at once; excess requests get an
     /// immediate JSON-RPC error instead of spawning unbounded work.
     pub max_concurrent_requests: usize,
-    /// Outbound frame queue capacity; the sync wire callback drops
-    /// frames (`session/update` first) rather than blocking when full.
+    /// Outbound queue capacity per class (CLI-15): `session/update`
+    /// notifications drop when their queue is full (slow reader);
+    /// response/request frames travel on a separate priority queue
+    /// of the same capacity and are only ever dropped if *that*
+    /// queue also fills — responses are bounded by the concurrent
+    /// request cap, notifications are not.
     pub outbound_capacity: usize,
 }
 
@@ -127,6 +131,15 @@ where
     }
 }
 
+/// CLI-15 frame classes: responses (`id`, no `method`) and
+/// agent→client requests (`id` + `method`, e.g. permission asks)
+/// are priority — a client is actively waiting on them. Plain
+/// notifications (`method`, no `id`: `session/update`) are the
+/// droppable class when the reader stalls.
+fn frame_is_priority(frame: &serde_json::Value) -> bool {
+    frame.get("id").is_some() || frame.get("method").is_none()
+}
+
 /// Serve `server` over the process stdin/stdout until stdin EOF.
 ///
 /// # Errors
@@ -171,19 +184,51 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (tx, mut rx) = mpsc::channel::<String>(limits.outbound_capacity.max(1));
+    let capacity = limits.outbound_capacity.max(1);
+    let (priority_tx, mut priority_rx) = mpsc::channel::<String>(capacity);
+    let (tx, mut rx) = mpsc::channel::<String>(capacity);
     let frame_writer: WireWriter = Arc::new(move |frame| {
         if let Ok(line) = serde_json::to_string(&frame) {
-            // Bounded queue: never block the synchronous wire
-            // callback; drop the frame when the writer falls behind.
-            let _ = tx.try_send(line);
+            // Bounded queues: never block the synchronous wire
+            // callback. Notifications drop first (their queue is
+            // separate); priority frames (responses, agent→client
+            // requests) drop only if their own queue fills, which
+            // the concurrent-request cap keeps unreachable in
+            // practice (CLI-15).
+            if frame_is_priority(&frame) {
+                let _ = priority_tx.try_send(line);
+            } else {
+                let _ = tx.try_send(line);
+            }
         }
     });
     server.set_wire_writer(Arc::clone(&frame_writer));
 
     let mut writer = writer;
     let writer_task = tokio::spawn(async move {
-        while let Some(mut line) = rx.recv().await {
+        let mut priority_open = true;
+        let mut normal_open = true;
+        while priority_open || normal_open {
+            // Biased: a queued priority frame always overtakes
+            // queued notifications; order within each class is FIFO.
+            let next = tokio::select! {
+                biased;
+                line = priority_rx.recv(), if priority_open => ('p', line),
+                line = rx.recv(), if normal_open => ('n', line),
+            };
+            let mut line = match next {
+                ('p', Some(line)) => line,
+                ('p', None) => {
+                    priority_open = false;
+                    continue;
+                }
+                ('n', Some(line)) => line,
+                ('n', None) => {
+                    normal_open = false;
+                    continue;
+                }
+                _ => continue,
+            };
             if !line.ends_with('\n') {
                 line.push('\n');
             }
@@ -944,6 +989,165 @@ mod host_fs_transport_tests {
         assert!(
             collected.contains("hostFs") || collected.contains("\"readTextFile\":true"),
             "initialize _meta must report hostFs: {collected}"
+        );
+        drop(client_write_end);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
+    }
+
+    /// Writer that pends every write until the test opens the gate,
+    /// then captures all bytes (CLI-15: a stalled reader).
+    #[derive(Clone)]
+    struct GateWriter {
+        open: Arc<std::sync::atomic::AtomicBool>,
+        waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+        captured: Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    impl GateWriter {
+        fn open_gate(&self) {
+            self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut guard) = self.waker.lock()
+                && let Some(waker) = guard.take()
+            {
+                waker.wake();
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for GateWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.open.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(mut guard) = self.captured.lock() {
+                    guard.extend_from_slice(buf);
+                }
+                std::task::Poll::Ready(Ok(buf.len()))
+            } else {
+                if let Ok(mut guard) = self.waker.lock() {
+                    *guard = Some(cx.waker().clone());
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Provider streaming many text deltas (fills the outbound queue
+    /// with `session/update` notifications) then a clean stop.
+    struct ChattyProvider;
+
+    #[async_trait::async_trait]
+    impl primecortex_provider::Provider for ChattyProvider {
+        fn slug(&self) -> &str {
+            "chatty"
+        }
+
+        fn default_model(&self) -> &str {
+            "chatty-model"
+        }
+
+        async fn stream(
+            &self,
+            _req: primecortex_provider::CompletionRequest,
+        ) -> primecortex_types::Result<
+            std::pin::Pin<
+                Box<
+                    dyn futures::Stream<
+                            Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                        > + Send,
+                >,
+            >,
+        > {
+            use primecortex_provider::ProviderEvent;
+            let mut events: Vec<_> = (0..12)
+                .map(|i| Ok(ProviderEvent::TextDelta(format!("chunk{i} "))))
+                .collect();
+            events.push(Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }));
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    /// CLI-15: with a stalled reader filling the outbound queue with
+    /// `session/update` notifications, the final `session/prompt`
+    /// *response* must still be delivered once the reader resumes —
+    /// notifications are the droppable class, responses are not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_response_survives_full_notification_queue() {
+        use tokio::io::AsyncWriteExt as _;
+        let server = Arc::new(AcpServer::new(
+            Arc::new(ChattyProvider),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+        ));
+        let gate = GateWriter {
+            open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            waker: Arc::new(std::sync::Mutex::new(None)),
+            captured: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let captured = Arc::clone(&gate.captured);
+        let gate_handle = gate.clone();
+        let (_client_read_end, _server_write_end) = tokio::io::duplex(64 * 1024);
+        let (server_read_end, mut client_write_end) = tokio::io::duplex(64 * 1024);
+        let limits = TransportLimits {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            outbound_capacity: 4,
+        };
+        let run_server = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move {
+                serve_stdio_with_limits(srv, server_read_end, gate, limits).await
+            })
+        };
+        for line in [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"sessionId\":\"s1\",\"cwd\":\"/tmp\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"pc-s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",
+        ] {
+            client_write_end.write_all(line.as_bytes()).await.expect("write");
+            client_write_end.flush().await.expect("flush");
+            // Let each request task finish and queue its frame while
+            // the writer is still gated (sequential like a real client).
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        // Reader resumes: queued frames drain. The prompt response
+        // (id 3) must be among them even though the notification
+        // queue overflowed and dropped updates.
+        gate_handle.open_gate();
+        let mut delivered = String::new();
+        for _ in 0..100 {
+            if let Ok(guard) = captured.lock() {
+                delivered = String::from_utf8_lossy(&guard).into_owned();
+            }
+            if delivered.contains("\"id\":3") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            delivered.contains("\"id\":3") && delivered.contains("end_turn"),
+            "prompt response must survive a full notification queue: {delivered}"
         );
         drop(client_write_end);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
