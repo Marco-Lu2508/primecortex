@@ -1,0 +1,131 @@
+//! Pure safety decisions for the browser engine: SSRF fetch verdicts,
+//! irreversible-action patterns, untrusted-content framing, and
+//! snapshot geometry. Everything here is deterministic and unit-tested
+//! without a browser; the CDP reader task and the `browser.cua`
+//! executor only apply these decisions.
+
+use super::web_http::{guard_url, parse_http_url};
+
+/// Verdict for one paused CDP `Fetch` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchVerdict {
+    /// Let the request continue (`Fetch.continueRequest`).
+    Allow,
+    /// Abort the request (`Fetch.failRequest` with `Aborted`).
+    Block,
+}
+
+/// SSRF verdict for one request URL, production policy
+/// (`allow_private = false`): the same lexical guard the start URLs
+/// get (`guard_url` over `parse_http_url`), applied per-request so
+/// redirects and subresources inside Chromium are re-checked.
+///
+/// A URL `parse_http_url` rejects (non-http(s) schemes such as
+/// `ws`/`wss`/`data`/`blob`, malformed input) maps to `Block`: the
+/// guard's current scheme policy is "http/https only", and this fn
+/// deliberately invents no second policy for other schemes.
+///
+/// Honest residual: this is a URL-level guard only. A public hostname
+/// resolving to a private IP is not pinned (no DNS pinning here).
+#[must_use]
+pub(crate) fn fetch_verdict(url: &str) -> FetchVerdict {
+    fetch_verdict_with(url, false)
+}
+
+/// [`fetch_verdict`] with an explicit private-target policy. The
+/// `allow_private = true` arm exists only for the test seam
+/// (`BrowserFetchTool::for_test_allow_private` rendering loopback
+/// fixtures); production sessions always pass `false`.
+#[must_use]
+pub(crate) fn fetch_verdict_with(url: &str, allow_private: bool) -> FetchVerdict {
+    match parse_http_url(url) {
+        Ok(parsed) if guard_url(&parsed, allow_private).is_ok() => FetchVerdict::Allow,
+        _ => FetchVerdict::Block,
+    }
+}
+
+/// Label substrings (lowercase) marking a click/submit target as
+/// irreversible: submitting, paying, deleting, sending, publishing or
+/// granting. Matched case-insensitively as substrings of the resolved
+/// element's accessible name/value, so e.g. "Senden" matches "send".
+pub(crate) const IRREVERSIBLE_PATTERNS: &[&str] =
+    &["submit", "pay", "delete", "send", "publish", "grant"];
+
+/// Whether `label` names an irreversible action (see
+/// [`IRREVERSIBLE_PATTERNS`]).
+#[must_use]
+pub(crate) fn is_irreversible_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    IRREVERSIBLE_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Executor decision for one click/submit action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionGate {
+    /// Execute the action.
+    Execute,
+    /// Do not execute; report `needs_confirmation` for this action
+    /// and halt the batch.
+    NeedsConfirmation,
+}
+
+/// Gate one click/submit action by its resolved target label.
+#[must_use]
+pub(crate) fn gate_click(label: &str) -> ActionGate {
+    if is_irreversible_label(label) {
+        ActionGate::NeedsConfirmation
+    } else {
+        ActionGate::Execute
+    }
+}
+
+/// Batch-halt entries for actions after a halted index: each later
+/// action is reported `not_executed` without running (stop-on-first-
+/// error / stop-on-gate batch semantics).
+#[must_use]
+pub(crate) fn not_executed_entries(actions: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    actions
+        .iter()
+        .map(|act| {
+            let kind = act
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            serde_json::json!({"type": kind, "status": "not_executed"})
+        })
+        .collect()
+}
+
+/// Strip control characters from page-controlled text before it is
+/// returned to the model (untrusted framing). `\n` and `\t` survive:
+/// `innerText` layout and AX indentation depend on them; every other
+/// C0/C1-style control (including ESC) is dropped.
+#[must_use]
+pub(crate) fn strip_control_chars(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
+}
+
+/// Convert a `DOM.getBoxModel` content quad
+/// (`[x1,y1,x2,y2,x3,y3,x4,y4]`, CSS px) to `[x, y, w, h]`.
+/// Returns `None` for short/non-finite input instead of guessing.
+#[must_use]
+pub(crate) fn box_from_content_quad(coords: &[f64]) -> Option<[f64; 4]> {
+    if coords.len() < 8 || coords[..8].iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let (mut min_x, mut min_y) = (f64::MAX, f64::MAX);
+    let (mut max_x, mut max_y) = (f64::MIN, f64::MIN);
+    for i in 0..4 {
+        min_x = min_x.min(coords[2 * i]);
+        max_x = max_x.max(coords[2 * i]);
+        min_y = min_y.min(coords[2 * i + 1]);
+        max_y = max_y.max(coords[2 * i + 1]);
+    }
+    Some([min_x, min_y, max_x - min_x, max_y - min_y])
+}
+
+#[cfg(test)]
+#[path = "browser_guard_tests.rs"]
+mod tests;

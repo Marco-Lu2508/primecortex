@@ -237,6 +237,7 @@ impl CdpConn {
         frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
         meta_tx: watch::Sender<BrowserPageMeta>,
         diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
+        allow_private: bool,
     ) -> Arc<Self> {
         let (mut ws_sink, mut ws_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
@@ -318,6 +319,48 @@ impl CdpConn {
                                 seq,
                             })));
                         }
+                    }
+                    Some("Fetch.requestPaused") => {
+                        // SSRF interception: every request (redirects and
+                        // subresources included) is decided by the pure
+                        // guard verdict before Chromium proceeds.
+                        let Some(params) = val.get("params") else {
+                            continue;
+                        };
+                        let Some(request_id) =
+                            params.get("requestId").and_then(|v| v.as_str())
+                        else {
+                            continue;
+                        };
+                        let url = params
+                            .pointer("/request/url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let verdict = super::browser_guard::fetch_verdict_with(
+                            url,
+                            allow_private,
+                        );
+                        let reply_id = ack_next_id.fetch_add(1, Ordering::Relaxed);
+                        let reply = match verdict {
+                            super::browser_guard::FetchVerdict::Allow => {
+                                serde_json::json!({
+                                    "id": reply_id,
+                                    "method": "Fetch.continueRequest",
+                                    "params": { "requestId": request_id }
+                                })
+                            }
+                            super::browser_guard::FetchVerdict::Block => {
+                                serde_json::json!({
+                                    "id": reply_id,
+                                    "method": "Fetch.failRequest",
+                                    "params": {
+                                        "requestId": request_id,
+                                        "errorReason": "Aborted"
+                                    }
+                                })
+                            }
+                        };
+                        let _ = ack_tx.send(reply.to_string());
                     }
                     Some("Page.frameNavigated") => {
                         if let Some(frame) = val.get("params").and_then(|p| p.get("frame"))
@@ -524,6 +567,10 @@ pub(crate) struct BrowserSession {
     pub(crate) diagnostics_seen_ts: u64,
     pub(crate) agent_created_tabs: std::collections::HashSet<String>,
     pub(crate) kept_tabs: std::collections::HashSet<String>,
+    /// Per-session SSRF policy for the Fetch interceptor: `false` in
+    /// production; `true` only for the loopback-fixture test seam of
+    /// `browser.fetch`. Carried onto every tab attach of this session.
+    pub(crate) allow_private_fetch: bool,
     cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
     meta_tx: watch::Sender<BrowserPageMeta>,
@@ -550,6 +597,19 @@ impl BrowserSession {
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
         self.conn.call(method, params).await
+    }
+
+    /// Enable CDP Fetch interception on this tab: every request is
+    /// paused and decided by `browser_guard::fetch_verdict` in the
+    /// reader task. Call right after `Network.enable`, on the initial
+    /// attach and on every newly attached tab.
+    pub(crate) async fn enable_fetch_guard(&mut self) {
+        let _ = self
+            .cdp(
+                "Fetch.enable",
+                serde_json::json!({ "patterns": [{ "urlPattern": "*" }] }),
+            )
+            .await;
     }
 
     async fn start_screencast(&self) {
@@ -922,6 +982,7 @@ pub async fn web_browser_open(
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
+        false,
     );
     let mut sess = BrowserSession {
         owner: "shared".to_owned(),
@@ -942,6 +1003,7 @@ pub async fn web_browser_open(
         diagnostics_seen_ts: 0,
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
+        allow_private_fetch: false,
         cursor_tx,
         frame_tx,
         meta_tx,
@@ -949,6 +1011,7 @@ pub async fn web_browser_open(
     let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
     let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
     let _ = sess.cdp("Network.enable", serde_json::json!({})).await;
+    sess.enable_fetch_guard().await;
     let _ = sess.cdp("DOM.enable", serde_json::json!({})).await;
     let _ = sess
         .cdp("Accessibility.enable", serde_json::json!({}))
@@ -1389,17 +1452,20 @@ async fn attach_session_to_target(
     let (ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser tab ws connect: {e}")))?;
+    let allow_private = s.allow_private_fetch;
     s.conn = CdpConn::spawn(
         ws,
         s.frame_tx.clone(),
         s.meta_tx.clone(),
         Arc::clone(&s.diagnostics),
+        allow_private,
     );
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
     let _ = s.cdp("Page.enable", serde_json::json!({})).await;
     let _ = s.cdp("Runtime.enable", serde_json::json!({})).await;
     let _ = s.cdp("Network.enable", serde_json::json!({})).await;
+    s.enable_fetch_guard().await;
     let _ = s.cdp("DOM.enable", serde_json::json!({})).await;
     let _ = s.cdp("Accessibility.enable", serde_json::json!({})).await;
     let _ = s
@@ -1719,6 +1785,7 @@ impl Tool for BrowserOpenTool {
             frame_tx.clone(),
             meta_tx.clone(),
             Arc::clone(&diagnostics),
+            false,
         );
         let mut sess = BrowserSession {
             owner: ctx.session_id.clone(),
@@ -1739,12 +1806,15 @@ impl Tool for BrowserOpenTool {
             diagnostics_seen_ts: 0,
             agent_created_tabs: std::collections::HashSet::new(),
             kept_tabs: std::collections::HashSet::new(),
+        allow_private_fetch: false,
             cursor_tx,
             frame_tx,
             meta_tx,
         };
         let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
         let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
+        let _ = sess.cdp("Network.enable", serde_json::json!({})).await;
+        sess.enable_fetch_guard().await;
         let _ = sess.cdp("DOM.enable", serde_json::json!({})).await;
         let _ = sess
             .cdp("Accessibility.enable", serde_json::json!({}))
