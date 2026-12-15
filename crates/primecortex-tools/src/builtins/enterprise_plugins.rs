@@ -2079,6 +2079,33 @@ fn b64_std(bytes: &[u8]) -> String {
     out
 }
 
+/// Validate a plugin `base_url` by parsing it (never by string
+/// prefix): embedded userinfo is rejected, `https` is required,
+/// and plain `http` is allowed only for the exact loopback hosts
+/// `127.0.0.1` / `localhost` (so `http://localhost.evil.test` and
+/// `http://127.0.0.1.evil.test` do not pass).
+pub(crate) fn validate_enterprise_base_url(plugin: &str, base: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(base.trim()).map_err(|e| {
+        PrimeCortexError::InvalidInput(format!(
+            "{plugin}: invalid base_url {base:?}: {e}"
+        ))
+    })?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "{plugin}: base_url must not contain userinfo (credentials belong in the auth settings)"
+        )));
+    }
+    let host = url.host_str().unwrap_or_default();
+    match url.scheme() {
+        "https" if !host.is_empty() => Ok(url),
+        "http" if host == "127.0.0.1" || host == "localhost" => Ok(url),
+        _ => Err(PrimeCortexError::InvalidInput(format!(
+            "{plugin}: base_url must use https:// (exact loopback http://127.0.0.1 or http://localhost only; got scheme {:?} host {host:?})",
+            url.scheme()
+        ))),
+    }
+}
+
 pub(crate) async fn execute_enterprise_request(
     def: &EnterprisePluginDef,
     entry: &NativePluginEntry,
@@ -2088,23 +2115,15 @@ pub(crate) async fn execute_enterprise_request(
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value> {
     validate_auth_present(def, entry)?;
-    let base = def
+    let base_raw = def
         .base_url_field
         .and_then(|k| entry.settings.get(k))
         .map(String::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(def.default_base_url)
-        .trim_end_matches('/');
-    if !base.starts_with("https://")
-        && !base.starts_with("http://127.0.0.1")
-        && !base.starts_with("http://localhost")
-    {
-        return Err(PrimeCortexError::InvalidInput(format!(
-            "{}: base_url must use https:// (got {base})",
-            def.name
-        )));
-    }
+        .unwrap_or(def.default_base_url);
+    let base_parsed = validate_enterprise_base_url(def.name, base_raw)?;
+    let base = base_parsed.as_str().trim_end_matches('/');
     let clean_path = if path.is_empty() {
         String::new()
     } else if path.starts_with('/') {
@@ -2428,5 +2447,56 @@ mod tests {
         assert_eq!(out.content["data"]["key"], "ENG-7");
         srv.await.expect("server");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enterprise_base_url_is_parsed_not_prefix_checked() {
+        // Allowed: https anywhere, http exact loopback hosts (+ports/paths).
+        for ok in [
+            "https://api.example.com/v1",
+            "https://127.0.0.1:6443",
+            "http://127.0.0.1:8080",
+            "http://localhost:3000/base",
+            "http://localhost",
+        ] {
+            assert!(
+                validate_enterprise_base_url("demo", ok).is_ok(),
+                "must allow {ok}"
+            );
+        }
+        // Rejected: prefix look-alikes the old string check let through.
+        for bad in [
+            "http://localhost.evil.test",
+            "http://localhost.evil.test:8080",
+            "http://127.0.0.1.evil.test",
+            "http://127.0.0.10",
+            "http://example.com",
+            "ftp://example.com",
+            "https://",
+            "not a url",
+        ] {
+            assert!(
+                validate_enterprise_base_url("demo", bad).is_err(),
+                "must reject {bad}"
+            );
+        }
+        // Userinfo rejected even on https/loopback (exact host check
+        // must not be fooled by `user@host` forms either way).
+        for bad in [
+            "https://user:pass@example.com",
+            "https://example.com@evil.test",
+            "http://user@localhost:8080",
+        ] {
+            let err = validate_enterprise_base_url("demo", bad).expect_err("userinfo rejected");
+            assert!(err.to_string().contains("userinfo"), "got: {err}");
+        }
+        // Every catalog default passes its own validation.
+        for def in ENTERPRISE_PLUGINS {
+            assert!(
+                validate_enterprise_base_url(def.name, def.default_base_url).is_ok(),
+                "default base_url for {} must validate",
+                def.name
+            );
+        }
     }
 }
