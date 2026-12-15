@@ -748,8 +748,14 @@ run: min 1.50, median 2.37, max 6.10; per group medians —
 single 1.81, bulk 2.08, scan 2.39, gets 2.76, fts 3.37,
 open 5.58, contention 6.09. Every ratio below is computed
 within its own interleaved window (head-window SQLite arms).
-Raw data: `bench/cortexdb-bench/results/ab-t1g-summary.json`
-(per-invocation JSONL is reproducible with `scripts/ab.sh`).
+Compact summary: `bench/cortexdb-bench/results/ab-t1g-summary.json`
+(per-row `summaries`: row, size, engine, variant, arm → n,
+median/min/max ms/op, load1 range). Raw per-sample JSONL is
+not committed (T29 diet); reproduce it with
+`bench/cortexdb-bench/scripts/ab.sh <base-bin> <head-bin> <out> 3`
+on release binaries built at the named SHAs (`5415cad` base,
+T1G tip head) — `ab.sh` writes the same compact `summary.json`
+directly, with raw samples only in the output dir.
 
 **Bisect first (commit `7d82906`):** the T1F prefix-scan
 regression (+56%, orchestrator A/B) is commit `cc56801`
@@ -893,11 +899,15 @@ row**). Overall load1 across the final run: min 1.66, median
 medians — single 3.0, bulk 3.7, gets 5.0, scan 4.5, fts 3.7,
 open 5.0, contention 5.2 — higher than the orchestrator's
 T1G window at 2.1–2.6; every ratio below is computed within
-its own interleaved window). Raw data:
-`bench/cortexdb-bench/results/ab-t1h-samples.jsonl` (900
-rows, one JSON object per sample). The item-4 re-check
+its own interleaved window). Compact summaries (T29 diet; raw
+per-sample JSONL is not committed):
+`bench/cortexdb-bench/results/ab-t1h-summary.json` (900 samples
+collapsed to 100 per-row summaries). The item-4 re-check
 (15 samples/arm vs pre-T1G `7abab0e`) is in
-`results/ab-t1h-item4-samples.jsonl`.
+`results/ab-t1h-item4-summary.json`. Reproduce either round
+with `bench/cortexdb-bench/scripts/ab.sh <base-bin> <head-bin>
+<out> 3` on release binaries built at the named SHAs
+(T1H: base `0b07365`, head `217f761`; item-4: base `7abab0e`).
 
 ### Item 1: contention cost breakdown (before → after)
 

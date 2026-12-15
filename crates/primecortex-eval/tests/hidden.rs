@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Hidden-checker acceptance tests (Opus R4 Phase 1, pc23): the
 //! hidden variants carry no checker file and no convention text in
 //! the seed workspace (walk + string check), empty/naive workspaces

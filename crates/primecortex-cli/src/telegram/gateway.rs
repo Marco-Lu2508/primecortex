@@ -360,20 +360,16 @@ impl AgentDriver {
 impl TurnDriver for AgentDriver {
     async fn run_turn(&self, chat_id: i64, prompt: &str) -> Result<String, String> {
         let mut chats = self.chats.lock().await;
-        let slot = match chats.get_mut(&chat_id) {
-            Some(slot) => slot,
-            None => {
+        let slot = match chats.entry(chat_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let session = (self.new_session)();
                 let agent = (self.build)(session.clone());
-                chats.insert(
-                    chat_id,
-                    ChatSlot {
-                        session,
-                        agent,
-                        history: Vec::new(),
-                    },
-                );
-                chats.get_mut(&chat_id).expect("just inserted")
+                entry.insert(ChatSlot {
+                    session,
+                    agent,
+                    history: Vec::new(),
+                })
             }
         };
         let ctx = primecortex_tools::ToolContext {

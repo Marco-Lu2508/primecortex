@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Vector search behaviour: cosine top-k, prefix filter, tie-breaks,
 //! wrong-dimension and zero-vector rejection (counted in stats),
 //! query edge cases, and reopen rebuild.

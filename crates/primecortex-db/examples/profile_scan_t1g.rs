@@ -1,3 +1,5 @@
+// T29 lint policy: example binary; expect/unwrap is the failure diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T1G scan-path micro-profile: tight-loop prefix scans over a
 //! seeded 100-session x 1000-row dataset, in shapes the bench
 //! matrix does not isolate (inline vs file refs, one big frame vs

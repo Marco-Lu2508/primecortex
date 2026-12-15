@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Integration test: drive every Phase-1 built-in through the public
 //! registry against a temp workspace with fixture files and a real
 //! git repository. No network, no model — local fixtures only.

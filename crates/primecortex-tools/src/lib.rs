@@ -42,6 +42,9 @@ pub use builtins::browser_session::{
     web_browser_resize_dpr, web_browser_subscribe_cursor, web_browser_subscribe_stream,
     web_browser_switch_tab, web_browser_tabs,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use builtins::browser_session::{fake_shared_lock_for_tests, plant_fake_browser_for_tests};
 pub use builtins::enterprise_plugins::test_enterprise_plugin;
 pub use builtins::harness_config::{
     HarnessConfig, SUPPORTED_LANGUAGES, SUPPORTED_THEMES, register_harness_tools,

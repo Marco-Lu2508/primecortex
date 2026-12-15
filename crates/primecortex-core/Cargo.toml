@@ -30,3 +30,6 @@ tracing.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 regex = "1" # secret redaction patterns (redact.rs); matches tools crate pin
+
+[lints]
+workspace = true

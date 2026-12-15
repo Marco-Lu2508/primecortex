@@ -182,16 +182,16 @@ pub fn sha256_hex(data: &[u8]) -> String {
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     // hmac 0.12 accepts every key length (RFC 2104 pads/hashes the key
     // internally), so `new_from_slice` never errors in practice. The
-    // fallback chain keeps library code unwrap-free (crate rule); if
-    // every fallback failed, the final expect names the invariant —
-    // it is unreachable with hmac 0.12 for any key length.
-    let mut mac = HmacSha256::new_from_slice(key).unwrap_or_else(|_| {
-        HmacSha256::new_from_slice(b"").unwrap_or_else(|_| {
-            HmacSha256::new_from_slice(&[0u8; 64]).unwrap_or_else(|_| {
-                HmacSha256::new_from_slice(b"primecortex").expect("hmac accepts every key length")
-            })
-        })
-    });
+    // fallback chain keeps library code panic-free; if every fallback
+    // somehow failed, an empty signature is returned (the request
+    // then fails authentication upstream) instead of panicking.
+    let Ok(mut mac) = HmacSha256::new_from_slice(key)
+        .or_else(|_| HmacSha256::new_from_slice(b""))
+        .or_else(|_| HmacSha256::new_from_slice(&[0u8; 64]))
+        .or_else(|_| HmacSha256::new_from_slice(b"primecortex"))
+    else {
+        return Vec::new();
+    };
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
 }

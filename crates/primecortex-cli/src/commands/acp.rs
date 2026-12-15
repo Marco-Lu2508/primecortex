@@ -13,6 +13,9 @@ use super::*;
 // `serve` is therefore accepted (and ignored beyond
 // selecting this mode, which both spellings share).
 pub(crate) async fn cmd_acp_serve(args: &[String]) -> anyhow::Result<()> {
+    // Browser cleanup on command end (normal, error, panic unwind);
+    // lives for the whole serve loop, dropped when it returns.
+    let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let cfg = agent_config(flags.reasoning.as_deref());

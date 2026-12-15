@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Task-bank acceptance tests (Phase 3a): family/instance counts,
 //! deterministic disjoint splits, seed-builder + scorer controls
 //! (empty project and naive goal-only solutions must fail, the

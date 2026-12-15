@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end integration tests for Waves 1–4:
 //! - A2A AgentCard (`/.well-known/agent.json`) & JSON-RPC `POST /a2a`
 //! - Pure-Rust Vault CRUD, BM25 search, and real local Git bare-repo remote sync

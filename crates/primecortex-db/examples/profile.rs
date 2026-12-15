@@ -1,3 +1,5 @@
+// T29 lint policy: example binary; expect/unwrap is the failure diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Release profiling mode (T1E): phase breakdown for the T1D target
 //! rows. Microbenchmarks isolate syscall/CPU phases (flock, metadata,
 //! open, write, sync, encode, CRC, map inserts); end-to-end variants

@@ -57,6 +57,8 @@ pub mod batch;
 pub mod bench_fixtures;
 pub mod bench_harness;
 pub mod bench_score;
+#[cfg(test)]
+mod browser_cleanup_tests;
 pub mod daemon;
 pub mod doctor;
 pub mod eval;

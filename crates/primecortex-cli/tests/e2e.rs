@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! End-to-end CLI tests against the real `primecortex` binary.
 //!
 //! Every test spawns the built binary with a fresh temp `--data-dir`,

@@ -19,3 +19,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 # Shared-memory commit sequence file for lock-free catch-up checks (T1E).
 memmap2.workspace = true
+
+[lints]
+workspace = true

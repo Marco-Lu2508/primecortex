@@ -110,10 +110,14 @@ Rules:
 pub const PROFILE_FACTS_RESPONSE_FORMAT: &str = r#"{"name":"profile_facts_extraction","strict":true,"schema":{"type":"object","additionalProperties":false,"required":["facts"],"properties":{"facts":{"type":"array","maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","text","entities","importance","supersedes"],"properties":{"kind":{"type":"string","enum":["fact","preference"]},"text":{"type":"string","minLength":1,"maxLength":500},"entities":{"type":"array","maxItems":5,"items":{"type":"string","minLength":1,"maxLength":80}},"importance":{"type":"integer","minimum":1,"maximum":10},"supersedes":{"type":["string","null"]}}}}}}}"#;
 
 /// The extractor `response_format` as a JSON value.
+///
+/// Never panics: the literal is static, but a parse failure (which
+/// would mean the literal itself was edited into invalid JSON)
+/// falls back to an empty object value instead of crashing.
 #[must_use]
 pub fn profile_facts_response_format() -> serde_json::Value {
     serde_json::from_str(PROFILE_FACTS_RESPONSE_FORMAT)
-        .expect("PROFILE_FACTS_RESPONSE_FORMAT is a static literal")
+        .unwrap_or(serde_json::Value::Object(serde_json::Map::new()))
 }
 
 /// One existing fact/preference handed to the extractor for dedup:
@@ -483,9 +487,9 @@ fn extract_profile_json(stripped: &str) -> Option<serde_json::Value> {
     let open_object = stripped.find('{');
     let (open, close_char) = match (open_array, open_object) {
         (Some(a), Some(o)) if a < o => (a, ']'),
-        (Some(_), None) => (open_array.expect("checked"), ']'),
-        (Some(_), Some(_)) => (open_object.expect("checked"), '}'),
-        (None, Some(_)) => (open_object.expect("checked"), '}'),
+        (Some(_), Some(o)) => (o, '}'),
+        (Some(a), None) => (a, ']'),
+        (None, Some(o)) => (o, '}'),
         (None, None) => return None,
     };
     let close = stripped.rfind(close_char)?;

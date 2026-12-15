@@ -350,9 +350,12 @@ impl SuiteReport {
     }
 
     /// Compact JSON string of [`SuiteReport::to_json`].
+    ///
+    /// Never panics: a serialization failure on this plain-data
+    /// value falls back to the empty JSON object.
     #[must_use]
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&self.to_json()).expect("report json is plain data")
+        serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "{}".to_owned())
     }
 }
 
@@ -3290,9 +3293,12 @@ impl ScreenReport {
     }
 
     /// Compact JSON string of [`ScreenReport::to_json`].
+    ///
+    /// Never panics: a serialization failure on this plain-data
+    /// value falls back to the empty JSON object.
     #[must_use]
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(&self.to_json()).expect("report json is plain data")
+        serde_json::to_string(&self.to_json()).unwrap_or_else(|_| "{}".to_owned())
     }
 }
 

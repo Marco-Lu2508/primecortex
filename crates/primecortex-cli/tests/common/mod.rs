@@ -1,3 +1,5 @@
+// T29 lint policy: test-support module shared by integration tests.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Shared test support for integration tests that spawn the real
 //! binary as a long-running child process.
 //!

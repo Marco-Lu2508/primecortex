@@ -1,3 +1,5 @@
+// T29 lint policy: example binary; expect/unwrap is the failure diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T1F phase-split profiling for the rows T1E still lost: Full vs
 //! Normal single-put (sync share), bulk 1M phases (closure overlay,
 //! encode+CRC, snapshot cadence, write+apply derived), point gets

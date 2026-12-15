@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Full-text search behaviour: diacritic folding both directions,
 //! CJK bigrams, AND vs OR, prefix filter, top-k tie-breaks, reopen
 //! rebuild, and multi-process visibility after catch-up.

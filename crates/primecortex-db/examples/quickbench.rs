@@ -1,3 +1,5 @@
+// T29 lint policy: example binary; expect/unwrap is the failure diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Debug-run smoke benchmark: single puts, point gets, prefix scans and
 //! CRC-32C throughput. Prints ops/s lines; not a release benchmark.
 //!

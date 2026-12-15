@@ -26,3 +26,6 @@ toml.workspace = true # bank.toml parsing for the neutral harness bench bank (wo
 [dev-dependencies]
 async-trait.workspace = true
 futures.workspace = true
+
+[lints]
+workspace = true

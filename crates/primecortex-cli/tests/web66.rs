@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Wave-6.6 HTTP tests: remote-control pairing (one-time code,
 //! single-use credential), live-transcript SSE (replay + live
 //! fan-out), steer into the next turn, revoke, token gate — all

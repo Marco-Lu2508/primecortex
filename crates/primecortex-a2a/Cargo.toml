@@ -23,3 +23,6 @@ tokio.workspace = true # tokio::select! racing task execution vs cancel
 
 [dev-dependencies]
 tokio.workspace = true
+
+[lints]
+workspace = true

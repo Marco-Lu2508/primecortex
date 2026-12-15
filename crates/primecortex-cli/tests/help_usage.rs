@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! `<cmd> --help` exits 0 and prints that command's usage line
 //! (W2 integration item 1), including the commands added by the
 //! W2 merges (`learning`, `trust`, `untrust`) and the nested

@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T30 item 4 tests: `bench score` (eval-level
 //! `score_workspace`) scores solved/unsolved workspaces for one
 //! browser (form code), one code (pristine tamper) and one shell

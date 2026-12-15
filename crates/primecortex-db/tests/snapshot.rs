@@ -1,3 +1,5 @@
+// T29 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! Snapshots and hints: snapshot-open equals full-replay state,
 //! corrupt/unknown snapshots fall back with a stats flag, hint
 //! opens equal scan opens, lazy value CRC, maintainer
