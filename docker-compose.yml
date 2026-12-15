@@ -1,3 +1,15 @@
+# PrimeCortex single-container stack.
+#
+# The web port is bound to 127.0.0.1 only: reach it from this host, or
+# expose it deliberately by putting a TLS reverse proxy in front and
+# publishing the proxy's port instead. Do not publish 8765 on 0.0.0.0
+# without a token and TLS — the web API can run shell commands.
+#
+# Required env: PRIMECORTEX_WEB_TOKEN (compose refuses to interpolate
+# without it). Optional: PRIMECORTEX_PORT (host port, default 8765),
+# PRIMECORTEX_API_KEY, PRIMECORTEX_PROVIDER, PRIMECORTEX_MODEL,
+# PRIMECORTEX_BASE_URL, PRIMECORTEX_WORKSPACE.
+
 services:
   primecortex:
     build:
@@ -7,7 +19,7 @@ services:
     container_name: primecortex-web
     restart: unless-stopped
     ports:
-      - "${PRIMECORTEX_PORT:-8765}:8765"
+      - "127.0.0.1:${PRIMECORTEX_PORT:-8765}:8765"
     volumes:
       - primecortex_data:/data
       - "${PRIMECORTEX_WORKSPACE:-.}:/workspace"
@@ -17,7 +29,7 @@ services:
       PRIMECORTEX_API_KEY: "${PRIMECORTEX_API_KEY:-}"
       PRIMECORTEX_MODEL: "${PRIMECORTEX_MODEL:-}"
       PRIMECORTEX_PROFILE: "${PRIMECORTEX_PROFILE:-smart}"
-      PRIMECORTEX_WEB_TOKEN: "${PRIMECORTEX_WEB_TOKEN:-}"
+      PRIMECORTEX_WEB_TOKEN: ${PRIMECORTEX_WEB_TOKEN:?set PRIMECORTEX_WEB_TOKEN}
       SSL_CERT_FILE: "${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
 
 volumes:
