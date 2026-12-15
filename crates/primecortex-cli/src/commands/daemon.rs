@@ -41,9 +41,7 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
                         "daemon already running (pid {}) — stop it first to restart",
                         pid
                     ),
-                    None => println!(
-                        "daemon already running — stop it first to restart"
-                    ),
+                    None => println!("daemon already running — stop it first to restart"),
                 }
                 return Ok(());
             }

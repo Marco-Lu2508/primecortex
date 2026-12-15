@@ -70,8 +70,14 @@ async fn assert_reaped(pid: u32, profile: &PathBuf) {
     if alive {
         kill_pid(pid);
     }
-    assert!(!alive, "fake browser child pid {pid} still alive after command end");
-    assert!(!dir_exists, "ephemeral profile dir {profile:?} still exists");
+    assert!(
+        !alive,
+        "fake browser child pid {pid} still alive after command end"
+    );
+    assert!(
+        !dir_exists,
+        "ephemeral profile dir {profile:?} still exists"
+    );
 }
 
 /// `repl` with EOF stdin ends immediately; its browser guard must
@@ -80,9 +86,7 @@ async fn assert_reaped(pid: u32, profile: &PathBuf) {
 /// and this test would hang — run it non-interactively, as CI does.)
 #[tokio::test(flavor = "multi_thread")]
 async fn repl_end_closes_browser_sessions() {
-    let _lock = primecortex_tools::fake_shared_lock_for_tests()
-        .lock()
-        .await;
+    let _lock = primecortex_tools::fake_shared_lock_for_tests().lock().await;
     let key = uniq("repl");
     let profile = temp_profile(&key);
     let pid = primecortex_tools::plant_fake_browser_for_tests(&key, Some(profile.clone()))
@@ -111,9 +115,7 @@ async fn repl_end_closes_browser_sessions() {
 /// browser guard (+ explicit close) must reap every session.
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_run_end_closes_browser_sessions() {
-    let _lock = primecortex_tools::fake_shared_lock_for_tests()
-        .lock()
-        .await;
+    let _lock = primecortex_tools::fake_shared_lock_for_tests().lock().await;
     let key = uniq("daemon");
     let profile = temp_profile(&key);
     let pid = primecortex_tools::plant_fake_browser_for_tests(&key, Some(profile.clone()))
