@@ -1997,4 +1997,119 @@ mod migration_tests {
         drop(fresh);
         let _ = std::fs::remove_dir_all(format!("{}.cdb", path.display()));
     }
+
+    /// Synthetic media payload (alphabet bytes, one padding char).
+    const MEDIA_PAYLOAD: &str =
+        "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVphYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ejAxMjM0NTY3ODk=";
+
+    use primecortex_types::ContentPart;
+
+    fn media_session() -> Session {
+        Session::new_draft("fake", "fake-model", "/tmp")
+    }
+
+    fn media_transcript() -> Vec<Message> {
+        vec![Message::user_with_parts(vec![
+            ContentPart::Text {
+                text: "look at this".into(),
+            },
+            ContentPart::Media {
+                mime_type: "image/png".into(),
+                data_base64: MEDIA_PAYLOAD.into(),
+                filename: Some("shot.png".into()),
+            },
+        ])]
+    }
+
+    fn raw_message_bytes(store: &SessionStore, id: uuid::Uuid, seq: u64) -> Vec<u8> {
+        use crate::session_store::api::{T_MESSAGES, message_key};
+        store
+            .db
+            .get(T_MESSAGES, &message_key(&id.to_string(), seq))
+            .expect("db get")
+            .expect("stored row")
+    }
+
+    #[test]
+    fn strip_policy_stores_placeholder_without_media_bytes() {
+        let store = SessionStore::in_memory()
+            .expect("store")
+            .with_media_policy(MediaPolicy::Strip);
+        let s = media_session();
+        let msgs = media_transcript();
+        store.save(&s, &msgs).expect("save");
+        let (_, back) = store.load(s.id).expect("load");
+        let text = back[0].plain_text();
+        assert!(
+            text.contains("[media stripped: image/png · shot.png · 62 bytes · sha256:4cd9b5ccaa6ec2f1]"),
+            "placeholder with mime/size/digest: {text}"
+        );
+        assert!(
+            !back[0]
+                .content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Media { .. })),
+            "loaded transcript must carry no media part"
+        );
+        // The raw stored bytes contain no fragment of the payload.
+        let raw = raw_message_bytes(&store, s.id, 0);
+        let raw_text = String::from_utf8_lossy(&raw);
+        assert!(
+            !raw_text.contains(&MEDIA_PAYLOAD[..32]),
+            "stored bytes must not contain the media payload fragment"
+        );
+        assert!(raw_text.contains("media stripped"));
+        // Caller history is never mutated by a stripped save.
+        assert!(matches!(
+            msgs[0].content[1],
+            ContentPart::Media { .. }
+        ));
+    }
+
+    #[test]
+    fn keep_policy_round_trips_media_byte_identical() {
+        let store = SessionStore::in_memory().expect("store");
+        let s = media_session();
+        let msgs = media_transcript();
+        store.save(&s, &msgs).expect("save");
+        let (_, back) = store.load(s.id).expect("load");
+        assert_eq!(back, msgs, "Keep must round-trip media unchanged");
+    }
+
+    #[test]
+    fn strip_policy_save_twice_stores_identical_bytes() {
+        let store = SessionStore::in_memory()
+            .expect("store")
+            .with_media_policy(MediaPolicy::Strip);
+        let s = media_session();
+        let msgs = media_transcript();
+        store.save(&s, &msgs).expect("save1");
+        let first = raw_message_bytes(&store, s.id, 0);
+        store.save(&s, &msgs).expect("save2");
+        let second = raw_message_bytes(&store, s.id, 0);
+        assert_eq!(first, second, "strip must be idempotent across saves");
+        let plain = vec![Message::user("no media here")];
+        store.save(&s, &plain).expect("save plain");
+        let (_, back) = store.load(s.id).expect("load plain");
+        assert_eq!(back, plain, "non-media messages untouched under Strip");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_tightens_preexisting_cdb_dir_to_0700() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = temp_path("dir-mode");
+        let cdb_dir = std::path::PathBuf::from(format!("{}.cdb", path.display()));
+        std::fs::create_dir_all(&cdb_dir).expect("pre-create cdb dir");
+        std::fs::set_permissions(&cdb_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("set 0755");
+        let store = SessionStore::open(&path).expect("open");
+        let mode = std::fs::metadata(&cdb_dir)
+            .expect("cdb meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, ".cdb dir must be tightened to 0700 on open");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&cdb_dir);
+    }
 }

@@ -6,6 +6,7 @@ use primecortex_types::{Message, PrimeCortexError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::media_policy::MediaPolicy;
 use super::migrate;
 use super::search::message_search_text;
 use super::state::{Counters, LedgerEntry, StoredSessionMeta};
@@ -164,6 +165,9 @@ pub struct SessionStore {
     pub(crate) legacy_path: Option<PathBuf>,
     /// Temp db dir of an ephemeral store, removed best-effort on drop.
     pub(crate) tmp_dir: Option<PathBuf>,
+    /// Media persistence policy for future saves (default `Keep`;
+    /// see [`super::media_policy`]).
+    pub(crate) media_policy: MediaPolicy,
 }
 
 impl Drop for SessionStore {
@@ -206,6 +210,7 @@ impl SessionStore {
             db,
             legacy_path: Some(path.to_path_buf()),
             tmp_dir: None,
+            media_policy: MediaPolicy::Keep,
         })
     }
 
@@ -221,6 +226,7 @@ impl SessionStore {
             db,
             legacy_path: None,
             tmp_dir: Some(dir),
+            media_policy: MediaPolicy::Keep,
         })
     }
 

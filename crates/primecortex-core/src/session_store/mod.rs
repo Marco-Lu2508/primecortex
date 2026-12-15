@@ -29,6 +29,7 @@ pub mod injections;
 pub mod ledger;
 pub mod ledger_ops;
 pub mod legacy;
+pub mod media_policy;
 pub mod migrate;
 pub mod migrate_verify;
 pub mod power;
@@ -38,6 +39,7 @@ pub mod search;
 pub mod state;
 
 pub use api::SessionStore;
+pub use media_policy::{MediaPolicy, strip_media_for_storage};
 pub use holdout::{
     HOLDOUT_COVERAGE_MIN_ASSIGNED_SESSIONS, HOLDOUT_EXTENSION_TOTAL_SESSIONS,
     HOLDOUT_FIRST_LOOK_SESSIONS, HOLDOUT_MIN_ELIGIBLE_FRACTION,
