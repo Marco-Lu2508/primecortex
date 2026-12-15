@@ -1237,7 +1237,7 @@ mod tests {
         // truncated while inflating; extracted text stays bounded.
         let inner = format!(
             "BT /F1 12 Tf ({}) Tj ET",
-            "z".repeat(MAX_PDF_STREAM_BYTES + 1_000)
+            "z".repeat(MAX_PDF_STREAM_BYTES + 1_000_000)
         );
         let compressed = compress_to_vec_zlib(inner.as_bytes(), 6);
         let mut pdf = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n".to_vec();
