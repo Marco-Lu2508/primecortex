@@ -421,6 +421,25 @@ async fn handle_live_ws(
                         }
                     }
                 }
+                LiveServerEvent::Usage {
+                    prompt_tokens,
+                    completion_tokens,
+                    cached_tokens,
+                    total_tokens,
+                } => {
+                    // PROV-24 (smallest cross-scope change): surface
+                    // billed Live usage to the UI instead of dropping
+                    // it; budget debiting stays with the WEB area.
+                    let _ = ui_tx_ev
+                        .send(serde_json::json!({
+                            "type": "usage",
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "cached_tokens": cached_tokens,
+                            "total_tokens": total_tokens,
+                        }))
+                        .await;
+                }
                 LiveServerEvent::ToolCall(calls) => {
                     let mut responses = Vec::with_capacity(calls.len());
                     for call in calls {

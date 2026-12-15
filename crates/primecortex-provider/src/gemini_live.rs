@@ -416,6 +416,94 @@ pub enum LiveServerEvent {
     GoAway {
         time_left: Option<String>,
     },
+    /// Billed usage reported in `usageMetadata` (PROV-24): Live
+    /// sessions are metered per token/minute, so consumers must
+    /// debit budget/ledger from these counts instead of running
+    /// unaccounted. `completion_tokens` includes thought tokens
+    /// when reported (same rule as the Gemini chat wire, D10);
+    /// absent fields stay `None`, never fabricated zeros.
+    Usage {
+        prompt_tokens: Option<u64>,
+        completion_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    },
+}
+
+/// Running totals folded from [`LiveServerEvent::Usage`] events
+/// (PROV-24): feed every event through
+/// [`LiveUsageAccounting::observe`] and debit budgets/ledgers
+/// from [`LiveUsageTotals`]. Saturating sums; absent fields in
+/// an event contribute nothing (unknown ≠ zero spend).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LiveUsageTotals {
+    /// Summed prompt tokens.
+    pub prompt_tokens: u64,
+    /// Summed completion (incl. thought) tokens.
+    pub completion_tokens: u64,
+    /// Summed cached-input tokens.
+    pub cached_tokens: u64,
+    /// Summed provider-reported total tokens, when reported.
+    pub total_tokens: u64,
+    /// Usage events folded so far.
+    pub usage_events: u64,
+}
+
+/// Accumulates [`LiveServerEvent::Usage`] counts for one session.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LiveUsageAccounting {
+    totals: LiveUsageTotals,
+}
+
+impl LiveUsageAccounting {
+    /// New empty accounting.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            totals: LiveUsageTotals {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
+                total_tokens: 0,
+                usage_events: 0,
+            },
+        }
+    }
+
+    /// Fold one event (non-Usage events are ignored).
+    pub fn observe(&mut self, event: &LiveServerEvent) {
+        if let LiveServerEvent::Usage {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            total_tokens,
+        } = event
+        {
+            self.totals.usage_events = self.totals.usage_events.saturating_add(1);
+            self.totals.prompt_tokens = self
+                .totals
+                .prompt_tokens
+                .saturating_add(prompt_tokens.unwrap_or(0));
+            self.totals.completion_tokens = self
+                .totals
+                .completion_tokens
+                .saturating_add(completion_tokens.unwrap_or(0));
+            self.totals.cached_tokens = self
+                .totals
+                .cached_tokens
+                .saturating_add(cached_tokens.unwrap_or(0));
+            self.totals.total_tokens = self
+                .totals
+                .total_tokens
+                .saturating_add(total_tokens.unwrap_or(0));
+        }
+    }
+
+    /// Accumulated totals so far.
+    #[must_use]
+    pub const fn totals(&self) -> LiveUsageTotals {
+        self.totals
+    }
 }
 
 /// Parse one JSON frame received from the Gemini Live WebSocket server.
@@ -524,6 +612,43 @@ pub fn parse_server_frame(v: &serde_json::Value) -> Vec<LiveServerEvent> {
             .map(ToOwned::to_owned);
         out.push(LiveServerEvent::GoAway { time_left });
     }
+    // PROV-24: billed usage — Live frames carry usageMetadata
+    // alongside serverContent/toolCall frames; emit it whenever
+    // any field is present so sessions are never unaccounted.
+    if let Some(u) = v.get("usageMetadata") {
+        let tok = |key: &str| u.get(key).and_then(|x| x.as_u64());
+        let completion_tokens = match (tok("candidatesTokenCount"), tok("thoughtsTokenCount")) {
+            (Some(c), Some(t)) => Some(c.saturating_add(t)),
+            (Some(c), None) => Some(c),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+        let usage = LiveServerEvent::Usage {
+            prompt_tokens: tok("promptTokenCount"),
+            completion_tokens,
+            cached_tokens: tok("cachedContentTokenCount"),
+            total_tokens: tok("totalTokenCount"),
+        };
+        let any = matches!(
+            &usage,
+            LiveServerEvent::Usage {
+                prompt_tokens: Some(_),
+                ..
+            } | LiveServerEvent::Usage {
+                completion_tokens: Some(_),
+                ..
+            } | LiveServerEvent::Usage {
+                cached_tokens: Some(_),
+                ..
+            } | LiveServerEvent::Usage {
+                total_tokens: Some(_),
+                ..
+            }
+        );
+        if any {
+            out.push(usage);
+        }
+    }
     out
 }
 
@@ -602,14 +727,24 @@ impl GeminiLiveSession {
             req.headers_mut().insert("Authorization", hv);
         }
 
-        let (mut ws, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live WS connect: {e}")))?;
+        // PROV-24/D5: WS connect + setup are time-bounded so a
+        // silent endpoint cannot hang session setup forever.
+        let (mut ws, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio_tungstenite::connect_async(req),
+        )
+        .await
+        .map_err(|_| PrimeCortexError::Provider("Gemini Live WS connect timed out".into()))?
+        .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live WS connect: {e}")))?;
 
         let setup_json = build_setup_frame(&cfg).to_string();
-        ws.send(WsMessage::Text(setup_json.into()))
-            .await
-            .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live setup send: {e}")))?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            ws.send(WsMessage::Text(setup_json.into())),
+        )
+        .await
+        .map_err(|_| PrimeCortexError::Provider("Gemini Live setup send timed out".into()))?
+        .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live setup send: {e}")))?;
 
         let (mut ws_write, mut ws_read) = ws.split();
         let (out_tx, mut out_rx) = mpsc::channel::<serde_json::Value>(64);
@@ -931,6 +1066,49 @@ mod tests {
                 .starts_with("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=")
         );
         assert_eq!(api_cfg.setup_model_resource(), "models/gemini-4-live");
+    }
+
+    #[test]
+    fn parse_server_frame_emits_usage_metadata_and_accounting_folds_it() {
+        // PROV-24 regression.
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":900,"candidatesTokenCount":40,"thoughtsTokenCount":5,"cachedContentTokenCount":700,"totalTokenCount":945}}"#,
+        )
+        .expect("json");
+        let events = parse_server_frame(&v);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            LiveServerEvent::Usage {
+                prompt_tokens: Some(900),
+                completion_tokens: Some(45),
+                cached_tokens: Some(700),
+                total_tokens: Some(945),
+            }
+        )), "usageMetadata must surface: {events:?}");
+        let mut acct = LiveUsageAccounting::new();
+        for e in &events {
+            acct.observe(e);
+        }
+        acct.observe(&LiveServerEvent::Usage {
+            prompt_tokens: Some(100),
+            completion_tokens: None,
+            cached_tokens: None,
+            total_tokens: None,
+        });
+        let t = acct.totals();
+        assert_eq!(t.usage_events, 2);
+        assert_eq!(t.prompt_tokens, 1000);
+        assert_eq!(t.completion_tokens, 45);
+        assert_eq!(t.cached_tokens, 700);
+        assert_eq!(t.total_tokens, 945);
+        // No usageMetadata -> no Usage event (never fabricated).
+        let plain: serde_json::Value =
+            serde_json::from_str(r#"{"setupComplete":{}}"#).expect("json");
+        assert!(
+            parse_server_frame(&plain)
+                .iter()
+                .all(|e| !matches!(e, LiveServerEvent::Usage { .. }))
+        );
     }
 
     #[test]
