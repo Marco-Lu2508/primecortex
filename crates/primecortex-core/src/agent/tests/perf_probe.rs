@@ -58,7 +58,7 @@ impl Provider for PerfProvider {
 
 #[tokio::test]
 async fn perf_probe_1000_message_session_steps_per_second() {
-    const STEPS: usize = 8;
+    const STEPS: usize = 24;
     let filler = "wort ".repeat(80); // ~400 chars per message
     let mut history: Vec<Message> = Vec::with_capacity(1000);
     history.push(Message::system("Du bist PrimeCortex."));
