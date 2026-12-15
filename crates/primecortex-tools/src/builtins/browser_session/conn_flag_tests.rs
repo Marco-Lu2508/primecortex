@@ -112,7 +112,14 @@ async fn fetch_guard_flag_flip_after_spawn_changes_verdict() {
         height: 800,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let conn = CdpConn::spawn(ws, frame_tx, meta_tx, diagnostics, Arc::clone(&flag));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx,
+        meta_tx,
+        diagnostics,
+        Arc::clone(&flag),
+        Arc::new(PrivateOriginAllowlist::default()),
+    );
 
     // Production default at spawn: loopback target is blocked.
     let reply = request_paused(&mut fake, "req-1", "http://127.0.0.1:9/x").await;
@@ -160,5 +167,46 @@ async fn session_setter_flips_the_reader_guard() {
     let reply = request_paused(&mut fake, "req-session-2", "http://127.0.0.1:9/x").await;
     assert_blocked(&reply);
     let _ = web_browser_close("shared");
+    fake.server_task.abort();
+}
+
+/// Item 6: with the production flag off, the reader allows only
+/// the exact allowlisted origin — other ports and the `localhost`
+/// spelling of the same service stay blocked.
+#[tokio::test]
+async fn fetch_guard_honours_exact_origin_allowlist() {
+    let flag = allow_private_fetch_flag(false);
+    let allowlist =
+        Arc::new(PrivateOriginAllowlist::from_origin("http://127.0.0.1:9").expect("origin parses"));
+    let (ws_url, mut fake) = start_fake_cdp().await;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect fake cdp");
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: "https://example.invalid/".to_owned(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx,
+        meta_tx,
+        diagnostics,
+        Arc::clone(&flag),
+        allowlist,
+    );
+
+    let reply = request_paused(&mut fake, "req-allow-1", "http://127.0.0.1:9/x").await;
+    assert_continued(&reply);
+    // Redirect-style hop to a different private origin: blocked.
+    let reply = request_paused(&mut fake, "req-allow-2", "http://127.0.0.1:10/x").await;
+    assert_blocked(&reply);
+    let reply = request_paused(&mut fake, "req-allow-3", "http://localhost:9/x").await;
+    assert_blocked(&reply);
+
+    drop(conn);
     fake.server_task.abort();
 }

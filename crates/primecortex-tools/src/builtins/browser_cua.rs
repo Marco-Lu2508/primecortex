@@ -10,9 +10,10 @@
 //!   `reload`, `new_tab`, `switch_tab`, `close_tab`, `list_tabs`, `dismiss_cookies`,
 //!   `mark_handoff`, `wait`, `get_state`, `screenshot`), always gliding the visible Bezier mouse.
 
+use super::browser_allowlist::resolve_browser_allowlist;
 use super::browser_guard::{ActionGate, gate_click, not_executed_entries, strip_control_chars};
 use super::path::resolve_confined;
-use super::web_http::{guard_url, parse_http_url};
+use super::web_http::{guard_url_with_allowlist, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
@@ -23,7 +24,7 @@ use super::browser_session::{
     BrowserSession, attach_refs_by_name, detect_captcha_challenge, eval_in_oopif_target,
     eval_string, find_iframe_viewport_offset, handle_consent_banner, human_click_opts, human_drag,
     human_move_mouse, human_scroll_at, human_type, lookup_web_browser, web_browser_close_tab,
-    web_browser_new_tab, web_browser_open, web_browser_switch_tab, web_browser_tabs,
+    web_browser_new_tab, web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
 };
 
 /// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
@@ -1196,6 +1197,7 @@ impl Tool for BrowserCuaTool {
             .unwrap_or(false);
 
         // Ensure shared live browser is running (reuses existing persistent profile + visible UI stream).
+        let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         let first_url = actions.first().and_then(|a| {
             let t = a.get("type").and_then(|v| v.as_str())?;
             if t == "open" || t == "goto" {
@@ -1207,9 +1209,17 @@ impl Tool for BrowserCuaTool {
         let just_opened = if lookup_web_browser("shared").is_err() {
             if let Some(u) = first_url {
                 let parsed = parse_http_url(u)?;
-                guard_url(&parsed, false)?;
+                guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
             }
-            web_browser_open("shared", first_url, None, 1280, 800).await?;
+            web_browser_open_with(
+                "shared",
+                first_url,
+                None,
+                1280,
+                800,
+                std::sync::Arc::clone(&private_allowlist),
+            )
+            .await?;
             true
         } else {
             false
@@ -1253,7 +1263,7 @@ impl Tool for BrowserCuaTool {
                     let url = action_field(act, "url").and_then(|v| v.as_str());
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
-                        guard_url(&parsed, false)?;
+                        guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                     }
                     let tabs = web_browser_new_tab("shared", url).await?;
                     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1332,7 +1342,7 @@ impl Tool for BrowserCuaTool {
                     let url = action_field(act, "url").and_then(|v| v.as_str());
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
-                        guard_url(&parsed, false)?;
+                        guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                         // Avoid losing in-progress form/quiz state if the tab is already on this exact URL.
                         let cur_url = eval_string(&mut sess, "location.href")
                             .await

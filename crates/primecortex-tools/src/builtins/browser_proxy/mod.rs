@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 mod policy;
 mod transport;
 
+use crate::builtins::browser_allowlist::PrivateOriginAllowlist;
 use crate::builtins::web_http::{DnsResolver, SystemResolver};
 use policy::{Decision, decide, resolve_and_validate};
 use transport::{connect_validated, forward_head, read_head};
@@ -66,9 +67,14 @@ impl Drop for ProxyHandle {
 impl BrowserProxy {
     /// Start a proxy on `127.0.0.1:0` with the system resolver.
     /// `allow_private = false` is the production SSRF policy;
-    /// `true` is the loopback-fixture test seam only.
-    pub(crate) fn start(allow_private: bool) -> Result<(SocketAddr, ProxyHandle)> {
-        Self::start_with_resolver(allow_private, Arc::new(SystemResolver))
+    /// `true` is the loopback-fixture test seam only. The
+    /// exact-origin allowlist additionally lets listed private
+    /// origins through (see `browser_allowlist`).
+    pub(crate) fn start(
+        allow_private: bool,
+        allowlist: Arc<PrivateOriginAllowlist>,
+    ) -> Result<(SocketAddr, ProxyHandle)> {
+        Self::start_with_resolver(allow_private, Arc::new(SystemResolver), allowlist)
     }
 
     /// Start with an injected resolver (tests map names to fixture
@@ -76,6 +82,7 @@ impl BrowserProxy {
     pub(crate) fn start_with_resolver(
         allow_private: bool,
         resolver: Arc<dyn DnsResolver>,
+        allowlist: Arc<PrivateOriginAllowlist>,
     ) -> Result<(SocketAddr, ProxyHandle)> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| PrimeCortexError::Tool(format!("browser proxy: bind 127.0.0.1: {e}")))?;
@@ -100,9 +107,17 @@ impl BrowserProxy {
                         accepted = listener.accept() => match accepted {
                             Ok((stream, _)) => {
                                 let resolver = Arc::clone(&resolver);
+                                let allowlist = Arc::clone(&allowlist);
                                 let conn_cancel = cancel.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, allow_private, resolver, conn_cancel).await;
+                                    handle_connection(
+                                        stream,
+                                        allow_private,
+                                        resolver,
+                                        allowlist,
+                                        conn_cancel,
+                                    )
+                                    .await;
                                 });
                             }
                             Err(_) => continue,
@@ -152,6 +167,7 @@ async fn handle_connection(
     mut client: TcpStream,
     allow_private: bool,
     resolver: Arc<dyn DnsResolver>,
+    allowlist: Arc<PrivateOriginAllowlist>,
     cancel: CancellationToken,
 ) {
     let parsed = match read_head(&mut client).await {
@@ -161,19 +177,29 @@ async fn handle_connection(
             return;
         }
     };
-    let decision = match decide(&parsed.method, &parsed.target, allow_private) {
+    let decision = match decide(&parsed.method, &parsed.target, allow_private, &allowlist) {
         Ok(d) => d,
         Err(status) => {
             respond(&mut client, status).await;
             return;
         }
     };
-    let (host, port) = match &decision {
-        Decision::Connect { host, port } | Decision::Forward { host, port, .. } => {
-            (host.clone(), *port)
-        }
+    let (host, port, scheme) = match &decision {
+        Decision::Connect { host, port, scheme }
+        | Decision::Forward {
+            host, port, scheme, ..
+        } => (host.clone(), *port, scheme.clone()),
     };
-    let addrs = match resolve_and_validate(&host, port, allow_private, resolver.as_ref()).await {
+    let addrs = match resolve_and_validate(
+        &host,
+        port,
+        &scheme,
+        allow_private,
+        &allowlist,
+        resolver.as_ref(),
+    )
+    .await
+    {
         Ok(a) => a,
         Err(e) => {
             respond(&mut client, status_for(&e)).await;

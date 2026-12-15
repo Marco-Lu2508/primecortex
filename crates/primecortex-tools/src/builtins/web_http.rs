@@ -473,6 +473,22 @@ pub(crate) fn guard_url(url: &reqwest::Url, allow_private: bool) -> Result<()> {
     Ok(())
 }
 
+/// [`guard_url`] plus the exact-origin private allowlist: a URL
+/// whose origin matches (`scheme://host:port`, see
+/// `browser_allowlist`) passes even when the host/port policy
+/// would refuse it. Everything else goes through the normal
+/// guard, so an empty allowlist changes nothing.
+pub(crate) fn guard_url_with_allowlist(
+    url: &reqwest::Url,
+    allow_private: bool,
+    allowlist: &crate::builtins::browser_allowlist::PrivateOriginAllowlist,
+) -> Result<()> {
+    if allow_private || allowlist.allows_url(url) {
+        return Ok(());
+    }
+    guard_url(url, false)
+}
+
 /// Whether `host` (a URL host string) names a non-public target:
 /// `localhost` and friends, or a literal IP that is not global.
 pub(crate) fn is_blocked_host(host: &str) -> bool {

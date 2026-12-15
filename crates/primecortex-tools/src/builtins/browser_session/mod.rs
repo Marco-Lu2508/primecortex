@@ -38,6 +38,7 @@ pub(crate) use tokio::net::TcpStream;
 pub(crate) use tokio::sync::{mpsc, oneshot, watch};
 pub(crate) use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
+pub(crate) use super::browser_allowlist::{PrivateOriginAllowlist, resolve_browser_allowlist};
 pub(crate) use super::browser_cdp::{
     chromium_argv, chromium_env, ephemeral_profile_dir, extract_rendered_text, free_port,
 };
@@ -48,7 +49,7 @@ pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
     optional_bool, optional_string, optional_usize, required_string, resolve_confined,
 };
-pub(crate) use super::web_http::{guard_url, parse_http_url};
+pub(crate) use super::web_http::{guard_url_with_allowlist, parse_http_url};
 pub(crate) use crate::{Tool, ToolContext};
 
 mod banner;
@@ -92,6 +93,7 @@ pub use view::{
     web_browser_cursor_at, web_browser_resize, web_browser_resize_dpr,
     web_browser_subscribe_cursor, web_browser_subscribe_stream,
 };
+pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
 
 pub(crate) use banner::handle_consent_banner;

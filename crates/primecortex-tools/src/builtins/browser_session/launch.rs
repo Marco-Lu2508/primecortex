@@ -147,6 +147,7 @@ pub(crate) async fn ensure_x11_display() -> Option<String> {
 /// `browser.open_profile` (persistent): spawn Chromium on `profile_path`,
 /// attach with Fetch SSRF guard, register under `key`, return the
 /// session summary. `profile_name` is `Some` only for persistent profiles.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn launch_isolated_session(
     ctx: &ToolContext,
     key: &str,
@@ -155,12 +156,13 @@ pub(crate) async fn launch_isolated_session(
     ephemeral_dir: Option<PathBuf>,
     initial_url: Option<String>,
     profile_name: Option<&str>,
+    private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<ToolOutput> {
     let port = free_port().await?;
     let chromium = find_chromium_binary()?;
     let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
-    let (proxy_addr, proxy_handle) = BrowserProxy::start(false)?;
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(false, Arc::clone(&private_allowlist))?;
     let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if stealth {
@@ -219,6 +221,7 @@ pub(crate) async fn launch_isolated_session(
         meta_tx.clone(),
         Arc::clone(&diagnostics),
         Arc::clone(&allow_private_fetch),
+        Arc::clone(&private_allowlist),
     );
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
@@ -242,6 +245,7 @@ pub(crate) async fn launch_isolated_session(
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
+        private_allowlist,
         cursor_tx,
         frame_tx,
         meta_tx,

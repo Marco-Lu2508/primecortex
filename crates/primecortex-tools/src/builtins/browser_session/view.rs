@@ -124,6 +124,7 @@ pub(crate) async fn attach_session_to_target(
         s.meta_tx.clone(),
         Arc::clone(&s.diagnostics),
         Arc::clone(&s.allow_private_fetch),
+        Arc::clone(&s.private_allowlist),
     );
     s.active_target_id = target_id.to_owned();
     s.refs.clear();

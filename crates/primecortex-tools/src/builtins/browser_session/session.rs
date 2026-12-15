@@ -48,6 +48,12 @@ pub(crate) struct BrowserSession {
     /// of truth): flip it through [`BrowserSession::set_allow_private_fetch`]
     /// and the reader applies the new value from the next paused request.
     pub(crate) allow_private_fetch: AllowPrivateFetch,
+    /// Exact-origin private-target allowlist for this session,
+    /// fixed at launch (registration for the owning tool session,
+    /// else `PRIMECORTEX_BROWSER_ALLOW_ORIGINS`, else empty) and
+    /// shared into every CDP reader attach and the filtering
+    /// proxy, so all decision points consult the same origins.
+    pub(crate) private_allowlist: Arc<PrivateOriginAllowlist>,
     pub(crate) cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     pub(crate) frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
     pub(crate) meta_tx: watch::Sender<BrowserPageMeta>,
@@ -288,12 +294,14 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let allow_private_fetch = allow_private_fetch_flag(false);
+    let private_allowlist = Arc::new(PrivateOriginAllowlist::default());
     let conn = CdpConn::spawn(
         ws,
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
         Arc::clone(&allow_private_fetch),
+        Arc::clone(&private_allowlist),
     );
     let sess = BrowserSession {
         proxy: None,
@@ -317,6 +325,7 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
+        private_allowlist,
         cursor_tx,
         frame_tx,
         meta_tx,

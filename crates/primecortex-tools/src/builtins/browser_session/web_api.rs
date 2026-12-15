@@ -37,12 +37,37 @@ pub async fn web_browser_list() -> Vec<BrowserSessionInfo> {
 
 /// Open (or reuse) a shared Human + Agent stealth Chromium session from the Web UI.
 /// Uses a persistent `profile_dir` so logins, cookies, and sessions survive restarts.
+/// The private-origin allowlist resolves from the env var only (no
+/// tool session is attached to the Web UI entry point).
 pub async fn web_browser_open(
     id: &str,
     initial_url: Option<&str>,
     profile_dir: Option<&std::path::Path>,
     width: u32,
     height: u32,
+) -> Result<BrowserSessionInfo> {
+    let private_allowlist = resolve_browser_allowlist(&[])?;
+    web_browser_open_with(
+        id,
+        initial_url,
+        profile_dir,
+        width,
+        height,
+        private_allowlist,
+    )
+    .await
+}
+
+/// [`web_browser_open`] with an explicit private-origin allowlist
+/// (resolved by the calling tool from its tool session). An
+/// existing session keeps the allowlist it was launched with.
+pub(crate) async fn web_browser_open_with(
+    id: &str,
+    initial_url: Option<&str>,
+    profile_dir: Option<&std::path::Path>,
+    width: u32,
+    height: u32,
+    private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<BrowserSessionInfo> {
     let w = width.clamp(640, 1920);
     let h = height.clamp(480, 1200);
@@ -97,7 +122,7 @@ pub async fn web_browser_open(
         reclaim_stale_profile_locks(&profile_path).await;
     }
     let chromium_str = chromium.to_string_lossy().into_owned();
-    let (proxy_addr, proxy_handle) = BrowserProxy::start(false)?;
+    let (proxy_addr, proxy_handle) = BrowserProxy::start(false, Arc::clone(&private_allowlist))?;
     let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if x11_display.is_some() {
@@ -174,6 +199,7 @@ pub async fn web_browser_open(
         meta_tx.clone(),
         Arc::clone(&diagnostics),
         Arc::clone(&allow_private_fetch),
+        Arc::clone(&private_allowlist),
     );
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
@@ -197,6 +223,7 @@ pub async fn web_browser_open(
         agent_created_tabs: std::collections::HashSet::new(),
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
+        private_allowlist,
         cursor_tx,
         frame_tx,
         meta_tx,
