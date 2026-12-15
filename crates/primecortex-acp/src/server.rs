@@ -122,6 +122,12 @@ pub type EventSink = Arc<dyn Fn(AcpEvent) + Send + Sync>;
 /// JSON to stdout; in-process tests attach a recorder.
 pub type WireWriter = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
+/// Default bound for one permission round-trip over the wire
+/// (600 s): a host that never answers must not hang the turn — and
+/// with it the whole ACP process — forever. On timeout the request
+/// is rejected (deny-by-default).
+pub const DEFAULT_PERMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// State shared by the permission bridge, the observer bridge and the
 /// server: swapped handlers at builder time, one wire writer at
 /// transport time, and permission waiters keyed by request id.
@@ -131,6 +137,7 @@ struct BridgeState {
     wire: StdMutex<Option<WireWriter>>,
     pending: StdMutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
     perm_counter: AtomicU64,
+    perm_timeout: StdMutex<std::time::Duration>,
 }
 
 impl BridgeState {
@@ -186,6 +193,35 @@ impl BridgeState {
         drop(guard);
         for sender in drained {
             let _ = sender.send(false);
+        }
+    }
+
+    /// Current permission-wait timeout.
+    fn permission_timeout(&self) -> std::time::Duration {
+        match self.perm_timeout.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        }
+    }
+
+    /// Set the permission-wait timeout.
+    fn set_permission_timeout(&self, timeout: std::time::Duration) {
+        match self.perm_timeout.lock() {
+            Ok(mut guard) => *guard = timeout,
+            Err(poisoned) => *poisoned.into_inner() = timeout,
+        }
+    }
+
+    /// Remove one pending waiter (timeout path: its sender drops, so
+    /// a late host answer resolves nothing).
+    fn remove_pending(&self, request_id: &str) {
+        match self.pending.lock() {
+            Ok(mut guard) => {
+                guard.remove(request_id);
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().remove(request_id);
+            }
         }
     }
 
@@ -260,9 +296,20 @@ impl AsyncApprover for ApproverBridge {
                 ],
             },
         }));
-        // Dropped future (turn cancelled in core) leaves the waiter
-        // registered; cancel_session/turn-end cleanup drains it.
-        receiver.await.unwrap_or(false)
+        // Bounded wait: a host that never answers rejects after the
+        // configured timeout (default 600 s) instead of hanging the
+        // turn forever. The pending entry is removed on timeout so a
+        // late answer resolves nothing. A dropped future (turn
+        // cancelled in core) leaves the waiter registered;
+        // cancel_session/turn-end cleanup drains it.
+        match tokio::time::timeout(self.state.permission_timeout(), receiver).await {
+            Ok(Ok(allowed)) => allowed,
+            Ok(Err(_)) => false,
+            Err(_) => {
+                self.state.remove_pending(&request_id);
+                false
+            }
+        }
     }
 }
 
@@ -560,6 +607,7 @@ impl AcpServer {
             wire: StdMutex::new(None),
             pending: StdMutex::new(HashMap::new()),
             perm_counter: AtomicU64::new(0),
+            perm_timeout: StdMutex::new(DEFAULT_PERMISSION_TIMEOUT),
         });
         let current_session: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let observer = ObserverBridge {
@@ -634,6 +682,37 @@ impl AcpServer {
             Ok(mut guard) => *guard = handler,
             Err(poisoned) => *poisoned.into_inner() = handler,
         }
+        self
+    }
+
+    /// Bound one permission round-trip over the wire (builder style).
+    ///
+    /// On timeout the gated call is rejected and the pending waiter
+    /// is removed. Default [`DEFAULT_PERMISSION_TIMEOUT`] (600 s).
+    #[must_use]
+    pub fn with_permission_timeout(self, timeout: std::time::Duration) -> Self {
+        self.state.set_permission_timeout(timeout);
+        self
+    }
+
+    /// Bound one permission round-trip over the wire (setter style,
+    /// for servers already shared behind an `Arc`).
+    pub fn set_permission_timeout(&self, timeout: std::time::Duration) {
+        self.state.set_permission_timeout(timeout);
+    }
+
+    /// Current permission-wait timeout.
+    #[must_use]
+    pub fn permission_timeout(&self) -> std::time::Duration {
+        self.state.permission_timeout()
+    }
+
+    /// Allow host-fs paths under extra roots besides each session
+    /// cwd (builder style). Paths are still normalized lexically
+    /// and confined to cwd ∪ extra roots before any host round-trip.
+    #[must_use]
+    pub fn with_host_fs_extra_roots(self, roots: Vec<String>) -> Self {
+        self.host_fs.set_extra_roots(roots);
         self
     }
 
@@ -5189,6 +5268,81 @@ mod tests {
             .await;
         assert_eq!(out.pointer("/error"), None, "{out}");
         assert!(out.pointer("/result/_meta").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn permission_wait_times_out_rejects_and_answer_in_time_allows() {
+        // Never answered over the wire: the bounded wait rejects
+        // after the configured timeout instead of hanging forever.
+        let timed_server = server().with_permission_timeout(std::time::Duration::from_millis(50));
+        assert_eq!(
+            timed_server.permission_timeout(),
+            std::time::Duration::from_millis(50)
+        );
+        timed_server.set_wire_writer(Arc::new(|_| {}));
+        let bridge = ApproverBridge {
+            state: Arc::clone(&timed_server.state),
+        };
+        let started = std::time::Instant::now();
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            bridge.approve("s1", "shell.run", &serde_json::json!({"command": "true"})),
+        )
+        .await
+        .expect("approve must return after its timeout, not hang");
+        assert!(
+            !answer,
+            "timed-out permission must reject (deny-by-default)"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        {
+            let pending = timed_server.state.pending.lock().expect("pending");
+            assert!(pending.is_empty(), "timed-out waiter must be removed");
+        }
+
+        // Answered in time: allow_once resolves true.
+        let frames: Arc<StdMutex<Vec<serde_json::Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = Arc::clone(&frames);
+        let pre_server = server().with_permission_timeout(std::time::Duration::from_secs(5));
+        pre_server.set_wire_writer(Arc::new(move |frame| {
+            if let Ok(mut guard) = recorded.lock() {
+                guard.push(frame);
+            }
+        }));
+        let bridge2 = ApproverBridge {
+            state: Arc::clone(&pre_server.state),
+        };
+        let task = tokio::spawn(async move {
+            bridge2
+                .approve("s1", "shell.run", &serde_json::json!({"command": "true"}))
+                .await
+        });
+        let mut request_id: Option<String> = None;
+        for _ in 0..100 {
+            {
+                let guard = frames.lock().expect("frames");
+                if let Some(frame) = guard.first()
+                    && frame.get("method").and_then(|m| m.as_str())
+                        == Some("session/request_permission")
+                {
+                    request_id = frame
+                        .get("id")
+                        .and_then(|i| i.as_str())
+                        .map(ToOwned::to_owned);
+                }
+            }
+            if request_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let request_id = request_id.expect("permission request frame");
+        assert!(pre_server.resolve_wire_response(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}},
+        })));
+        assert!(task.await.expect("approve task"));
     }
 
     fn uuid_for_test() -> String {

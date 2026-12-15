@@ -18,14 +18,17 @@ pub mod transport;
 pub use events::AcpEvent;
 pub use fs::{
     FsAnswer, HostDelegatingReadTool, HostDelegatingWriteTool, HostFsBridge, SharedHostFs,
-    registry_with_host_fs,
+    confine_host_path, normalize_lexical, registry_with_host_fs,
 };
 pub use permissions::{
     AllowAllPermissions, DenyAllPermissions, PermissionHandler, PermissionRequest,
     SharedPermissionHandler,
 };
 pub use server::{
-    AcpServer, EventSink, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
-    PARSE_ERROR, SESSION_NOT_FOUND, WireWriter,
+    AcpServer, DEFAULT_PERMISSION_TIMEOUT, EventSink, INTERNAL_ERROR, INVALID_PARAMS,
+    INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, SESSION_NOT_FOUND, WireWriter,
 };
-pub use transport::{serve_stdio, serve_stdio_over};
+pub use transport::{
+    DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_LINE_BYTES, DEFAULT_OUTBOUND_CAPACITY,
+    TransportLimits, serve_stdio, serve_stdio_over, serve_stdio_with_limits,
+};

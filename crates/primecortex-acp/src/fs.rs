@@ -16,11 +16,14 @@
 //! - `fs/write_text_file` params `{ path, sessionId, content }` → `{}`
 //!   (or an error).
 //!
-//! Honest limits: the callback carries absolute host paths (the
-//! host's own confinement policy decides), only `fs.read`/`fs.write`
-//! delegate (`fs.edit` stays local — it needs read-modify-write
-//! atomicity the two-call round-trip cannot guarantee), and the
-//! in-process fallback without a wire is always local tools.
+//! Honest limits: paths are normalized lexically and confined to
+//! the session cwd (plus explicit extra roots configured on the
+//! bridge) before any host round-trip; deeper host-side policy
+//! (symlinks on the host) remains the host's responsibility. Only
+//! `fs.read`/`fs.write` delegate (`fs.edit` stays local — it needs
+//! read-modify-write atomicity the two-call round-trip cannot
+//! guarantee), and the in-process fallback without a wire is always
+//! local tools.
 //! Waiters are bounded by a call timeout and are removed from the
 //! pending table on answer, timeout, session cancel/close/delete,
 //! wire EOF, or caller-future drop (a RAII guard) — no leaks.
@@ -29,8 +32,56 @@ use async_trait::async_trait;
 use primecortex_tools::{Tool, ToolContext, ToolRegistry};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
+
+/// Lexically normalize `path`: collapse `.`/`..` components without
+/// touching the filesystem (no symlink resolution).
+#[must_use]
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let absolute = path.is_absolute();
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal = matches!(out.components().last(), Some(Component::Normal(_)));
+                if last_is_normal {
+                    out.pop();
+                } else if !absolute {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Resolve a host-fs tool path against the session `cwd`, normalize
+/// it lexically, and confine it to the session cwd or one of
+/// `extra_roots` (all normalized the same way). Returns the confined
+/// absolute-style path string for the wire, or an error when the
+/// path escapes every allowed root.
+pub fn confine_host_path(cwd: &str, path: &str, extra_roots: &[PathBuf]) -> Result<String> {
+    let joined = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        Path::new(cwd).join(path)
+    };
+    let normalized = normalize_lexical(&joined);
+    let mut roots: Vec<PathBuf> = vec![normalize_lexical(Path::new(cwd))];
+    roots.extend(extra_roots.iter().map(|r| normalize_lexical(r)));
+    if roots.iter().any(|r| normalized.starts_with(r)) {
+        Ok(normalized.to_string_lossy().replace('\\', "/"))
+    } else {
+        Err(PrimeCortexError::InvalidInput(format!(
+            "host-fs path {path:?} resolves outside the session cwd and extra roots; refusing"
+        )))
+    }
+}
 
 /// Shared host-fs bridge handle (one per server).
 pub type SharedHostFs = Arc<HostFsBridge>;
@@ -53,6 +104,9 @@ pub struct HostFsBridge {
     read_advertised: StdMutex<bool>,
     write_advertised: StdMutex<bool>,
     call_timeout: StdMutex<std::time::Duration>,
+    /// Explicit extra roots (besides each session cwd) that
+    /// host-fs paths may resolve under. Set by the server builder.
+    extra_roots: StdMutex<Vec<PathBuf>>,
 }
 
 /// Default bound for one host-fs round-trip. A host that never
@@ -90,6 +144,30 @@ impl HostFsBridge {
             read_advertised: StdMutex::new(false),
             write_advertised: StdMutex::new(false),
             call_timeout: StdMutex::new(DEFAULT_CALL_TIMEOUT),
+            extra_roots: StdMutex::new(Vec::new()),
+        }
+    }
+
+    /// Set the explicit extra roots host-fs paths may resolve under
+    /// (in addition to each session's cwd).
+    pub fn set_extra_roots(&self, roots: Vec<String>) {
+        let parsed: Vec<PathBuf> = roots
+            .into_iter()
+            .map(|r| normalize_lexical(Path::new(r.trim())))
+            .filter(|r| !r.as_os_str().is_empty())
+            .collect();
+        match self.extra_roots.lock() {
+            Ok(mut guard) => *guard = parsed,
+            Err(poisoned) => *poisoned.into_inner() = parsed,
+        }
+    }
+
+    /// Current extra roots.
+    #[must_use]
+    pub fn extra_roots(&self) -> Vec<PathBuf> {
+        match self.extra_roots.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
@@ -408,7 +486,9 @@ impl Tool for HostDelegatingReadTool {
                 .ok_or_else(|| {
                     PrimeCortexError::InvalidInput("requires string argument `path`".to_owned())
                 })?;
-            let absolute = absolute_host_path(&ctx.cwd, path);
+            // Confined before the wire: normalized lexically and
+            // restricted to the session cwd (+ explicit extra roots).
+            let absolute = confine_host_path(&ctx.cwd, path, &self.bridge.extra_roots())?;
             let text = self
                 .bridge
                 .read_text_file(&ctx.session_id, &absolute)
@@ -456,7 +536,7 @@ impl Tool for HostDelegatingWriteTool {
                 .ok_or_else(|| {
                     PrimeCortexError::InvalidInput("requires string argument `content`".to_owned())
                 })?;
-            let absolute = absolute_host_path(&ctx.cwd, path);
+            let absolute = confine_host_path(&ctx.cwd, path, &self.bridge.extra_roots())?;
             self.bridge
                 .write_text_file(&ctx.session_id, &absolute, content)
                 .await?;
@@ -502,16 +582,6 @@ pub fn registry_with_host_fs(inner: Arc<ToolRegistry>, bridge: SharedHostFs) -> 
         );
     }
     Arc::new(reg)
-}
-
-fn absolute_host_path(cwd: &str, path: &str) -> String {
-    let base = std::path::Path::new(cwd);
-    let joined = if std::path::Path::new(path).is_absolute() {
-        std::path::PathBuf::from(path)
-    } else {
-        base.join(path)
-    };
-    joined.to_string_lossy().replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -772,5 +842,81 @@ mod tests {
         );
         let _ = FakeProvider::text_only("unused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confine_host_path_normalizes_and_confines() {
+        assert_eq!(
+            confine_host_path("/ws", "a/../b.txt", &[]).expect("inside"),
+            "/ws/b.txt"
+        );
+        assert_eq!(
+            confine_host_path("/ws", "/ws/sub/x.txt", &[]).expect("abs inside"),
+            "/ws/sub/x.txt"
+        );
+        for escape in [
+            "../outside.txt",
+            "a/../../outside.txt",
+            "/etc/hosts",
+            "/ws2/x.txt",
+        ] {
+            let err = confine_host_path("/ws", escape, &[]).expect_err("escape refused");
+            assert!(err.to_string().contains("outside"), "{escape}: {err}");
+        }
+        // Explicit extra root admits its subtree only.
+        let extra = vec![PathBuf::from("/shared")];
+        assert_eq!(
+            confine_host_path("/ws", "/shared/doc.md", &extra).expect("extra root"),
+            "/shared/doc.md"
+        );
+        assert!(confine_host_path("/ws", "/shared/../etc/passwd", &extra).is_err());
+    }
+
+    #[tokio::test]
+    async fn host_fs_tools_refuse_paths_outside_session_cwd() {
+        let bridge: SharedHostFs = Arc::new(HostFsBridge::new());
+        bridge.note_client_capabilities(&serde_json::json!({
+            "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": true } }
+        }));
+        let files: Arc<StdMutex2<HashMap<String, String>>> = Arc::new(StdMutex2::new(
+            [("/ws/inside.txt".to_owned(), "inside body".to_owned())]
+                .into_iter()
+                .collect(),
+        ));
+        let _seen = fake_host(&bridge, Arc::clone(&files));
+        let reg = registry_with(Arc::clone(&bridge));
+        let ctx = ToolContext {
+            cwd: "/ws".to_owned(),
+            session_id: "s1".to_owned(),
+        };
+
+        // Escape via `..` and via absolute path outside cwd: refused
+        // before any host round-trip.
+        for evil in ["../secret.txt", "/outside/secret.txt"] {
+            let err = reg
+                .dispatch(
+                    &ctx,
+                    &ToolCall {
+                        id: "c1".to_owned(),
+                        name: "fs.read".to_owned(),
+                        arguments: serde_json::json!({ "path": evil }),
+                    },
+                )
+                .await
+                .expect_err("escape must be refused");
+            assert!(err.to_string().contains("outside"), "{evil}: {err}");
+        }
+        let read = reg
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "c2".to_owned(),
+                    name: "fs.read".to_owned(),
+                    arguments: serde_json::json!({ "path": "sub/../inside.txt" }),
+                },
+            )
+            .await
+            .expect("normalized inside path");
+        assert_eq!(read.content["content"], serde_json::json!("inside body"));
     }
 }
