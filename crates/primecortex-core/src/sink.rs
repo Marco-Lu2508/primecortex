@@ -79,7 +79,9 @@ mod tests {
         );
         let (_, loaded) = store.load(session.id).expect("load");
         assert!(
-            loaded[0].plain_text().contains("[media stripped: image/png"),
+            loaded[0]
+                .plain_text()
+                .contains("[media stripped: image/png"),
             "stored transcript carries the placeholder: {}",
             loaded[0].plain_text()
         );

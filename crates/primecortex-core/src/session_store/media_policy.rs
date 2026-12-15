@@ -72,7 +72,9 @@ fn decoded_len_estimate(data_base64: &str) -> usize {
         3 => 2,
         _ => 0,
     };
-    (full_groups * 3).saturating_add(partial).saturating_sub(padding)
+    (full_groups * 3)
+        .saturating_add(partial)
+        .saturating_sub(padding)
 }
 
 /// First 16 hex chars of the SHA-256 of the base64 string bytes.
@@ -183,8 +185,9 @@ mod tests {
         assert_eq!(
             stripped[0].content[0],
             ContentPart::Text {
-                text: "[media stripped: application/pdf · file · 3 bytes · sha256:d9cae0dbdbf078b2]"
-                    .into(),
+                text:
+                    "[media stripped: application/pdf · file · 3 bytes · sha256:d9cae0dbdbf078b2]"
+                        .into(),
             }
         );
     }

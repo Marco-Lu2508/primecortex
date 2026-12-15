@@ -39,7 +39,6 @@ pub mod search;
 pub mod state;
 
 pub use api::SessionStore;
-pub use media_policy::{MediaPolicy, strip_media_for_storage};
 pub use holdout::{
     HOLDOUT_COVERAGE_MIN_ASSIGNED_SESSIONS, HOLDOUT_EXTENSION_TOTAL_SESSIONS,
     HOLDOUT_FIRST_LOOK_SESSIONS, HOLDOUT_MIN_ELIGIBLE_FRACTION,
@@ -47,6 +46,7 @@ pub use holdout::{
     HOLDOUT_REDUCTION_EPSILON, HoldoutArm, HoldoutArmMetrics, HoldoutDecision, HoldoutPowerCheck,
     HoldoutPowerVerdict, HoldoutSessionInput, MistakeSignature,
 };
+pub use media_policy::{MediaPolicy, strip_media_for_storage};
 pub use power::{holdout_decision, holdout_power_check};
 pub use report::{HoldoutReport, holdout_report};
 pub use state::{

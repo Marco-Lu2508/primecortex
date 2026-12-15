@@ -2041,7 +2041,9 @@ mod migration_tests {
         let (_, back) = store.load(s.id).expect("load");
         let text = back[0].plain_text();
         assert!(
-            text.contains("[media stripped: image/png · shot.png · 62 bytes · sha256:4cd9b5ccaa6ec2f1]"),
+            text.contains(
+                "[media stripped: image/png · shot.png · 62 bytes · sha256:4cd9b5ccaa6ec2f1]"
+            ),
             "placeholder with mime/size/digest: {text}"
         );
         assert!(
@@ -2060,10 +2062,7 @@ mod migration_tests {
         );
         assert!(raw_text.contains("media stripped"));
         // Caller history is never mutated by a stripped save.
-        assert!(matches!(
-            msgs[0].content[1],
-            ContentPart::Media { .. }
-        ));
+        assert!(matches!(msgs[0].content[1], ContentPart::Media { .. }));
     }
 
     #[test]
@@ -2108,7 +2107,11 @@ mod migration_tests {
             .expect("cdb meta")
             .permissions()
             .mode();
-        assert_eq!(mode & 0o777, 0o700, ".cdb dir must be tightened to 0700 on open");
+        assert_eq!(
+            mode & 0o777,
+            0o700,
+            ".cdb dir must be tightened to 0700 on open"
+        );
         drop(store);
         let _ = std::fs::remove_dir_all(&cdb_dir);
     }
