@@ -15,8 +15,29 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Release gate: binaries are built only after the fmt/clippy/test
+  # suite passes for the tagged commit. This mirrors the CI `check`
+  # job so a tag pushed on a red commit produces no release artifacts.
+  test:
+    name: fmt / clippy / test (release gate)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+
   binaries:
     name: Binaries (${{ matrix.target }})
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -45,6 +66,23 @@ jobs:
           cargo build --release --locked --target ${{ matrix.target }}
           -p primecortex-cli --bin primecortex
           -p primecortex-tools --bin primecortex-mcp-fake
+      - name: Smoke built binaries (Unix)
+        if: matrix.os != 'windows'
+        run: |
+          set -euo pipefail
+          "target/${{ matrix.target }}/release/primecortex" --version
+          # mcp-fake ignores argv and serves MCP over stdio; with stdin
+          # at EOF it starts and exits, which proves the binary loads.
+          timeout 10 "target/${{ matrix.target }}/release/primecortex-mcp-fake" --version </dev/null
+      - name: Smoke built binaries (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "target/${{ matrix.target }}/release/primecortex.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "primecortex --version exited $LASTEXITCODE" }
+          cmd /c "target\${{ matrix.target }}\release\primecortex-mcp-fake.exe --version < NUL"
+          if ($LASTEXITCODE -ne 0) { throw "primecortex-mcp-fake exited $LASTEXITCODE" }
       - name: Package (Unix)
         if: matrix.os != 'windows'
         run: |
@@ -148,8 +186,9 @@ jobs:
             ## Docker Package (GHCR — `linux/amd64` + `linux/arm64`)
             ```bash
             docker pull ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
-            docker run -d --name primecortex -p 8765:8765 -v primecortex_data:/data ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
+            docker run -d --name primecortex -p 127.0.0.1:8765:8765 -e PRIMECORTEX_WEB_TOKEN=<strong-random-token> -v primecortex_data:/data ghcr.io/marco-lu2508/primecortex:${{ github.ref_name }}
             ```
+            The port binds to loopback only; expose it deliberately behind a TLS reverse proxy.
           files: |
             dist/*.tar.gz
             dist/THIRD_PARTY_LICENSES.html
