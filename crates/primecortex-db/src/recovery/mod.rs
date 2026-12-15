@@ -17,7 +17,8 @@
 //! holds the exclusive file lock while loading; catch-up reloads
 //! pass false so a peer mid-rotation is never disturbed.
 
-use std::collections::HashSet;
+pub mod replay;
+
 use std::fs::OpenOptions;
 use std::path::Path;
 
@@ -25,8 +26,10 @@ use crate::error::{Error, Result};
 use crate::hint::{apply_hint, load_hint, remove_hint};
 use crate::manifest::{Manifest, retry_trash, sync_dir};
 use crate::options::Options;
-use crate::segment::{ScanEnd, list_segment_files, scan_frames, segment_name};
+use crate::segment::{list_segment_files, segment_name};
 use crate::state::State;
+
+use replay::{cleanup_orphan_files, replay_scanned};
 
 /// Outcome of [`load`].
 pub struct LoadOutcome {
@@ -95,153 +98,6 @@ fn rebuild_manifest_from_disk(
     };
     manifest.store(dir, hook)?;
     Ok(manifest)
-}
-
-fn truncate_segment(dir: &Path, name: &str, at: u64) -> Result<()> {
-    let file = OpenOptions::new().write(true).open(dir.join(name))?;
-    file.set_len(at)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-/// Delete files belonging to no listed segment (crashed compaction
-/// leftovers, stale hints/snapshots, atomic-write temp files).
-/// Best effort per file. Caller holds the exclusive lock.
-fn cleanup_orphan_files(dir: &Path, manifest: &Manifest) {
-    let listed: HashSet<&str> = manifest.segments.iter().map(String::as_str).collect();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if name.contains(".tmp-") {
-            let _ = std::fs::remove_file(&path);
-        } else if crate::segment::parse_segment_name(&name).is_some()
-            && !listed.contains(name.as_str())
-        {
-            let _ = std::fs::remove_file(&path);
-            remove_hint(dir, &name);
-        } else if let Some(stem) = name.strip_suffix(".hint") {
-            if !listed.contains(format!("{stem}.log").as_str()) {
-                let _ = std::fs::remove_file(&path);
-            }
-        } else if name.starts_with("snap-")
-            && name.ends_with(".idx")
-            && manifest.snapshot.as_deref() != Some(name.as_str())
-        {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-/// Scan-apply one segment from `from`. Returns `Some(drop_from)` when
-/// repair truncated the log at this segment.
-#[allow(clippy::too_many_arguments)]
-fn replay_scanned(
-    state: &mut State,
-    repaired: &mut u64,
-    dir: &Path,
-    name: &str,
-    idx: usize,
-    is_last: bool,
-    from: u64,
-    options: &Options,
-    tail: Option<&mut Vec<crate::state::AppliedOp>>,
-) -> Result<Option<usize>> {
-    let outcome = scan_frames(&dir.join(name), from)?;
-    let mut drop_from: Option<usize> = None;
-    let bad_at = match outcome.end {
-        ScanEnd::Eof => None,
-        ScanEnd::TornTail { at } => {
-            if is_last {
-                *repaired += outcome.file_len.saturating_sub(at);
-                truncate_segment(dir, name, at)?;
-                state.segments[idx].len = at;
-                Some(at)
-            } else if options.repair {
-                *repaired += outcome.file_len.saturating_sub(at);
-                truncate_segment(dir, name, at)?;
-                state.segments[idx].len = at;
-                drop_from = Some(idx + 1);
-                Some(at)
-            } else {
-                return Err(Error::Corruption {
-                    segment: name.into(),
-                    offset: at,
-                });
-            }
-        }
-        ScanEnd::Corrupt { at } => {
-            if options.repair {
-                *repaired += outcome.file_len.saturating_sub(at);
-                truncate_segment(dir, name, at)?;
-                state.segments[idx].len = at;
-                drop_from = Some(idx + 1);
-                Some(at)
-            } else {
-                return Err(Error::Corruption {
-                    segment: name.into(),
-                    offset: at,
-                });
-            }
-        }
-    };
-    // txid is an order check only (identity is segment position).
-    let mut prev_txid = state.last_txid;
-    let mut apply_count = outcome.frames.len();
-    let mut violation_at: Option<u64> = None;
-    for (fi, frame) in outcome.frames.iter().enumerate() {
-        if frame.txid <= prev_txid {
-            violation_at = Some(frame.offset);
-            apply_count = fi;
-            break;
-        }
-        prev_txid = frame.txid;
-    }
-    if let Some(at) = violation_at {
-        if bad_at.is_some() {
-            apply_count = outcome.frames.len();
-        } else if options.repair {
-            *repaired += outcome.file_len.saturating_sub(at);
-            truncate_segment(dir, name, at)?;
-            state.segments[idx].len = at;
-            drop_from = Some(idx + 1);
-        } else {
-            return Err(Error::Corruption {
-                segment: name.into(),
-                offset: at,
-            });
-        }
-    }
-    let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
-    let mut tail = tail;
-    for frame in &outcome.frames[..apply_count] {
-        for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
-            if let Some(tail) = tail.as_deref_mut() {
-                tail.push(state.capture_op(
-                    dir,
-                    op.table_id,
-                    op.kind,
-                    &op.key,
-                    op.value.clone(),
-                )?);
-            }
-            state.apply_op(
-                op,
-                loc,
-                idx,
-                frame.offset,
-                frame.frame_len,
-                options.inline_max,
-            );
-        }
-        state.last_txid = frame.txid;
-    }
-    if bad_at.is_none() && violation_at.is_none() {
-        state.segments[idx].len = valid_len;
-    }
-    Ok(drop_from)
 }
 
 /// Load and replay the database in `dir`, creating it when absent.
