@@ -11,11 +11,15 @@ pub mod vcs;
 
 pub use db::{GraphEdge, RustVaultDb, SearchHit, VaultDoc};
 pub use team_sync::{
-    TeamKnowledgeEntry, TeamKnowledgeStatus, TeamRecallTool, TeamShareTool, TeamSyncConfig,
-    TeamSyncReport, TeamSyncStatus, TeamSyncStore, scan_for_secrets,
+    MAX_CLOCK_SKEW_SECS, PeerIdentity, PeerToken, TeamKnowledgeEntry, TeamKnowledgeStatus,
+    TeamRecallTool, TeamShareTool, TeamSyncConfig, TeamSyncReport, TeamSyncStatus, TeamSyncStore,
+    compute_entry_hash, parse_peer_tokens_env, scan_for_secrets,
 };
 pub use tools::{SharedVault, VaultHistoryTool, VaultNoteTool, VaultSearchTool, VaultSyncTool};
-pub use vcs::{GitSyncReport, VaultCommit, VaultDiff, VaultVcs};
+pub use vcs::{
+    GitSyncReport, VaultCommit, VaultDiff, VaultVcs, git_sync_allowlisted, is_valid_object_id,
+    validate_tree_path,
+};
 
 #[cfg(test)]
 mod tests {

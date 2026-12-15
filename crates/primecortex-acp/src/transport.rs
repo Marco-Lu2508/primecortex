@@ -20,8 +20,112 @@
 
 use crate::server::{AcpServer, PARSE_ERROR, WireWriter};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, mpsc};
+
+/// JSON-RPC error code for a line exceeding the size limit.
+const LINE_TOO_LONG: i32 = -32600;
+/// JSON-RPC error code when too many requests are already in flight.
+const TOO_MANY_REQUESTS: i32 = -32000;
+
+/// Default maximum inbound line length (16 MiB).
+pub const DEFAULT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum concurrently dispatched request tasks.
+pub const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 8;
+/// Default outbound frame queue capacity.
+pub const DEFAULT_OUTBOUND_CAPACITY: usize = 256;
+
+/// Resource limits for the stdio transport.
+#[derive(Debug, Clone)]
+pub struct TransportLimits {
+    /// Maximum bytes per inbound line (excluding the newline).
+    pub max_line_bytes: usize,
+    /// Maximum request tasks running at once; excess requests get an
+    /// immediate JSON-RPC error instead of spawning unbounded work.
+    pub max_concurrent_requests: usize,
+    /// Outbound frame queue capacity; the sync wire callback drops
+    /// frames (`session/update` first) rather than blocking when full.
+    pub outbound_capacity: usize,
+}
+
+impl Default for TransportLimits {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: DEFAULT_MAX_LINE_BYTES,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
+            outbound_capacity: DEFAULT_OUTBOUND_CAPACITY,
+        }
+    }
+}
+
+enum LineRead {
+    Line(String),
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-terminated line, bounded at `limit` bytes.
+/// An over-limit line is consumed up to its newline (so the next
+/// line parses cleanly) and reported as [`LineRead::TooLong`].
+async fn next_line_bounded<R>(reader: &mut R, limit: usize) -> std::io::Result<LineRead>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        // Copy the available chunk out, then consume it (fill_buf
+        // borrows the reader, so consume must happen after the copy).
+        let (chunk_len, newline_at) = {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                let line = String::from_utf8_lossy(&out).into_owned();
+                return Ok(if out.is_empty() {
+                    LineRead::Eof
+                } else {
+                    LineRead::Line(line)
+                });
+            }
+            let newline_at = buf.iter().position(|b| *b == b'\n');
+            let take = newline_at.map_or(buf.len(), |p| p + 1);
+            out.extend_from_slice(&buf[..take]);
+            (take, newline_at)
+        };
+        reader.consume(chunk_len);
+        if out.len() > limit {
+            if newline_at.is_some() {
+                return Ok(LineRead::TooLong);
+            }
+            // Drain the remainder of the over-long line.
+            loop {
+                let (drained, hit_newline) = {
+                    let buf = reader.fill_buf().await?;
+                    if buf.is_empty() {
+                        (0, true)
+                    } else {
+                        let pos = buf.iter().position(|b| *b == b'\n');
+                        let n = pos.map_or(buf.len(), |p| p + 1);
+                        (n, pos.is_some())
+                    }
+                };
+                if drained == 0 {
+                    return Ok(LineRead::TooLong);
+                }
+                reader.consume(drained);
+                if hit_newline {
+                    return Ok(LineRead::TooLong);
+                }
+            }
+        }
+        if newline_at.is_some() {
+            let text = String::from_utf8_lossy(&out).into_owned();
+            return Ok(LineRead::Line(
+                text.trim_end_matches('\n')
+                    .trim_end_matches('\r')
+                    .to_owned(),
+            ));
+        }
+    }
+}
 
 /// Serve `server` over the process stdin/stdout until stdin EOF.
 ///
@@ -46,10 +150,33 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    serve_stdio_with_limits(server, reader, writer, TransportLimits::default()).await
+}
+
+/// Serve `server` over arbitrary byte streams with explicit
+/// [`TransportLimits`]: bounded outbound queue, bounded concurrent
+/// request tasks, and a maximum inbound line length (over-long
+/// lines get a JSON-RPC error and are drained up to their newline).
+///
+/// # Errors
+/// Same contract as [`serve_stdio`]; per-line limit/parse errors are
+/// answered in-band and do not end the loop.
+pub async fn serve_stdio_with_limits<R, W>(
+    server: Arc<AcpServer>,
+    reader: R,
+    writer: W,
+    limits: TransportLimits,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::channel::<String>(limits.outbound_capacity.max(1));
     let frame_writer: WireWriter = Arc::new(move |frame| {
         if let Ok(line) = serde_json::to_string(&frame) {
-            let _ = tx.send(line);
+            // Bounded queue: never block the synchronous wire
+            // callback; drop the frame when the writer falls behind.
+            let _ = tx.try_send(line);
         }
     });
     server.set_wire_writer(Arc::clone(&frame_writer));
@@ -69,11 +196,12 @@ where
         }
     });
 
-    let mut lines = BufReader::new(reader).lines();
+    let request_permits = Arc::new(Semaphore::new(limits.max_concurrent_requests.max(1)));
+    let mut reader = BufReader::new(reader);
     let mut read_error: Option<std::io::Error> = None;
     loop {
-        match lines.next_line().await {
-            Ok(Some(line)) => {
+        match next_line_bounded(&mut reader, limits.max_line_bytes).await {
+            Ok(LineRead::Line(line)) => {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -91,12 +219,24 @@ where
                 let has_id = value.get("id").is_some();
                 let has_method = value.get("method").is_some();
                 if has_id && has_method {
-                    let srv = Arc::clone(&server);
-                    let respond: WireWriter = frame_writer.clone();
-                    tokio::spawn(async move {
-                        let response = srv.handle(&value).await;
-                        respond(response);
-                    });
+                    match Arc::clone(&request_permits).try_acquire_owned() {
+                        Ok(permit) => {
+                            let srv = Arc::clone(&server);
+                            let respond: WireWriter = frame_writer.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let response = srv.handle(&value).await;
+                                respond(response);
+                            });
+                        }
+                        Err(_) => {
+                            frame_writer(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": value.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                                "error": {"code": TOO_MANY_REQUESTS, "message": "too many concurrent requests"},
+                            }));
+                        }
+                    }
                 } else if has_method {
                     server.handle_notification(&value).await;
                 } else if has_id {
@@ -105,7 +245,14 @@ where
                 }
                 // Frames with neither id nor method are ignored.
             }
-            Ok(None) => break,
+            Ok(LineRead::TooLong) => {
+                frame_writer(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {"code": LINE_TOO_LONG, "message": format!("line too long (max {} bytes)", limits.max_line_bytes)},
+                }));
+            }
+            Ok(LineRead::Eof) => break,
             Err(e) => {
                 read_error = Some(e);
                 break;
@@ -397,6 +544,194 @@ mod tests {
         );
         drop(server_in_write);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn over_long_line_gets_error_and_next_line_still_parses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = server();
+        let (client_read_end, server_write_end) = tokio::io::duplex(64 * 1024);
+        let (server_read_end, mut client_write_end) = tokio::io::duplex(64 * 1024);
+        let limits = TransportLimits {
+            max_line_bytes: 64,
+            ..TransportLimits::default()
+        };
+        let run_server = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move {
+                serve_stdio_with_limits(srv, server_read_end, server_write_end, limits).await
+            })
+        };
+        let mut client_read = client_read_end;
+        // One oversized (but otherwise valid JSON-RPC) line, then a
+        // normal request on the very next line.
+        let oversized = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"initialize\",\"params\":{{\"pad\":\"{}\"}}}}\n",
+            "x".repeat(200)
+        );
+        client_write_end
+            .write_all(oversized.as_bytes())
+            .await
+            .expect("write oversized");
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .expect("write valid");
+
+        let mut buffer = vec![0u8; 8192];
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !(collected.contains("\"code\":-32600") && collected.contains("\"agentInfo\"")) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out; got: {collected}"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(n)) => collected.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            collected.contains("line too long"),
+            "limit frame: {collected}"
+        );
+        drop(client_write_end);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), run_server).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn excess_concurrent_requests_get_error_not_unbounded_spawns() {
+        use primecortex_provider::ProviderEvent;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// Provider whose stream never completes: a prompt turn
+        /// holds its request permit indefinitely.
+        struct Hanging;
+        #[async_trait::async_trait]
+        impl primecortex_provider::Provider for Hanging {
+            fn slug(&self) -> &str {
+                "hanging"
+            }
+            fn default_model(&self) -> &str {
+                "hanging-model"
+            }
+            async fn stream(
+                &self,
+                _req: primecortex_provider::CompletionRequest,
+            ) -> primecortex_types::Result<
+                std::pin::Pin<
+                    Box<
+                        dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send,
+                    >,
+                >,
+            > {
+                Ok(Box::pin(futures::stream::pending()))
+            }
+        }
+
+        let server = Arc::new(AcpServer::new(
+            Arc::new(Hanging),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+        ));
+        let (client_read_end, server_write_end) = tokio::io::duplex(64 * 1024);
+        let (server_read_end, mut client_write_end) = tokio::io::duplex(64 * 1024);
+        let limits = TransportLimits {
+            max_concurrent_requests: 1,
+            ..TransportLimits::default()
+        };
+        let run_server = {
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move {
+                serve_stdio_with_limits(srv, server_read_end, server_write_end, limits).await
+            })
+        };
+        let mut client_read = client_read_end;
+        // Deterministic approach: session/new (fast) releases its
+        // permit; then session/prompt with the hanging provider
+        // holds it. The next initialize must get the limit error.
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
+            .await
+            .expect("write session/new");
+        let mut buffer = vec![0u8; 8192];
+        let mut collected = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !collected.contains("\"id\":9") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no session/new: {collected}"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(n)) => collected.push_str(&String::from_utf8_lossy(&buffer[..n])),
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+        }
+        let sid = {
+            let line = collected
+                .lines()
+                .find(|l| l.contains("\"id\":9"))
+                .expect("frame");
+            let v: serde_json::Value = serde_json::from_str(line).expect("parse frame");
+            v.pointer("/result/sessionId")
+                .and_then(|s| s.as_str())
+                .expect("sessionId")
+                .to_owned()
+        };
+        let prompt = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{{\"sessionId\":\"{sid}\",\"prompt\":\"hang\"}}}}\n"
+        );
+        client_write_end
+            .write_all(prompt.as_bytes())
+            .await
+            .expect("write prompt");
+        // Give the prompt task a moment to take the permit.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        client_write_end
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .expect("write initialize");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut refused = false;
+        while !refused {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no refusal frame; got: {collected}"
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                client_read.read(&mut buffer),
+            )
+            .await
+            {
+                Ok(Ok(n)) => {
+                    collected.push_str(&String::from_utf8_lossy(&buffer[..n]));
+                    refused = collected.contains("\"code\":-32000");
+                }
+                Ok(Err(e)) => panic!("read: {e}"),
+                Err(_) => {}
+            }
+        }
+        assert!(
+            collected.contains("too many concurrent requests"),
+            "{collected}"
+        );
+        drop(client_write_end);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), run_server).await;
     }
 }
 

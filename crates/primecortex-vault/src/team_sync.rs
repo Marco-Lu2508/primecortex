@@ -220,6 +220,115 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
     None
 }
 
+/// Maximum accepted clock skew (seconds) for incoming entry timestamps.
+pub const MAX_CLOCK_SKEW_SECS: i64 = 300;
+
+/// One per-peer bearer token bound to a fixed author/node identity.
+///
+/// Entries presented under this token must claim exactly this
+/// `author` and `node_id`; anything else is rejected on ingest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerToken {
+    /// Bearer token value.
+    pub token: String,
+    /// Author identity this token is bound to.
+    pub author: String,
+    /// Node identity this token is bound to.
+    pub node_id: String,
+}
+
+/// Authenticated peer identity resolved from a presented bearer token.
+///
+/// `Some` fields mean the token is a per-peer token binding entries
+/// to that identity. Both fields `None` means the single shared
+/// token matched: supported as one shared identity, but it cannot
+/// distinguish authors, so no author/node binding is enforced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// Bound author (`None` for the shared token).
+    pub author: Option<String>,
+    /// Bound node id (`None` for the shared token).
+    pub node_id: Option<String>,
+}
+
+impl PeerIdentity {
+    /// Whether this identity carries an author/node binding.
+    #[must_use]
+    pub fn is_bound(&self) -> bool {
+        self.author.is_some() || self.node_id.is_some()
+    }
+}
+
+/// Recompute the canonical content hash of an entry
+/// (`title\ntopic\nbody\nauthor\nstatus`, SHA-256 hex). Ingest
+/// recomputes and rejects mismatches; publishers use the same form.
+#[must_use]
+pub fn compute_entry_hash(entry: &TeamKnowledgeEntry) -> String {
+    hash_fields(
+        &entry.title,
+        &entry.topic,
+        &entry.body,
+        &entry.author,
+        entry.status,
+    )
+}
+
+fn hash_fields(
+    title: &str,
+    topic: &str,
+    body: &str,
+    author: &str,
+    status: TeamKnowledgeStatus,
+) -> String {
+    sha256_hex(&format!(
+        "{title}\n{topic}\n{body}\n{author}\n{}",
+        status.as_str()
+    ))
+}
+
+/// Constant-time-ish token comparison via SHA-256 digests: both
+/// sides are hashed first (fixed-length output), then compared in a
+/// fixed 32-iteration xor fold. Never compares raw strings with `==`.
+#[must_use]
+pub(crate) fn tokens_match(presented: &str, expected: &str) -> bool {
+    let mut a = Sha256::new();
+    a.update(presented.as_bytes());
+    let da = a.finalize();
+    let mut b = Sha256::new();
+    b.update(expected.as_bytes());
+    let db = b.finalize();
+    let mut diff: u8 = 0;
+    for i in 0..32 {
+        diff |= da[i] ^ db[i];
+    }
+    diff == 0
+}
+
+/// Parse `PRIMECORTEX_TEAM_PEER_TOKENS` (`token|author|node;...`).
+/// Malformed segments are skipped.
+#[must_use]
+pub fn parse_peer_tokens_env(raw: &str) -> Vec<PeerToken> {
+    let mut out = Vec::new();
+    for seg in raw.split(';') {
+        let mut parts = seg.split('|');
+        let (Some(token), Some(author), Some(node_id)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let token = token.trim();
+        let author = author.trim();
+        let node_id = node_id.trim();
+        if !token.is_empty() && !author.is_empty() && !node_id.is_empty() {
+            out.push(PeerToken {
+                token: token.to_owned(),
+                author: author.to_owned(),
+                node_id: node_id.to_owned(),
+            });
+        }
+    }
+    out
+}
+
 /// Persisted configuration for team knowledge synchronization (`<data_dir>/team-sync.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TeamSyncConfig {
@@ -236,6 +345,11 @@ pub struct TeamSyncConfig {
     /// Shared bearer secret protecting `/api/team/*` sync calls.
     #[serde(default)]
     pub token: Option<String>,
+    /// Per-peer bearer tokens bound to fixed author/node identities.
+    /// A peer token takes precedence over the shared token for
+    /// identity binding; both may be configured.
+    #[serde(default)]
+    pub peer_tokens: Vec<PeerToken>,
     /// Whether automatic background sync & push-on-write is enabled.
     #[serde(default = "default_true")]
     pub auto_sync: bool,
@@ -281,6 +395,9 @@ impl Default for TeamSyncConfig {
                 .ok()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty()),
+            peer_tokens: std::env::var("PRIMECORTEX_TEAM_PEER_TOKENS")
+                .map(|s| parse_peer_tokens_env(&s))
+                .unwrap_or_default(),
             auto_sync: true,
             last_sync_unix: 0,
         }
@@ -295,6 +412,8 @@ pub struct TeamSyncStatus {
     pub hub_url: Option<String>,
     pub peers: Vec<String>,
     pub has_token: bool,
+    /// Number of per-peer tokens configured (values never exposed).
+    pub peer_token_count: usize,
     pub auto_sync: bool,
     pub last_sync_unix: i64,
     pub entry_count: usize,
@@ -353,6 +472,11 @@ impl TeamSyncStore {
         {
             cfg.token = Some(tok.trim().to_owned());
         }
+        if let Ok(peers_env) = std::env::var("PRIMECORTEX_TEAM_PEER_TOKENS")
+            && !peers_env.trim().is_empty()
+        {
+            cfg.peer_tokens = parse_peer_tokens_env(&peers_env);
+        }
 
         let entries_path = data_dir.join("team-knowledge.json");
         let list: Vec<TeamKnowledgeEntry> = std::fs::read_to_string(&entries_path)
@@ -381,7 +505,9 @@ impl TeamSyncStore {
             node_id: cfg.node_id,
             hub_url: cfg.hub_url,
             peers: cfg.peers,
-            has_token: cfg.token.as_deref().is_some_and(|s| !s.is_empty()),
+            has_token: cfg.token.as_deref().is_some_and(|s| !s.is_empty())
+                || !cfg.peer_tokens.is_empty(),
+            peer_token_count: cfg.peer_tokens.len(),
             auto_sync: cfg.auto_sync,
             last_sync_unix: cfg.last_sync_unix,
             entry_count,
@@ -432,18 +558,77 @@ impl TeamSyncStore {
         Ok(self.status())
     }
 
-    /// Verify bearer token on incoming `/api/team/*` requests when a token is configured.
+    /// Replace the per-peer token map and persist it. Empty values
+    /// inside entries are dropped.
+    pub fn update_peer_tokens(&self, peer_tokens: Vec<PeerToken>) -> Result<TeamSyncStatus> {
+        {
+            let mut g = self
+                .cfg
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("team cfg lock poisoned".into()))?;
+            g.peer_tokens = peer_tokens
+                .into_iter()
+                .filter(|p| {
+                    !p.token.trim().is_empty()
+                        && !p.author.trim().is_empty()
+                        && !p.node_id.trim().is_empty()
+                })
+                .collect();
+            self.save_cfg_locked(&g)?;
+        }
+        Ok(self.status())
+    }
+
+    /// Verify bearer token on incoming `/api/team/*` requests.
+    ///
+    /// Fail-closed: when no token (shared or per-peer) is configured,
+    /// sync is disabled and every presentation is rejected — callers
+    /// should surface "team sync token not configured" rather than
+    /// silently trusting callers. Comparison is constant-time via
+    /// digest compare (see [`tokens_match`]).
     #[must_use]
     pub fn verify_token(&self, presented: Option<&str>) -> bool {
-        let expected = self
-            .cfg
-            .lock()
-            .ok()
-            .and_then(|g| g.token.clone())
-            .filter(|s| !s.is_empty());
-        match expected {
-            None => true,
-            Some(exp) => presented.is_some_and(|p| p == exp),
+        self.authenticate_token(presented).is_some()
+    }
+
+    /// Whether any sync token (shared or per-peer) is configured.
+    /// `false` means team sync must stay disabled (fail-closed).
+    #[must_use]
+    pub fn sync_configured(&self) -> bool {
+        let cfg = self.cfg.lock().map(|g| g.clone()).unwrap_or_default();
+        cfg.token.as_deref().is_some_and(|s| !s.is_empty()) || !cfg.peer_tokens.is_empty()
+    }
+
+    /// Resolve a presented bearer token to its peer identity.
+    ///
+    /// Per-peer tokens resolve to their bound author/node; the single
+    /// shared token resolves to an unbound (shared) identity. `None`
+    /// (no match, or no token configured) remains `None` — callers
+    /// must treat that as unauthenticated, never as trusted.
+    #[must_use]
+    pub fn authenticate_token(&self, presented: Option<&str>) -> Option<PeerIdentity> {
+        let presented = presented.filter(|s| !s.is_empty())?;
+        let cfg = self.cfg.lock().ok()?.clone();
+        let mut peer_match: Option<PeerIdentity> = None;
+        for peer in &cfg.peer_tokens {
+            if peer_match.is_none() && tokens_match(presented, &peer.token) {
+                peer_match = Some(PeerIdentity {
+                    author: Some(peer.author.clone()),
+                    node_id: Some(peer.node_id.clone()),
+                });
+            }
+        }
+        if let Some(identity) = peer_match {
+            return Some(identity);
+        }
+        let shared = cfg.token.as_deref().filter(|s| !s.is_empty())?;
+        if tokens_match(presented, shared) {
+            Some(PeerIdentity {
+                author: None,
+                node_id: None,
+            })
+        } else {
+            None
         }
     }
 
@@ -509,10 +694,7 @@ impl TeamSyncStore {
         let id = format!("{topic}/{slug}");
         let path = format!("notes/team/{topic}/{slug}.md");
         let now = chrono::Utc::now().timestamp();
-        let sha256 = sha256_hex(&format!(
-            "{title}\n{topic}\n{body}\n{author}\n{}",
-            status.as_str()
-        ));
+        let sha256 = hash_fields(title, topic, body, &author, status);
         let entry = TeamKnowledgeEntry {
             id: id.clone(),
             path,
@@ -552,14 +734,13 @@ impl TeamSyncStore {
             entry.updated_at_unix = chrono::Utc::now()
                 .timestamp()
                 .max(entry.updated_at_unix + 1);
-            entry.sha256 = sha256_hex(&format!(
-                "{}\n{}\n{}\n{}\n{}",
-                entry.title,
-                entry.topic,
-                entry.body,
-                entry.author,
-                entry.status.as_str()
-            ));
+            entry.sha256 = hash_fields(
+                &entry.title,
+                &entry.topic,
+                &entry.body,
+                &entry.author,
+                entry.status,
+            );
             let clone = entry.clone();
             self.save_entries_locked(&map)?;
             clone
@@ -587,10 +768,37 @@ impl TeamSyncStore {
     /// Merge remote or local entries (Last-Write-Wins by `updated_at_unix`, deduplicated by `sha256`).
     /// Rejects any entry containing detected secrets before persisting or mirroring.
     /// Returns the newly accepted/updated entries so callers can trigger proactive notifications!
+    ///
+    /// This is the *local/trusted* ingest path (own `publish_local`
+    /// output and in-process tests). Remote HTTP batches must go
+    /// through [`ingest_entries_as`](Self::ingest_entries_as) with the
+    /// identity authenticated from the presented bearer token.
     pub fn ingest_entries(
         &self,
         incoming: &[TeamKnowledgeEntry],
     ) -> Result<Vec<TeamKnowledgeEntry>> {
+        self.ingest_entries_as(incoming, None)
+    }
+
+    /// Authenticated ingest: like [`ingest_entries`](Self::ingest_entries)
+    /// plus, for every entry:
+    /// - the `sha256` is recomputed (`compute_entry_hash`) and a
+    ///   mismatch rejects the whole batch;
+    /// - `updated_at_unix` (and `verified_at_unix`) are clamped to
+    ///   `now + MAX_CLOCK_SKEW_SECS`, so a peer cannot win every
+    ///   last-write-wins comparison with a far-future timestamp;
+    /// - when `identity` is bound (per-peer token), the entry's
+    ///   `author`/`node_id` must equal the bound identity.
+    ///
+    /// The whole batch is validated before anything is stored.
+    pub fn ingest_entries_as(
+        &self,
+        incoming: &[TeamKnowledgeEntry],
+        identity: Option<&PeerIdentity>,
+    ) -> Result<Vec<TeamKnowledgeEntry>> {
+        let now = chrono::Utc::now().timestamp();
+        let ceiling = now.saturating_add(MAX_CLOCK_SKEW_SECS);
+        let mut sanitized: Vec<TeamKnowledgeEntry> = Vec::with_capacity(incoming.len());
         for item in incoming {
             if let Some(reason) =
                 scan_for_secrets(&item.title).or_else(|| scan_for_secrets(&item.body))
@@ -600,7 +808,31 @@ impl TeamSyncStore {
                     item.id
                 )));
             }
+            let expected = compute_entry_hash(item);
+            if !tokens_match(&item.sha256, &expected) {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "team knowledge entry '{}': sha256 mismatch (recomputed {expected}, claimed {})",
+                    item.id, item.sha256
+                )));
+            }
+            if let Some(bound) = identity.filter(|i| i.is_bound()) {
+                let author_ok = bound.author.as_deref().is_none_or(|a| a == item.author);
+                let node_ok = bound.node_id.as_deref().is_none_or(|n| n == item.node_id);
+                if !author_ok || !node_ok {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "team knowledge entry '{}': author/node_id do not match the authenticated peer identity",
+                        item.id
+                    )));
+                }
+            }
+            let mut clean = item.clone();
+            clean.updated_at_unix = clean.updated_at_unix.min(ceiling);
+            if let Some(v) = clean.verified_at_unix {
+                clean.verified_at_unix = Some(v.min(ceiling));
+            }
+            sanitized.push(clean);
         }
+        let incoming: &[TeamKnowledgeEntry] = &sanitized;
         let mut accepted = Vec::new();
         {
             let mut map = self
@@ -814,12 +1046,14 @@ impl TeamSyncStore {
             if let Some(ref tok) = cfg.token {
                 pull_req = pull_req.bearer_auth(tok);
             }
+            let pull_identity = self.authenticate_token(cfg.token.as_deref());
             match pull_req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(v) = resp.json::<serde_json::Value>().await
                         && let Ok(remote) =
                             serde_json::from_value::<Vec<TeamKnowledgeEntry>>(v["entries"].clone())
-                        && let Ok(accepted) = self.ingest_entries(&remote)
+                        && let Ok(accepted) =
+                            self.ingest_entries_as(&remote, pull_identity.as_ref())
                     {
                         report.pulled += accepted.len();
                     }
@@ -1166,8 +1400,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = TeamSyncStore::open(&dir, None).expect("open");
 
-        // Token check: open when unset, enforced when configured
-        assert!(store.verify_token(None));
+        // Token check: fail-closed when unset (sync disabled), enforced when configured
+        assert!(!store.verify_token(None));
+        assert!(!store.verify_token(Some("anything")));
+        assert!(!store.sync_configured());
         store
             .update_config(
                 None,
@@ -1248,13 +1484,114 @@ mod tests {
         let mut stale = ver.clone();
         stale.updated_at_unix -= 100;
         stale.body = "Stale overwrite".into();
+        stale.sha256 = compute_entry_hash(&stale);
         assert!(store.ingest_entries(&[stale]).expect("stale").is_empty());
         let mut newer = ver;
         newer.updated_at_unix += 50;
         newer.body = "Verified VLAN 40 trunk".into();
-        newer.sha256 = sha256_hex("newer-v2");
+        newer.sha256 = compute_entry_hash(&newer);
         assert_eq!(store.ingest_entries(&[newer]).expect("newer").len(), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_rejects_hash_mismatch_and_clamps_future_timestamps() {
+        let dir = std::env::temp_dir().join(format!("pc-team-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        let entry = store
+            .publish_local("Hash Guard Note", "infra", "body one", vec![], None)
+            .expect("publish");
+
+        // Tampered body with the original hash: rejected, nothing stored.
+        let mut tampered = entry.clone();
+        tampered.body = "body rewritten by attacker".into();
+        tampered.updated_at_unix += 10_000;
+        let err = store
+            .ingest_entries(&[tampered])
+            .expect_err("hash mismatch");
+        assert!(err.to_string().contains("sha256 mismatch"), "{err}");
+
+        // Far-future timestamp with a *correct* hash: clamped to now+300.
+        let mut future = entry.clone();
+        future.body = "body two".into();
+        future.updated_at_unix = chrono::Utc::now().timestamp() + 1_000_000;
+        future.sha256 = compute_entry_hash(&future);
+        let accepted = store.ingest_entries(&[future]).expect("clamped ingest");
+        assert_eq!(accepted.len(), 1);
+        let ceiling = chrono::Utc::now().timestamp() + MAX_CLOCK_SKEW_SECS;
+        assert!(
+            accepted[0].updated_at_unix <= ceiling,
+            "updated_at {} must be clamped to <= {ceiling}",
+            accepted[0].updated_at_unix
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_peer_token_binds_author_and_node_on_ingest() {
+        let dir = std::env::temp_dir().join(format!("pc-team-peer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_peer_tokens(vec![PeerToken {
+                token: "alice-peer-token".into(),
+                author: "alice".into(),
+                node_id: "node-a".into(),
+            }])
+            .expect("peer tokens");
+        assert!(store.sync_configured());
+        assert!(store.verify_token(Some("alice-peer-token")));
+        let identity = store
+            .authenticate_token(Some("alice-peer-token"))
+            .expect("bound identity");
+        assert!(identity.is_bound());
+
+        // Entry claiming alice/node-a passes under alice's token.
+        let mut good = store
+            .publish_local("Peer Note", "infra", "signed body", vec![], Some("alice"))
+            .expect("publish alice");
+        good.node_id = "node-a".into();
+        good.updated_at_unix += 1;
+        // node_id is not part of the hash, so no recompute needed.
+        assert_eq!(
+            store
+                .ingest_entries_as(&[good.clone()], Some(&identity))
+                .expect("bound ingest")
+                .len(),
+            1
+        );
+
+        // Same token, spoofed author: rejected.
+        let mut spoof = good.clone();
+        spoof.author = "mallory".into();
+        spoof.sha256 = compute_entry_hash(&spoof);
+        spoof.updated_at_unix += 5;
+        let err = store
+            .ingest_entries_as(&[spoof], Some(&identity))
+            .expect_err("spoofed author must be rejected");
+        assert!(err.to_string().contains("identity"), "{err}");
+
+        // Shared token stays one unbound identity (no author binding).
+        store
+            .update_config(None, None, None, None, Some("shared-tok".into()), None)
+            .expect("shared token");
+        let shared = store
+            .authenticate_token(Some("shared-tok"))
+            .expect("shared identity");
+        assert!(!shared.is_bound());
+        let mut any_author = good.clone();
+        any_author.author = "carol".into();
+        any_author.sha256 = compute_entry_hash(&any_author);
+        any_author.updated_at_unix += 10;
+        assert_eq!(
+            store
+                .ingest_entries_as(&[any_author], Some(&shared))
+                .expect("shared ingest")
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

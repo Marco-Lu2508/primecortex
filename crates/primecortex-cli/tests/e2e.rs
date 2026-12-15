@@ -1607,7 +1607,14 @@ fn daemon_start_status_stop_round_trip() {
     }
     assert!(pid_seen, "pid file written by the daemon child");
     let pid_text = std::fs::read_to_string(data.join("daemon.pid")).expect("read pid file");
-    let pid: u32 = pid_text.trim().parse().expect("pid parses");
+    // PID file format: `<pid> <token>` (token optional for legacy);
+    // the pid is the first whitespace-separated field.
+    let pid: u32 = pid_text
+        .split_whitespace()
+        .next()
+        .expect("pid field")
+        .parse()
+        .expect("pid parses");
 
     // status now reports the live child.
     let out = run(&data, &["daemon", "status"]);

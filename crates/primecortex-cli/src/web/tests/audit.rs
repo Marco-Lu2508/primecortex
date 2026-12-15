@@ -31,6 +31,7 @@ async fn audit_otel_teams_routines_plugins_and_webhook_endpoints() {
             prompt: "Handle {{payload}}".into(),
             cwd: Some("/tmp".into()),
             enabled: true,
+            legacy_signature: false,
             last_run_at: None,
             run_count: 0,
         })

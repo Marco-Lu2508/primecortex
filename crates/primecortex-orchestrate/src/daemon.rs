@@ -46,6 +46,11 @@ pub const DEFAULT_DAEMON_INTERVAL: Duration = Duration::from_secs(5);
 /// `{id, prompt, interval_seconds}` objects; seeded by `start` only
 /// when the operator provides `--heartbeat "id|prompt|seconds"`).
 pub const DAEMON_HEARTBEATS_FILE: &str = "daemon-heartbeats.json";
+/// Minimum heartbeat interval (seconds). Shorter intervals are
+/// clamped up to this on load (and rejected by the spec parser):
+/// a 1-second-scale heartbeat loop burns a full agent turn budget
+/// without bound.
+pub const MIN_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 
 /// One heartbeat definition the daemon fires.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,11 +98,98 @@ impl DaemonPaths {
     }
 }
 
+/// Environment variable carrying the daemon identity token from
+/// `spawn_daemon` to the detached child (which echoes it into the
+/// PID file's second line).
+pub const DAEMON_TOKEN_ENV: &str = "PRIMECORTEX_DAEMON_TOKEN";
+
 /// Read the daemon PID from the PID file (`None` = no daemon record).
+/// The file format is `<pid> <token>\n` (token optional); only the
+/// first whitespace-separated field is the PID (legacy pid-only
+/// files parse identically).
 #[must_use]
 pub fn read_pid(paths: &DaemonPaths) -> Option<u32> {
     let text = std::fs::read_to_string(paths.pid_file()).ok()?;
-    text.trim().parse::<u32>().ok()
+    text.split_whitespace().next()?.parse::<u32>().ok()
+}
+
+/// Read the identity token from the PID file (second field, when
+/// present; legacy two-line files are accepted too).
+#[must_use]
+pub fn read_pid_token(paths: &DaemonPaths) -> Option<String> {
+    let text = std::fs::read_to_string(paths.pid_file()).ok()?;
+    let mut fields = text.split_whitespace();
+    let _pid = fields.next()?;
+    if let Some(token) = fields.next() {
+        return Some(token.to_owned());
+    }
+    text.lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Write the PID file (`<pid> <token>\n` when a token is given,
+/// plain `<pid>\n` otherwise). The first whitespace-separated token
+/// is always the PID, so external tools parsing the whole file as
+/// a number with a trailing-line trim keep working via the first
+/// field (legacy pid-only files parse identically).
+fn write_pid_file(paths: &DaemonPaths, pid: u32, token: Option<&str>) -> std::io::Result<()> {
+    let body = match token {
+        Some(t) => format!("{pid} {t}\n"),
+        None => format!("{pid}\n"),
+    };
+    std::fs::write(paths.pid_file(), body)
+}
+
+/// Whether `pid` still belongs to our daemon process.
+///
+/// Guards `stop` against PID reuse (a recycled PID must never be
+/// signalled just because a stale PID file names it):
+/// - pid <= 1 is never ours;
+/// - Linux: `/proc/<pid>/cmdline` must contain both our binary
+///   (the current exe's file name, or a `primecortex` binary) and a
+///   `daemon` argument;
+/// - elsewhere: the PID file must carry the identity token that
+///   `spawn_daemon` handed to the daemon child (which echoes it
+///   into the file). This is weaker than the Linux check — there
+///   is no portable way to inspect another process's arguments —
+///   but a token-less recycled PID is still refused.
+#[must_use]
+pub fn pid_belongs_to_daemon(pid: u32, token: Option<&str>) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // The token is not needed where /proc lookup is available.
+        let _ = token;
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let has_daemon_arg = args.iter().any(|a| a == "daemon");
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let binary_matches = args.first().is_some_and(|argv0| {
+            let base = std::path::Path::new(argv0)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            base.contains("primecortex") || exe_name.as_deref().is_some_and(|name| name == base)
+        });
+        has_daemon_arg && binary_matches
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        token.is_some_and(|t| !t.trim().is_empty())
+    }
 }
 
 /// Whether `pid` names a live process.
@@ -163,10 +255,48 @@ pub fn daemon_status(paths: &DaemonPaths) -> DaemonStatus {
 /// Load heartbeat definitions (`[]` when the file is absent/malformed —
 /// a malformed file never prevents the daemon from starting; the
 /// daemon logs the problem instead).
+/// Intervals below [`MIN_HEARTBEAT_INTERVAL_SECS`] are clamped up.
 #[must_use]
 pub fn load_heartbeats(paths: &DaemonPaths) -> Option<Vec<DaemonHeartbeat>> {
     let text = std::fs::read_to_string(paths.heartbeats_file()).ok()?;
-    serde_json::from_str(&text).ok()
+    parse_heartbeats_text(&text).ok()
+}
+
+/// Load heartbeat definitions with the failure reason preserved:
+/// absent file → `Ok(vec![])`; unreadable/malformed file → `Err`
+/// describing the problem (the daemon loop logs it instead of
+/// silently ignoring a corrupt config). Intervals are clamped to
+/// at least [`MIN_HEARTBEAT_INTERVAL_SECS`].
+pub fn load_heartbeats_detailed(paths: &DaemonPaths) -> Result<Vec<DaemonHeartbeat>, String> {
+    match std::fs::read_to_string(paths.heartbeats_file()) {
+        Ok(text) => parse_heartbeats_text(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read {}: {e}", paths.heartbeats_file().display())),
+    }
+}
+
+fn parse_heartbeats_text(text: &str) -> Result<Vec<DaemonHeartbeat>, String> {
+    let mut heartbeats: Vec<DaemonHeartbeat> =
+        serde_json::from_str(text).map_err(|e| format!("parse heartbeats config: {e}"))?;
+    for hb in &mut heartbeats {
+        if hb.interval_seconds < MIN_HEARTBEAT_INTERVAL_SECS {
+            hb.interval_seconds = MIN_HEARTBEAT_INTERVAL_SECS;
+        }
+    }
+    Ok(heartbeats)
+}
+
+/// Next tick on a fixed raster: `scheduled + interval`, or
+/// `now + interval` when that slot was already missed (no catch-up
+/// bursts; the raster does not drift with turn durations).
+#[must_use]
+pub fn advance_tick(
+    scheduled: tokio::time::Instant,
+    interval: Duration,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    let next = scheduled + interval;
+    if next > now { next } else { now + interval }
 }
 
 /// Write heartbeat definitions (creates the data dir).
@@ -182,7 +312,7 @@ pub fn parse_heartbeat_spec(spec: &str) -> Option<DaemonHeartbeat> {
     let id = parts.next()?.trim().to_owned();
     let prompt = parts.next()?.trim().to_owned();
     let interval_seconds: u64 = parts.next()?.trim().parse().ok()?;
-    if id.is_empty() || prompt.is_empty() || interval_seconds == 0 {
+    if id.is_empty() || prompt.is_empty() || interval_seconds < MIN_HEARTBEAT_INTERVAL_SECS {
         return None;
     }
     Some(DaemonHeartbeat {
@@ -204,6 +334,11 @@ pub fn spawn_daemon(paths: &DaemonPaths, interval_seconds: u64) -> std::io::Resu
         .open(paths.log_file())?;
     let log_err = log.try_clone()?;
     let mut cmd = std::process::Command::new(exe);
+    // Identity token: the child echoes it into the PID file, and
+    // `stop` verifies the recorded PID still belongs to our daemon
+    // before signalling (PID-reuse guard; see `pid_belongs_to_daemon`).
+    let token = uuid::Uuid::new_v4().to_string();
+    cmd.env(DAEMON_TOKEN_ENV, &token);
     cmd.args(["daemon", "run"])
         .arg("--data-dir")
         .arg(&paths.data_dir)
@@ -244,6 +379,14 @@ pub fn stop_daemon(paths: &DaemonPaths) -> std::io::Result<Option<u32>> {
         let _ = std::fs::remove_file(paths.pid_file());
         return Ok(None);
     }
+    // PID-reuse guard: never signal a PID that no longer belongs to
+    // our daemon. A mismatch is treated like a stale record (clean
+    // the file, signal nothing).
+    let token = read_pid_token(paths);
+    if !pid_belongs_to_daemon(pid, token.as_deref()) {
+        let _ = std::fs::remove_file(paths.pid_file());
+        return Ok(None);
+    }
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -261,8 +404,9 @@ pub fn stop_daemon(paths: &DaemonPaths) -> std::io::Result<Option<u32>> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if pid_alive(pid) {
-            // Escalate honestly: SIGKILL after the grace period.
+        if pid_alive(pid) && pid_belongs_to_daemon(pid, token.as_deref()) {
+            // Escalate honestly: SIGKILL after the grace period,
+            // re-verified (the PID may have been recycled meanwhile).
             // SAFETY: SIGKILL (9) to the same recorded PID.
             let _ = unsafe { kill(pid as i32, 9) };
         }
@@ -296,7 +440,14 @@ pub async fn run_daemon_loop(
 ) -> std::io::Result<()> {
     let my_pid = std::process::id();
     std::fs::create_dir_all(&paths.data_dir)?;
-    std::fs::write(paths.pid_file(), format!("{my_pid}\n"))?;
+    // Echo the identity token handed over by `spawn_daemon` (or mint
+    // one when started directly) so `stop` can verify this PID.
+    let token = std::env::var(DAEMON_TOKEN_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    write_pid_file(&paths, my_pid, Some(&token))?;
     let agent = Agent::new(provider, tools, cfg);
     let mut last_fired: std::collections::HashMap<String, std::time::Instant> =
         std::collections::HashMap::new();
@@ -305,6 +456,9 @@ pub async fn run_daemon_loop(
         paths.data_dir.display(),
         interval.as_secs()
     );
+    // Fixed tick raster: ticks are scheduled from the previous tick,
+    // not from whenever the last turn finished (no drift).
+    let mut next_tick = tokio::time::Instant::now() + interval;
     loop {
         // External stop signal: pid file removed or PID changed.
         match read_pid(&paths) {
@@ -315,15 +469,20 @@ pub async fn run_daemon_loop(
             }
         }
         // Liveness heartbeat: refresh pid-file mtime each tick.
-        let _ = std::fs::write(paths.pid_file(), format!("{my_pid}\n"));
-        let heartbeats = load_heartbeats(&paths).unwrap_or_default();
+        let _ = write_pid_file(&paths, my_pid, Some(&token));
+        let heartbeats = match load_heartbeats_detailed(&paths) {
+            Ok(hbs) => hbs,
+            Err(e) => {
+                println!("daemon heartbeat config error: {e} (continuing without heartbeats)");
+                Vec::new()
+            }
+        };
         for hb in &heartbeats {
             let due = match last_fired.get(&hb.id) {
                 None => true,
                 Some(at) => at.elapsed() >= Duration::from_secs(hb.interval_seconds),
             };
             if due {
-                last_fired.insert(hb.id.clone(), std::time::Instant::now());
                 let mut history: Vec<Message> = Vec::new();
                 let ctx = ToolContext {
                     cwd: cwd.clone(),
@@ -346,6 +505,10 @@ pub async fn run_daemon_loop(
                         println!("daemon heartbeat {} error: {e}", hb.id);
                     }
                 }
+                // Record the firing time only after the turn ran, so
+                // the interval measures turn-to-turn spacing (and a
+                // failing turn does not spin every tick).
+                last_fired.insert(hb.id.clone(), std::time::Instant::now());
             }
         }
         if heartbeats.is_empty() {
@@ -353,7 +516,8 @@ pub async fn run_daemon_loop(
                 "daemon {my_pid} tick (no heartbeats configured; sessions/schedules persist in the store)"
             );
         }
-        tokio::time::sleep(interval).await;
+        next_tick = advance_tick(next_tick, interval, tokio::time::Instant::now());
+        tokio::time::sleep_until(next_tick).await;
     }
 }
 
@@ -428,6 +592,9 @@ mod tests {
         assert!(parse_heartbeat_spec("x|y|0").is_none());
         assert!(parse_heartbeat_spec("|prompt|10").is_none());
         assert!(parse_heartbeat_spec("x||10").is_none());
+        // Below the 60s minimum: rejected; at the minimum: accepted.
+        assert!(parse_heartbeat_spec("fast|wake|59").is_none());
+        assert!(parse_heartbeat_spec("min|wake|60").is_some());
     }
 
     #[test]
@@ -447,7 +614,10 @@ mod tests {
         ];
         save_heartbeats(&paths, &hbs).expect("save");
         let loaded = load_heartbeats(&paths).expect("load");
-        assert_eq!(loaded, hbs);
+        // Loaded intervals are clamped to the 60s minimum.
+        let mut expected = hbs.clone();
+        expected[1].interval_seconds = MIN_HEARTBEAT_INTERVAL_SECS;
+        assert_eq!(loaded, expected);
         assert_eq!(daemon_status(&paths).heartbeats, 2);
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
@@ -484,6 +654,75 @@ mod tests {
         std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
         // No pid file at all.
         assert_eq!(stop_daemon(&paths).expect("stop"), None);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn pid_file_token_round_trips_and_legacy_pid_only_parses() {
+        let paths = tmp_paths("tok");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        write_pid_file(&paths, 4242, Some("tok-1")).expect("write");
+        assert_eq!(read_pid(&paths), Some(4242));
+        assert_eq!(read_pid_token(&paths).as_deref(), Some("tok-1"));
+        std::fs::write(paths.pid_file(), "777\n").expect("legacy write");
+        assert_eq!(read_pid(&paths), Some(777));
+        assert_eq!(read_pid_token(&paths), None);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn corrupt_heartbeat_config_is_reported_and_tick_raster_is_fixed() {
+        let paths = tmp_paths("corrupt");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        // Absent file: Ok(empty), no error.
+        assert!(load_heartbeats_detailed(&paths).expect("absent").is_empty());
+        // Malformed file: Err with reason (old code silently yielded None).
+        std::fs::write(paths.heartbeats_file(), "{not json").expect("write corrupt");
+        let err = load_heartbeats_detailed(&paths).expect_err("corrupt must be reported");
+        assert!(err.contains("parse"), "{err}");
+        assert!(load_heartbeats(&paths).is_none());
+
+        // Fixed raster: on-time slot advances by exactly one interval;
+        // a missed slot (now beyond it) reschedules to now + interval.
+        let interval = Duration::from_secs(60);
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(advance_tick(t0, interval, t0), t0 + interval);
+        let late_now = t0 + Duration::from_secs(90);
+        assert_eq!(advance_tick(t0, interval, late_now), late_now + interval);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn pid_belongs_refuses_trivial_pids() {
+        assert!(!pid_belongs_to_daemon(0, Some("tok")));
+        assert!(!pid_belongs_to_daemon(1, Some("tok")));
+        assert!(!pid_belongs_to_daemon(u32::MAX - 1, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_refuses_to_signal_a_pid_that_is_not_our_daemon() {
+        // A recycled PID pointing at an unrelated live process
+        // (`sleep`, started and owned by this test) must not be
+        // signalled: stop cleans the stale file and reports None.
+        let paths = tmp_paths("impostor");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        write_pid_file(&paths, child.id(), Some("bogus-token")).expect("write pid");
+        let stopped = stop_daemon(&paths).expect("stop must refuse cleanly");
+        assert_eq!(stopped, None, "unverified pid must not be signalled");
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "the unrelated process must still be alive"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 }

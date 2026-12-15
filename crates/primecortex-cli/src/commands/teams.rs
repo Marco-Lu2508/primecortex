@@ -377,6 +377,7 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
                     prompt: p[2..].join(" "),
                     cwd: flags.cwd.clone(),
                     enabled: true,
+                    legacy_signature: false,
                     last_run_at: None,
                     run_count: 0,
                 })
@@ -404,6 +405,7 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
                     prompt: p[2..].join(" "),
                     cwd: flags.cwd.clone(),
                     enabled: true,
+                    legacy_signature: false,
                     last_run_at: None,
                     run_count: 0,
                 })

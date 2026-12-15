@@ -87,8 +87,26 @@ async fn a2a_agent_card_and_tasks_send_roundtrip() {
         .json()
         .await
         .expect("rpc json");
-    assert_eq!(rpc_res["result"]["id"], "task-42");
     assert_eq!(rpc_res["result"]["status"]["state"], "completed");
+    // Task ids are server-generated: the client-chosen "task-42" is
+    // ignored, and tasks/get resolves the server id.
+    let server_id = rpc_res["result"]["id"].as_str().expect("server task id");
+    assert_ne!(server_id, "task-42");
+    let got: serde_json::Value = client
+        .post(format!("http://{addr}/a2a"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "req-2",
+            "method": "tasks/get",
+            "params": { "id": server_id }
+        }))
+        .send()
+        .await
+        .expect("a2a get")
+        .json()
+        .await
+        .expect("get json");
+    assert_eq!(got["result"]["id"], server_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

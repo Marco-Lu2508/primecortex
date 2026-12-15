@@ -18,6 +18,8 @@ async-trait.workspace = true
 reqwest.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+tokio-util.workspace = true # CancellationToken for per-task A2A cancel
+tokio.workspace = true # tokio::select! racing task execution vs cancel
 
 [dev-dependencies]
 tokio.workspace = true
