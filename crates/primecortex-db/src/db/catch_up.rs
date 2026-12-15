@@ -207,10 +207,20 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         .collect();
     for (name, def) in &defs {
         inner.index_maintainer.register_table(name, &def.indexes);
+        inner.fts_maintainer.register_table(name, def.fts.as_ref());
+        inner
+            .vector_maintainer
+            .register_table(name, def.vector.as_ref());
         if let Some(tid) = inner.state.table_id(name) {
             let entries = shared.table_entries(&inner.state, tid)?;
             inner
                 .index_maintainer
+                .rebuild(name, Box::new(entries.clone().into_iter()));
+            inner
+                .fts_maintainer
+                .rebuild(name, Box::new(entries.clone().into_iter()));
+            inner
+                .vector_maintainer
                 .rebuild(name, Box::new(entries.into_iter()));
         }
     }

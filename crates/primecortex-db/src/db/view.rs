@@ -120,6 +120,46 @@ impl<'a> ReadView<'a> {
         Ok(out)
     }
 
+    /// Full-text BM25 search: `(primary_key, score)` by score
+    /// descending, then key. `prefix` optionally restricts results to
+    /// primary keys starting with it. An empty query matches nothing.
+    pub fn search_text(
+        &self,
+        table: &str,
+        query: &str,
+        mode: crate::fts::FtsMode,
+        prefix: Option<&[u8]>,
+        k: usize,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        if self.table_id(table).is_none() {
+            return Err(Error::TableNotFound(table.to_string()));
+        }
+        self.inner
+            .fts_maintainer
+            .search(table, query, mode, prefix, k)
+            .ok_or_else(|| Error::IndexNotFound(format!("{table}/fts")))
+    }
+
+    /// Brute-force cosine vector search: `(primary_key, score)` by
+    /// score descending, then key. `prefix` optionally restricts
+    /// results to primary keys starting with it. A wrong-dimension or
+    /// zero query vector matches nothing.
+    pub fn search_vector(
+        &self,
+        table: &str,
+        query: &[f32],
+        prefix: Option<&[u8]>,
+        k: usize,
+    ) -> Result<Vec<(Vec<u8>, f32)>> {
+        if self.table_id(table).is_none() {
+            return Err(Error::TableNotFound(table.to_string()));
+        }
+        self.inner
+            .vector_maintainer
+            .search(table, query, prefix, k)
+            .ok_or_else(|| Error::IndexNotFound(format!("{table}/vector")))
+    }
+
     fn scan_keys(&self, tid: u64, prefix: &[u8], reverse: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         if let Some(map) = self.inner.state.data.get(&tid) {
