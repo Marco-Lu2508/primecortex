@@ -179,17 +179,94 @@ impl HookNotifier {
         def_name: Option<String>,
         session_id: String,
     ) -> HookVerdict {
+        self.pre_tool_use_blocking_cancellable(
+            call,
+            def_name,
+            session_id,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// [`HookNotifier::pre_tool_use_blocking`] raced against the
+    /// turn cancel token (CORE-5/CORE-6): cancelling the turn no
+    /// longer waits for a stuck hook thread to finish its sleep-poll;
+    /// cancellation fails closed (`Block`).
+    pub async fn pre_tool_use_blocking_cancellable(
+        &self,
+        call: ToolCall,
+        def_name: Option<String>,
+        session_id: String,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> HookVerdict {
         let hooks = Arc::clone(&self.hooks);
         let joined = tokio::task::spawn_blocking(move || {
             hooks.pre_tool_use(&call, def_name.as_deref(), &session_id)
-        })
-        .await;
-        match joined {
-            Ok(verdict) => verdict,
-            Err(e) => HookVerdict::Block {
-                reason: format!("hook pipeline join failed (fail-closed): {e}"),
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => HookVerdict::Block {
+                reason: "turn cancelled while pre_tool_use hook was running (fail-closed)".to_owned(),
+            },
+            joined = joined => match joined {
+                Ok(verdict) => verdict,
+                Err(e) => HookVerdict::Block {
+                    reason: format!("hook pipeline join failed (fail-closed): {e}"),
+                },
             },
         }
+    }
+
+    /// Forward `session_start` on a blocking thread (CORE-5):
+    /// configured hooks spawn shell processes and must never run on
+    /// an async runtime worker.
+    pub async fn session_start_blocking(&self, session_id: String) {
+        let hooks = Arc::clone(&self.hooks);
+        let _ = tokio::task::spawn_blocking(move || hooks.session_start(&session_id)).await;
+    }
+
+    /// [`HookNotifier::post_tool_use`] on a blocking thread, raced
+    /// against the turn cancel token (CORE-5): on cancel the tool's
+    /// own (redacted) content stands — a post hook cannot veto a
+    /// call that already happened.
+    pub async fn post_tool_use_blocking(
+        &self,
+        call: ToolCall,
+        content: Value,
+        is_error: bool,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Value {
+        let original = content.clone();
+        let hooks = Arc::clone(&self.hooks);
+        let joined = tokio::task::spawn_blocking(move || {
+            hooks.post_tool_use(&call, &content, is_error)
+        });
+        let replaced = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            joined = joined => match joined {
+                Ok(replaced) => replaced,
+                Err(_) => None,
+            },
+        };
+        crate::redact::redact_value(&replaced.unwrap_or(original))
+    }
+
+    /// Forward `pre_compact` on a blocking thread (CORE-5); a join
+    /// failure yields `None` (no hook-driven compaction).
+    pub async fn pre_compact_blocking(&self, message_count: usize) -> Option<usize> {
+        let hooks = Arc::clone(&self.hooks);
+        match tokio::task::spawn_blocking(move || hooks.pre_compact(message_count)).await {
+            Ok(target) => target,
+            Err(_) => None,
+        }
+    }
+
+    /// Forward `on_error` on a blocking thread (CORE-5).
+    pub async fn on_error_blocking(&self, error: &PrimeCortexError) {
+        let error = error.clone();
+        let hooks = Arc::clone(&self.hooks);
+        let _ = tokio::task::spawn_blocking(move || hooks.on_error(&error)).await;
     }
 
     /// [`HookNotifier::pre_model_call`] on a blocking thread (same

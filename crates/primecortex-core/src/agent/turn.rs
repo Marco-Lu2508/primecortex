@@ -212,7 +212,7 @@ impl Agent {
                 self.hooks.post_compact(before, history.len());
             }
             // Optional hook-driven compaction before each model call.
-            if let Some(target) = self.hooks.pre_compact(history.len()) {
+            if let Some(target) = self.hooks.pre_compact_blocking(history.len()).await {
                 let before = history.len();
                 let compacted = crate::compaction::compact(std::mem::take(history), target);
                 *history = compacted;
@@ -267,7 +267,7 @@ impl Agent {
                 let err = PrimeCortexError::PermissionDenied(format!(
                     "model call blocked by hook: {reason}"
                 ));
-                self.hooks.on_error(&err);
+                self.hooks.on_error_blocking(&err).await;
                 return Err(err);
             }
             // Keep only the single latest browser screenshot in memory/context and promote it
@@ -401,7 +401,7 @@ impl Agent {
                         // (The persist flag itself is moot on this error return;
                         // `notify_sink` still logs a sink failure loudly.)
                         let _ = self.notify_sink(history, ctx, step);
-                        self.hooks.on_error(&e);
+                        self.hooks.on_error_blocking(&e).await;
                         return Err(e);
                     }
                     None => {
@@ -476,7 +476,7 @@ impl Agent {
                                 }
                             }
                             let _ = self.notify_sink(history, ctx, step);
-                            self.hooks.on_error(&e);
+                            self.hooks.on_error_blocking(&e).await;
                             return Err(e);
                         }
                     };
@@ -549,10 +549,11 @@ impl Agent {
                                 {
                                     let hv = self
                                         .hooks
-                                        .pre_tool_use_blocking(
+                                        .pre_tool_use_blocking_cancellable(
                                             call.clone(),
                                             Some(d.name.clone()),
                                             ctx.session_id.clone(),
+                                            &cancel,
                                         )
                                         .await;
                                     let gd = self.cfg.guardrails.decide_with_args(
@@ -1287,10 +1288,11 @@ impl Agent {
                     Some(cached) => cached,
                     None => {
                         self.hooks
-                            .pre_tool_use_blocking(
+                            .pre_tool_use_blocking_cancellable(
                                 call.clone(),
                                 def_for_hook.map(str::to_owned),
                                 ctx.session_id.clone(),
+                                &cancel,
                             )
                             .await
                     }
@@ -1541,7 +1543,9 @@ impl Agent {
                             &mut lesson_state,
                             &mut injection_plan,
                             &mut lesson_call_log,
-                        );
+                            &cancel,
+                        )
+                        .await;
                         if dynamic_context.len() > sent_annex_offset
                             && let Some(tool_msg_idx) = history.len().checked_sub(1)
                         {
@@ -1718,7 +1722,9 @@ impl Agent {
                                 &mut lesson_state,
                                 &mut injection_plan,
                                 &mut lesson_call_log,
-                            );
+                                &cancel,
+                            )
+                            .await;
                             if dynamic_context.len() > sent_annex_offset
                                 && let Some(tool_msg_idx) = history.len().checked_sub(1)
                             {
@@ -1942,7 +1948,9 @@ impl Agent {
                             &mut lesson_state,
                             &mut injection_plan,
                             &mut lesson_call_log,
-                        );
+                            &cancel,
+                        )
+                        .await;
                         if dynamic_context.len() > sent_annex_offset
                             && let Some(tool_msg_idx) = history.len().checked_sub(1)
                         {

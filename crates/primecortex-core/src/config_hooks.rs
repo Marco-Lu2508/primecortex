@@ -578,6 +578,44 @@ timeout_ms = 150
     }
 
     #[test]
+    fn oversized_payload_to_sleeping_hook_times_out_bounded() {
+        // CORE-6 regression: the payload write used to happen on the
+        // calling thread before the deadline loop, so a hook that
+        // never reads stdin plus a >64 KiB payload blocked forever
+        // past the timeout. Now the write is on a helper thread and
+        // the deadline governs: this must return a timeout Block
+        // promptly instead of hanging.
+        let cfg = HooksConfig::from_toml(
+            r#"
+[[hook]]
+event = "pre_tool_use"
+tool = "fs.write"
+command = "sleep 5"
+timeout_ms = 200
+"#,
+        )
+        .expect("parse");
+        let hooks = ConfigHooks::new(cfg);
+        let big = ToolCall {
+            id: "1".into(),
+            name: "fs.write".into(),
+            arguments: serde_json::json!({"content": "x".repeat(200_000)}),
+        };
+        let started = std::time::Instant::now();
+        match hooks.pre_tool_use(&big, Some("fs.write"), "s1") {
+            HookVerdict::Block { reason } => {
+                assert!(reason.contains("timed out"), "reason: {reason}");
+            }
+            other => panic!("oversized payload must time out blocked, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "hook must respect its deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn workspace_hooks_fail_closed_without_data_dir() {
         // CORE-1 regression: `load_default(None, cwd)` used to treat
         // every workspace as trusted, so an ACP client opening an

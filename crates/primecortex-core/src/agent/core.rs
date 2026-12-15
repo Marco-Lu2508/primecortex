@@ -63,7 +63,29 @@ pub struct Agent {
     pub(super) context_cache: std::sync::Mutex<
         std::collections::HashMap<(String, String), crate::context::CachedSessionContext>,
     >,
+    /// Insertion order of `context_cache` keys (CORE-17): the cache
+    /// is capped at [`MAX_CONTEXT_CACHE_ENTRIES`] with oldest-first
+    /// eviction, so a long-lived agent reused across thousands of
+    /// sessions cannot retain context text forever.
+    pub(super) context_cache_order:
+        std::sync::Mutex<std::collections::VecDeque<(String, String)>>,
+    /// Sessions whose `session_start` hook already fired (CORE-5):
+    /// configured `session_start` hooks run ONCE per session, not on
+    /// every turn. Bounded by clearing when it grows past a cap.
+    pub(super) session_start_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Optional `@url:` fetcher for `@`-reference expansion in
+    /// turns (CORE-18): surfaces that wire the SSRF-guarded
+    /// `web.fetch`-backed fetcher get working `@url:` expansion in
+    /// every turn, not only in `run`.
+    pub(super) url_fetcher: Option<Arc<dyn crate::context::UrlFetcher>>,
 }
+
+/// Max entries retained in the per-session context-file cache
+/// (CORE-17); oldest entries evict first.
+pub(super) const MAX_CONTEXT_CACHE_ENTRIES: usize = 64;
+/// Cap for the `session_start`-seen set (CORE-5); cleared wholesale
+/// past this size (a re-fire costs one hook run, never correctness).
+pub(super) const MAX_SESSION_START_SEEN: usize = 4096;
 
 impl Agent {
     /// Build an agent from provider + registry (approver optional).
@@ -103,6 +125,43 @@ impl Agent {
             cfg,
             session_usage: std::sync::Mutex::new(Usage::default()),
             context_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            context_cache_order: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            session_start_seen: std::sync::Mutex::new(std::collections::HashSet::new()),
+            url_fetcher: None,
+        }
+    }
+
+    /// Attach the `@url:` fetcher used by `@`-reference expansion in
+    /// every turn (CORE-18). Without one, `@url:` references expand
+    /// to an honest unresolved marker.
+    #[must_use]
+    pub fn with_url_fetcher(mut self, fetcher: Arc<dyn crate::context::UrlFetcher>) -> Self {
+        self.url_fetcher = Some(fetcher);
+        self
+    }
+
+    /// Fire the `session_start` hook once per session (CORE-5), on a
+    /// blocking thread raced with nothing (observational event):
+    /// later turns of the same session skip it entirely, so
+    /// side-effecting session hooks do not repeat per user message.
+    pub(super) async fn session_start_once(&self, session_id: &str) {
+        let first = {
+            let mut seen = match self.session_start_seen.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if seen.contains(session_id) {
+                false
+            } else {
+                if seen.len() >= MAX_SESSION_START_SEEN {
+                    seen.clear();
+                }
+                seen.insert(session_id.to_owned());
+                true
+            }
+        };
+        if first {
+            self.hooks.session_start_blocking(session_id.to_owned()).await;
         }
     }
 
@@ -158,11 +217,10 @@ impl Agent {
     /// a turn, so per-field saturating deltas are exact). Called
     /// after every model call, including Self-Refine sub-calls.
     pub(super) fn record_turn_usage(&self, turn: &Usage, folded: &mut Usage) -> bool {
-        if self.cfg.budget.max_turn_tokens.is_none() && self.cfg.budget.max_session_tokens.is_none()
-        {
-            *folded = *turn;
-            return false;
-        }
+        // CORE-11: always fold into the session ledger, even with no
+        // budget configured — `session_usage()` must reflect real
+        // consumption (it used to stay 0 with no cap set, which also
+        // hid subagent spend from any later cap check).
         let delta = Usage {
             prompt_tokens: turn.prompt_tokens.saturating_sub(folded.prompt_tokens),
             completion_tokens: turn
@@ -248,6 +306,22 @@ impl Agent {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // CORE-17: bounded cache — evict oldest entries (insertion
+        // order) past the cap so a long-lived agent reused across
+        // many sessions does not retain context text forever.
+        if !guard.contains_key(&key) {
+            let mut order = match self.context_cache_order.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while guard.len() >= MAX_CONTEXT_CACHE_ENTRIES {
+                let Some(oldest) = order.pop_front() else {
+                    break;
+                };
+                guard.remove(&oldest);
+            }
+            order.push_back(key.clone());
+        }
         guard.insert(key, loaded);
         context
     }
@@ -261,6 +335,12 @@ impl Agent {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.clear();
+        drop(guard);
+        let mut order = match self.context_cache_order.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        order.clear();
     }
 
     /// Attach a persistence sink, called after every turn.

@@ -99,7 +99,12 @@ impl Agent {
             &self.cfg.system,
             &context,
         );
-        let expanded = crate::context::expand_at_references(&user_text, &ctx.cwd, None).await;
+        let expanded = crate::context::expand_at_references(
+            &user_text,
+            &ctx.cwd,
+            self.url_fetcher.as_deref(),
+        )
+        .await;
         let turn_user_text = expanded.clone();
         if extra_parts.is_empty() {
             history.push(Message::user(expanded));
@@ -680,7 +685,7 @@ impl Agent {
                 &mut injection_plan,
             );
         }
-        self.hooks.session_start(&ctx.session_id);
+        self.session_start_once(&ctx.session_id).await;
         let turn_start_dynamic_len = dynamic_context.len();
         let sent_annex_offset = turn_start_dynamic_len;
         let mid_turn_annexes: Vec<(usize, String)> = Vec::new();
