@@ -1,0 +1,263 @@
+    <section id="view-providers" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner">
+          <div class="page-head">
+            <div>
+              <h1>Models &amp; Providers</h1>
+              <p>Select any provider to configure credentials and default models, or add a custom endpoint.</p>
+            </div>
+          </div>
+          <div class="toolbar-row">
+            <div class="search-wrap" style="max-width:340px;flex:1;">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="prov-filter" class="input" style="height:32px;" placeholder="Filter providers...">
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button id="prov-only-configured-btn" class="btn secondary" style="height:32px;font-size:12px;" type="button" title="Nur konfigurierte Provider anzeigen">Nur konfigurierte</button>
+              <button id="model-tier-toggle-btn" class="btn secondary" style="height:32px;font-size:12px;" type="button" title="Zwischen neuesten Flaggschiff-Modellen und allen Modellen umschalten">Modelle: Neueste</button>
+              <button id="sync-models-dev-btn" class="btn secondary" style="height:32px;" type="button" title="Fetch latest 330+ OpenCode providers &amp; models from models.dev">
+                <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                Sync models.dev
+              </button>
+              <button id="open-custom-prov-modal" class="btn secondary" style="height:32px;" type="button">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Custom endpoint
+              </button>
+            </div>
+          </div>
+          <div id="models-dev-meta" class="hint" style="margin-top:-10px;display:none;"></div>
+          <div id="providers-grid" class="prov-list">Loading...</div>
+        </div>
+      </div>
+
+      <div id="prov-modal" class="modal-backdrop">
+        <div class="modal-card" style="max-width:520px;">
+          <div class="modal-head">
+            <h3 id="prov-modal-title">Configure Provider</h3>
+            <button id="prov-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="field">
+            <label for="prov-id">Provider</label>
+            <div class="row">
+              <input id="prov-id" class="input mono" placeholder="openrouter">
+              <button id="prov-fetch-models" class="btn secondary" type="button">Fetch /models</button>
+            </div>
+          </div>
+          <div id="prov-oauth-box" class="field" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-track);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label style="margin:0;color:var(--text);">Subscription OAuth Login</label>
+              <span id="prov-oauth-badge" class="meta-pill">Not connected</span>
+            </div>
+            <span id="prov-oauth-note" class="helper"></span>
+            <div class="row" style="margin-top:4px;">
+              <button id="prov-oauth-start" class="btn secondary" style="height:30px;" type="button">Start OAuth Login</button>
+              <button id="prov-oauth-disconnect" class="btn ghost" style="height:30px;display:none;color:var(--red);" type="button">Disconnect OAuth</button>
+            </div>
+            <div id="prov-oauth-step2" style="display:none;margin-top:6px;flex-direction:column;gap:6px;">
+              <a id="prov-oauth-link" href="#" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);word-break:break-all;">Open authorization page ↗</a>
+              <div class="row">
+                <input id="prov-oauth-code" class="input mono" style="height:30px;" placeholder="Paste OAuth authorization code or token...">
+                <button id="prov-oauth-complete" class="btn accent" style="height:30px;" type="button">Complete</button>
+              </div>
+            </div>
+          </div>
+          <div id="prov-preset-wrap" class="field" style="display:none;">
+            <label for="prov-endpoint-preset">Region / Endpoint Preset</label>
+            <select id="prov-endpoint-preset" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="prov-key">API Key</label>
+            <input id="prov-key" class="input mono" type="password" placeholder="sk-...">
+            <span class="helper">Stored locally with 0600 permissions. Leave blank to keep existing key or use OAuth.</span>
+          </div>
+          <div class="field">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label for="prov-model">Standard-Modell (Default Model)</label>
+              <button id="prov-discover-live-btn" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button" title="Aktive Modelle / Deployments live vom Account abrufen">Live vom Account abrufen</button>
+            </div>
+            <select id="prov-model-picker" class="input" style="display:none;margin-bottom:4px;"></select>
+            <input id="prov-model" class="input mono" placeholder="Beliebige Modell-ID oder Azure-Deployment eingeben...">
+          </div>
+          <div class="field" style="padding:10px 12px;border-radius:10px;background:var(--bg-track);border:1px solid var(--border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <label style="margin:0;color:var(--text);font-weight:600;">Meine Modelle (Chat-Picker)</label>
+              <span id="prov-models-source-badge" class="meta-pill" style="font-size:10.5px;">Katalog</span>
+            </div>
+            <div id="prov-allowed-chips" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;"></div>
+            <div class="row" style="gap:6px;">
+              <input id="prov-allowed-add-input" class="input mono" style="height:30px;font-size:12px;" placeholder="Modell-ID hinzufügen (auch mehrere mit Komma)…">
+              <button id="prov-allowed-add-btn" class="btn secondary" style="height:30px;padding:0 10px;font-size:12px;flex-shrink:0;" type="button">+ Hinzufügen</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--text-2);cursor:pointer;">
+              <input id="prov-only-discovered" type="checkbox" style="width:14px;height:14px;accent-color:var(--accent);">
+              <span>Nur meine / live entdeckte Account-Modelle anzeigen (kein fremder models.dev-Katalog)</span>
+            </label>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:2;">
+              <label for="prov-url">Base URL / Endpoint (optional)</label>
+              <input id="prov-url" class="input mono" placeholder="https://api.example.com/v1">
+            </div>
+            <div id="prov-region-wrap" class="field" style="flex:1;display:none;">
+              <label for="prov-region">Region</label>
+              <input id="prov-region" class="input mono" placeholder="eu-central-1">
+            </div>
+          </div>
+          <div id="prov-status" class="hint mono"></div>
+          <div class="modal-foot">
+            <button id="prov-modal-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="prov-save" class="btn accent" type="button">Save &amp; Activate</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="custom-prov-modal" class="modal-backdrop">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h3>Add Custom Endpoint</h3>
+            <button id="cust-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label for="cust-id">Slug</label>
+              <input id="cust-id" class="input mono" placeholder="my-vllm">
+            </div>
+            <div class="field" style="flex:1;">
+              <label for="cust-wire">Protocol</label>
+              <select id="cust-wire" class="input">
+                <option value="chat_completions">OpenAI Chat</option>
+                <option value="responses">OpenAI Responses</option>
+                <option value="messages">Anthropic Messages</option>
+                <option value="gemini">Google Gemini</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cust-url">Base URL</label>
+            <input id="cust-url" class="input mono" placeholder="http://127.0.0.1:8000/v1">
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label for="cust-model">Default Model</label>
+              <input id="cust-model" class="input mono" placeholder="llama-3.3-70b">
+            </div>
+            <div class="field" style="flex:1;">
+              <label for="cust-key">API Key (optional)</label>
+              <input id="cust-key" class="input mono" type="password" placeholder="optional">
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button id="cust-modal-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="cust-save" class="btn accent" type="button">Save Custom Provider</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-mcp" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner">
+          <div class="page-head">
+            <div>
+              <h1>MCP &amp; GitHub</h1>
+              <p>Connect GitHub and external MCP tools with one click, or run the interactive CLI wizard.</p>
+            </div>
+            <div class="page-actions">
+              <button id="copy-setup-cmd" class="cli-chip" type="button" style="cursor:pointer;" title="Copy command"><span class="prompt-sym">$</span><span>primecortex setup</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="opacity:0.65;"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2>GitHub Integration</h2>
+                <span id="gh-badge" class="meta-pill"><span class="status-pill-dot"></span>Not connected</span>
+              </div>
+              <button id="gh-disconnect-btn" class="btn ghost" type="button" style="display:none;color:var(--red);">Disconnect</button>
+            </div>
+            <div class="card">
+              <div class="field">
+                <label for="gh-token-input">Personal Access Token</label>
+                <div class="row">
+                  <div class="input-with-eye">
+                    <input id="gh-token-input" class="input mono" type="password" placeholder="ghp_... or github_pat_...">
+                    <button id="gh-eye-btn" class="eye-btn" type="button" title="Show or hide token" aria-label="Toggle visibility">
+                      <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <button id="gh-connect-btn" class="btn accent" style="height:34px;padding:0 16px;" type="button">Connect GitHub</button>
+                </div>
+                <span id="gh-status-line" class="helper">Leave blank to auto-detect <code>gh CLI</code> or <code>GITHUB_TOKEN</code>. Enables Official Remote GitHub MCP.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2>Configured MCP Servers</h2>
+                <span id="mcp-count" class="count-badge">0</span>
+              </div>
+              <button id="open-custom-mcp-modal" class="btn secondary" type="button">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Custom server
+              </button>
+            </div>
+            <div class="card" style="padding:14px 16px;">
+              <div id="mcp-active-list" class="hint">Loading...</div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2>MCP Presets</h2>
+                <span class="count-badge">12</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <div class="search-wrap" style="width:185px;">
+                  <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="mcp-preset-search" class="input" style="height:29px;font-size:12px;" placeholder="Filter presets...">
+                </div>
+                <div class="mcp-filter-tabs" role="tablist" aria-label="Filter MCP presets">
+                  <button class="mcp-filter-tab active" data-mcp-filter="all" type="button">All</button>
+                  <button class="mcp-filter-tab" data-mcp-filter="http" type="button">Remote</button>
+                  <button class="mcp-filter-tab" data-mcp-filter="stdio" type="button">Local</button>
+                </div>
+              </div>
+            </div>
+            <div id="mcp-presets-grid" class="prov-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="custom-mcp-modal" class="modal-backdrop">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h3>Add Custom MCP Server</h3>
+            <button id="mcp-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="field">
+            <label for="mcp-add-name">Server Name</label>
+            <input id="mcp-add-name" class="input mono" placeholder="my-mcp">
+          </div>
+          <div class="field">
+            <label for="mcp-add-target">Endpoint URL or Command</label>
+            <input id="mcp-add-target" class="input mono" placeholder="https://example.com/mcp or npx -y @pkg/server">
+            <span class="helper">URLs starting with http(s) use Streamable HTTP; commands run over stdio.</span>
+          </div>
+          <div class="field">
+            <label for="mcp-add-auth">Bearer Token (optional, HTTP only)</label>
+            <input id="mcp-add-auth" class="input mono" type="password" placeholder="optional">
+          </div>
+          <label class="hint" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="mcp-add-deferred" type="checkbox" checked> Deferred exposure (activate on demand via tool_search)
+          </label>
+          <div class="modal-foot">
+            <button id="mcp-modal-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="mcp-add-btn" class="btn accent" type="button">Add Server</button>
+          </div>
+        </div>
+      </div>
+    </section>
+

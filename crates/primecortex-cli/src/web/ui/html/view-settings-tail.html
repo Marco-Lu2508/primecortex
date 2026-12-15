@@ -1,0 +1,117 @@
+    <section id="view-plugins" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner" style="max-width:960px;">
+          <div class="plugin-store-head">
+            <div style="display:flex;align-items:center;gap:14px;">
+              <h1 class="plugin-store-title">Plugins</h1>
+              <span id="native-plugins-count" class="meta-pill" style="font-size:11.5px;">Lade…</span>
+              <span id="oauth-toast" class="hint mono" style="font-size:12px;"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <label class="plugin-search-pill">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex-shrink:0;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="native-plugin-search" type="search" placeholder="Plugins suchen (z. B. Gmail, GitHub, Notion, Microsoft)…">
+              </label>
+              <button id="native-plugins-refresh" class="btn secondary" style="height:38px;border-radius:999px;padding:0 16px;" type="button">Aktualisieren</button>
+            </div>
+          </div>
+
+          <div id="native-plugin-cats" class="mcp-filter-tabs" style="flex-wrap:wrap;margin-bottom:20px;"></div>
+
+          <div id="native-plugins-grid">Lade Plugins…</div>
+
+          <details class="card" style="padding:12px 16px;margin-top:20px;">
+            <summary style="cursor:pointer;font-size:13px;font-weight:500;color:var(--muted);">Eigene Workspace-Plugins &amp; Manifeste verwalten</summary>
+            <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
+              <div class="row">
+                <input id="plug-name" class="input" placeholder="Plugin-Slug (z. B. mein-workflow)">
+                <input id="plug-desc" class="input" placeholder="Kurzbeschreibung">
+                <button id="plug-create" class="btn accent" type="button">Erstellen</button>
+              </div>
+              <div id="plugins-list" class="hint">Loading...</div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div id="plugin-connect-modal" class="plugin-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pcm-title">
+        <div class="plugin-modal-card">
+          <button id="pcm-close" class="plugin-modal-close" type="button" aria-label="Schließen">×</button>
+          <div style="display:flex;flex-direction:column;align-items:center;text-align:center;">
+            <div id="pcm-icon" class="plugin-icon-badge" style="width:58px;height:58px;border-radius:16px;font-size:22px;margin-bottom:14px;">PC</div>
+            <h2 id="pcm-title" style="margin:0;font-size:20px;font-weight:650;color:var(--text);">App</h2>
+            <p id="pcm-desc" style="margin:6px 0 0;font-size:13px;color:var(--muted);line-height:1.45;"></p>
+            <div id="pcm-status-row" style="margin-top:10px;font-size:12px;"></div>
+          </div>
+
+          <div id="pcm-body" style="margin-top:16px;"></div>
+          <div id="pcm-manual-box" style="display:none;margin-top:14px;padding:12px;border-radius:12px;background:color-mix(in srgb, var(--text) 4%, transparent);border:1px solid var(--border);"></div>
+          <div id="pcm-feedback" class="hint mono" style="margin-top:10px;font-size:12px;text-align:center;min-height:16px;"></div>
+
+          <div id="pcm-actions" style="display:flex;flex-direction:column;gap:9px;margin-top:16px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-audit" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>90-day action audit <button id="audit-refresh" class="btn secondary" type="button">Reload</button></h3>
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>When</th><th>Tool</th><th>Status</th><th>Detail</th></tr></thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Policy rules (rules.toml) <button id="rules-save" class="btn accent" type="button">Save rules</button></h3>
+          <textarea id="rules-toml" class="input mono" rows="6" placeholder="[[rule]]&#10;tool = &quot;shell.run&quot;&#10;pattern = &quot;cargo test*&quot;&#10;action = &quot;allow&quot;"></textarea>
+          <div id="rules-status" class="hint"></div>
+        </div>
+        <div class="card">
+          <h3>Session OpenTelemetry export</h3>
+          <pre id="otel-output" class="mono" style="white-space:pre-wrap;margin:0;max-height:320px;overflow:auto;">Click OTel in the top bar for the active session.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-assistants" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Personal assistants (@assistant:)</h3>
+            <ul id="assistants-list" class="sessions-list" style="max-height:220px;"></ul>
+            <input id="as-name" class="input" placeholder="Name (e.g. reviewer)">
+            <input id="as-agent" class="input" placeholder="Agent id">
+            <input id="as-options" class="input" placeholder="Options (e.g. model=anthropic/claude-sonnet-4)">
+            <textarea id="as-instructions" class="input" rows="2" placeholder="Standing instructions"></textarea>
+            <button id="as-save" class="btn accent" type="button">Save assistant</button>
+          </div>
+          <div class="card">
+            <h3>Local remote control and devices</h3>
+            <div class="row">
+              <input id="pair-label" class="input" placeholder="Device label (e.g. Phone)">
+              <button id="pair-start" class="btn accent" type="button">Start pairing</button>
+            </div>
+            <div id="pairing-code" class="meta-pill mono" hidden></div>
+            <div class="row">
+              <input id="pair-code-input" class="input" placeholder="Enter pairing code">
+              <button id="pair-complete" class="btn secondary" type="button">Pair</button>
+            </div>
+            <div id="pair-credential" class="hint mono" hidden></div>
+            <div class="row">
+              <button id="remote-watch" class="btn secondary" type="button">Watch active session</button>
+            </div>
+            <div class="row">
+              <input id="steer-text" class="input" placeholder="Steer active session...">
+              <button id="steer-send" class="btn accent" type="button">Steer</button>
+            </div>
+            <ul id="devices-list" class="sessions-list" style="max-height:180px;"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+      </div><!-- /.views-stage -->
+    </div><!-- /.workspace-body -->
+  </main>

@@ -3,6 +3,7 @@ use super::*;
 pub mod audit;
 pub mod auth_providers;
 pub mod memory;
+pub mod ui_assets;
 
 #[tokio::test]
 async fn fake_provider_collects_text() {

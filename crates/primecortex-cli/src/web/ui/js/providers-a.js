@@ -1,0 +1,146 @@
+// Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { apiFetch } from "./api.js";
+import { syncEffortUi } from "./effort.js";
+import { escapeHtml } from "./markdown.js";
+import { renderProvidersGrid } from "./providers-b.js";
+import { $, modelTierMode, picker, providersCache, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setCurrentReasoningLevel, setProvOnlyConfigured, userPickedTheme } from "./state.js";
+import { applyWebTheme } from "./themes.js";
+
+async function loadProviders() {
+  try {
+    const res = await fetch("/api/providers");
+    if (!res.ok) {
+      if ($("provider-pill-text")) $("provider-pill-text").textContent = res.status === 401 ? "Anmelden erforderlich" : `HTTP ${res.status}`;
+      if ($("providers-grid")) {
+        $("providers-grid").innerHTML = `<div class="card" style="padding:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+          <span style="font-size:13px;color:var(--text-2);">${res.status === 401 ? "Bitte zuerst anmelden, um Provider zu laden." : `Provider konnten nicht geladen werden (HTTP ${res.status}).`}</span>
+          <button class="btn secondary" type="button" data-prov-retry="1">${res.status === 401 ? "Anmelden" : "Erneut versuchen"}</button>
+        </div>`;
+      $("providers-grid")?.querySelector("[data-prov-retry]")?.addEventListener("click", () => {
+        if (res.status === 401) window.pcShowLoginModal?.();
+        else void loadProviders();
+      });
+      }
+      return;
+    }
+    const data = await res.json();
+    providersCache.length = 0; providersCache.push(...(data.providers || []));
+    setActiveProviderId(data.active_provider || "");
+    setActiveModelId(data.active_model || "");
+    // Auto-enable "Nur konfigurierte" when at least one provider is configured and user has not explicitly turned it off
+    const anyConfigured = providersCache.some((p) => p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth");
+    if (anyConfigured && localStorage.getItem("pc_prov_only_configured") === null) {
+      setProvOnlyConfigured(true);
+    }
+    if (data.theme && !userPickedTheme) applyWebTheme(data.theme);
+    const mi = data.active_model_info || null;
+    const prettyName = (mi && mi.name) ? mi.name : (data.active_model || "");
+    const pillLabel = (prettyName && data.active_model !== "-")
+      ? prettyName
+      : (data.active_provider || "offline");
+    if ($("provider-pill-text")) $("provider-pill-text").textContent = pillLabel;
+    setActiveReasoningLevels((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
+    if (data.reasoning_effort) setCurrentReasoningLevel(data.reasoning_effort);
+    syncEffortUi();
+    if ($("models-dev-meta")) {
+      if (data.models_dev_provider_count > 0) {
+        $("models-dev-meta").style.display = "block";
+        $("models-dev-meta").textContent = `Catalog synced: ${data.models_dev_provider_count} providers · ${data.models_dev_model_count} models from models.dev`;
+      } else {
+        $("models-dev-meta").style.display = "none";
+      }
+    }
+    const sel = $("model-select");
+    if (sel) {
+      sel.innerHTML = "";
+      const seen = new Set();
+      const appendOpt = (parent, mId, mName, provId, ctx, hasReas) => {
+        const key = `${provId}::${mId}`;
+        if (!mId || seen.has(key)) return;
+        seen.add(key);
+        const opt = document.createElement("option");
+        opt.value = `${provId}||${mId}`;
+        const ctxTag = ctx ? ` · ${Math.round(ctx / 1000)}k` : "";
+        const rTag = hasReas ? " · reasoning" : "";
+        opt.textContent = `${mName || mId}${ctxTag}${rTag}`;
+        if (mId === data.active_model && provId === data.active_provider) opt.selected = true;
+        parent.appendChild(opt);
+      };
+      // Active model first
+      const activeGrp = document.createElement("optgroup");
+      activeGrp.label = `Active (${data.active_provider || "default"})`;
+      appendOpt(
+        activeGrp,
+        data.active_model,
+        prettyName || data.active_model,
+        data.active_provider || "default",
+        mi?.context_limit,
+        Array.isArray(mi?.reasoning_levels) && mi.reasoning_levels.length > 0
+      );
+      if (activeGrp.children.length) sel.appendChild(activeGrp);
+      for (const p of providersCache) {
+        if (p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth") {
+          const grp = document.createElement("optgroup");
+          grp.label = p.name;
+          const infos = p.models_info || [];
+          if (infos.length) {
+            for (const m of infos) {
+              appendOpt(grp, m.id, m.name, p.id, m.context_limit, Array.isArray(m.reasoning_levels) && m.reasoning_levels.length > 0);
+            }
+          } else {
+            for (const m of (p.models || [p.default_model])) appendOpt(grp, m, m, p.id, null, false);
+          }
+          if (grp.children.length) sel.appendChild(grp);
+        }
+      }
+    }
+    renderProvidersGrid();
+  } catch (e) {}
+}
+const PROV_CODES = {
+  anthropic: "AN", openai: "OA", openrouter: "OR", google: "GG", xai: "xA",
+  deepseek: "DS", groq: "GQ", mistral: "MI", together: "TG", fireworks: "FW",
+  cerebras: "CB", perplexity: "PX", cohere: "CO", deepinfra: "DI", bedrock: "BR",
+  vertex: "VX", azure: "AZ", ollama: "OL", lmstudio: "LM", vllm: "VL",
+  github: "GH", huggingface: "HF", sambanova: "SN", hyperbolic: "HY",
+  nebius: "NB", novita: "NV", venice: "VN", moonshot: "MS"
+};
+function isLegacyCatalogModel(id) {
+  const s = String(id || "").toLowerCase();
+  // Generic version / snapshot heuristics over dynamic models.dev + live-discovered catalogs
+  return (
+    /(?:^|[\/-])(?:gpt-3\.5|gpt-4o-2024|gpt-4-0|gpt-4-turbo|gemini-1\.|gemini-2\.0|claude-2|claude-3-(?:opus|sonnet|haiku)|grok-2|llama-3\.0|llama-3\.1|mistral-7b|embedding-001)/.test(s) ||
+    /-2023\d{4}|-2024\d{4}|@2024\d{4}/.test(s) ||
+    /\bpreview-0[0-9]-\d{2}\b|\blegacy\b|\bdeprecated\b/.test(s)
+  );
+}
+function filterModelsForTier(list) {
+  if (modelTierMode === "all" || !Array.isArray(list)) return list || [];
+  const kept = list.filter((item) => !isLegacyCatalogModel(typeof item === "string" ? item : item.id));
+  return kept.length ? kept : list;
+}
+$("prov-discover-live-btn")?.addEventListener("click", async () => {
+  const pid = ($("prov-id")?.value || "").trim();
+  if (!pid) return;
+  const btn = $("prov-discover-live-btn");
+  if (btn) btn.disabled = true;
+  if ($("prov-status")) $("prov-status").textContent = "Rufe aktive Modelle live vom Account ab…";
+  try {
+    const res = await apiFetch(`/api/providers/${encodeURIComponent(pid)}/discover`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if ($("prov-status")) $("prov-status").textContent = `${data.count || 0} Modelle live vom Account geladen.`;
+    const mp = $("prov-model-picker");
+    const infos = filterModelsForTier(data.models_info || []);
+    if (mp && infos.length > 0) {
+      mp.style.display = "block";
+      mp.innerHTML = infos.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name || m.id)}</option>`).join("");
+    }
+    void loadProviders();
+  } catch (e) {
+    if ($("prov-status")) $("prov-status").textContent = `Live-Discovery: ${e.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+export { PROV_CODES, filterModelsForTier, isLegacyCatalogModel, loadProviders };

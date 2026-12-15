@@ -1,0 +1,312 @@
+    <section id="view-teams" class="view">
+      <div class="panel-scroll">
+        <div class="card" style="margin-bottom:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h3 style="margin:0;">Shared Team Knowledge Base (Multi-Container Sync)</h3>
+              <div id="team-sync-meta" class="hint mono" style="margin-top:2px;">Loading team sync status...</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button id="team-sync-now" class="btn accent" type="button">Sync Now</button>
+              <button id="team-sync-refresh" class="btn secondary" type="button">Refresh</button>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:10px;">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <strong style="font-size:12.5px;color:var(--text);">Teilen mit dem ganzen Team</strong>
+              <input id="tk-title" class="input" placeholder="Titel (z. B. Core-Switch SW-01 Port 24 -> VLAN 40)">
+              <div class="row">
+                <label style="flex:1;display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                  <span>Topic</span>
+                  <input id="tk-topic" class="input" value="infra" placeholder="infra, network, deploy, runbook">
+                </label>
+                <label style="flex:1;display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                  <span>Tags (kommagetrennt)</span>
+                  <input id="tk-tags" class="input" placeholder="z. B. switch,vlan">
+                </label>
+              </div>
+              <textarea id="tk-body" class="input" rows="2" placeholder="Was wurde geändert / gelernt? Alle Container-Agenten im Team wissen es sofort..."></textarea>
+              <button id="tk-share-btn" class="btn accent" type="button">Mit Team teilen</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <strong style="font-size:12.5px;color:var(--text);">Container- &amp; Hub-Anbindung</strong>
+              <div class="row">
+                <input id="ts-author" class="input" placeholder="Dein Name (z. B. Alice)">
+                <input id="ts-hub" class="input mono" placeholder="Hub URL (z. B. http://primecortex-hub:8765)">
+              </div>
+              <div class="row">
+                <input id="ts-peers" class="input mono" placeholder="Peers kommagetrennt (optional)">
+                <input id="ts-token" class="input mono" type="password" placeholder="Team-Token (optional)">
+              </div>
+              <button id="ts-save-cfg" class="btn secondary" type="button">Sync-Konfiguration speichern</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+            <input id="tk-search" class="input" placeholder="Team-Wissen durchsuchen (z. B. switch, vlan, deploy, dns)...">
+          </div>
+          <div id="tk-entries" class="hint">Noch keine Team-Einträge. Teile eine Änderung oder verbinde einen Hub/Peer.</div>
+        </div>
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <h3 style="margin:0;">Live Recursive Subagent Tree (depth up to 3)</h3>
+            <button id="subagents-refresh" class="btn secondary" type="button">Refresh Tree</button>
+          </div>
+          <div id="subagents-list" class="hint">No subagents spawned yet. Ask the agent to delegate parallel or nested subtasks.</div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Create or update team</h3>
+            <input id="team-name" class="input" placeholder="Team name (e.g. code-council)">
+            <input id="team-members" class="input" placeholder="Members JSON: [{&quot;name&quot;:&quot;sec&quot;,&quot;role&quot;:&quot;Security reviewer&quot;}]">
+            <input id="team-synth" class="input" placeholder="Coordinator prompt (optional)">
+            <button id="team-save" class="btn accent" type="button">Save team</button>
+          </div>
+          <div class="card">
+            <h3>Run team in parallel</h3>
+            <select id="team-select" class="input"></select>
+            <textarea id="team-task" class="input" rows="3" placeholder="Goal for all team members..."></textarea>
+            <button id="team-run" class="btn accent" type="button">Run team</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Registered teams</h3>
+          <div id="teams-list" class="hint">Loading...</div>
+        </div>
+        <div class="card" id="team-output-card" style="display:none;">
+          <h3>Last team synthesis</h3>
+          <pre id="team-output" class="mono" style="white-space:pre-wrap;margin:0;"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-routines" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add routine or webhook</h3>
+            <input id="rt-id" class="input" placeholder="ID (e.g. deploy-hook)">
+            <input id="rt-kind" class="input" value="webhook" placeholder="Kind: webhook or digest">
+            <input id="rt-prompt" class="input" placeholder="Prompt template ({{payload}})">
+            <input id="rt-secret" class="input" placeholder="Optional secret env var (e.g. WEBHOOK_SECRET)">
+            <button id="rt-save" class="btn accent" type="button">Save routine</button>
+          </div>
+          <div class="card">
+            <h3>Configured routines</h3>
+            <div id="routines-list" class="hint">Loading...</div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add cron schedule</h3>
+            <input id="sched-label" class="input" placeholder="Label (e.g. nightly-audit)">
+            <input id="sched-expr" class="input" value="0 0 * * * *" placeholder="Cron (6-field sec min hour dom mon dow)">
+            <input id="sched-zone" class="input" value="UTC" placeholder="Timezone (e.g. Europe/Berlin)">
+            <input id="sched-prompt" class="input" placeholder="Autonomous prompt">
+            <button id="sched-save" class="btn accent" type="button">Create cron job</button>
+          </div>
+          <div class="card">
+            <h3>Scheduled cron jobs</h3>
+            <div id="schedules-list" class="hint">Loading...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-terminal" class="view">
+      <div class="panel-scroll" style="display:flex;flex-direction:column;height:100%;gap:12px;">
+        <div class="page-head" style="margin-bottom:0;">
+          <div>
+            <h2>Persistent PTY Terminal</h2>
+            <p class="hint">Live WebSocket-streamed shells shared across agent tools and web UI — keep SSH, builds, and interactive sessions open.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="term-new-btn" class="btn accent" type="button">+ New Shell</button>
+            <button id="term-refresh-btn" class="btn secondary" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="term-sessions-bar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></div>
+        <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:380px;padding:0;overflow:hidden;background:#121110;border:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--bg-rail);">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span id="term-status-dot" style="width:8px;height:8px;border-radius:50%;background:var(--text-faint);flex-shrink:0;"></span>
+              <span id="term-active-meta" class="mono hint" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">No active session — click "+ New Shell" to start a persistent PTY.</span>
+              <span id="term-mode-badge" class="meta-pill" style="font-size:10.5px;">Click terminal for raw keys (vim/htop)</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button id="term-ctrlc-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Send Ctrl+C">Ctrl+C</button>
+              <button id="term-ctrld-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Send Ctrl+D (EOF)">Ctrl+D</button>
+              <button id="term-clear-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button">Clear</button>
+              <button id="term-kill-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;color:var(--red);border-color:rgba(224,108,117,0.35);margin-left:4px;" type="button">Kill</button>
+            </div>
+          </div>
+          <pre id="term-output" tabindex="0" class="mono" style="flex:1;margin:0;padding:12px 14px;overflow:auto;font-size:12.5px;line-height:1.45;color:#e6e2da;white-space:pre-wrap;word-break:break-word;outline:none;cursor:text;"></pre>
+          <form id="term-form" style="display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--border);background:var(--bg-rail);">
+            <span class="mono" style="color:var(--accent);align-self:center;font-weight:600;">$</span>
+            <input id="term-input" class="input mono" style="flex:1;height:32px;" autocomplete="off" placeholder="Command (↑/↓ history · or click above for full interactive vim/htop/ssh)">
+            <button class="btn secondary" style="height:32px;" type="submit">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-browser" class="view">
+      <div class="panel-scroll" style="display:flex;flex-direction:column;height:100%;gap:10px;">
+        <div class="page-head" style="margin-bottom:0;">
+          <div>
+            <h2>Browser</h2>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="browser-launch-btn" class="btn accent" style="display:none;" type="button">Neu öffnen</button>
+            <button id="browser-close-btn" class="btn secondary" style="color:var(--red);border-color:rgba(224,108,117,0.35);" type="button">Close</button>
+          </div>
+        </div>
+        <div id="browser-sessions-bar" style="display:none;gap:6px;flex-wrap:wrap;align-items:center;"></div>
+        <div class="card" style="flex:1;display:flex;flex-direction:column;gap:0;min-height:480px;padding:0;overflow:hidden;border:1px solid var(--border);background:#0a0908;">
+          <form id="browser-nav-form" style="display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg-rail);">
+            <button id="browser-back-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Back" disabled>←</button>
+            <button id="browser-fwd-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Forward" disabled>→</button>
+            <button id="browser-reload-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Reload" disabled>↻</button>
+            <input id="browser-url-input" class="input mono" style="flex:1;height:30px;" placeholder="https://www.google.com">
+            <button id="browser-go-btn" class="btn secondary" style="height:30px;" type="submit">Go</button>
+            <span id="browser-status-badge" class="meta-pill" style="display:none;">idle</span>
+          </form>
+          <div id="browser-stage" tabindex="0" style="flex:1;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#0a0908;outline:none;cursor:default;">
+            <img id="browser-viewport" alt="Browser" draggable="false" style="display:none;max-width:100%;max-height:100%;object-fit:contain;user-select:none;">
+            <div id="browser-empty" style="text-align:center;padding:24px;color:var(--muted);font-size:12.5px;">
+              <div id="browser-empty-hint" class="hint">…</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-memory" class="view">
+      <div class="panel-scroll">
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+            <div>
+              <h3 style="margin:0;">Shared Pure-Rust Knowledge Vault &amp; Git Sync</h3>
+              <div id="vault-meta" class="hint mono" style="margin-top:3px;">Loading vault...</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="vault-sync-btn" class="btn secondary" style="height:30px;" type="button">Sync with Git</button>
+              <button id="vault-reload-btn" class="btn secondary" style="height:30px;" type="button">Reload</button>
+            </div>
+          </div>
+          <div style="padding-bottom:14px;margin-bottom:14px;border-bottom:1px solid var(--border);">
+            <label for="vault-remote-url" class="hint" style="display:block;font-size:11.5px;margin-bottom:5px;">Optional Git remote (multi-container sync)</label>
+            <div class="row">
+              <input id="vault-remote-url" class="input mono" style="flex:1;" placeholder="git@github.com:org/team-vault.git or /path/to/bare.git">
+              <button id="vault-attach-remote" class="btn secondary" type="button">Attach Git Remote</button>
+            </div>
+          </div>
+          <div class="grid-2" style="gap:16px;">
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--text);">Create / Update Note</div>
+              <div class="row">
+                <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+                  <label for="vault-key" class="hint" style="font-size:11px;">Note key</label>
+                  <input id="vault-key" class="input mono" placeholder="infra/servers">
+                </div>
+                <div style="width:130px;display:flex;flex-direction:column;gap:4px;">
+                  <label for="vault-category" class="hint" style="font-size:11px;">Category</label>
+                  <select id="vault-category" class="input">
+                    <option value="infra">infra</option>
+                    <option value="memory">memory</option>
+                    <option value="skill">skill</option>
+                    <option value="runbook">runbook</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <label for="vault-title" class="hint" style="font-size:11px;">Title</label>
+                <input id="vault-title" class="input" placeholder="Production Hosts &amp; Services">
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <label for="vault-body" class="hint" style="font-size:11px;">Markdown body</label>
+                <textarea id="vault-body" class="input mono" rows="3" style="resize:vertical;" placeholder="Durable Markdown note indexed by pure-Rust BM25 + content-addressed VCS..."></textarea>
+              </div>
+              <div class="row" style="justify-content:space-between;align-items:center;">
+                <span id="vault-status" class="hint mono" style="font-size:11.5px;"></span>
+                <button id="vault-save-btn" class="btn accent" type="button">Save &amp; Commit Note</button>
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--text);">Vault Notes &amp; Topology Graph</div>
+              <div class="row">
+                <input id="vault-search-q" class="input" style="flex:1;" placeholder="BM25 full-text search across vault notes...">
+                <button id="vault-search-btn" class="btn secondary" type="button">Search</button>
+              </div>
+              <div id="vault-notes-list" style="max-height:175px;overflow:auto;display:flex;flex-direction:column;gap:6px;"></div>
+              <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+                <div class="row">
+                  <input id="vault-edge-from" class="input mono" style="flex:1;" placeholder="host:app-01">
+                  <input id="vault-edge-rel" class="input mono" style="width:95px;" placeholder="runs">
+                  <input id="vault-edge-to" class="input mono" style="flex:1;" placeholder="svc:db">
+                  <button id="vault-edge-add" class="btn secondary" type="button">Link</button>
+                </div>
+                <div id="vault-edges-list" class="hint mono" style="font-size:11.5px;max-height:60px;overflow:auto;"></div>
+                <div id="vault-commits-list" class="hint mono" style="font-size:11px;max-height:70px;overflow:auto;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Store durable memory</h3>
+            <select id="mem-kind" class="input">
+              <option value="fact">fact</option>
+              <option value="preference">preference</option>
+              <option value="lesson">lesson</option>
+              <option value="procedure">procedure</option>
+            </select>
+            <textarea id="mem-text" class="input" rows="3" placeholder="Fact, convention, or preference to recall across sessions..."></textarea>
+            <button id="mem-save" class="btn accent" type="button">Save memory</button>
+          </div>
+          <div class="card">
+            <h3>Search memory (hybrid FTS + decay)</h3>
+            <div class="row">
+              <input id="mem-query" class="input" placeholder="Filter or query...">
+              <button id="mem-search" class="btn secondary" type="button">Search</button>
+            </div>
+            <div id="memory-list" class="hint">Loading...</div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Knowledge Graph relations <button id="graph-refresh" class="btn secondary" type="button">Reload Graph</button></h3>
+          <div class="row">
+            <input id="link-from" class="input" placeholder="From memory ID">
+            <select id="link-kind" class="input">
+              <option value="supports">supports</option>
+              <option value="contradicts">contradicts</option>
+              <option value="supersedes">supersedes</option>
+              <option value="derived_from">derived_from</option>
+              <option value="extends">extends</option>
+            </select>
+            <input id="link-to" class="input" placeholder="To memory ID">
+            <button id="link-save" class="btn accent" type="button">Link nodes</button>
+          </div>
+          <div id="graph-list" class="hint">Click Reload Graph to view edges.</div>
+          <svg id="graph-svg" width="100%" height="220" viewBox="0 0 760 220" style="background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;display:none;"></svg>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-skills" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Author or edit SKILL.md</h3>
+            <textarea id="skill-raw" class="input mono" rows="10" placeholder="---&#10;name: my-skill&#10;description: Short description&#10;---&#10;&#10;Instructions..."></textarea>
+            <button id="skill-save" class="btn accent" type="button">Save skill</button>
+          </div>
+          <div class="card">
+            <h3>Installed skills &amp; catalog templates</h3>
+            <div id="skills-list" class="hint">Loading...</div>
+            <h4 style="margin:8px 0 0;font-size:12.5px;color:var(--muted);">Curated skill templates</h4>
+            <div id="skills-catalog" class="hint">Loading...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+

@@ -245,6 +245,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/", get(index))
         .route("/favicon.svg", get(favicon_handler))
         .route("/favicon.ico", get(favicon_handler))
+        .route("/ui/{*asset}", get(ui_asset))
         .route(
             "/api/plugins/oauth/callback",
             get(plugin_oauth_callback_handler),

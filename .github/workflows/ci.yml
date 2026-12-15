@@ -55,6 +55,17 @@ jobs:
           fi
           shellcheck install.sh
 
+  web-ui:
+    name: web-ui check (node --check / tsc fatal filter / node tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Check web UI modules and tests
+        run: bash scripts/check-web-ui.sh
+
   msrv:
     name: MSRV check (1.89)
     runs-on: ubuntu-latest
