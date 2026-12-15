@@ -1360,12 +1360,12 @@ fn staged_secret_offenders(dir: &Path) -> Result<Vec<String>> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("+++ b/") {
             current_file = rest.trim().to_owned();
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            if added_line_looks_secret(&line[1..])
-                && !offenders.iter().any(|o| o.starts_with(&current_file))
-            {
-                offenders.push(format!("{current_file} (credential-shaped added line)"));
-            }
+        } else if line.starts_with('+')
+            && !line.starts_with("+++")
+            && added_line_looks_secret(&line[1..])
+            && !offenders.iter().any(|o| o.starts_with(&current_file))
+        {
+            offenders.push(format!("{current_file} (credential-shaped added line)"));
         }
     }
     Ok(offenders)
