@@ -164,10 +164,17 @@ async fn self_refine_uses_the_effective_system_prompt_on_every_sub_call() {
         session_id: "s-refine-sys".into(),
     };
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx)
+        .await
+        .expect("turn");
     assert_eq!(out.text, "refined");
     let seen = provider_arc.systems.lock().expect("systems").clone();
-    assert_eq!(seen.len(), 4, "main + feedback + refine + feedback: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        4,
+        "main + feedback + refine + feedback: {seen:?}"
+    );
     for system in &seen {
         assert!(
             system.contains("BASE-SYSTEM-MARKER") && system.contains("SOUL-MARKER"),

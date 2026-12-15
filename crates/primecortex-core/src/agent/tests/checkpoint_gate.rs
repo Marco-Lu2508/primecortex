@@ -27,8 +27,10 @@ fn write_agent(checkpoints: bool) -> Agent {
         )),
         None,
     ]);
-    let mut cfg = AgentConfig::default();
-    cfg.checkpoints = checkpoints;
+    let cfg = AgentConfig {
+        checkpoints,
+        ..AgentConfig::default()
+    };
     Agent::new(Arc::new(provider), write_registry(), cfg)
 }
 
@@ -42,7 +44,10 @@ async fn failed_checkpoint_blocks_the_mutating_call_fail_closed() {
         session_id: "s-ckpt-block".into(),
     };
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx)
+        .await
+        .expect("turn");
     assert!(
         !ws.join("note.txt").exists(),
         "mutating call must NOT run when its checkpoint snapshot failed"
@@ -73,7 +78,10 @@ async fn disabled_checkpoints_let_the_mutating_call_run() {
         session_id: "s-ckpt-off".into(),
     };
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx)
+        .await
+        .expect("turn");
     assert_eq!(out.tools_run, vec!["fs.write".to_owned()]);
     assert_eq!(
         std::fs::read_to_string(ws.join("note.txt")).expect("written"),
@@ -92,14 +100,20 @@ async fn successful_checkpoint_snapshots_before_the_mutation() {
         session_id: "s-ckpt-ok".into(),
     };
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx)
+        .await
+        .expect("turn");
     assert_eq!(out.tools_run, vec!["fs.write".to_owned()]);
     assert_eq!(
         std::fs::read_to_string(ws.join("note.txt")).expect("written"),
         "must not land"
     );
     let store = crate::checkpoint::CheckpointStore::new(&ws);
-    let latest = store.latest("s-ckpt-ok").expect("list").expect("snapshot recorded");
+    let latest = store
+        .latest("s-ckpt-ok")
+        .expect("list")
+        .expect("snapshot recorded");
     assert_eq!(latest.entries.len(), 1);
     assert_eq!(latest.entries[0].rel_path, "note.txt");
     let _ = std::fs::remove_dir_all(&ws);

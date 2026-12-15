@@ -36,9 +36,7 @@ const SPECULATIVE_ALLOWLIST: &[&str] = &[
 /// Whether `def` may be speculatively pre-dispatched during
 /// streaming: allowlisted name AND non-mutating AND no approval.
 pub(super) fn speculative_allowed(name: &str, def: &primecortex_types::ToolDefinition) -> bool {
-    !def.mutates
-        && !def.requires_approval
-        && SPECULATIVE_ALLOWLIST.contains(&name)
+    !def.mutates && !def.requires_approval && SPECULATIVE_ALLOWLIST.contains(&name)
 }
 
 impl Agent {
@@ -817,12 +815,14 @@ impl Agent {
                         );
                         let mut probe = history.clone();
                         probe.push(Message::user(feedback_prompt));
-                        let feedback =
-                            match self.collect_model_text(probe, ctx, &cancel, &system, &mut usage).await {
-                                Ok(Some(text)) => text,
-                                Ok(None) => break, // cancelled mid-feedback
-                                Err(e) => return Err(e),
-                            };
+                        let feedback = match self
+                            .collect_model_text(probe, ctx, &cancel, &system, &mut usage)
+                            .await
+                        {
+                            Ok(Some(text)) => text,
+                            Ok(None) => break, // cancelled mid-feedback
+                            Err(e) => return Err(e),
+                        };
                         let continue_ = self_refine_continues(&feedback);
                         if let Some(observer) = &self.observer {
                             observer.on_self_refine_feedback(round, &feedback, continue_);
@@ -843,12 +843,14 @@ impl Agent {
                             "Refine your previous answer using that feedback. Reply with \
                              the improved answer only.",
                         ));
-                        let refined =
-                            match self.collect_model_text(probe, ctx, &cancel, &system, &mut usage).await {
-                                Ok(Some(text)) => text,
-                                Ok(None) => break,
-                                Err(e) => return Err(e),
-                            };
+                        let refined = match self
+                            .collect_model_text(probe, ctx, &cancel, &system, &mut usage)
+                            .await
+                        {
+                            Ok(Some(text)) => text,
+                            Ok(None) => break,
+                            Err(e) => return Err(e),
+                        };
                         refined_text = refined;
                         refine_rounds = round;
                         if self.record_turn_usage(&usage.usage(), &mut folded_usage) {
@@ -1630,55 +1632,7 @@ impl Agent {
                             primecortex_types::ToolOutput::error(message.clone())
                         } else {
                             match decision {
-                            GuardrailDecision::Allow => {
-                                let (out, ran, latency) = self
-                                    .dispatch_with_ledger(
-                                        ctx,
-                                        call,
-                                        &cancel,
-                                        *mutates,
-                                        ledger_turn_index,
-                                        &mut ledger_call_index,
-                                    )
-                                    .await;
-                                dispatched = ran;
-                                executed = ran;
-                                tool_latency = latency;
-                                out
-                            }
-                            GuardrailDecision::NeedsApproval => {
-                                let approved = self.ask_approval(ctx, call, &cancel).await;
-                                if cancel.is_cancelled() {
-                                    history.push(Message {
-                                        role: Role::Tool,
-                                        content: vec![ContentPart::ToolResult {
-                                            tool_call_id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            content: serde_json::json!({
-                                                "error": format!("tool {} cancelled", call.name)
-                                            }),
-                                            is_error: true,
-                                        }],
-                                    });
-                                    persist_error |= self.notify_sink(history, ctx, step);
-                                    return Ok(TurnOutcome {
-                                        text: all_text,
-                                        tools_run,
-                                        steps: step,
-                                        finished_cleanly: false,
-                                        usage: usage.usage(),
-                                        cancelled: true,
-                                        self_refine_rounds: 0,
-                                        quiet_stop: false,
-                                        loop_guard_stopped: false,
-                                        stall_aborted: false,
-                                        stall_would_nudge,
-                                        stall_would_abort,
-                                        budget_exhausted: false,
-                                        persist_error,
-                                    });
-                                }
-                                if approved {
+                                GuardrailDecision::Allow => {
                                     let (out, ran, latency) = self
                                         .dispatch_with_ledger(
                                             ctx,
@@ -1693,22 +1647,70 @@ impl Agent {
                                     executed = ran;
                                     tool_latency = latency;
                                     out
-                                } else {
+                                }
+                                GuardrailDecision::NeedsApproval => {
+                                    let approved = self.ask_approval(ctx, call, &cancel).await;
+                                    if cancel.is_cancelled() {
+                                        history.push(Message {
+                                            role: Role::Tool,
+                                            content: vec![ContentPart::ToolResult {
+                                                tool_call_id: call.id.clone(),
+                                                name: call.name.clone(),
+                                                content: serde_json::json!({
+                                                    "error": format!("tool {} cancelled", call.name)
+                                                }),
+                                                is_error: true,
+                                            }],
+                                        });
+                                        persist_error |= self.notify_sink(history, ctx, step);
+                                        return Ok(TurnOutcome {
+                                            text: all_text,
+                                            tools_run,
+                                            steps: step,
+                                            finished_cleanly: false,
+                                            usage: usage.usage(),
+                                            cancelled: true,
+                                            self_refine_rounds: 0,
+                                            quiet_stop: false,
+                                            loop_guard_stopped: false,
+                                            stall_aborted: false,
+                                            stall_would_nudge,
+                                            stall_would_abort,
+                                            budget_exhausted: false,
+                                            persist_error,
+                                        });
+                                    }
+                                    if approved {
+                                        let (out, ran, latency) = self
+                                            .dispatch_with_ledger(
+                                                ctx,
+                                                call,
+                                                &cancel,
+                                                *mutates,
+                                                ledger_turn_index,
+                                                &mut ledger_call_index,
+                                            )
+                                            .await;
+                                        dispatched = ran;
+                                        executed = ran;
+                                        tool_latency = latency;
+                                        out
+                                    } else {
+                                        primecortex_types::ToolOutput::error(format!(
+                                            "tool {} was not approved by the user",
+                                            call.name
+                                        ))
+                                    }
+                                }
+                                // Unreachable by construction (Deny is
+                                // classified Immediate in Phase 1); kept
+                                // as the old denied output, never executed.
+                                GuardrailDecision::Deny => {
                                     primecortex_types::ToolOutput::error(format!(
-                                        "tool {} was not approved by the user",
+                                        "tool {} denied by guardrails (step budget or repeat limit)",
                                         call.name
                                     ))
                                 }
-                            }
-                            // Unreachable by construction (Deny is
-                            // classified Immediate in Phase 1); kept
-                            // as the old denied output, never executed.
-                            GuardrailDecision::Deny => {
-                                primecortex_types::ToolOutput::error(format!(
-                                    "tool {} denied by guardrails (step budget or repeat limit)",
-                                    call.name
-                                ))
-                            }
                             }
                         };
                         if cancel.is_cancelled() {

@@ -588,12 +588,7 @@ impl Agent {
     /// flag it on `TurnOutcome::persist_error` instead of discarding
     /// a successful turn (spec T7B item 10). Returns `false` when no
     /// sink is attached or the sink accepted the turn.
-    pub(super) fn notify_sink(
-        &self,
-        history: &[Message],
-        ctx: &ToolContext,
-        steps: usize,
-    ) -> bool {
+    pub(super) fn notify_sink(&self, history: &[Message], ctx: &ToolContext, steps: usize) -> bool {
         let session_id = ctx
             .session_id
             .parse::<SessionId>()

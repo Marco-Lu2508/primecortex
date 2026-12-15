@@ -556,9 +556,9 @@ fn turn_boundary_start(history: &[Message], start: usize, min_start: usize) -> u
     });
     let call_idx = tool_call_id.and_then(|id| {
         history[..start].iter().rposition(|m| {
-            m.content.iter().any(
-                |p| matches!(p, ContentPart::ToolCall { id: cid, .. } if *cid == id),
-            )
+            m.content
+                .iter()
+                .any(|p| matches!(p, ContentPart::ToolCall { id: cid, .. } if *cid == id))
         })
     });
     match call_idx {
@@ -1201,11 +1201,7 @@ mod tests {
         }
     }
 
-    fn tool_result_message(
-        id: &str,
-        name: &str,
-        content: serde_json::Value,
-    ) -> Message {
+    fn tool_result_message(id: &str, name: &str, content: serde_json::Value) -> Message {
         Message {
             role: Role::Tool,
             content: vec![ContentPart::ToolResult {
@@ -1239,7 +1235,10 @@ mod tests {
         let rendered = render_transcript(&middle);
         assert!(rendered.contains("[tool call fs.read id=c1]"), "{rendered}");
         assert!(rendered.contains("keep.txt"), "{rendered}");
-        assert!(rendered.contains("[tool result fs.read id=c1"), "{rendered}");
+        assert!(
+            rendered.contains("[tool result fs.read id=c1"),
+            "{rendered}"
+        );
         assert!(rendered.contains("RESULT-MARKER"), "{rendered}");
         assert!(
             !rendered.contains("fake-secret-value-123"),
@@ -1356,7 +1355,11 @@ mod tests {
         );
         history.insert(
             4,
-            tool_result_message("c9", "fs.read", serde_json::json!({"text": "RESULT-MARKER"})),
+            tool_result_message(
+                "c9",
+                "fs.read",
+                serde_json::json!({"text": "RESULT-MARKER"}),
+            ),
         );
         let out = compactor.compact_if_needed(history).await;
         assert_eq!(out.mode, CompactionMode::Summarized, "{out:?}");

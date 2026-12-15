@@ -504,8 +504,7 @@ async fn paging_tools_page_out_and_in_work_within_one_turn() {
         assistant("c-answer"),
         Message::user("now page things"),
     ];
-    let page_id = crate::paging::PagedHistory::pageify(&page_chunk, 4)
-        .pages()[0]
+    let page_id = crate::paging::PagedHistory::pageify(&page_chunk, 4).pages()[0]
         .id
         .clone();
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));

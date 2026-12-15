@@ -84,8 +84,11 @@ async fn perf_probe_1000_message_session_steps_per_second() {
     );
     let ws = temp_dir("perf-probe");
     for n in 0..STEPS {
-        std::fs::write(ws.join(format!("perf-probe-{n}.txt")), format!("probe body {n}"))
-            .expect("seed probe file");
+        std::fs::write(
+            ws.join(format!("perf-probe-{n}.txt")),
+            format!("probe body {n}"),
+        )
+        .expect("seed probe file");
     }
     let cwd = ws.to_string_lossy().into_owned();
     let ctx = ToolContext {

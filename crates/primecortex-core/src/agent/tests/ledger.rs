@@ -675,7 +675,10 @@ async fn streaming_readonly_tool_predispatch_starts_before_stream_done() {
     impl primecortex_tools::Tool for SlowReadTool {
         fn definition(&self) -> primecortex_types::ToolDefinition {
             primecortex_types::ToolDefinition {
-                name: "slow.read".into(),
+                // Allowlisted speculative name (T7B item 4): the
+                // pre-dispatch timing assertion needs a tool the
+                // allowlist admits.
+                name: "fs.read".into(),
                 description: "read-only test tool".into(),
                 parameters: serde_json::json!({"type": "object"}),
                 requires_approval: false,
@@ -727,7 +730,7 @@ async fn streaming_readonly_tool_predispatch_starts_before_stream_done() {
                                 Ok(ProviderEvent::ToolCall(
                                     primecortex_provider::ToolCallRequest {
                                         id: "t1".into(),
-                                        name: "slow.read".into(),
+                                        name: "fs.read".into(),
                                         arguments: serde_json::json!({}),
                                     },
                                 )),
@@ -784,7 +787,7 @@ async fn streaming_readonly_tool_predispatch_starts_before_stream_done() {
     let mut history = Vec::new();
     let out = agent.run_turn(&mut history, "go", &ctx).await.unwrap();
     assert!(out.finished_cleanly);
-    assert_eq!(out.tools_run, vec!["slow.read".to_owned()]);
+    assert_eq!(out.tools_run, vec!["fs.read".to_owned()]);
     assert!(
         observed.load(Ordering::SeqCst),
         "read-only tool must pre-dispatch while stream is still open"

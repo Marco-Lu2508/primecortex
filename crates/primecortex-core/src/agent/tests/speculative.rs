@@ -58,7 +58,10 @@ fn speculative_allowlist_is_exactly_the_local_reads() {
         );
     }
     // Flags still gate allowlisted names.
-    assert!(!speculative_allowed("fs.read", &def("fs.read", true, false)));
+    assert!(!speculative_allowed(
+        "fs.read",
+        &def("fs.read", true, false)
+    ));
     assert!(!speculative_allowed(
         "fs.read",
         &def("fs.read", false, true)
@@ -136,13 +139,20 @@ async fn observer_preview_is_redacted_before_it_leaves_the_loop() {
     reg.register(Arc::new(SecretReadTool));
     let recorder = Arc::new(PreviewRecorder::default());
     let provider = round_scripted(vec![
-        Some(call_req("c1", "fs.read", serde_json::json!({"path": "a.txt"}))),
+        Some(call_req(
+            "c1",
+            "fs.read",
+            serde_json::json!({"path": "a.txt"}),
+        )),
         None,
     ]);
     let agent = Agent::new(Arc::new(provider), Arc::new(reg), AgentConfig::default())
         .with_observer(recorder.clone());
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
     assert!(out.finished_cleanly, "{out:?}");
     let previews = recorder.previews.lock().expect("previews").clone();
     assert!(!previews.is_empty(), "a preview must have been emitted");
@@ -176,7 +186,10 @@ async fn shell_command_in_tracing_facts_is_redacted() {
         .with_observer(recorder.clone())
         .with_approver(approver);
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
     assert!(out.finished_cleanly, "{out:?}");
     let facts = recorder.facts.lock().expect("facts").clone();
     assert_eq!(facts.len(), 1, "{facts:?}");
@@ -190,5 +203,9 @@ async fn shell_command_in_tracing_facts_is_redacted() {
         "command fact must show redaction: {}",
         facts[0].command
     );
-    assert!(facts[0].command.starts_with("deploy"), "{}", facts[0].command);
+    assert!(
+        facts[0].command.starts_with("deploy"),
+        "{}",
+        facts[0].command
+    );
 }

@@ -144,8 +144,7 @@ impl Agent {
     /// a turn, so per-field saturating deltas are exact). Called
     /// after every model call, including Self-Refine sub-calls.
     pub(super) fn record_turn_usage(&self, turn: &Usage, folded: &mut Usage) -> bool {
-        if self.cfg.budget.max_turn_tokens.is_none()
-            && self.cfg.budget.max_session_tokens.is_none()
+        if self.cfg.budget.max_turn_tokens.is_none() && self.cfg.budget.max_session_tokens.is_none()
         {
             *folded = *turn;
             return false;
@@ -155,9 +154,7 @@ impl Agent {
             completion_tokens: turn
                 .completion_tokens
                 .saturating_sub(folded.completion_tokens),
-            turns_reported: turn
-                .turns_reported
-                .saturating_sub(folded.turns_reported),
+            turns_reported: turn.turns_reported.saturating_sub(folded.turns_reported),
             cache_read_input_tokens: turn
                 .cache_read_input_tokens
                 .saturating_sub(folded.cache_read_input_tokens),
@@ -175,8 +172,9 @@ impl Agent {
                 Err(poisoned) => poisoned.into_inner(),
             };
             guard.prompt_tokens = guard.prompt_tokens.saturating_add(delta.prompt_tokens);
-            guard.completion_tokens =
-                guard.completion_tokens.saturating_add(delta.completion_tokens);
+            guard.completion_tokens = guard
+                .completion_tokens
+                .saturating_add(delta.completion_tokens);
             guard.turns_reported = guard.turns_reported.saturating_add(delta.turns_reported);
             guard.cache_read_input_tokens = guard
                 .cache_read_input_tokens
@@ -218,9 +216,10 @@ impl Agent {
             }
         }
         let cwd_owned = cwd.to_owned();
-        let loaded =
-            tokio::task::spawn_blocking(move || crate::context::CachedSessionContext::load(&cwd_owned))
-                .await;
+        let loaded = tokio::task::spawn_blocking(move || {
+            crate::context::CachedSessionContext::load(&cwd_owned)
+        })
+        .await;
         let loaded = match loaded {
             Ok(loaded) => loaded,
             Err(e) => {

@@ -10,12 +10,15 @@ use primecortex_tools::ToolContext;
 use super::super::*;
 use super::common::*;
 
+/// Captured `(max_tokens, reasoning_effort)` pairs per request.
+type CapturedRequests = Arc<Mutex<Vec<(Option<u32>, String)>>>;
+
 /// Every call reports 100 prompt + 50 completion tokens (150 total)
 /// and either asks for `fs.read` or answers with text.
 struct UsageScript {
     calls: AtomicUsize,
     tool_calls: bool,
-    captured: Arc<Mutex<Vec<(Option<u32>, String)>>>,
+    captured: CapturedRequests,
 }
 
 #[async_trait]
@@ -57,14 +60,7 @@ impl Provider for UsageScript {
     }
 }
 
-fn usage_agent(
-    tool_calls: bool,
-    cfg: AgentConfig,
-) -> (
-    Agent,
-    Arc<UsageScript>,
-    Arc<Mutex<Vec<(Option<u32>, String)>>>,
-) {
+fn usage_agent(tool_calls: bool, cfg: AgentConfig) -> (Agent, Arc<UsageScript>, CapturedRequests) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let provider = Arc::new(UsageScript {
         calls: AtomicUsize::new(0),
@@ -105,8 +101,16 @@ async fn turn_budget_stops_cleanly_and_never_reports_success() {
     assert_eq!(out.tools_run.len(), 1, "only the first call dispatched");
     // The exceeding step's call is closed honestly, not dangling.
     let results = tool_results(&history);
-    assert_eq!(results.len(), 2, "one executed + one budget-closed: {results:?}");
-    assert!(results[1].1.contains("budget exhausted"), "{}", results[1].1);
+    assert_eq!(
+        results.len(),
+        2,
+        "one executed + one budget-closed: {results:?}"
+    );
+    assert!(
+        results[1].1.contains("budget exhausted"),
+        "{}",
+        results[1].1
+    );
 }
 
 #[tokio::test]
@@ -245,9 +249,9 @@ async fn paging_runs_after_compaction_on_the_same_history() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let compaction_cfg = crate::CompactionConfig::with_budget(200, 4);
     let compactor = Arc::new(crate::Compactor::with_providers(
-        vec![Arc::new(primecortex_provider::fake::FakeProvider::text_only(
-            "folded summary text",
-        ))],
+        vec![Arc::new(
+            primecortex_provider::fake::FakeProvider::text_only("folded summary text"),
+        )],
         compaction_cfg.clone(),
     ));
     let cfg = AgentConfig {
@@ -287,8 +291,8 @@ async fn paging_runs_after_compaction_on_the_same_history() {
 async fn sink_error_flags_persist_error_without_discarding_the_turn() {
     let provider: Arc<dyn Provider> =
         Arc::new(primecortex_provider::fake::FakeProvider::text_only("done"));
-    let agent = Agent::new(provider, registry(), AgentConfig::default())
-        .with_sink(Arc::new(FailingSink));
+    let agent =
+        Agent::new(provider, registry(), AgentConfig::default()).with_sink(Arc::new(FailingSink));
     let mut history = Vec::new();
     let out = agent
         .run_turn(&mut history, "go", &ctx())
@@ -303,7 +307,10 @@ async fn sink_error_flags_persist_error_without_discarding_the_turn() {
     let agent =
         Agent::new(provider, registry(), AgentConfig::default()).with_sink(Arc::new(OkSink));
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
     assert!(out.finished_cleanly);
     assert!(!out.persist_error);
 }

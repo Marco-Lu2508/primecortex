@@ -35,7 +35,9 @@ impl AgentBudget {
     #[must_use]
     pub fn exceeded(&self, turn_total: u64, session_total: u64) -> bool {
         self.max_turn_tokens.is_some_and(|cap| turn_total > cap)
-            || self.max_session_tokens.is_some_and(|cap| session_total > cap)
+            || self
+                .max_session_tokens
+                .is_some_and(|cap| session_total > cap)
     }
 }
 

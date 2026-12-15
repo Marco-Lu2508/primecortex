@@ -123,9 +123,7 @@ impl CachedSessionContext {
             .map(|f| {
                 (
                     f.path.clone(),
-                    std::fs::metadata(&f.path)
-                        .and_then(|m| m.modified())
-                        .ok(),
+                    std::fs::metadata(&f.path).and_then(|m| m.modified()).ok(),
                 )
             })
             .collect();

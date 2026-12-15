@@ -272,8 +272,18 @@ mod tests {
         });
         let out = redact_value(&v);
         let text = out.to_string();
-        for leaked in ["bare-access-1", "bare-refresh-1", "bare-pass-1", "bare-secret-1", "bare-upper-1", "bare-nested-1"] {
-            assert!(!text.contains(leaked), "secret key value must be redacted: {text}");
+        for leaked in [
+            "bare-access-1",
+            "bare-refresh-1",
+            "bare-pass-1",
+            "bare-secret-1",
+            "bare-upper-1",
+            "bare-nested-1",
+        ] {
+            assert!(
+                !text.contains(leaked),
+                "secret key value must be redacted: {text}"
+            );
         }
         // Non-secret keys and non-string values are untouched.
         assert_eq!(out["token_count"], serde_json::json!(42));

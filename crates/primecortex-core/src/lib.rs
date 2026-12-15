@@ -24,12 +24,12 @@ pub mod sink;
 pub mod subagent;
 
 pub use agent::{
-    Agent, AgentBudget, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
-    LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS,
-    MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS, SharedAsyncApprover,
-    SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment, assign_holdout_arm,
-    build_lesson_signature_map, estimate_learned_context_tokens, lesson_mistake_signature,
-    parse_holdout_pct, self_refine_continues,
+    Agent, AgentBudget, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT,
+    DEFAULT_HOLDOUT_SALT, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS,
+    MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS,
+    SharedAsyncApprover, SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment,
+    assign_holdout_arm, build_lesson_signature_map, estimate_learned_context_tokens,
+    lesson_mistake_signature, parse_holdout_pct, self_refine_continues,
 };
 pub use agent_tools::{
     ClarifyTool, CoreToolDeps, MemoryAddTool, MemoryForgetTool, MemoryRecallTool,
@@ -47,9 +47,8 @@ pub use compaction::{
 pub use config_hooks::{CompositeHooks, ConfigHooks, HookSpec, HooksConfig};
 pub use context::{
     CONTEXT_FILE_NAMES, CachedSessionContext, ContextFile, PERSONALITY_DEFAULT,
-    PERSONALITY_FILE_ENV, SessionContext, UrlFetcher, collect_context_files,
-    count_at_references, effective_system_prompt, expand_at_references, personality_file_path,
-    resolve_personality,
+    PERSONALITY_FILE_ENV, SessionContext, UrlFetcher, collect_context_files, count_at_references,
+    effective_system_prompt, expand_at_references, personality_file_path, resolve_personality,
 };
 pub use guardrails::{GuardrailDecision, Guardrails};
 pub use harness::{

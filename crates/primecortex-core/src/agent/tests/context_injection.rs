@@ -893,7 +893,11 @@ async fn context_files_are_frozen_per_session_until_reload_or_new_session() {
         .map(|(system, _)| system.clone())
         .collect();
     assert_eq!(seen.len(), 2, "{seen:?}");
-    assert!(seen[0].contains("AGENTS-V1-MARKER"), "turn 1 loads v1: {}", seen[0]);
+    assert!(
+        seen[0].contains("AGENTS-V1-MARKER"),
+        "turn 1 loads v1: {}",
+        seen[0]
+    );
     assert!(
         seen[1].contains("AGENTS-V1-MARKER") && !seen[1].contains("AGENTS-V2-MARKER"),
         "mid-session edit must not bust the frozen prompt: {}",
@@ -917,7 +921,15 @@ async fn context_files_are_frozen_per_session_until_reload_or_new_session() {
         .iter()
         .map(|(system, _)| system.clone())
         .collect();
-    assert!(seen[2].contains("AGENTS-V2-MARKER"), "new session loads v2: {}", seen[2]);
-    assert!(seen[3].contains("AGENTS-V2-MARKER"), "after reload sess-1 loads v2: {}", seen[3]);
+    assert!(
+        seen[2].contains("AGENTS-V2-MARKER"),
+        "new session loads v2: {}",
+        seen[2]
+    );
+    assert!(
+        seen[3].contains("AGENTS-V2-MARKER"),
+        "after reload sess-1 loads v2: {}",
+        seen[3]
+    );
     let _ = std::fs::remove_dir_all(&ws);
 }
