@@ -158,6 +158,10 @@ pub struct DbInner {
     pub appended_since_snapshot: u64,
     /// Size of the last snapshot written or loaded (0 = none).
     pub last_snapshot_size: u64,
+    /// A periodic snapshot became due at an earlier commit and is
+    /// armed to be taken after the next commit instead of inside
+    /// the triggering commit's maintenance (see `maybe_maintain`).
+    pub snapshot_pending: bool,
     /// A recorded snapshot was ignored at load (corrupt or unknown
     /// version); the log replayed in full instead.
     pub snapshot_ignored: bool,
@@ -784,6 +788,7 @@ impl Db {
                 table_defs: HashMap::new(),
                 appended_since_snapshot: outcome.bytes_since_snapshot,
                 last_snapshot_size: outcome.snapshot_size,
+                snapshot_pending: false,
                 snapshot_ignored: outcome.snapshot_ignored,
                 pending_maintainer_snapshots: outcome.maintainer_snapshots,
                 pending_tail_ops: outcome.tail_ops,

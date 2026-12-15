@@ -218,6 +218,7 @@ pub(crate) fn write_snapshot_locked(shared: &DbShared, inner: &mut DbInner) -> R
     inner.manifest = new_manifest;
     inner.last_snapshot_size = bytes.len() as u64;
     inner.appended_since_snapshot = 0;
+    inner.snapshot_pending = false;
     inner.snapshot_ignored = false;
     shared
         .snapshots_taken
@@ -262,6 +263,18 @@ pub(crate) fn compact_db(db: &Db) -> Result<()> {
 /// Post-commit maintenance: compact at the soft watermark, else
 /// snapshot when due. Best effort — the triggering commit has
 /// already landed, so callers ignore errors here.
+///
+/// A periodic snapshot that first becomes due is only ARMED
+/// (`snapshot_pending`) by the triggering commit and taken after
+/// the NEXT commit: the triggering commit never pays the
+/// full-index serialization (measured ~10% of a 1M-put bulk
+/// transaction at scale, and far more at small scales where the
+/// snapshot lands inside a short window). Durability is
+/// unaffected — snapshots are an open-time accelerator, every
+/// frame is already synced per its durability mode before its
+/// writer is acked — and open replay grows by at most one
+/// commit's frames beyond the cadence threshold. Selective
+/// compaction still runs in the triggering commit's maintenance.
 pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     let shared = db.shared_ref();
     if !shared.options.auto_compact {
@@ -273,12 +286,20 @@ pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     // round trip. A peer commit that makes maintenance due is
     // picked up by the next local commit, whose Phase B catch-up
     // refreshed this state first.
-    let due = {
+    let (selective_due, snapshot_due_now, snapshot_armed) = {
         let inner = shared.lock_state_read();
-        snapshot_due(&inner, &shared.options)
-            || !plan_selective(&inner.state, &shared.options).is_empty()
+        (
+            !plan_selective(&inner.state, &shared.options).is_empty(),
+            snapshot_due(&inner, &shared.options),
+            inner.snapshot_pending,
+        )
     };
-    if !due {
+    if !selective_due && !snapshot_armed {
+        if snapshot_due_now {
+            // Arm only: the snapshot lands after the next commit.
+            let mut inner = shared.lock_state_write();
+            inner.snapshot_pending = true;
+        }
         return Ok(());
     }
     let _admin = shared.lock_admin();
@@ -299,7 +320,10 @@ pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
         };
         if !plan.is_empty() {
             Action::Selective(plan)
-        } else if snapshot_due(&inner, &shared.options) {
+        } else if inner.snapshot_pending && snapshot_due(&inner, &shared.options) {
+            // Armed by an earlier commit and still due after
+            // catch-up: take it now (after this commit, not the
+            // triggering one).
             Action::Snapshot
         } else {
             Action::None
@@ -309,7 +333,15 @@ pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     match action {
         Action::Selective(plan) => selective_locked(shared, &mut inner, &plan),
         Action::Snapshot => write_snapshot_locked(shared, &mut inner),
-        Action::None => Ok(()),
+        Action::None => {
+            // No selective work and no armed snapshot to take.
+            // Re-evaluate under the write lock: arm a freshly due
+            // snapshot for the next commit, or disarm a stale one
+            // (a reload reset the cadence counters) so the next
+            // due re-arms cleanly instead of snapshotting at once.
+            inner.snapshot_pending = snapshot_due(&inner, &shared.options);
+            Ok(())
+        }
     }
 }
 
