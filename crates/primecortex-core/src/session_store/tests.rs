@@ -493,6 +493,110 @@ mod fts_tests {
     }
 
     #[test]
+    fn search_last_term_prefix_finds_and_ranks_longer_tokens() {
+        let store = SessionStore::in_memory().expect("store");
+        let a = titled("alpha");
+        let b = titled("beta");
+        let d = titled("delta");
+        store
+            .save(&a, &[Message::user("the configuration guide is complete")])
+            .expect("save a");
+        store
+            .save(
+                &b,
+                &[Message::user("configuration configuration zebra stripes")],
+            )
+            .expect("save b");
+        store
+            .save(&d, &[Message::user("configuration testing guide complete")])
+            .expect("save d");
+
+        // Single-term type-ahead: `conf` prefix-matches `configuration`,
+        // ranked by prefix-token count (b has 2, a has 1, d has 1).
+        let hits = store
+            .search_messages("conf", 10, None)
+            .expect("prefix search");
+        let order: Vec<_> = hits.iter().map(|h| h.session_id).collect();
+        assert_eq!(order.first(), Some(&b.id), "two prefix tokens rank first");
+        assert!(order.contains(&a.id) && order.contains(&d.id));
+        assert!(
+            hits[0].snippet.contains("[conf]"),
+            "prefix term highlighted inside matched token, got: {}",
+            hits[0].snippet
+        );
+
+        // Role filter still applies to prefix hits (all messages are user).
+        assert!(
+            store
+                .search_messages("conf", 10, Some(&[Role::Assistant]))
+                .expect("role filtered prefix search")
+                .is_empty()
+        );
+
+        // Multi-term: only the last term prefix-expands, so `config tes`
+        // finds the `configuration testing` message via `tes` -> `testing`.
+        let hits = store
+            .search_messages("config tes", 10, None)
+            .expect("multi-term prefix search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, d.id);
+        assert!(hits[0].snippet.contains("[tes]ting"));
+
+        // The non-last term does NOT prefix-expand: against a store whose
+        // only message is `configuration manual`, `conf test` finds nothing
+        // (no exact `conf`, and no token prefixed by the last term `test`).
+        let neg = SessionStore::in_memory().expect("neg store");
+        let n = titled("neg");
+        neg.save(&n, &[Message::user("configuration manual")])
+            .expect("save neg");
+        assert!(
+            neg.search_messages("conf test", 10, None)
+                .expect("non-last prefix search")
+                .is_empty()
+        );
+        // Empty query behaviour unchanged under the new tokenizer terms.
+        assert!(
+            neg.search_messages("", 10, None)
+                .expect("empty query")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_prefix_uses_index_tokenizer_folding() {
+        // Tokenizer pins (fts/tokenize.rs tests): `Straße` -> `strasse`,
+        // `schön` -> `schon`. The prefix `stra` must therefore find the
+        // `straße` message, and the folded exact term `schon` must find
+        // the `schön` message.
+        let store = SessionStore::in_memory().expect("store");
+        let s = titled("folding");
+        let other = titled("other");
+        store
+            .save(&s, &[Message::user("die straße ist schön")])
+            .expect("save folding");
+        store
+            .save(&other, &[Message::user("plain english words")])
+            .expect("save other");
+
+        let hits = store
+            .search_messages("stra", 10, None)
+            .expect("stra search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, s.id);
+        assert!(
+            hits[0].snippet.contains("[stra]ße"),
+            "got: {}",
+            hits[0].snippet
+        );
+
+        let hits = store
+            .search_messages("schon", 10, None)
+            .expect("schon search");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, s.id);
+    }
+
+    #[test]
     fn fts_rows_follow_transcript_replace_and_delete() {
         let store = SessionStore::in_memory().expect("store");
         let s = titled("replaceable");
