@@ -137,6 +137,9 @@ pub(crate) struct Flags {
     /// raw string here; validated by `cmd_run` (unknown values
     /// exit 2 naming `--mode`).
     pub(crate) mode: Option<String>,
+    /// Conservative auto-review approver opt-in (`--auto-review`
+    /// or `PRIMECORTEX_AUTO_REVIEW=1` at agent build time).
+    pub(crate) auto_review: bool,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -309,6 +312,7 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             "--external" => flags.external = true,
             "--probe-only" => flags.probe_only = true,
             "--approve-all" => flags.approve_all = true,
+            "--auto-review" => flags.auto_review = true,
             "--deny-gated" => flags.deny_gated = true,
             "--vector" => flags.vector = true,
             "--fake" => flags.fake = true,

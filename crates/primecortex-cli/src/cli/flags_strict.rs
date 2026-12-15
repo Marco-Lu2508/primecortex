@@ -64,6 +64,7 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "external",
     "probe-only",
     "approve-all",
+    "auto-review",
     "deny-gated",
     "vector",
     "fake",

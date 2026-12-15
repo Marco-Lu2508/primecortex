@@ -56,6 +56,7 @@ pub(crate) fn build_agent(
     });
     let data = data_dir(flags);
     let reviewer = pick_provider_for_review(flags);
+    let reviewer_for_auto = Arc::clone(&reviewer);
     let mut agent_cfg = flags_agent_config(flags);
     let plugin_addendum = primecortex_orchestrate::PluginStore::active_prompt_addendum(&data);
     let vault_addendum = vault_prompt_addendum(&data);
@@ -109,14 +110,31 @@ pub(crate) fn build_agent(
     } else {
         tools
     };
+    let sync_approver =
+        approver_for_with_remember(flags.approve_all, flags.deny_gated, Some(data.clone()));
+    let registry_for_auto = Arc::clone(&tools);
+    let fallback_sync = Arc::clone(&sync_approver);
     let mut agent = Agent::new(provider, tools, agent_cfg)
         .with_subagents()
         .with_sink(sink)
-        .with_approver(approver_for_with_remember(
-            flags.approve_all,
-            flags.deny_gated,
-            Some(data.clone()),
+        .with_approver(sync_approver);
+    // Conservative auto-review (T17A-9, opt-in): model verdicts
+    // may auto-allow confirmed non-mutating tools only; mutating
+    // tools / errors / timeouts / garbage escalate to the sync
+    // approver above. Attached before the codemode gate so inner
+    // calls get the same conservatism.
+    if primecortex_cli::auto_review::auto_review_enabled(flags.auto_review) {
+        let fallback: primecortex_core::SharedAsyncApprover = Arc::new(
+            primecortex_cli::auto_review::SyncApproverAdapter(fallback_sync),
+        );
+        agent = agent.with_async_approver(Arc::new(
+            primecortex_cli::auto_review::AutoReviewApprover::new(
+                reviewer_for_auto,
+                fallback,
+                registry_for_auto,
+            ),
         ));
+    }
     if let Ok(hooks_cfg) =
         primecortex_core::HooksConfig::load_default(Some(&data), Some(Path::new(&session.cwd)))
         && !hooks_cfg.hooks.is_empty()
@@ -188,7 +206,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let profile = profile_or_exit2(&flags);
     if flags.positional.is_empty() {
         eprintln!(
-            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--approve-all|--deny-gated] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }

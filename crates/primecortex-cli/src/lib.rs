@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Conservative auto-review approver (`--auto-review` /
+/// `PRIMECORTEX_AUTO_REVIEW=1`): model verdicts may auto-allow
+/// confirmed non-mutating tools only; everything else escalates.
+pub mod auto_review;
 /// Native chat gateways (`primecortex discord`, `slack`, `whatsapp`).
 pub mod gateways;
 /// Curated MCP server catalog, GitHub integration, and guided setup wizard.
