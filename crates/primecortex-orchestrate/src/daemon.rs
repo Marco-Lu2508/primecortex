@@ -93,11 +93,85 @@ impl DaemonPaths {
     }
 }
 
+/// Environment variable carrying the daemon identity token from
+/// `spawn_daemon` to the detached child (which echoes it into the
+/// PID file's second line).
+pub const DAEMON_TOKEN_ENV: &str = "PRIMECORTEX_DAEMON_TOKEN";
+
 /// Read the daemon PID from the PID file (`None` = no daemon record).
+/// The file format is `<pid>\n<token>\n`; only the first line is the
+/// PID (legacy pid-only files still parse).
 #[must_use]
 pub fn read_pid(paths: &DaemonPaths) -> Option<u32> {
     let text = std::fs::read_to_string(paths.pid_file()).ok()?;
-    text.trim().parse::<u32>().ok()
+    text.lines().next()?.trim().parse::<u32>().ok()
+}
+
+/// Read the identity token from the PID file's second line, when present.
+#[must_use]
+pub fn read_pid_token(paths: &DaemonPaths) -> Option<String> {
+    let text = std::fs::read_to_string(paths.pid_file()).ok()?;
+    text.lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Write the PID file (`<pid>\n<token>\n` when a token is given).
+fn write_pid_file(paths: &DaemonPaths, pid: u32, token: Option<&str>) -> std::io::Result<()> {
+    let body = match token {
+        Some(t) => format!("{pid}\n{t}\n"),
+        None => format!("{pid}\n"),
+    };
+    std::fs::write(paths.pid_file(), body)
+}
+
+/// Whether `pid` still belongs to our daemon process.
+///
+/// Guards `stop` against PID reuse (a recycled PID must never be
+/// signalled just because a stale PID file names it):
+/// - pid <= 1 is never ours;
+/// - Linux: `/proc/<pid>/cmdline` must contain both our binary
+///   (the current exe's file name, or a `primecortex` binary) and a
+///   `daemon` argument;
+/// - elsewhere: the PID file must carry the identity token that
+///   `spawn_daemon` handed to the daemon child (which echoes it
+///   into the file). This is weaker than the Linux check — there
+///   is no portable way to inspect another process's arguments —
+///   but a token-less recycled PID is still refused.
+#[must_use]
+pub fn pid_belongs_to_daemon(pid: u32, token: Option<&str>) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        let has_daemon_arg = args.iter().any(|a| a == "daemon");
+        let exe_name = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let binary_matches = args.first().is_some_and(|argv0| {
+            let base = std::path::Path::new(argv0)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            base.contains("primecortex") || exe_name.as_deref().is_some_and(|name| name == base)
+        });
+        return has_daemon_arg && binary_matches;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        token.is_some_and(|t| !t.trim().is_empty())
+    }
 }
 
 /// Whether `pid` names a live process.
@@ -204,6 +278,11 @@ pub fn spawn_daemon(paths: &DaemonPaths, interval_seconds: u64) -> std::io::Resu
         .open(paths.log_file())?;
     let log_err = log.try_clone()?;
     let mut cmd = std::process::Command::new(exe);
+    // Identity token: the child echoes it into the PID file, and
+    // `stop` verifies the recorded PID still belongs to our daemon
+    // before signalling (PID-reuse guard; see `pid_belongs_to_daemon`).
+    let token = uuid::Uuid::new_v4().to_string();
+    cmd.env(DAEMON_TOKEN_ENV, &token);
     cmd.args(["daemon", "run"])
         .arg("--data-dir")
         .arg(&paths.data_dir)
@@ -244,6 +323,14 @@ pub fn stop_daemon(paths: &DaemonPaths) -> std::io::Result<Option<u32>> {
         let _ = std::fs::remove_file(paths.pid_file());
         return Ok(None);
     }
+    // PID-reuse guard: never signal a PID that no longer belongs to
+    // our daemon. A mismatch is treated like a stale record (clean
+    // the file, signal nothing).
+    let token = read_pid_token(paths);
+    if !pid_belongs_to_daemon(pid, token.as_deref()) {
+        let _ = std::fs::remove_file(paths.pid_file());
+        return Ok(None);
+    }
     #[cfg(unix)]
     {
         unsafe extern "C" {
@@ -261,8 +348,9 @@ pub fn stop_daemon(paths: &DaemonPaths) -> std::io::Result<Option<u32>> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        if pid_alive(pid) {
-            // Escalate honestly: SIGKILL after the grace period.
+        if pid_alive(pid) && pid_belongs_to_daemon(pid, token.as_deref()) {
+            // Escalate honestly: SIGKILL after the grace period,
+            // re-verified (the PID may have been recycled meanwhile).
             // SAFETY: SIGKILL (9) to the same recorded PID.
             let _ = unsafe { kill(pid as i32, 9) };
         }
@@ -296,7 +384,14 @@ pub async fn run_daemon_loop(
 ) -> std::io::Result<()> {
     let my_pid = std::process::id();
     std::fs::create_dir_all(&paths.data_dir)?;
-    std::fs::write(paths.pid_file(), format!("{my_pid}\n"))?;
+    // Echo the identity token handed over by `spawn_daemon` (or mint
+    // one when started directly) so `stop` can verify this PID.
+    let token = std::env::var(DAEMON_TOKEN_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    write_pid_file(&paths, my_pid, Some(&token))?;
     let agent = Agent::new(provider, tools, cfg);
     let mut last_fired: std::collections::HashMap<String, std::time::Instant> =
         std::collections::HashMap::new();
@@ -315,7 +410,7 @@ pub async fn run_daemon_loop(
             }
         }
         // Liveness heartbeat: refresh pid-file mtime each tick.
-        let _ = std::fs::write(paths.pid_file(), format!("{my_pid}\n"));
+        let _ = write_pid_file(&paths, my_pid, Some(&token));
         let heartbeats = load_heartbeats(&paths).unwrap_or_default();
         for hb in &heartbeats {
             let due = match last_fired.get(&hb.id) {
@@ -484,6 +579,53 @@ mod tests {
         std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
         // No pid file at all.
         assert_eq!(stop_daemon(&paths).expect("stop"), None);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn pid_file_token_round_trips_and_legacy_pid_only_parses() {
+        let paths = tmp_paths("tok");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        write_pid_file(&paths, 4242, Some("tok-1")).expect("write");
+        assert_eq!(read_pid(&paths), Some(4242));
+        assert_eq!(read_pid_token(&paths).as_deref(), Some("tok-1"));
+        std::fs::write(paths.pid_file(), "777\n").expect("legacy write");
+        assert_eq!(read_pid(&paths), Some(777));
+        assert_eq!(read_pid_token(&paths), None);
+        let _ = std::fs::remove_dir_all(&paths.data_dir);
+    }
+
+    #[test]
+    fn pid_belongs_refuses_trivial_pids() {
+        assert!(!pid_belongs_to_daemon(0, Some("tok")));
+        assert!(!pid_belongs_to_daemon(1, Some("tok")));
+        assert!(!pid_belongs_to_daemon(u32::MAX - 1, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_refuses_to_signal_a_pid_that_is_not_our_daemon() {
+        // A recycled PID pointing at an unrelated live process
+        // (`sleep`, started and owned by this test) must not be
+        // signalled: stop cleans the stale file and reports None.
+        let paths = tmp_paths("impostor");
+        std::fs::create_dir_all(&paths.data_dir).expect("mkdir");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        write_pid_file(&paths, child.id(), Some("bogus-token")).expect("write pid");
+        let stopped = stop_daemon(&paths).expect("stop must refuse cleanly");
+        assert_eq!(stopped, None, "unverified pid must not be signalled");
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "the unrelated process must still be alive"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&paths.data_dir);
     }
 }

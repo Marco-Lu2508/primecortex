@@ -42,9 +42,10 @@ pub use catalog::{
     not_installed_error, probe_acp, probe_catalog, probe_catalog_with,
 };
 pub use daemon::{
-    DAEMON_HEARTBEATS_FILE, DAEMON_LOG_FILE, DAEMON_PID_FILE, DaemonHeartbeat, DaemonPaths,
-    DaemonStatus, daemon_status, follow_log_once, load_heartbeats, parse_heartbeat_spec, pid_alive,
-    read_pid, run_daemon_loop, save_heartbeats, spawn_daemon, stop_daemon,
+    DAEMON_HEARTBEATS_FILE, DAEMON_LOG_FILE, DAEMON_PID_FILE, DAEMON_TOKEN_ENV, DaemonHeartbeat,
+    DaemonPaths, DaemonStatus, daemon_status, follow_log_once, load_heartbeats,
+    parse_heartbeat_spec, pid_alive, pid_belongs_to_daemon, read_pid, read_pid_token,
+    run_daemon_loop, save_heartbeats, spawn_daemon, stop_daemon,
 };
 pub use delegation::{
     DEFAULT_DELEGATION_DEPTH, Delegation, DelegationContext, DelegationHub, DelegationStatus,

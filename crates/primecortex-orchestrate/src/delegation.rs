@@ -433,7 +433,12 @@ async fn run_foreign_acp(entry: &AgentEntry, task: &str) -> Result<String> {
             r
         }
         Err(_) => {
-            kill_process_tree(pid.unwrap_or(-1));
+            // Never signal an unknown/invalid pid: `unwrap_or(-1)`
+            // here used to mean `kill(-1, 9)` (every process of the
+            // user). Only a real spawned-child pid (> 1) is signalled.
+            if let Some(pid) = pid.filter(|p| *p > 1) {
+                kill_process_tree(pid);
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(PrimeCortexError::Tool(format!(
@@ -554,6 +559,12 @@ fn libc_setpgid() -> i32 {
 
 #[cfg(unix)]
 fn kill_process_tree(pid: i32) {
+    // Refuse pid <= 1: `kill(1, 9)` targets init, `kill(-1, 9)`
+    // targets every process of the caller, `kill(0, 9)` the whole
+    // process group. None of those is ever a delegation worker.
+    if pid <= 1 {
+        return;
+    }
     unsafe extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -650,5 +661,43 @@ mod tests {
             "got: {err:?}"
         );
         assert!(format!("{err}").contains("depth 2"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_tree_refuses_invalid_pids() {
+        // Guard: these calls must be no-ops (the test process itself
+        // would be the victim if the guard regressed to kill(0/-1, 9)).
+        kill_process_tree(-1);
+        kill_process_tree(0);
+        kill_process_tree(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_process_tree_still_kills_a_real_child() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i32::try_from(child.id()).expect("child pid fits i32");
+        assert!(pid > 1);
+        kill_process_tree(pid);
+        let mut exited = false;
+        for _ in 0..50 {
+            if let Some(_status) = child.try_wait().expect("try_wait") {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(exited, "signalled child must exit");
     }
 }
