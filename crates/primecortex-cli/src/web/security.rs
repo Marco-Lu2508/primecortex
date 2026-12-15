@@ -165,11 +165,32 @@ pub(crate) async fn origin_check(
     next.run(req).await
 }
 
+/// Global CSP for the web shell/API: no `'unsafe-inline'` scripts
+/// (the shell ships only external modules), no Google Fonts
+/// origins (fonts are self-hosted under `/ui/fonts/`). Canvas
+/// artifacts are NOT served under this policy — see
+/// [`ARTIFACT_CSP`] on their own route.
+#[must_use]
+pub fn global_csp(host_authority: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://{host_authority} wss://{host_authority}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+}
+
+/// Per-response CSP for canvas artifact documents
+/// (`GET /ui/canvas/{id}`): the artifact's own inline script/style
+/// is allowed only there; everything else is denied, `connect-src`
+/// is none (no `/api` access), and the document is sandboxed to
+/// script-only (no `allow-same-origin`, so it runs in an opaque
+/// origin even if embedded without the iframe `sandbox` attr).
+pub const ARTIFACT_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts";
+
 /// Security headers on every response. The CSP is built per
 /// response because `connect-src` pins WebSocket schemes to the
 /// already-validated request `Host` authority (never bare any-host
 /// `ws:`/`wss:`). A handler-set CSP (the OAuth callback's
-/// hash-pinned page) is preserved, never overwritten.
+/// hash-pinned page, canvas artifacts) is preserved, never
+/// overwritten.
 pub(crate) async fn security_headers(req: Request<Body>, next: Next) -> Response {
     let host_authority = req
         .headers()
@@ -181,9 +202,7 @@ pub(crate) async fn security_headers(req: Request<Body>, next: Next) -> Response
         .to_owned();
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
-    let csp = format!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws://{host_authority} wss://{host_authority}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
-    );
+    let csp = global_csp(&host_authority);
     match h.entry(header::HeaderName::from_static("content-security-policy")) {
         axum::http::header::Entry::Vacant(e) => {
             if let Ok(v) = header::HeaderValue::from_str(&csp) {

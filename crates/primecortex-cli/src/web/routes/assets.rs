@@ -31,6 +31,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/css/components.css"),
     ),
     (
+        "css/fonts.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/fonts.css"),
+    ),
+    (
         "css/overrides.css",
         "text/css; charset=utf-8",
         include_str!("../ui/css/overrides.css"),
@@ -332,26 +337,68 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Self-hosted font files (latin variable woff2; SIL OFL 1.1 —
+/// license text in `ui/fonts/OFL.txt` next to them). Binary
+/// bodies, so this table is separate from the `&str` text table.
+/// Served with a long immutable cache: the URLs are versioned by
+/// the binary build that embeds them, and `@font-face` URLs in
+/// `css/fonts.css` are the only referrers.
+pub(crate) const UI_FONT_ASSETS: &[(&str, &str, &[u8])] = &[
+    (
+        "fonts/inter-latin.woff2",
+        "font/woff2",
+        include_bytes!("../ui/fonts/inter-latin.woff2"),
+    ),
+    (
+        "fonts/jetbrains-mono-latin.woff2",
+        "font/woff2",
+        include_bytes!("../ui/fonts/jetbrains-mono-latin.woff2"),
+    ),
+    (
+        "fonts/newsreader-latin.woff2",
+        "font/woff2",
+        include_bytes!("../ui/fonts/newsreader-latin.woff2"),
+    ),
+    (
+        "fonts/OFL.txt",
+        "text/plain; charset=utf-8",
+        include_bytes!("../ui/fonts/OFL.txt"),
+    ),
+];
+
 /// Serve one embedded UI asset by its path below `/ui/`
 /// (e.g. `js/main.js`, `app.css`, `css/views.css`) with
 /// `Cache-Control: no-cache`. Unknown paths and any `..`
 /// segment are a 404: the table is allowlist-only, so
 /// traversal strings simply never match.
 pub(crate) async fn ui_asset(AxPath(asset): AxPath<String>) -> Response {
-    match UI_ASSETS.iter().find(|entry| entry.0 == asset.as_str()) {
-        Some(entry) => (
+    if let Some(entry) = UI_ASSETS.iter().find(|entry| entry.0 == asset.as_str()) {
+        return (
             [
                 (header::CONTENT_TYPE, entry.1),
                 (header::CACHE_CONTROL, "no-cache"),
             ],
             entry.2,
         )
-            .into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-            r#"{"error":"unknown ui asset"}"#,
-        )
-            .into_response(),
+            .into_response();
     }
+    if let Some(entry) = UI_FONT_ASSETS
+        .iter()
+        .find(|entry| entry.0 == asset.as_str())
+    {
+        return (
+            [
+                (header::CONTENT_TYPE, entry.1),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            entry.2,
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        r#"{"error":"unknown ui asset"}"#,
+    )
+        .into_response()
 }

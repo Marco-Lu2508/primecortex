@@ -103,7 +103,7 @@ pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg"
 pub use gate::{ApprovalHub, ApprovalMode, web_token_from_env};
 pub use router::{router, serve};
 pub use routes::delegations::{Mention, parse_mentions};
-pub use security::{web_default_bind, web_validate_bind};
+pub use security::{ARTIFACT_CSP, global_csp, web_default_bind, web_validate_bind};
 pub use settings_api::AppSettings;
 pub use state::{
     LiveTurnStream, PendingPairingCode, RemoteDevice, RemoteHub, SteerMessage,
