@@ -15,6 +15,9 @@ members = [
     "crates/primecortex-cli",
     "crates/primecortex-db",
 ]
+# Bench-only crate (C-built SQLite reference); excluded from the product
+# workspace, lockfile and release (WAVE3 T1D). See bench/cortexdb-bench.
+exclude = ["bench/cortexdb-bench"]
 
 [workspace.package]
 version = "0.10.0"
