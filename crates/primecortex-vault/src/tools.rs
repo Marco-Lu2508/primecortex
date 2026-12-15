@@ -42,6 +42,10 @@ impl SharedVault {
     }
 
     /// Write a note into the embedded Pure-Rust BM25/Graph DB and record a VCS commit.
+    ///
+    /// Lock poisoning and commit failures are propagated: callers
+    /// (e.g. team ingest mirroring) must not record an entry as
+    /// synced when the vault mirror actually failed.
     pub fn put_and_commit(
         &self,
         path: &str,
@@ -51,10 +55,14 @@ impl SharedVault {
         tags: Vec<String>,
         commit_msg: &str,
     ) -> Result<()> {
-        if let Ok(mut db) = self.db.lock() {
+        {
+            let mut db = self
+                .db
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("vault db lock poisoned".into()))?;
             db.put_note(path, title, topic, body, tags, &self.author)?;
         }
-        let _ = self.vcs.commit(&self.author, commit_msg);
+        self.vcs.commit(&self.author, commit_msg)?;
         Ok(())
     }
 
@@ -67,7 +75,8 @@ impl SharedVault {
             .unwrap_or_default()
     }
 
-    /// Register `vault.note`, `vault.search`, `vault.link`, `vault.graph`, `vault.history`, and `vault.sync` into `registry`.
+    /// Register `vault.note`, `vault.search`, `vault.link`, `vault.graph`, `vault.history`,
+    /// `vault.rollback` (approval-gated), and `vault.sync` into `registry`.
     pub fn register_tools(&self, registry: &mut ToolRegistry) {
         registry.register(Arc::new(VaultNoteTool {
             vault: self.clone(),
@@ -82,6 +91,9 @@ impl SharedVault {
             vault: self.clone(),
         }));
         registry.register(Arc::new(VaultHistoryTool {
+            vault: self.clone(),
+        }));
+        registry.register(Arc::new(VaultRollbackTool {
             vault: self.clone(),
         }));
         registry.register(Arc::new(VaultSyncTool {
@@ -254,7 +266,9 @@ impl Tool for VaultSearchTool {
     }
 }
 
-/// `vault.history` — inspect pure-Rust commit history or roll back to an earlier commit SHA.
+/// `vault.history` — inspect pure-Rust commit history (read-only).
+/// Rollback lives in the separate approval-gated `vault.rollback`
+/// tool: this tool must never mutate the vault.
 pub struct VaultHistoryTool {
     vault: SharedVault,
 }
@@ -265,14 +279,13 @@ impl Tool for VaultHistoryTool {
         ToolDefinition {
             name: "vault.history".to_owned(),
             description: "Inspect pure-Rust commit history of the shared memory & skills vault \
-                or restore an earlier snapshot by SHA."
+                (read-only; use `vault.rollback` to restore a snapshot)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["log", "rollback"]},
-                    "limit": {"type": "integer"},
-                    "sha": {"type": "string", "description": "Target commit SHA for action=rollback."}
+                    "action": {"type": "string", "enum": ["log"]},
+                    "limit": {"type": "integer"}
                 },
                 "additionalProperties": false
             }),
@@ -287,20 +300,11 @@ impl Tool for VaultHistoryTool {
             .and_then(|v| v.as_str())
             .unwrap_or("log");
         if action == "rollback" {
-            let sha = arguments
-                .get("sha")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    PrimeCortexError::InvalidInput("vault.history rollback requires sha".into())
-                })?;
-            let restored = self.vault.vcs.rollback(sha)?;
-            if let Ok(mut db) = self.vault.db.lock() {
-                let _ = db.index_workspace_markdown();
-            }
-            return Ok(ToolOutput::ok(serde_json::json!({
-                "rolled_back_to": sha,
-                "new_head": restored.sha,
-            })));
+            return Err(PrimeCortexError::InvalidInput(
+                "vault.history is read-only; rollback is available as the \
+                 approval-gated `vault.rollback` tool"
+                    .into(),
+            ));
         }
         let limit = arguments
             .get("limit")
@@ -311,6 +315,56 @@ impl Tool for VaultHistoryTool {
         Ok(ToolOutput::ok(serde_json::json!({
             "head": self.vault.vcs.head(),
             "commits": commits,
+        })))
+    }
+}
+
+/// `vault.rollback` — restore an earlier vault snapshot by commit SHA.
+/// Destructive (deletes files added since the target) and therefore
+/// approval-gated and marked mutating.
+pub struct VaultRollbackTool {
+    vault: SharedVault,
+}
+
+#[async_trait]
+impl Tool for VaultRollbackTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "vault.rollback".to_owned(),
+            description: "Restore the vault to an earlier commit snapshot by SHA. \
+                This deletes vault files added since that snapshot and restores \
+                older content; a recovery commit of the current tree is recorded first."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "sha": {"type": "string", "description": "Target commit SHA to roll back to."}
+                },
+                "required": ["sha"],
+                "additionalProperties": false
+            }),
+            requires_approval: true,
+            mutates: true,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let sha = arguments
+            .get("sha")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| PrimeCortexError::InvalidInput("vault.rollback requires sha".into()))?;
+        let restored = self.vault.vcs.rollback(sha)?;
+        {
+            let mut db = self
+                .vault
+                .db
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("vault db lock poisoned".into()))?;
+            db.index_workspace_markdown()?;
+        }
+        Ok(ToolOutput::ok(serde_json::json!({
+            "rolled_back_to": sha,
+            "new_head": restored.sha,
         })))
     }
 }
@@ -469,5 +523,134 @@ impl Tool for VaultGraphTool {
             "count": edges.len(),
             "edges": edges,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pc-tools-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn ctx(dir: &std::path::Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "s1".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ext1_rollback_is_a_separate_approval_gated_tool() {
+        let dir = test_root("ext1");
+        let vault = SharedVault::open(dir.clone(), "agent-1").expect("vault");
+        vault
+            .put_and_commit("notes/a.md", "A", "note", "version one", vec![], "c1")
+            .expect("put1");
+        let c1 = vault.vcs.head().expect("c1");
+        vault
+            .put_and_commit("notes/a.md", "A", "note", "version two", vec![], "c2")
+            .expect("put2");
+
+        let history = VaultHistoryTool {
+            vault: vault.clone(),
+        };
+        let hdef = history.definition();
+        assert!(
+            !hdef.mutates && !hdef.requires_approval,
+            "history itself is read-only"
+        );
+        let refused = history
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"action": "rollback", "sha": c1}),
+            )
+            .await;
+        assert!(
+            refused.is_err(),
+            "vault.history must refuse rollback; use the approval-gated rollback tool"
+        );
+
+        let mut reg = ToolRegistry::new();
+        vault.register_tools(&mut reg);
+        let rollback = reg
+            .get("vault.rollback")
+            .expect("vault.rollback tool exists");
+        let rdef = rollback.definition();
+        assert!(rdef.mutates, "rollback mutates the vault");
+        assert!(rdef.requires_approval, "rollback must be approval-gated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext10_put_and_commit_propagates_poisoned_lock() {
+        let dir = test_root("ext10");
+        let vault = SharedVault::open(dir.clone(), "agent-1").expect("vault");
+        let db = Arc::clone(&vault.db);
+        let handle = std::thread::spawn(move || {
+            let _guard = db.lock().expect("lock");
+            panic!("poison the vault lock");
+        });
+        assert!(handle.join().is_err());
+        let err = vault
+            .put_and_commit("notes/x.md", "X", "note", "body", vec![], "c")
+            .expect_err("poisoned lock must surface as an error, not silent Ok");
+        assert!(err.to_string().contains("poison"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext30_vault_note_tool_blocks_secret_bodies() {
+        let dir = test_root("ext30tool");
+        let vault = SharedVault::open(dir.clone(), "agent-1").expect("vault");
+        let tool = VaultNoteTool {
+            vault: vault.clone(),
+        };
+        let body = format!("password = {}12345", "syntheticvalue");
+        let err = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"key": "notes/leak.md", "body": body}),
+            )
+            .await
+            .expect_err("vault.note must scan bodies for secrets");
+        assert!(err.to_string().contains("secret"), "{err}");
+        assert!(!dir.join("notes/leak.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext10_team_ingest_propagates_vault_mirror_failure() {
+        let dir = test_root("ext10ingest");
+        let vault_dir = dir.join("vault");
+        let vault = SharedVault::open(vault_dir, "agent-1").expect("vault");
+        let db = Arc::clone(&vault.db);
+        let handle = std::thread::spawn(move || {
+            let _guard = db.lock().expect("lock");
+            panic!("poison the vault lock");
+        });
+        assert!(handle.join().is_err());
+        let store_dir = dir.join("store");
+        let store = crate::team_sync::TeamSyncStore::open(&store_dir, Some(vault)).expect("store");
+        let err = store
+            .publish_local("Mirror Note", "infra", "mirror body", vec![], None)
+            .expect_err("mirror failure must surface from ingest, not be swallowed");
+        assert!(err.to_string().contains("poison"), "{err}");
+        assert_eq!(
+            store.status().entry_count,
+            0,
+            "entry must not be recorded as accepted when mirroring failed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

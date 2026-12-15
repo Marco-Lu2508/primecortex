@@ -434,9 +434,10 @@ async fn team_peer_token_cannot_ingest_other_peers_entry() {
     let client = reqwest::Client::new();
 
     let make_entry = |author: &str, node: &str| {
+        let suffix = uuid::Uuid::new_v4();
         let mut e = primecortex_vault::TeamKnowledgeEntry {
-            id: format!("entry-{}", uuid::Uuid::new_v4()),
-            path: String::new(),
+            id: format!("infra/entry-{suffix}"),
+            path: format!("notes/team/infra/entry-{suffix}.md"),
             title: "Runbook".to_owned(),
             topic: "infra".to_owned(),
             body: "Restart the thing.".to_owned(),

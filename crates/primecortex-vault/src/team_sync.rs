@@ -156,7 +156,9 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
         }
     }
     let lower = text.to_ascii_lowercase();
-    if let Some(pos) = lower.find("bearer ") {
+    // Every Bearer occurrence is checked: a leading placeholder
+    // (`Bearer ***`) must not mask a later real token.
+    for (pos, _) in lower.match_indices("bearer ") {
         let rest = text[pos + 7..].trim_start();
         let tlen = rest
             .bytes()
@@ -176,6 +178,53 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
             return Some("Bearer authorization token detected");
         }
     }
+    // HTTP Basic credentials (`Authorization: Basic <base64>`).
+    for (pos, _) in lower.match_indices("basic ") {
+        let rest = text[pos + 6..].trim_start();
+        let tlen = rest
+            .bytes()
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=' | b'-' | b'_')
+            })
+            .count();
+        let sample = &rest[..tlen].to_ascii_lowercase();
+        let is_placeholder = sample.is_empty()
+            || sample.starts_with("${")
+            || sample.contains("your_")
+            || sample.contains("example")
+            || sample.contains("placeholder")
+            || sample.contains("redacted")
+            || sample.starts_with('<')
+            || sample.chars().all(|c| c == '*' || c == 'x');
+        if tlen >= 20 && !is_placeholder {
+            return Some("Basic authorization credential detected");
+        }
+    }
+    // Credentialed URLs (`scheme://user:password@host/...`).
+    for (idx, _) in text.match_indices("://") {
+        let rest = &text[idx + 3..];
+        let authority: String = rest
+            .chars()
+            .take_while(|c| !matches!(c, '/' | '?' | '#' | '"' | '\'' | '`' | ' ' | '\t'))
+            .collect();
+        if let Some((userinfo, _host)) = authority.rsplit_once('@')
+            && let Some((_user, pass)) = userinfo.split_once(':')
+        {
+            let p = pass.trim();
+            let pl = p.to_ascii_lowercase();
+            let is_placeholder = p.is_empty()
+                || p.starts_with("${")
+                || p.starts_with('<')
+                || pl.contains("example")
+                || pl.contains("redacted")
+                || pl.contains("placeholder")
+                || pl.contains("your_")
+                || p.chars().all(|c| c == '*');
+            if !is_placeholder {
+                return Some("credentialed URL (user:password@host) detected");
+            }
+        }
+    }
     // Obvious hardcoded credential assignments (`password = ...`, `api_key: ...`, `client_secret=...`)
     for line in text.lines() {
         let l = line.trim();
@@ -185,20 +234,36 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
             "passwd",
             "api_key",
             "apikey",
-            "client_secret",
+            "api_secret",
             "access_token",
+            "auth_token",
             "refresh_token",
-            "private_key",
+            "client_secret",
             "secret_key",
+            "private_key",
+            "access_key",
+            "database_url",
+            "db_url",
+            "connection_string",
+            "conn_string",
+            "secret",
         ] {
             if let Some(kpos) = ll.find(kw) {
-                let after = l[kpos + kw.len()..].trim_start();
+                // Skip spaces and the quote characters JSON uses
+                // (`"api_key": "value"`) before the separator.
+                let after = l[kpos + kw.len()..].trim_start_matches([' ', '\t', '"', '\'', '`']);
                 let sep = after.starts_with('=') || after.starts_with(':');
                 if !sep {
                     continue;
                 }
-                let val = after[1..]
+                let raw_val = after[1..]
                     .trim_start()
+                    .trim_start_matches([' ', '\t', '"', '\'', '`']);
+                let val_end = raw_val
+                    .find(['"', '\'', ',', ';', '}', ']'].as_slice())
+                    .unwrap_or(raw_val.len());
+                let val = raw_val[..val_end]
+                    .trim()
                     .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
                 let vlow = val.to_ascii_lowercase();
                 let placeholder = val.len() < 8
@@ -237,8 +302,19 @@ pub struct PeerToken {
     pub node_id: String,
 }
 
+/// One outbound credential for a specific sync target (hub or peer
+/// base URL). Selected per target when pushing/pulling: a
+/// per-peer-only deployment can present the credential that target
+/// expects instead of only the shared token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerTargetToken {
+    /// Target base URL this credential applies to (trailing slashes ignored).
+    pub url: String,
+    /// Bearer token presented to that target.
+    pub token: String,
+}
+
 /// Authenticated peer identity resolved from a presented bearer token.
-///
 /// `Some` fields mean the token is a per-peer token binding entries
 /// to that identity. Both fields `None` means the single shared
 /// token matched: supported as one shared identity, but it cannot
@@ -259,31 +335,61 @@ impl PeerIdentity {
     }
 }
 
-/// Recompute the canonical content hash of an entry
-/// (`title\ntopic\nbody\nauthor\nstatus`, SHA-256 hex). Ingest
-/// recomputes and rejects mismatches; publishers use the same form.
+/// Recompute the canonical content hash of an entry. The hash
+/// covers *every* field (`id`, `path`, `title`, `topic`, `body`,
+/// `tags`, `author`, `node_id`, `status`, `updated_at_unix`,
+/// `verified_at_unix`, `superseded_by`) via a length-prefixed
+/// encoding, so tampering with any field — replaying an entry
+/// under a different id/path, forging verification timestamps, or
+/// inflating `updated_at_unix` to win last-write-wins — is
+/// detected on ingest. (This changes the hash domain from older
+/// builds; local stores are rehashed on open, see `TeamSyncStore::open`.)
+/// Ingest recomputes and rejects mismatches; publishers use the
+/// same form.
 #[must_use]
 pub fn compute_entry_hash(entry: &TeamKnowledgeEntry) -> String {
-    hash_fields(
-        &entry.title,
-        &entry.topic,
-        &entry.body,
-        &entry.author,
-        entry.status,
-    )
+    fn push_field(buf: &mut String, value: &str) {
+        buf.push_str(&value.len().to_string());
+        buf.push(':');
+        buf.push_str(value);
+        buf.push('\n');
+    }
+    let mut buf = String::new();
+    let fields: Vec<String> = vec![
+        entry.id.clone(),
+        entry.path.clone(),
+        entry.title.clone(),
+        entry.topic.clone(),
+        entry.body.clone(),
+        entry.author.clone(),
+        entry.node_id.clone(),
+        entry.status.as_str().to_owned(),
+        entry.updated_at_unix.to_string(),
+        entry
+            .verified_at_unix
+            .map_or_else(String::new, |v| v.to_string()),
+        entry.superseded_by.clone().unwrap_or_default(),
+        entry.tags.len().to_string(),
+    ];
+    for value in &fields {
+        push_field(&mut buf, value);
+    }
+    for tag in &entry.tags {
+        push_field(&mut buf, tag);
+    }
+    sha256_hex(&buf)
 }
 
-fn hash_fields(
-    title: &str,
-    topic: &str,
-    body: &str,
-    author: &str,
-    status: TeamKnowledgeStatus,
-) -> String {
-    sha256_hex(&format!(
-        "{title}\n{topic}\n{body}\n{author}\n{}",
-        status.as_str()
-    ))
+/// Select the outbound credential for `target` from a config
+/// snapshot: exact per-target entry first, then the shared token.
+fn select_outbound_token(cfg: &TeamSyncConfig, target: &str) -> Option<String> {
+    let base = target.trim_end_matches('/');
+    for entry in &cfg.target_tokens {
+        if entry.url.trim_end_matches('/').trim() == base && !entry.token.trim().is_empty() {
+            return Some(entry.token.clone());
+        }
+    }
+    cfg.token.clone().filter(|s| !s.trim().is_empty())
 }
 
 /// Constant-time-ish token comparison via SHA-256 digests: both
@@ -350,6 +456,10 @@ pub struct TeamSyncConfig {
     /// identity binding; both may be configured.
     #[serde(default)]
     pub peer_tokens: Vec<PeerToken>,
+    /// Outbound per-target credentials (`url` -> bearer token),
+    /// selected per sync target before falling back to `token`.
+    #[serde(default)]
+    pub target_tokens: Vec<PeerTargetToken>,
     /// Whether automatic background sync & push-on-write is enabled.
     #[serde(default = "default_true")]
     pub auto_sync: bool,
@@ -398,6 +508,7 @@ impl Default for TeamSyncConfig {
             peer_tokens: std::env::var("PRIMECORTEX_TEAM_PEER_TOKENS")
                 .map(|s| parse_peer_tokens_env(&s))
                 .unwrap_or_default(),
+            target_tokens: Vec::new(),
             auto_sync: true,
             last_sync_unix: 0,
         }
@@ -447,10 +558,7 @@ impl TeamSyncStore {
             PrimeCortexError::Storage(format!("team sync mkdir {}: {e}", data_dir.display()))
         })?;
         let cfg_path = data_dir.join("team-sync.json");
-        let mut cfg = std::fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<TeamSyncConfig>(&s).ok())
-            .unwrap_or_default();
+        let mut cfg: TeamSyncConfig = load_json_or_default(&cfg_path, TeamSyncConfig::default())?;
         // Always honour explicit environment overrides (ideal for Docker Compose fleets).
         if let Ok(hub) = std::env::var("PRIMECORTEX_TEAM_HUB_URL")
             && !hub.trim().is_empty()
@@ -479,20 +587,34 @@ impl TeamSyncStore {
         }
 
         let entries_path = data_dir.join("team-knowledge.json");
-        let list: Vec<TeamKnowledgeEntry> = std::fs::read_to_string(&entries_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let list: Vec<TeamKnowledgeEntry> = load_json_or_default(&entries_path, Vec::new())?;
         let mut map = BTreeMap::new();
-        for item in list {
+        let mut migrated = false;
+        for mut item in list {
+            // Migrate legacy-format hashes: recompute over all
+            // fields so the local store matches the current hash
+            // domain (the file itself is local/trusted).
+            let recomputed = compute_entry_hash(&item);
+            if recomputed != item.sha256 {
+                item.sha256 = recomputed;
+                migrated = true;
+            }
             map.insert(item.id.clone(), item);
         }
-        Ok(Self {
+        let store = Self {
             data_dir,
             vault,
             cfg: Arc::new(Mutex::new(cfg)),
             entries: Arc::new(Mutex::new(map)),
-        })
+        };
+        if migrated {
+            let guard = store
+                .entries
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("team entries lock poisoned".into()))?;
+            store.save_entries_locked(&guard)?;
+        }
+        Ok(store)
     }
 
     /// Return sanitized sync status for UI/CLI.
@@ -506,7 +628,8 @@ impl TeamSyncStore {
             hub_url: cfg.hub_url,
             peers: cfg.peers,
             has_token: cfg.token.as_deref().is_some_and(|s| !s.is_empty())
-                || !cfg.peer_tokens.is_empty(),
+                || !cfg.peer_tokens.is_empty()
+                || !cfg.target_tokens.is_empty(),
             peer_token_count: cfg.peer_tokens.len(),
             auto_sync: cfg.auto_sync,
             last_sync_unix: cfg.last_sync_unix,
@@ -579,6 +702,36 @@ impl TeamSyncStore {
         Ok(self.status())
     }
 
+    /// Replace the outbound per-target credential map and persist
+    /// it. Entries with an empty URL or token are dropped.
+    pub fn update_target_tokens(
+        &self,
+        target_tokens: Vec<PeerTargetToken>,
+    ) -> Result<TeamSyncStatus> {
+        {
+            let mut g = self
+                .cfg
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("team cfg lock poisoned".into()))?;
+            g.target_tokens = target_tokens
+                .into_iter()
+                .filter(|t| !t.token.trim().is_empty() && !t.url.trim().is_empty())
+                .collect();
+            self.save_cfg_locked(&g)?;
+        }
+        Ok(self.status())
+    }
+
+    /// Select the outbound bearer credential for `target`: an exact
+    /// per-target credential if configured, otherwise the shared
+    /// token. `None` means no credential is configured for that
+    /// target (sync to it must fail closed, not go unauthenticated).
+    #[must_use]
+    pub fn outbound_token_for(&self, target: &str) -> Option<String> {
+        let cfg = self.cfg.lock().map(|g| g.clone()).unwrap_or_default();
+        select_outbound_token(&cfg, target)
+    }
+
     /// Verify bearer token on incoming `/api/team/*` requests.
     ///
     /// Fail-closed: when no token (shared or per-peer) is configured,
@@ -596,7 +749,9 @@ impl TeamSyncStore {
     #[must_use]
     pub fn sync_configured(&self) -> bool {
         let cfg = self.cfg.lock().map(|g| g.clone()).unwrap_or_default();
-        cfg.token.as_deref().is_some_and(|s| !s.is_empty()) || !cfg.peer_tokens.is_empty()
+        cfg.token.as_deref().is_some_and(|s| !s.is_empty())
+            || !cfg.peer_tokens.is_empty()
+            || !cfg.target_tokens.is_empty()
     }
 
     /// Resolve a presented bearer token to its peer identity.
@@ -655,6 +810,11 @@ impl TeamSyncStore {
     }
 
     /// Publish with explicit lifecycle status, optional verification timestamp, and `superseded_by`.
+    ///
+    /// This is the *local/trusted* path (own CLI/agent). Remote
+    /// callers arriving over HTTP must use
+    /// [`publish_local_as`](Self::publish_local_as) so a bound
+    /// per-peer identity pins `author`/`node_id`.
     #[allow(clippy::too_many_arguments)]
     pub fn publish_local_with_meta(
         &self,
@@ -666,6 +826,61 @@ impl TeamSyncStore {
         status: TeamKnowledgeStatus,
         verified_at_unix: Option<i64>,
         superseded_by: Option<String>,
+    ) -> Result<TeamKnowledgeEntry> {
+        self.publish_inner(
+            title,
+            topic,
+            body,
+            tags,
+            explicit_author,
+            status,
+            verified_at_unix,
+            superseded_by,
+            None,
+        )
+    }
+
+    /// Publish on behalf of an authenticated peer identity.
+    ///
+    /// When `identity` is bound (per-peer token), the entry's
+    /// `author`/`node_id` are forced to the bound values; an
+    /// explicit author that disagrees is rejected. A caller-supplied
+    /// `author` therefore cannot spoof another teammate through
+    /// this path.
+    pub fn publish_local_as(
+        &self,
+        title: &str,
+        topic: &str,
+        body: &str,
+        tags: Vec<String>,
+        explicit_author: Option<&str>,
+        identity: Option<&PeerIdentity>,
+    ) -> Result<TeamKnowledgeEntry> {
+        self.publish_inner(
+            title,
+            topic,
+            body,
+            tags,
+            explicit_author,
+            TeamKnowledgeStatus::Active,
+            None,
+            None,
+            identity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_inner(
+        &self,
+        title: &str,
+        topic: &str,
+        body: &str,
+        tags: Vec<String>,
+        explicit_author: Option<&str>,
+        status: TeamKnowledgeStatus,
+        verified_at_unix: Option<i64>,
+        superseded_by: Option<String>,
+        identity: Option<&PeerIdentity>,
     ) -> Result<TeamKnowledgeEntry> {
         let title = title.trim();
         let body = body.trim();
@@ -685,17 +900,32 @@ impl TeamSyncStore {
             topic.trim()
         };
         let cfg = self.cfg.lock().map(|g| g.clone()).unwrap_or_default();
-        let author = explicit_author
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&cfg.author)
-            .to_owned();
+        let bound = identity.filter(|i| i.is_bound());
+        let author = if let Some(b) = bound {
+            let bound_author = b.author.clone().unwrap_or_else(|| cfg.author.clone());
+            if let Some(explicit) = explicit_author.map(str::trim).filter(|s| !s.is_empty())
+                && explicit != bound_author
+            {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "explicit author '{explicit}' does not match the authenticated peer identity '{bound_author}'"
+                )));
+            }
+            bound_author
+        } else {
+            explicit_author
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.author)
+                .to_owned()
+        };
+        let node_id = bound
+            .and_then(|b| b.node_id.clone())
+            .unwrap_or_else(|| cfg.node_id.clone());
         let slug = slugify(title);
         let id = format!("{topic}/{slug}");
         let path = format!("notes/team/{topic}/{slug}.md");
         let now = chrono::Utc::now().timestamp();
-        let sha256 = hash_fields(title, topic, body, &author, status);
-        let entry = TeamKnowledgeEntry {
+        let mut entry = TeamKnowledgeEntry {
             id: id.clone(),
             path,
             title: title.to_owned(),
@@ -703,14 +933,15 @@ impl TeamSyncStore {
             body: body.to_owned(),
             tags,
             author,
-            node_id: cfg.node_id,
+            node_id,
             updated_at_unix: now,
-            sha256,
+            sha256: String::new(),
             status,
             verified_at_unix,
             superseded_by,
         };
-        self.ingest_entries(std::slice::from_ref(&entry))?;
+        entry.sha256 = compute_entry_hash(&entry);
+        self.ingest_entries_as(std::slice::from_ref(&entry), identity)?;
         Ok(entry)
     }
 
@@ -734,13 +965,8 @@ impl TeamSyncStore {
             entry.updated_at_unix = chrono::Utc::now()
                 .timestamp()
                 .max(entry.updated_at_unix + 1);
-            entry.sha256 = hash_fields(
-                &entry.title,
-                &entry.topic,
-                &entry.body,
-                &entry.author,
-                entry.status,
-            );
+            let recomputed = compute_entry_hash(entry);
+            entry.sha256 = recomputed;
             let clone = entry.clone();
             self.save_entries_locked(&map)?;
             clone
@@ -760,6 +986,8 @@ impl TeamSyncStore {
         let now = chrono::Utc::now().timestamp();
         entry.verified_at_unix = Some(now);
         entry.updated_at_unix = now.max(entry.updated_at_unix + 1);
+        let recomputed = compute_entry_hash(entry);
+        entry.sha256 = recomputed;
         let clone = entry.clone();
         self.save_entries_locked(&map)?;
         Ok(clone)
@@ -815,6 +1043,24 @@ impl TeamSyncStore {
                     item.id, item.sha256
                 )));
             }
+            // Path/id binding: the mirrored vault path is confined
+            // to `notes/team/<id>.md` and the id is `<topic>/<slug>`,
+            // so a peer cannot replay an entry onto `MEMORY.md` or
+            // any other vault location.
+            let expected_path = format!("notes/team/{}.md", item.id);
+            let slug_ok = item
+                .id
+                .strip_prefix(&format!("{}/", item.topic))
+                .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
+            if item.path != expected_path
+                || !slug_ok
+                || crate::vcs::validate_tree_path(&item.path).is_err()
+            {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "team knowledge entry '{}': path {:?} must be {expected_path:?} (notes/team/**) with id '<topic>/<slug>'",
+                    item.id, item.path
+                )));
+            }
             if let Some(bound) = identity.filter(|i| i.is_bound()) {
                 let author_ok = bound.author.as_deref().is_none_or(|a| a == item.author);
                 let node_ok = bound.node_id.as_deref().is_none_or(|n| n == item.node_id);
@@ -833,31 +1079,32 @@ impl TeamSyncStore {
             sanitized.push(clean);
         }
         let incoming: &[TeamKnowledgeEntry] = &sanitized;
+        let should_take = |prev: Option<&TeamKnowledgeEntry>, item: &TeamKnowledgeEntry| match prev
+        {
+            None => true,
+            Some(prev) => {
+                item.updated_at_unix > prev.updated_at_unix
+                    || (item.updated_at_unix == prev.updated_at_unix && item.sha256 != prev.sha256)
+            }
+        };
+        // Winners against the current map (re-checked at persist time).
         let mut accepted = Vec::new();
         {
-            let mut map = self
+            let map = self
                 .entries
                 .lock()
                 .map_err(|_| PrimeCortexError::Storage("team entries lock poisoned".into()))?;
             for item in incoming {
-                let should_take = match map.get(&item.id) {
-                    None => true,
-                    Some(prev) => {
-                        item.updated_at_unix > prev.updated_at_unix
-                            || (item.updated_at_unix == prev.updated_at_unix
-                                && item.sha256 != prev.sha256)
-                    }
-                };
-                if should_take {
-                    map.insert(item.id.clone(), item.clone());
+                if should_take(map.get(&item.id), item) {
                     accepted.push(item.clone());
                 }
             }
-            if !accepted.is_empty() {
-                self.save_entries_locked(&map)?;
-            }
         }
-        // Mirror every accepted entry into the local RustVaultDb so BM25 + Graph search finds it immediately!
+        // Mirror into the local vault *before* persisting the team
+        // store: a mirror failure (poisoned lock, disk error) aborts
+        // the ingest with an error instead of recording the entry
+        // as accepted/synced while vault search can never find it.
+        // Mirroring is idempotent, so a retry after failure is safe.
         if !accepted.is_empty()
             && let Some(ref vault) = self.vault
         {
@@ -870,17 +1117,33 @@ impl TeamSyncStore {
                     "# {}\n_Team-Update von {} ({})_\n\n{}\n",
                     item.title, item.author, item.node_id, item.body
                 );
-                let _ = vault.put_and_commit(
+                vault.put_and_commit(
                     &item.path,
                     &item.title,
                     &item.topic,
                     &annotated_body,
                     full_tags,
                     &format!("team-sync: {}", item.title),
-                );
+                )?;
             }
         }
-        Ok(accepted)
+        let mut stored = Vec::new();
+        {
+            let mut map = self
+                .entries
+                .lock()
+                .map_err(|_| PrimeCortexError::Storage("team entries lock poisoned".into()))?;
+            for item in &accepted {
+                if should_take(map.get(&item.id), item) {
+                    map.insert(item.id.clone(), item.clone());
+                    stored.push(item.clone());
+                }
+            }
+            if !stored.is_empty() {
+                self.save_entries_locked(&map)?;
+            }
+        }
+        Ok(stored)
     }
 
     /// List team entries updated strictly after `since_unix` (newest first, capped to `limit`).
@@ -897,6 +1160,40 @@ impl TeamSyncStore {
             })
             .unwrap_or_default();
         items.sort_by_key(|a| std::cmp::Reverse(a.updated_at_unix));
+        items.truncate(limit.clamp(1, 500));
+        items
+    }
+
+    /// One oldest-first page of entries after the `(since_unix, after_id)`
+    /// cursor, ordered by `(updated_at_unix, id)`. Sync pulls page
+    /// through this cursor so more than one page of changes is never
+    /// skipped by a cap (unlike the newest-first `list_since`).
+    #[must_use]
+    pub fn list_since_cursor(
+        &self,
+        since_unix: i64,
+        after_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<TeamKnowledgeEntry> {
+        let after = after_id.unwrap_or("");
+        let mut items: Vec<TeamKnowledgeEntry> = self
+            .entries
+            .lock()
+            .map(|g| {
+                g.values()
+                    .filter(|e| {
+                        e.updated_at_unix > since_unix
+                            || (e.updated_at_unix == since_unix && e.id.as_str() > after)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.sort_by(|a, b| {
+            a.updated_at_unix
+                .cmp(&b.updated_at_unix)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         items.truncate(limit.clamp(1, 500));
         items
     }
@@ -1010,15 +1307,48 @@ impl TeamSyncStore {
             .map(|g| g.values().cloned().collect())
             .unwrap_or_default();
 
+        const PAGE_LIMIT: usize = 500;
+        const MAX_PAGES: usize = 100;
+        let mut all_targets_ok = true;
         for target in targets {
-            let base = target.trim_end_matches('/');
-            // 1. Push local knowledge batch
-            let mut push_req = client
-                .post(format!("{base}/api/team/knowledge"))
-                .json(&serde_json::json!({ "entries": local_all }));
-            if let Some(ref tok) = cfg.token {
-                push_req = push_req.bearer_auth(tok);
+            let base = target.trim_end_matches('/').to_owned();
+            // Per-target outbound credential: exact target entry
+            // first, then the shared token. No credential configured
+            // for this target fails closed locally (recorded error,
+            // no unauthenticated traffic, no watermark advance).
+            let Some(outbound) = select_outbound_token(&cfg, &base) else {
+                report.errors.push(format!(
+                    "sync {base}: no outbound credential configured for this target \
+                     (set the shared token or a per-target token)"
+                ));
+                all_targets_ok = false;
+                continue;
+            };
+            // Pull identity is derived from the credential actually
+            // presented to this target. When bound per-peer
+            // identities are configured locally but the presented
+            // credential does not establish one, the pull fails
+            // instead of silently ingesting unbound entries.
+            let pull_identity = self.authenticate_token(Some(&outbound));
+            if !cfg.peer_tokens.is_empty()
+                && !cfg.target_tokens.is_empty()
+                && pull_identity.is_none()
+            {
+                report.errors.push(format!(
+                    "pull {base}: outbound credential does not establish a bound peer identity; \
+                     refusing unbound pull"
+                ));
+                all_targets_ok = false;
+                continue;
             }
+
+            // 1. Push local knowledge batch (failure is recorded
+            // but no longer skips the pull for this target).
+            let mut push_ok = true;
+            let push_req = client
+                .post(format!("{base}/api/team/knowledge"))
+                .bearer_auth(&outbound)
+                .json(&serde_json::json!({ "entries": local_all }));
             match push_req.send().await {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(v) = resp.json::<serde_json::Value>().await {
@@ -1027,64 +1357,132 @@ impl TeamSyncStore {
                     }
                 }
                 Ok(resp) => {
+                    push_ok = false;
                     report
                         .errors
                         .push(format!("push {base}: HTTP {}", resp.status()));
-                    continue;
                 }
                 Err(e) => {
+                    push_ok = false;
                     report.errors.push(format!("push {base}: {e}"));
-                    continue;
                 }
             }
 
-            // 2. Pull remote knowledge since last sync
-            let mut pull_req = client.get(format!(
-                "{base}/api/team/knowledge?since={}",
-                cfg.last_sync_unix
-            ));
-            if let Some(ref tok) = cfg.token {
-                pull_req = pull_req.bearer_auth(tok);
-            }
-            let pull_identity = self.authenticate_token(cfg.token.as_deref());
-            match pull_req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    if let Ok(v) = resp.json::<serde_json::Value>().await
-                        && let Ok(remote) =
-                            serde_json::from_value::<Vec<TeamKnowledgeEntry>>(v["entries"].clone())
-                        && let Ok(accepted) =
-                            self.ingest_entries_as(&remote, pull_identity.as_ref())
+            // 2. Pull remote knowledge in cursor pages. Any parse
+            // or ingest failure is a per-target error: the target
+            // is not marked synced and the watermark does not
+            // advance past the failed page, so it is retried.
+            let mut pull_ok = true;
+            let mut cursor_ts = cfg.last_sync_unix;
+            let mut cursor_id = String::new();
+            for _page in 0..MAX_PAGES {
+                let url = format!(
+                    "{base}/api/team/knowledge?since={cursor_ts}&after={cursor_id}&limit={PAGE_LIMIT}"
+                );
+                let pull_req = client.get(&url).bearer_auth(&outbound);
+                let page = match pull_req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(v) => match serde_json::from_value::<Vec<TeamKnowledgeEntry>>(
+                                v["entries"].clone(),
+                            ) {
+                                Ok(remote) => remote,
+                                Err(e) => {
+                                    pull_ok = false;
+                                    report
+                                        .errors
+                                        .push(format!("pull {base}: invalid entries JSON: {e}"));
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                pull_ok = false;
+                                report
+                                    .errors
+                                    .push(format!("pull {base}: invalid JSON: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        pull_ok = false;
+                        report
+                            .errors
+                            .push(format!("pull {base}: HTTP {}", resp.status()));
+                        break;
+                    }
+                    Err(e) => {
+                        pull_ok = false;
+                        report.errors.push(format!("pull {base}: {e}"));
+                        break;
+                    }
+                };
+                if page.is_empty() {
+                    break;
+                }
+                let page_len = page.len();
+                let mut next_cursor = (cursor_ts, cursor_id.clone());
+                for e in &page {
+                    if (e.updated_at_unix, e.id.as_str()) > (next_cursor.0, next_cursor.1.as_str())
                     {
+                        next_cursor = (e.updated_at_unix, e.id.clone());
+                    }
+                }
+                match self.ingest_entries_as(&page, pull_identity.as_ref()) {
+                    Ok(accepted) => {
                         report.pulled += accepted.len();
                     }
-                    report.synced_targets.push(base.to_owned());
+                    Err(e) => {
+                        pull_ok = false;
+                        report
+                            .errors
+                            .push(format!("pull {base}: ingest rejected: {e}"));
+                        break;
+                    }
                 }
-                Ok(resp) => {
-                    report
-                        .errors
-                        .push(format!("pull {base}: HTTP {}", resp.status()));
+                cursor_ts = next_cursor.0;
+                cursor_id = next_cursor.1;
+                if page_len < PAGE_LIMIT {
+                    break;
                 }
-                Err(e) => {
-                    report.errors.push(format!("pull {base}: {e}"));
+                if _page + 1 >= MAX_PAGES {
+                    pull_ok = false;
+                    report.errors.push(format!(
+                        "pull {base}: exceeded {MAX_PAGES} pages; watermark not advanced"
+                    ));
                 }
             }
+            if push_ok && pull_ok {
+                report.synced_targets.push(base.clone());
+            } else {
+                all_targets_ok = false;
+            }
         }
-        if !report.synced_targets.is_empty()
+        // Advance the watermark only when every target fully
+        // succeeded: a failed/partial pull is retried from the old
+        // cursor next round (dedup makes re-ingest safe).
+        if all_targets_ok
+            && !report.synced_targets.is_empty()
             && let Ok(mut g) = self.cfg.lock()
         {
             g.last_sync_unix = chrono::Utc::now().timestamp();
-            let _ = self.save_cfg_locked(&g);
+            if let Err(e) = self.save_cfg_locked(&g) {
+                report.errors.push(format!("save sync watermark: {e}"));
+            }
         }
         report.total_entries = self.entries.lock().map(|g| g.len()).unwrap_or(0);
         report
     }
 
-    /// Register `team.share` and `team.recall` agent tools into `registry`.
+    /// Register `team.share`, `team.recall`, and `team.sync` agent tools into `registry`.
     pub fn register_tools(&self, registry: &mut ToolRegistry) {
         registry.register(Arc::new(TeamShareTool {
             store: self.clone(),
         }));
         registry.register(Arc::new(TeamRecallTool {
+            store: self.clone(),
+        }));
+        registry.register(Arc::new(TeamSyncTool {
             store: self.clone(),
         }));
     }
@@ -1143,7 +1541,7 @@ impl Tool for TeamShareTool {
                 "required": ["title", "body"]
             }),
             mutates: true,
-            requires_approval: false,
+            requires_approval: true,
         }
     }
 
@@ -1221,8 +1619,10 @@ impl Tool for TeamRecallTool {
             .get("include_superseded")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        // Pull latest updates from Hub/Peers before answering if configured.
-        let _ = self.store.sync_with_peers().await;
+        // Pure local read: recall never syncs. Network sync is the
+        // explicit, approval-gated `team.sync` tool (and the
+        // approved `team.share` egress), so a read-only recall
+        // cannot silently push the whole corpus to peers.
         let hits = self
             .store
             .search_with_options(query, topic, limit, include_superseded);
@@ -1247,6 +1647,89 @@ impl Tool for TeamRecallTool {
             "count": annotated.len(),
             "entries": annotated,
         })))
+    }
+}
+
+/// Agent tool `team.sync`: explicitly push local entries to and
+/// pull remote entries from the configured hub/peers. This is the
+/// only recall-adjacent egress besides approved `team.share`, so
+/// it is approval-gated and marked mutating.
+pub struct TeamSyncTool {
+    store: TeamSyncStore,
+}
+
+#[async_trait]
+impl Tool for TeamSyncTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "team.sync".to_owned(),
+            description: "Synchronize the local Team Knowledge Base with the configured \
+                hub/peers: push local entries and pull remote updates. \
+                Approval-gated because it sends local entries to other nodes."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            mutates: true,
+            requires_approval: true,
+        }
+    }
+
+    async fn run(&self, _ctx: &ToolContext, _arguments: serde_json::Value) -> Result<ToolOutput> {
+        let report = self.store.sync_with_peers().await;
+        Ok(ToolOutput::ok(serde_json::json!({ "report": report })))
+    }
+}
+
+/// Load a JSON file, distinguishing "missing" (fresh default) from
+/// "corrupt": a parse error (or empty file from a torn write)
+/// preserves the original bytes under `<name>.corrupt-<ts>` and
+/// returns an error, so a later save can never silently overwrite
+/// the only copy of the data with defaults.
+fn load_json_or_default<T: serde::de::DeserializeOwned>(path: &Path, default: T) -> Result<T> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(default),
+        Err(e) => {
+            return Err(PrimeCortexError::Storage(format!(
+                "read {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    if raw.trim().is_empty() {
+        let preserved = preserve_corrupt(path);
+        return Err(PrimeCortexError::Storage(format!(
+            "corrupt JSON in {} (empty file; preserved at {})",
+            path.display(),
+            preserved.display()
+        )));
+    }
+    serde_json::from_str(&raw).map_err(|e| {
+        let preserved = preserve_corrupt(path);
+        PrimeCortexError::Storage(format!(
+            "corrupt JSON in {} (preserved at {}): {e}",
+            path.display(),
+            preserved.display()
+        ))
+    })
+}
+
+/// Rename `path` aside to `<filename>.corrupt-<unix-ts>` and return
+/// the new path (or `path` itself if the rename failed).
+fn preserve_corrupt(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let ts = chrono::Utc::now().timestamp();
+    let aside = path.with_file_name(format!("{name}.corrupt-{ts}"));
+    if std::fs::rename(path, &aside).is_ok() {
+        aside
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -1554,7 +2037,7 @@ mod tests {
             .expect("publish alice");
         good.node_id = "node-a".into();
         good.updated_at_unix += 1;
-        // node_id is not part of the hash, so no recompute needed.
+        good.sha256 = compute_entry_hash(&good);
         assert_eq!(
             store
                 .ingest_entries_as(&[good.clone()], Some(&identity))
@@ -1566,8 +2049,8 @@ mod tests {
         // Same token, spoofed author: rejected.
         let mut spoof = good.clone();
         spoof.author = "mallory".into();
-        spoof.sha256 = compute_entry_hash(&spoof);
         spoof.updated_at_unix += 5;
+        spoof.sha256 = compute_entry_hash(&spoof);
         let err = store
             .ingest_entries_as(&[spoof], Some(&identity))
             .expect_err("spoofed author must be rejected");
@@ -1583,8 +2066,8 @@ mod tests {
         assert!(!shared.is_bound());
         let mut any_author = good.clone();
         any_author.author = "carol".into();
-        any_author.sha256 = compute_entry_hash(&any_author);
         any_author.updated_at_unix += 10;
+        any_author.sha256 = compute_entry_hash(&any_author);
         assert_eq!(
             store
                 .ingest_entries_as(&[any_author], Some(&shared))
@@ -1592,6 +2075,536 @@ mod tests {
                 .len(),
             1
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext9_scanner_catches_json_basic_bearer_masking_and_credential_urls() {
+        let bad: Vec<String> = vec![
+            r#"{"api_key": "synthetic-value-123456"}"#.to_owned(),
+            r#"{"password": "synthetic-value-123456"}"#.to_owned(),
+            "Authorization: Basic c3ludGhldGljLXBhc3N3b3JkLTEyMzQ1Njc4OTA=".to_owned(),
+            "Bearer *** then Bearer syntheticlongtoken1234567890".to_owned(),
+            "postgres://svcuser:syntheticpass@db.example.com/app".to_owned(),
+            format!(
+                "DATABASE_URL=postgres://svcuser:{}@db.example.com/app",
+                "syntheticpass"
+            ),
+            format!("database_url = {}-value-123456", "synthetic"),
+        ];
+        for sample in &bad {
+            assert!(
+                scan_for_secrets(sample).is_some(),
+                "scanner must block: {sample}"
+            );
+        }
+        let ok_cases = [
+            r#"{"api_key": "${API_KEY}"}"#,
+            "Authorization: Bearer ${TOKEN}",
+            "see https://user@example.com/docs for details",
+            "Basic authentication is documented elsewhere",
+        ];
+        for sample in ok_cases {
+            assert!(
+                scan_for_secrets(sample).is_none(),
+                "scanner must allow placeholder/non-secret: {sample} -> {:?}",
+                scan_for_secrets(sample)
+            );
+        }
+    }
+
+    #[test]
+    fn ext3_hash_covers_all_entry_fields_and_path_is_confined() {
+        let dir = std::env::temp_dir().join(format!("pc-team-ext3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        let entry = store
+            .publish_local(
+                "Hash Cover Note",
+                "infra",
+                "body one",
+                vec!["a".into()],
+                None,
+            )
+            .expect("publish");
+        let now = chrono::Utc::now().timestamp();
+        let mut tampers: Vec<(&str, TeamKnowledgeEntry)> = Vec::new();
+        let mut t = entry.clone();
+        t.id = "infra/other-note".into();
+        t.updated_at_unix += 1;
+        tampers.push(("id", t));
+        let mut t = entry.clone();
+        t.path = "MEMORY.md".into();
+        t.updated_at_unix += 1;
+        tampers.push(("path", t));
+        let mut t = entry.clone();
+        t.node_id = "node-other".into();
+        t.updated_at_unix += 1;
+        tampers.push(("node_id", t));
+        let mut t = entry.clone();
+        t.tags = vec!["forged".into()];
+        t.updated_at_unix += 1;
+        tampers.push(("tags", t));
+        let mut t = entry.clone();
+        t.verified_at_unix = Some(now);
+        t.updated_at_unix += 1;
+        tampers.push(("verified_at_unix", t));
+        let mut t = entry.clone();
+        t.superseded_by = Some("infra/whatever".into());
+        t.updated_at_unix += 1;
+        tampers.push(("superseded_by", t));
+        let mut t = entry.clone();
+        t.updated_at_unix += 10_000;
+        tampers.push(("updated_at_unix", t));
+        for (field, tampered) in tampers {
+            let err = store
+                .ingest_entries(&[tampered])
+                .expect_err(&format!("tampered {field} must be rejected"));
+            assert!(
+                err.to_string().contains("sha256 mismatch"),
+                "{field}: {err}"
+            );
+        }
+        // Even with a recomputed hash, a path outside notes/team/** and
+        // an id/path mismatch must be rejected.
+        let mut evil = entry.clone();
+        evil.path = "MEMORY.md".into();
+        evil.updated_at_unix += 5;
+        evil.sha256 = compute_entry_hash(&evil);
+        assert!(
+            store.ingest_entries(&[evil]).is_err(),
+            "mirrored path outside notes/team/** must be rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Minimal fake team hub on loopback for sync tests.
+    struct FakeHub {
+        base: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn hub_entry(idx: usize, updated: i64) -> TeamKnowledgeEntry {
+        let id = format!("infra/entry-{idx:04}");
+        let mut e = TeamKnowledgeEntry {
+            id: id.clone(),
+            path: format!("notes/team/{id}.md"),
+            title: format!("Entry {idx}"),
+            topic: "infra".into(),
+            body: format!("body {idx}"),
+            tags: vec![],
+            author: "alice".into(),
+            node_id: "node-a".into(),
+            updated_at_unix: updated,
+            sha256: String::new(),
+            status: TeamKnowledgeStatus::Active,
+            verified_at_unix: None,
+            superseded_by: None,
+        };
+        e.sha256 = compute_entry_hash(&e);
+        e
+    }
+
+    async fn start_fake_hub(
+        entries: Vec<TeamKnowledgeEntry>,
+        required_token: Option<String>,
+        garbage_get: bool,
+    ) -> FakeHub {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind hub");
+        let addr = listener.local_addr().expect("addr");
+        let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let entries = Arc::new(Mutex::new(entries));
+        let reqs = Arc::clone(&requests);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let reqs = Arc::clone(&reqs);
+                let entries = Arc::clone(&entries);
+                let required = required_token.clone();
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(300),
+                            sock.read(&mut chunk),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") && body_complete(&buf) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    let first = text.lines().next().unwrap_or("").to_owned();
+                    reqs.lock().expect("reqs").push(first.clone());
+                    let authed = match &required {
+                        None => true,
+                        Some(tok) => text
+                            .to_ascii_lowercase()
+                            .contains(&format!("authorization: bearer {tok}").to_ascii_lowercase()),
+                    };
+                    let (code, body): (&str, String) = if !authed {
+                        ("401 Unauthorized", r#"{"error":"bad token"}"#.to_owned())
+                    } else if first.starts_with("POST") {
+                        ("200 OK", r#"{"accepted":0}"#.to_owned())
+                    } else if first.starts_with("GET") && garbage_get {
+                        ("200 OK", "this is not json".to_owned())
+                    } else if first.starts_with("GET") {
+                        let served = serve_get(&entries.lock().expect("entries"), &first);
+                        ("200 OK", serde_json::json!({"entries": served}).to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        FakeHub {
+            base: format!("http://{addr}"),
+            requests,
+        }
+    }
+
+    fn body_complete(buf: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(buf);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return false;
+        };
+        let len: usize = head
+            .lines()
+            .filter_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().to_owned())
+            })
+            .filter_map(|v| v.parse().ok())
+            .next()
+            .unwrap_or(0);
+        body.len() >= len
+    }
+
+    fn query_param(first: &str, key: &str) -> Option<String> {
+        let query = first.split('?').nth(1)?;
+        query
+            .split('&')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == key).then(|| v.split_whitespace().next().unwrap_or("").to_owned())
+            })
+            .next()
+    }
+
+    fn serve_get(all: &[TeamKnowledgeEntry], first: &str) -> Vec<TeamKnowledgeEntry> {
+        let since: i64 = query_param(first, "since")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if let Some(limit_s) = query_param(first, "limit") {
+            // Cursor mode (fixed client): oldest-first pages.
+            let limit: usize = limit_s.parse().unwrap_or(100);
+            let after = query_param(first, "after").unwrap_or_default();
+            let mut v: Vec<TeamKnowledgeEntry> = all
+                .iter()
+                .filter(|e| {
+                    e.updated_at_unix > since
+                        || (e.updated_at_unix == since && e.id.as_str() > after.as_str())
+                })
+                .cloned()
+                .collect();
+            v.sort_by(|a, b| {
+                a.updated_at_unix
+                    .cmp(&b.updated_at_unix)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            v.truncate(limit.clamp(1, 500));
+            v
+        } else {
+            // Legacy mode (current server): newest-first, default 100.
+            let mut v: Vec<TeamKnowledgeEntry> = all
+                .iter()
+                .filter(|e| e.updated_at_unix > since)
+                .cloned()
+                .collect();
+            v.sort_by_key(|e| std::cmp::Reverse(e.updated_at_unix));
+            v.truncate(100);
+            v
+        }
+    }
+
+    fn ctx(dir: &Path) -> ToolContext {
+        ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: "test-session".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ext2_recall_makes_no_network_calls_and_share_is_gated() {
+        let hub = start_fake_hub(vec![], Some("shared-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                Some("alice".into()),
+                Some("node-a".into()),
+                Some(hub.base.clone()),
+                None,
+                Some("shared-tok".into()),
+                None,
+            )
+            .expect("cfg");
+        let recall = TeamRecallTool {
+            store: store.clone(),
+        };
+        let out = recall
+            .run(&ctx(&dir), serde_json::json!({"query": "anything"}))
+            .await
+            .expect("recall");
+        assert_eq!(out.content["count"], 0);
+        assert!(
+            hub.requests.lock().expect("reqs").is_empty(),
+            "team.recall must be a pure local read, got: {:?}",
+            hub.requests.lock().expect("reqs")
+        );
+        let share_def = TeamShareTool {
+            store: store.clone(),
+        }
+        .definition();
+        assert!(
+            share_def.requires_approval,
+            "team.share egress must be approval-gated"
+        );
+        assert!(share_def.mutates);
+        let mut reg = ToolRegistry::new();
+        store.register_tools(&mut reg);
+        let sync_tool = reg.get("team.sync").expect("explicit team.sync tool");
+        let sync_def = sync_tool.definition();
+        assert!(sync_def.mutates && sync_def.requires_approval);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext4_pull_failure_neither_marks_synced_nor_advances_watermark() {
+        let mut poison = hub_entry(0, 1_000);
+        poison.sha256 = "0".repeat(64);
+        let hub = start_fake_hub(vec![poison], Some("shared-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext4f-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                None,
+                None,
+                Some(hub.base.clone()),
+                None,
+                Some("shared-tok".into()),
+                None,
+            )
+            .expect("cfg");
+        let report = store.sync_with_peers().await;
+        assert!(
+            !report.errors.is_empty(),
+            "pull failure must be reported: {report:?}"
+        );
+        assert!(
+            !report.synced_targets.contains(&hub.base),
+            "a failed pull must not be marked synced: {report:?}"
+        );
+        assert_eq!(
+            store.status().last_sync_unix,
+            0,
+            "watermark must not advance past failed entries"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext4_sync_pages_through_all_entries() {
+        let base_ts = chrono::Utc::now().timestamp() - 20_000;
+        let entries: Vec<TeamKnowledgeEntry> =
+            (0..505).map(|i| hub_entry(i, base_ts + i as i64)).collect();
+        let hub = start_fake_hub(entries, Some("shared-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext4p-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                None,
+                None,
+                Some(hub.base.clone()),
+                None,
+                Some("shared-tok".into()),
+                None,
+            )
+            .expect("cfg");
+        let report = store.sync_with_peers().await;
+        assert!(report.errors.is_empty(), "sync errors: {:?}", report.errors);
+        assert_eq!(
+            store.status().entry_count,
+            505,
+            "every entry must be pulled via paging, not just the newest page"
+        );
+        assert!(store.status().last_sync_unix > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext5_per_target_credential_syncs_without_shared_token() {
+        let entry = hub_entry(0, chrono::Utc::now().timestamp() - 100);
+        let hub = start_fake_hub(vec![entry], Some("target-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(None, None, Some(hub.base.clone()), None, None, None)
+            .expect("cfg");
+        store
+            .update_target_tokens(vec![PeerTargetToken {
+                url: hub.base.clone(),
+                token: "target-tok".into(),
+            }])
+            .expect("target tokens");
+        assert_eq!(
+            store.outbound_token_for(&hub.base).as_deref(),
+            Some("target-tok")
+        );
+        assert_eq!(
+            store.outbound_token_for("http://127.0.0.1:1"),
+            None,
+            "unconfigured targets get no credential"
+        );
+        let report = store.sync_with_peers().await;
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.pulled, 1);
+        assert_eq!(store.status().entry_count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ext5_unestablishable_bound_identity_fails_pull() {
+        let entry = hub_entry(0, chrono::Utc::now().timestamp() - 100);
+        let hub = start_fake_hub(vec![entry], Some("target-tok".into()), false).await;
+        let dir = std::env::temp_dir().join(format!("pc-team-ext5b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(None, None, Some(hub.base.clone()), None, None, None)
+            .expect("cfg");
+        // Bound identities are configured, but the per-target
+        // outbound credential is not among them: the pull must
+        // fail instead of ingesting unbound.
+        store
+            .update_peer_tokens(vec![PeerToken {
+                token: "alice-peer-token".into(),
+                author: "alice".into(),
+                node_id: "node-a".into(),
+            }])
+            .expect("peer tokens");
+        store
+            .update_target_tokens(vec![PeerTargetToken {
+                url: hub.base.clone(),
+                token: "target-tok".into(),
+            }])
+            .expect("target tokens");
+        let report = store.sync_with_peers().await;
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("bound peer identity")),
+            "{report:?}"
+        );
+        assert_eq!(report.pulled, 0);
+        assert_eq!(store.status().entry_count, 0);
+        assert_eq!(store.status().last_sync_unix, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext29_corrupt_json_is_preserved_and_reported() {
+        let dir = std::env::temp_dir().join(format!("pc-team-ext29-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("team-knowledge.json"), "this is not json {").expect("corrupt");
+        let err = match TeamSyncStore::open(&dir, None) {
+            Ok(_) => panic!("corrupt store must not open as empty"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("corrupt"), "{err}");
+        let preserved: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".corrupt-"))
+            .collect();
+        assert_eq!(preserved.len(), 1, "corrupt bytes preserved: {preserved:?}");
+        assert!(
+            !dir.join("team-knowledge.json").exists(),
+            "corrupt file moved aside, defaults must not overwrite it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext3_publish_as_binds_identity() {
+        let dir = std::env::temp_dir().join(format!("pc-team-ext3b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TeamSyncStore::open(&dir, None).expect("open");
+        store
+            .update_config(
+                Some("localuser".into()),
+                Some("local-node".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("cfg");
+        let identity = PeerIdentity {
+            author: Some("alice".into()),
+            node_id: Some("node-a".into()),
+        };
+        // Explicit author disagreeing with the bound identity: rejected.
+        assert!(
+            store
+                .publish_local_as(
+                    "Spoof Note",
+                    "infra",
+                    "body",
+                    vec![],
+                    Some("mallory"),
+                    Some(&identity)
+                )
+                .is_err()
+        );
+        // No explicit author: bound identity is used for author+node.
+        let entry = store
+            .publish_local_as(
+                "Bound Note",
+                "infra",
+                "bound body",
+                vec![],
+                None,
+                Some(&identity),
+            )
+            .expect("bound publish");
+        assert_eq!(entry.author, "alice");
+        assert_eq!(entry.node_id, "node-a");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

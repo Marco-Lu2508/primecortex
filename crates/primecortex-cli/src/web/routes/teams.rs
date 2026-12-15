@@ -68,6 +68,8 @@ pub(crate) struct TeamSinceQuery {
     #[serde(default)]
     pub(crate) since: i64,
     #[serde(default)]
+    pub(crate) after: Option<String>,
+    #[serde(default)]
     pub(crate) limit: Option<usize>,
 }
 
@@ -102,7 +104,15 @@ pub(crate) async fn team_knowledge_get_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let ts = get_team_store(&state)?;
     check_team_auth(&ts, &headers)?;
-    let entries = ts.list_since(q.since, q.limit.unwrap_or(100));
+    let limit = q.limit.unwrap_or(100);
+    // Cursor mode (sync paging): oldest-first page after the
+    // `(since, after)` tuple. Without `after`, the legacy
+    // newest-first listing is preserved for UI callers.
+    let entries = if q.after.is_some() {
+        ts.list_since_cursor(q.since, q.after.as_deref(), limit)
+    } else {
+        ts.list_since(q.since, limit)
+    };
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
 
@@ -136,13 +146,17 @@ pub(crate) async fn team_knowledge_post_handler(
         ts.ingest_entries_as(&batch, Some(&identity))
             .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
     } else if let (Some(title), Some(body)) = (req.title, req.body) {
+        // Title/body ingress is bound to the authenticated peer
+        // identity: a caller-supplied `author` cannot spoof another
+        // teammate (bound identities pin author/node).
         let entry = ts
-            .publish_local(
+            .publish_local_as(
                 &title,
                 req.topic.as_deref().unwrap_or("infra"),
                 &body,
                 req.tags.unwrap_or_default(),
                 req.author.as_deref(),
+                Some(&identity),
             )
             .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
         vec![entry]
