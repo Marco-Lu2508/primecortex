@@ -30,8 +30,9 @@ pub use config::{ProactiveState, compute_state_hash, current_utc_day};
 pub use gateway::deliver_card_to_gateways;
 pub use guard::{build_proactive_readonly_registry, is_proactive_read_only_tool};
 pub use loop_engine::{
-    AUTO_PAUSE_NO_ACCEPT_RUNS, AUTO_PAUSE_REASON, DEEP_RESERVE_TOKENS, ProactiveRunRequest,
-    ProactiveRunner, ProactiveRunnerOutcome, SCAN_RESERVE_TOKENS, run_responsibility_check,
+    AUTO_PAUSE_NO_ACCEPT_RUNS, AUTO_PAUSE_REASON, CHECK_TIMEOUT_ENV, DEEP_RESERVE_TOKENS,
+    DEFAULT_CHECK_TIMEOUT_SECS, ProactiveRunRequest, ProactiveRunner, ProactiveRunnerOutcome,
+    SCAN_RESERVE_TOKENS, check_timeout, parse_check_timeout_secs, run_responsibility_check,
 };
 pub use run::{ProactiveRunOutcome, ProactiveRunRecord, ProactiveRunTrigger};
 pub use state::{

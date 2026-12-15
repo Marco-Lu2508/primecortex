@@ -9,7 +9,10 @@
 //!   [`DEEP_RESERVE_TOKENS`] against the global daily budget and
 //!   the per-responsibility cap; denial ⇒ `SkippedBudget`, 0 spent.
 //! - Phase A: fresh turn with the read-only registry and the fence
-//!   system prompt. Output parsed as strict JSON cards only.
+//!   system prompt, bounded by [`CHECK_TIMEOUT_ENV`] (default
+//!   [`DEFAULT_CHECK_TIMEOUT_SECS`] s). Output parsed as strict
+//!   JSON cards only; a timeout is an `Error` record reconciled
+//!   as unreported (the reservation stands).
 //! - Reconcile: when the runner reports usage, the hold is released
 //!   and `record_token_usage(actual)` debits it (F4); otherwise the
 //!   reservation stands as spent and `tokens_actual` stays `None`.
@@ -39,6 +42,26 @@ pub const DEEP_RESERVE_TOKENS: u64 = 16_000;
 pub const AUTO_PAUSE_NO_ACCEPT_RUNS: u32 = 30;
 /// `paused_reason` written by the auto-pause.
 pub const AUTO_PAUSE_REASON: &str = "no_accepts_30";
+/// Env var overriding the per-check Phase-A timeout (seconds).
+pub const CHECK_TIMEOUT_ENV: &str = "PRIMECORTEX_PROACTIVE_CHECK_TIMEOUT_SECS";
+/// Default per-check Phase-A timeout (seconds).
+pub const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 600;
+
+/// Parse a check-timeout value; missing/invalid/`0` ⇒ default.
+#[must_use]
+pub fn parse_check_timeout_secs(raw: Option<&str>) -> std::time::Duration {
+    let secs = raw
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Effective per-check timeout from [`CHECK_TIMEOUT_ENV`].
+#[must_use]
+pub fn check_timeout() -> std::time::Duration {
+    parse_check_timeout_secs(std::env::var(CHECK_TIMEOUT_ENV).ok().as_deref())
+}
 
 /// One Phase-A turn request handed to a [`ProactiveRunner`].
 pub struct ProactiveRunRequest {
@@ -292,17 +315,39 @@ fn base_record(
     }
 }
 
-/// Run one read-only research check for a responsibility.
+/// Run one read-only research check for a responsibility, bounded
+/// by [`check_timeout`].
 ///
 /// Returns the persisted run record for every outcome except an
-/// unknown responsibility id (error, no record). Runner and
-/// malformed-output failures become `Error` records (no retry).
+/// unknown responsibility id (error, no record). Runner,
+/// malformed-output and timeout failures become `Error` records
+/// (no retry).
 pub async fn run_responsibility_check(
     store: &ProactiveStore,
     responsibility_id: &str,
     runner: &dyn ProactiveRunner,
     inbox: Option<&InboxStore>,
     trigger: ProactiveRunTrigger,
+) -> Result<ProactiveRunRecord> {
+    run_responsibility_check_timed(
+        store,
+        responsibility_id,
+        runner,
+        inbox,
+        trigger,
+        check_timeout(),
+    )
+    .await
+}
+
+/// [`run_responsibility_check`] with an explicit Phase-A timeout.
+pub(crate) async fn run_responsibility_check_timed(
+    store: &ProactiveStore,
+    responsibility_id: &str,
+    runner: &dyn ProactiveRunner,
+    inbox: Option<&InboxStore>,
+    trigger: ProactiveRunTrigger,
+    timeout: std::time::Duration,
 ) -> Result<ProactiveRunRecord> {
     let started_unix = chrono::Utc::now().timestamp();
     let run_id = Uuid::new_v4().to_string();
@@ -374,7 +419,13 @@ pub async fn run_responsibility_check(
         model,
         max_tokens: reserve,
     };
-    let turn = runner.run_proactive_turn(request).await;
+    let turn = match tokio::time::timeout(timeout, runner.run_proactive_turn(request)).await {
+        Ok(result) => result,
+        Err(_) => Err(PrimeCortexError::Storage(format!(
+            "proactive check timed out after {}s",
+            timeout.as_secs()
+        ))),
+    };
 
     let mut record = base_record(&run_id, &resp, trigger, started_unix);
     record.tokens_reserved = reserve;

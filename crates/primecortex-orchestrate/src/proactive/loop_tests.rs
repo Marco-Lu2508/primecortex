@@ -1,8 +1,9 @@
 //! Loop-engine tests (fake runner only; no network, no real model).
 
 use super::loop_engine::{
-    AUTO_PAUSE_REASON, DEEP_RESERVE_TOKENS, ProactiveRunRequest, ProactiveRunner,
-    ProactiveRunnerOutcome, SCAN_RESERVE_TOKENS, run_responsibility_check,
+    AUTO_PAUSE_REASON, DEEP_RESERVE_TOKENS, DEFAULT_CHECK_TIMEOUT_SECS, ProactiveRunRequest,
+    ProactiveRunner, ProactiveRunnerOutcome, SCAN_RESERVE_TOKENS, parse_check_timeout_secs,
+    run_responsibility_check, run_responsibility_check_timed,
 };
 use super::run::ProactiveRunOutcome;
 use super::run::ProactiveRunTrigger;
@@ -353,4 +354,51 @@ async fn loop_unknown_responsibility_is_error_without_record() {
         run_responsibility_check(&store, "nope", &runner, None, ProactiveRunTrigger::Manual).await;
     assert!(err.is_err());
     assert!(store.snapshot().runs.is_empty());
+}
+
+struct HangingRunner;
+
+impl ProactiveRunner for HangingRunner {
+    fn run_proactive_turn<'a>(
+        &'a self,
+        _request: ProactiveRunRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<ProactiveRunnerOutcome>> + Send + 'a>> {
+        Box::pin(async move { std::future::pending::<Result<ProactiveRunnerOutcome>>().await })
+    }
+}
+
+#[tokio::test]
+async fn loop_hanging_runner_times_out_as_error_and_settles_reserve() {
+    let (store, rid) = setup();
+    let runner = HangingRunner;
+    let rec = run_responsibility_check_timed(
+        &store,
+        &rid,
+        &runner,
+        None,
+        ProactiveRunTrigger::Manual,
+        std::time::Duration::from_millis(50),
+    )
+    .await
+    .expect("run record");
+    assert_eq!(rec.outcome, ProactiveRunOutcome::Error);
+    assert_eq!(rec.tokens_actual, None);
+    assert_eq!(rec.tokens_reserved, SCAN_RESERVE_TOKENS);
+    let snap = store.snapshot();
+    assert_eq!(snap.tokens_used_today, SCAN_RESERVE_TOKENS);
+    assert_eq!(snap.tokens_reserved_today, 0);
+    assert_eq!(snap.runs.len(), 1);
+    assert_eq!(snap.runs[0].outcome, ProactiveRunOutcome::Error);
+}
+
+#[test]
+fn check_timeout_parse_defaults_on_missing_invalid_or_zero() {
+    let default = std::time::Duration::from_secs(DEFAULT_CHECK_TIMEOUT_SECS);
+    assert_eq!(parse_check_timeout_secs(None), default);
+    assert_eq!(parse_check_timeout_secs(Some("junk")), default);
+    assert_eq!(parse_check_timeout_secs(Some("0")), default);
+    assert_eq!(
+        parse_check_timeout_secs(Some("42")),
+        std::time::Duration::from_secs(42)
+    );
 }
