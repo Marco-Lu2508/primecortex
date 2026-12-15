@@ -98,6 +98,16 @@ pub struct AppliedOp {
     pub removed: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+/// Replaced refs from [`State::apply_op_owned`], for value-cache
+/// invalidation by the caller.
+#[derive(Debug)]
+pub struct ApplyOutcome {
+    /// Ref replaced by a put/delete, if any.
+    pub replaced: Option<ValueRef>,
+    /// Refs replaced by a delete-prefix, in key order.
+    pub replaced_prefix: Vec<ValueRef>,
+}
+
 fn read_segment_at(
     dir: &std::path::Path,
     name: &str,
@@ -210,8 +220,8 @@ impl State {
         }
     }
 
-    fn make_ref(
-        value: &[u8],
+    fn make_ref_owned(
+        value: Vec<u8>,
         loc: &OpLoc,
         segment: usize,
         frame_offset: u64,
@@ -221,7 +231,7 @@ impl State {
         let value_offset = frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
         if value.len() <= inline_max {
             ValueRef::Inline {
-                bytes: value.to_vec(),
+                bytes: value,
                 segment,
                 record_len: loc.record_len,
                 offset: value_offset,
@@ -240,20 +250,20 @@ impl State {
         }
     }
 
-    fn remove_key(&mut self, table_id: u64, key: &[u8]) {
-        if let Some(map) = self.data.get_mut(&table_id)
-            && let Some(old) = map.remove(key)
-        {
-            let (seg, len) = (old.segment(), old.record_len());
-            self.adjust_live(seg, -(len as i64));
-        }
+    fn remove_key(&mut self, table_id: u64, key: &[u8]) -> Option<ValueRef> {
+        let old = self.data.get_mut(&table_id)?.remove(key)?;
+        let (seg, len) = (old.segment(), old.record_len());
+        self.adjust_live(seg, -(len as i64));
+        Some(old)
     }
 
-    /// Apply one op to the state. `seg_idx`/`frame_offset`/`frame_len`
-    /// locate the op's frame; `loc` gives payload-relative
-    /// value/record locations. Maintainer notification is the caller's
-    /// job (it needs the old value bytes materialized before this
-    /// mutation).
+    /// Apply one op to the state by reference (clones payloads into
+    /// the index; see [`Self::apply_op_owned`] for the zero-clone
+    /// path used by commit/replay). `seg_idx`/`frame_offset`/
+    /// `frame_len` locate the op's frame; `loc` gives
+    /// payload-relative value/record locations. Maintainer
+    /// notification is the caller's job (it needs the old value
+    /// bytes materialized before this mutation).
     pub fn apply_op(
         &mut self,
         op: &Op,
@@ -263,25 +273,59 @@ impl State {
         frame_len: u64,
         inline_max: usize,
     ) {
+        self.apply_op_owned(
+            op.clone(),
+            loc,
+            seg_idx,
+            frame_offset,
+            frame_len,
+            inline_max,
+        );
+    }
+
+    /// Apply one owned op to the state, moving the key (and the
+    /// value, for inline refs) into the index instead of cloning.
+    /// Returns the replaced refs for cache invalidation.
+    pub fn apply_op_owned(
+        &mut self,
+        op: Op,
+        loc: &OpLoc,
+        seg_idx: usize,
+        frame_offset: u64,
+        frame_len: u64,
+        inline_max: usize,
+    ) -> ApplyOutcome {
         match op.kind {
             OpKind::Put => {
-                let Some(value) = &op.value else {
-                    return;
+                let Some(value) = op.value else {
+                    return ApplyOutcome {
+                        replaced: None,
+                        replaced_prefix: Vec::new(),
+                    };
                 };
                 if op.table_id == SYSTEM_TABLE_ID {
-                    self.register_system_entry(&op.key, value);
+                    self.register_system_entry(&op.key, &value);
                 }
                 let new_ref =
-                    Self::make_ref(value, loc, seg_idx, frame_offset, frame_len, inline_max);
+                    Self::make_ref_owned(value, loc, seg_idx, frame_offset, frame_len, inline_max);
                 let map = self.data.entry(op.table_id).or_default();
-                if let Some(old) = map.insert(op.key.clone(), new_ref) {
+                let replaced = map.insert(op.key, new_ref);
+                if let Some(old) = &replaced {
                     let (seg, len) = (old.segment(), old.record_len());
                     self.adjust_live(seg, -(len as i64));
                 }
                 self.adjust_live(seg_idx, loc.record_len as i64);
+                ApplyOutcome {
+                    replaced,
+                    replaced_prefix: Vec::new(),
+                }
             }
             OpKind::Delete => {
-                self.remove_key(op.table_id, &op.key);
+                let replaced = self.remove_key(op.table_id, &op.key);
+                ApplyOutcome {
+                    replaced,
+                    replaced_prefix: Vec::new(),
+                }
             }
             OpKind::DeletePrefix => {
                 let keys: Vec<Vec<u8>> = match self.data.get(&op.table_id) {
@@ -292,8 +336,15 @@ impl State {
                         .collect(),
                     None => Vec::new(),
                 };
-                for key in keys {
-                    self.remove_key(op.table_id, &key);
+                let mut replaced_prefix = Vec::with_capacity(keys.len());
+                for key in &keys {
+                    if let Some(old) = self.remove_key(op.table_id, key) {
+                        replaced_prefix.push(old);
+                    }
+                }
+                ApplyOutcome {
+                    replaced: None,
+                    replaced_prefix,
                 }
             }
         }
@@ -397,7 +448,9 @@ impl State {
                 }
                 self.adjust_live(seg, record_len as i64);
             }
-            OpKind::Delete => self.remove_key(table_id, key),
+            OpKind::Delete => {
+                self.remove_key(table_id, key);
+            }
             OpKind::DeletePrefix => {
                 let keys: Vec<Vec<u8>> = match self.data.get(&table_id) {
                     Some(map) => map

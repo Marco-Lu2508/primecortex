@@ -129,20 +129,26 @@ pub(crate) fn encode_frame_into_iter<'a>(
     ops: impl Iterator<Item = OpRef<'a>>,
 ) -> Result<Vec<OpLoc>> {
     scratch.clear();
-    scratch.extend_from_slice(&txid.to_le_bytes());
-    encode_u64(op_count as u64, scratch);
+    // Encode the payload directly into `out` behind a 12-byte
+    // header placeholder (backpatched below once the length and
+    // CRC are known), avoiding a staging copy of every payload.
+    let header_start = out.len();
+    out.extend_from_slice(&[0u8; 12]);
+    let payload_start = out.len();
+    out.extend_from_slice(&txid.to_le_bytes());
+    encode_u64(op_count as u64, out);
     let mut locs = Vec::with_capacity(op_count);
     for op in ops {
-        let record_start = scratch.len();
-        scratch.push(op.kind as u8);
-        encode_u64(op.table_id, scratch);
-        encode_u64(op.key.len() as u64, scratch);
-        scratch.extend_from_slice(op.key);
+        let record_start = out.len() - payload_start;
+        out.push(op.kind as u8);
+        encode_u64(op.table_id, out);
+        encode_u64(op.key.len() as u64, out);
+        out.extend_from_slice(op.key);
         let value_offset = match (op.kind, op.value) {
             (OpKind::Put, Some(value)) => {
-                encode_u64(value.len() as u64, scratch);
-                let at = scratch.len() as u64;
-                scratch.extend_from_slice(value);
+                encode_u64(value.len() as u64, out);
+                let at = (out.len() - payload_start) as u64;
+                out.extend_from_slice(value);
                 Some(at)
             }
             (OpKind::Put, None) => {
@@ -152,19 +158,21 @@ pub(crate) fn encode_frame_into_iter<'a>(
         };
         locs.push(OpLoc {
             value_offset,
-            record_len: (scratch.len() - record_start) as u64,
+            record_len: (out.len() - payload_start - record_start) as u64,
         });
     }
-    let payload_len =
-        u32::try_from(scratch.len()).map_err(|_| Error::Codec("frame payload too large".into()))?;
-    let len_bytes = payload_len.to_le_bytes();
+    let payload_len = out.len() - payload_start;
+    let payload_len_u32 =
+        u32::try_from(payload_len).map_err(|_| Error::Codec("frame payload too large".into()))?;
+    let len_bytes = payload_len_u32.to_le_bytes();
+    out[header_start + 4..header_start + 8].copy_from_slice(&len_bytes);
+    // CRC covers payload_len ‖ payload (the placeholder CRC slot
+    // between them is not part of the covered bytes).
     let mut hasher = super::crc::Crc32c::new();
-    hasher.update(&len_bytes);
-    hasher.update(scratch);
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&len_bytes);
-    out.extend_from_slice(&hasher.finish().to_le_bytes());
-    out.extend_from_slice(scratch);
+    hasher.update(&out[header_start + 4..header_start + 8]);
+    hasher.update(&out[header_start + 12..]);
+    out[header_start..header_start + 4].copy_from_slice(&MAGIC);
+    out[header_start + 8..header_start + 12].copy_from_slice(&hasher.finish().to_le_bytes());
     Ok(locs)
 }
 

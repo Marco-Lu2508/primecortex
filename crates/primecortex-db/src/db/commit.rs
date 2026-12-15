@@ -14,7 +14,7 @@
 
 use std::io::Write;
 
-use super::apply::apply_one;
+use super::apply::apply_one_owned;
 use super::rotate::{rollback, rotate};
 use super::{Db, DbShared, GroupInner, OverlayMap, PreparedFrame};
 use crate::codec::frame::{OpRef, encode_frame_into_iter};
@@ -297,16 +297,19 @@ fn write_and_apply(
 
 /// Apply a written generation to in-memory state and clear its overlay
 /// contributions. Caller holds the file lock + commit serial.
-fn apply_frames(shared: &DbShared, frames: &[PreparedFrame]) {
+fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
     let generation = frames.first().map(|f| f.generation);
     let mut group = shared.lock_group();
     let mut inner = shared.lock_state_write();
-    for frame in frames {
+    for frame in frames.iter_mut() {
         let Some(&seg_idx) = inner.state.seg_index.get(&frame.seg_name) else {
             continue;
         };
-        for (fop, loc) in frame.ops.iter().zip(frame.locs.iter()) {
-            apply_one(
+        // Drain ops: apply moves keys/values into the index
+        // instead of cloning them a second time.
+        let ops = std::mem::take(&mut frame.ops);
+        for (fop, loc) in ops.into_iter().zip(frame.locs.iter().copied()) {
+            apply_one_owned(
                 shared,
                 &mut inner,
                 fop,

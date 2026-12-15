@@ -1,7 +1,7 @@
 //! Transaction closure handle: reads see own writes, queued
 //! generations, then applied state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ pub struct Tx<'a> {
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
-    pub(crate) own_overlay: BTreeMap<u64, BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    pub(crate) own_overlay: BTreeMap<u64, HashMap<Vec<u8>, Option<Vec<u8>>>>,
     pub(crate) ops: Vec<FrameOp>,
     pub(crate) new_tables: Vec<(u64, String)>,
     pub(crate) index_maintainer: Arc<IndexMaintainer>,

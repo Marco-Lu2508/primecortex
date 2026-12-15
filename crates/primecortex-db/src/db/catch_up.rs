@@ -168,27 +168,33 @@ fn catch_up_inner_once(
     while seg_idx < seg_count {
         let name = disk_manifest.segments[seg_idx].clone();
         let outcome = scan_frames(&shared.dir.join(&name), offset)?;
-        for frame in &outcome.frames {
+        let crate::segment::ScanOutcome {
+            frames: scanned_frames,
+            end: scan_end,
+            file_len: scan_file_len,
+        } = outcome;
+        for frame in scanned_frames {
             if frame.txid <= inner.state.last_txid {
                 return Err(Error::Corruption {
                     segment: name,
                     offset: frame.offset,
                 });
             }
+            let (frame_offset, frame_len, txid) = (frame.offset, frame.frame_len, frame.txid);
             apply_peer_frame(shared, inner, frame, seg_idx)?;
-            inner.state.last_txid = frame.txid;
-            inner.appended_since_snapshot += frame.frame_len;
-            offset = frame.offset + frame.frame_len;
+            inner.state.last_txid = txid;
+            inner.appended_since_snapshot += frame_len;
+            offset = frame_offset + frame_len;
             inner.state.applied_segment = seg_idx;
             inner.state.applied_offset = offset;
             if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
                 meta.len = offset;
             }
         }
-        match outcome.end {
+        match scan_end {
             crate::segment::ScanEnd::Eof => {
                 if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
-                    meta.len = outcome.file_len;
+                    meta.len = scan_file_len;
                 }
                 seg_idx += 1;
                 offset = 0;
@@ -230,16 +236,23 @@ fn sync_allocators(inner: &DbInner, group: &mut GroupInner) {
 fn apply_peer_frame(
     shared: &DbShared,
     inner: &mut DbInner,
-    frame: &crate::segment::ScannedFrame,
+    frame: crate::segment::ScannedFrame,
     seg_idx: usize,
 ) -> Result<()> {
     use crate::codec::frame::OpKind as Kind;
-    for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
+    let crate::segment::ScannedFrame {
+        offset: frame_offset,
+        frame_len,
+        txid: _,
+        ops,
+        locs,
+    } = frame;
+    for (op, loc) in ops.into_iter().zip(locs) {
         let fop = match op.kind {
             Kind::Put | Kind::Delete => FrameOp {
                 old: shared.materialize(&inner.state, op.table_id, &op.key)?,
                 removed: Vec::new(),
-                op: op.clone(),
+                op,
             },
             Kind::DeletePrefix => {
                 let mut removed = Vec::new();
@@ -255,19 +268,11 @@ fn apply_peer_frame(
                 FrameOp {
                     old: None,
                     removed,
-                    op: op.clone(),
+                    op,
                 }
             }
         };
-        super::apply::apply_one(
-            shared,
-            inner,
-            &fop,
-            loc,
-            seg_idx,
-            frame.offset,
-            frame.frame_len,
-        );
+        super::apply::apply_one_owned(shared, inner, fop, loc, seg_idx, frame_offset, frame_len);
     }
     Ok(())
 }

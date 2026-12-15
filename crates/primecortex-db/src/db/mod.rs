@@ -74,8 +74,9 @@ pub struct PreparedFrame {
 /// Visible unapplied writes for queued generations, grouped by
 /// table: `table_id -> key -> (generation, value)`. Per-table
 /// inner maps let transaction reads probe with a borrowed key
-/// slice (no owned-key allocation per lookup).
-pub type OverlayMap = BTreeMap<u64, BTreeMap<Vec<u8>, (u64, Option<Vec<u8>>)>>;
+/// slice (no owned-key allocation per lookup); hash maps keep
+/// bulk-transaction overlay inserts O(1) instead of tree descents.
+pub type OverlayMap = BTreeMap<u64, HashMap<Vec<u8>, (u64, Option<Vec<u8>>)>>;
 
 /// In-flight group-commit accumulation (writers encode under this lock).
 #[derive(Debug)]
