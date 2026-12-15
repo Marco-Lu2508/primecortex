@@ -172,6 +172,23 @@ pub struct DbInner {
     pub maintainer_restore_head: Option<u64>,
 }
 
+/// One segment reader slot: a plain file handle (active segment,
+/// positioned reads) or a read-only mapping of a closed segment
+/// at its logical length (the file handle is retained alongside
+/// the mapping for Windows, where the mapping needs it).
+pub enum SegReader {
+    /// File handle served by positioned reads.
+    File(File),
+    /// Mapping of a closed (immutable) segment at its logical len.
+    Mapped {
+        /// The mapping; cloned out for lock-free slicing in reads
+        /// outside the readers lock.
+        map: Arc<memmap2::Mmap>,
+        /// Backing handle kept open for the mapping's lifetime.
+        _file: File,
+    },
+}
+
 /// All shared database state. `Db` clones are cheap `Arc` handles.
 pub struct DbShared {
     /// Database directory.
@@ -223,8 +240,21 @@ pub struct DbShared {
     /// Read handles for segment files, indexed by segment position:
     /// slot `i` serves `state.segments[i]` (name-checked on use, so
     /// a layout change without a clear reopens instead of reading
-    /// the wrong file).
-    pub seg_readers: Mutex<Vec<Option<(String, File)>>>,
+    /// the wrong file). Closed segments (all but the active last)
+    /// are memory-mapped at their logical length since T1F; the
+    /// active segment always uses a file handle + `pread` because
+    /// appends may still land in it. Mappings are dropped by
+    /// [`Self::clear_segment_readers`] on every layout change
+    /// (compaction swaps, reloads) before old segment files are
+    /// unlinked — required on Windows, where unlinking a mapped
+    /// file fails. Repair truncation at open runs under the
+    /// exclusive lock with no mappings in the repairing process;
+    /// peer mappings to a truncated segment are invalidated for
+    /// peers by the epoch bump published at open (their next read
+    /// reloads and unmaps), but a peer concurrently reading the
+    /// truncated tail is the operator's responsibility (stop peers
+    /// before a repair open).
+    pub seg_readers: Mutex<Vec<Option<(String, SegReader)>>>,
     /// Segment count the reader slots were last ensured for (0 =
     /// not ensured / just cleared): lets the read path skip the
     /// reader mutex entirely when slots already cover the state.
@@ -563,7 +593,10 @@ impl DbShared {
     /// peer compaction unlinking old segments cannot break reads
     /// through refs resolved just before: on Unix an open fd keeps
     /// the unlinked file readable, and on Windows the delete fails
-    /// while held open and lands in the trash list instead.
+    /// while held open and lands in the trash list instead. Closed
+    /// segments (all but the last) are mapped at their logical
+    /// length; a slot holding a file handle for a segment that has
+    /// since closed is upgraded to a mapping here.
     pub(crate) fn ensure_segment_readers(&self, state: &State) {
         if self
             .seg_reader_slots
@@ -575,14 +608,59 @@ impl DbShared {
         let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.resize_with(state.segments.len(), || None);
         for (idx, meta) in state.segments.iter().enumerate() {
-            let slot = &mut readers[idx];
-            let fresh = slot.as_ref().is_none_or(|(name, _)| name != &meta.name);
-            if fresh && let Ok(file) = File::open(self.dir.join(&meta.name)) {
-                *slot = Some((meta.name.clone(), file));
+            let closed = idx + 1 < state.segments.len();
+            let needs = match &readers[idx] {
+                None => true,
+                Some((name, reader)) => {
+                    name != &meta.name || (closed && matches!(reader, SegReader::File(_)))
+                }
+            };
+            if needs && let Some(opened) = self.open_seg_reader(state, idx, meta) {
+                readers[idx] = Some(opened);
             }
         }
         self.seg_reader_slots
             .store(state.segments.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Open one segment reader (mapping when `idx` is closed in
+    /// `state`, file handle otherwise), ignoring failures via
+    /// `None` so callers fall back to opening on demand.
+    pub(crate) fn open_seg_reader(
+        &self,
+        state: &State,
+        idx: usize,
+        meta: &crate::segment::SegmentMeta,
+    ) -> Option<(String, SegReader)> {
+        let path = self.dir.join(&meta.name);
+        let closed = idx + 1 < state.segments.len();
+        if closed
+            && let Ok(logical) = usize::try_from(meta.len)
+            && logical > 0
+            && let Ok(file) = File::open(&path)
+        {
+            // SAFETY: only closed segments are mapped, and closed
+            // segments are immutable under the append protocol (no
+            // writer appends to them; rollback/repair truncation
+            // unmaps first via clear_segment_readers / runs at open
+            // under the exclusive lock). The mapping length is the
+            // segment's logical length, never the preallocated
+            // physical size. `file` is retained in the slot for the
+            // mapping's lifetime (Windows requirement).
+            let mapped = unsafe { memmap2::MmapOptions::new().len(logical).map(&file) };
+            if let Ok(map) = mapped {
+                return Some((
+                    meta.name.clone(),
+                    SegReader::Mapped {
+                        map: Arc::new(map),
+                        _file: file,
+                    },
+                ));
+            }
+        }
+        File::open(&path)
+            .ok()
+            .map(|file| (meta.name.clone(), SegReader::File(file)))
     }
 
     /// Drop all cached segment readers and mark them unensured

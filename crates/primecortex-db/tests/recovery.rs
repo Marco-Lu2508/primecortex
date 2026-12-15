@@ -498,6 +498,39 @@ fn append_grown_old_format_db_opens_and_reads() {
     cleanup(&dir);
 }
 
+#[test]
+fn closed_segment_mapped_read_detects_corruption() {
+    // T1F item 3: closed segments are served from their mapping;
+    // first-touch frame CRC over the mapped slice must still turn
+    // damage into Corruption, never wrong bytes.
+    let dir = temp_dir("mapped-crc");
+    let segs = build_rotated_fixture(&dir, 40);
+    assert!(segs.len() >= 3, "fixture segments: {segs:?}");
+    let victim = &segs[1];
+    let mut bytes = std::fs::read(victim).unwrap();
+    let flip_at = bytes.len() / 2;
+    bytes[flip_at] ^= 0xFF;
+    std::fs::write(victim, &bytes).unwrap();
+    drop(bytes);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    let mut corruptions = 0u32;
+    for i in 0..40u64 {
+        let key = format!("k{i:03}");
+        match db.get("t", key.as_bytes()) {
+            Ok(Some(value)) => assert_eq!(
+                value,
+                format!("value-{i:03}-padding").into_bytes(),
+                "key {key} must never read back wrong bytes"
+            ),
+            Ok(None) => panic!("key {key} silently missing after mapped corruption"),
+            Err(Error::Corruption { .. }) => corruptions += 1,
+            Err(other) => panic!("key {key}: unexpected error {other:?}"),
+        }
+    }
+    assert!(corruptions >= 1, "mapped CRC detected no corruption");
+    cleanup(&dir);
+}
+
 #[cfg(unix)]
 #[test]
 fn created_files_are_0600_on_unix() {
