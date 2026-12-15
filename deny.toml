@@ -9,6 +9,7 @@ all-features = true
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
 ]
 
 [advisories]
@@ -30,10 +31,12 @@ yanked = "deny"
 ignore = [
     # chrono and chrono-tz are reported as unmaintained, without a
     # vulnerability. They are used for timestamps and cron next-run
-    # computation. Replacing them (jiff or time) is a separate change.
-    # Remove when that lands or when a vulnerability is reported.
-    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; replacement planned after v0.1.0" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability; replacement planned after v0.1.0" },
+    # computation across the workspace, so removing them means a
+    # dedicated migration (jiff or time) with its own review — not a
+    # version bump. Revisit by 2027-06-15 at the latest, earlier if a
+    # vulnerability is reported against either crate.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no vulnerability; kept for timestamps/cron until a reviewed jiff-or-time migration, review by 2027-06-15" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no vulnerability; kept for cron timezone math until the same migration, review by 2027-06-15" },
 ]
 
 [licenses]
