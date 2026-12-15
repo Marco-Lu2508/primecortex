@@ -39,10 +39,11 @@ pub(crate) use tokio::sync::{mpsc, oneshot, watch};
 pub(crate) use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 pub(crate) use super::browser_cdp::{
-    chromium_argv, chromium_env, discover_page, ephemeral_profile_dir, extract_rendered_text,
-    free_port,
+    chromium_argv, chromium_env, ephemeral_profile_dir, extract_rendered_text, free_port,
 };
+pub(crate) use super::browser_diag::{StderrCapture, discover_page_diag};
 pub(crate) use super::browser_guard::{box_from_content_quad, strip_control_chars};
+pub(crate) use super::browser_lang::browser_language;
 pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
     optional_bool, optional_string, optional_usize, required_string, resolve_confined,
@@ -109,9 +110,9 @@ pub(crate) use human::{
 pub(crate) use launch::{
     ensure_x11_display, find_chromium_binary, launch_isolated_session, reclaim_stale_profile_locks,
 };
-#[cfg(test)]
-pub(crate) use profile::resolve_browser_data_dir;
-pub(crate) use profile::{browser_profile_data_dir, resolve_profile_dir, validate_profile_name};
+pub(crate) use profile::{
+    browser_profile_data_dir, resolve_browser_data_dir, resolve_profile_dir, validate_profile_name,
+};
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
     BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,

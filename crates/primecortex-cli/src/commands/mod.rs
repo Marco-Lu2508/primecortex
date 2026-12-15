@@ -25,7 +25,7 @@ use primecortex_provider::routing::{ModelRole, ProviderRegistry};
 use primecortex_skills::{SkillRegistry, render_skill_md};
 use primecortex_tools::{
     HarnessProfile, Tool, ToolContext, ToolRegistry, VoiceSpeakTool, builtin_registry,
-    mcp_config_path, profiled_registry, voice_status,
+    chromium_doctor_report, mcp_config_path, profiled_registry, voice_status,
 };
 use primecortex_types::{
     ContentPart, MemoryEntry, MemoryKind, Message, PrimeCortexError, Role, Session, SessionId,

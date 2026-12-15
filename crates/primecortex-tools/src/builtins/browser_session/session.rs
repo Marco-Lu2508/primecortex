@@ -133,7 +133,7 @@ pub(crate) async fn apply_authentic_browser_identity(s: &mut BrowserSession) {
             "Emulation.setUserAgentOverride",
             serde_json::json!({
                 "userAgent": clean_ua,
-                "acceptLanguage": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
+                "acceptLanguage": browser_language().accept_language(),
                 "platform": "Linux x86_64",
                 "userAgentMetadata": {
                     "brands": [

@@ -208,6 +208,21 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
         }
     );
 
+    // Browser check (T26): locate a Chromium binary and make one
+    // real headless launch with the production argv (loopback
+    // only, no network), reporting the classified hint when the
+    // browser cannot start in this environment.
+    let browser = chromium_doctor_report().await;
+    match (&browser.binary, &browser.problem) {
+        (Some(bin), None) => println!(
+            "  browser:   {bin} — ok ({} ms)",
+            browser.elapsed.map(|d| d.as_millis()).unwrap_or(0)
+        ),
+        (Some(bin), Some(problem)) => println!("  browser:   {bin} — failed: {problem}"),
+        (None, Some(problem)) => println!("  browser:   {problem}"),
+        (None, None) => println!("  browser:   unknown"),
+    }
+
     if key_set && online {
         // Explicit --online: endpoint probe only (GET /models or the
         // Ollama tags API) — never a model/completion call. A failed
