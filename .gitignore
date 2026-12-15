@@ -1,6 +1,7 @@
 /target
 **/target
-/opt/data/cache/cargo-target/
+# default runtime data dir created by commands run without --data-dir (tests, local runs)
+primecortex-data/
 .DS_Store
 *.log
 .env
