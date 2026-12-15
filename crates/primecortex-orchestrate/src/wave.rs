@@ -20,7 +20,7 @@
 //! [`run_wave_with`] entry points keep their exact signatures (an
 //! internal no-op bus is used).
 
-use crate::messaging::{BusMessage, MessageBus};
+use crate::messaging::{BusMessage, INBOX_CAPACITY, MessageBus};
 use primecortex_core::{Agent, AgentConfig};
 use primecortex_provider::Provider;
 use primecortex_tools::{ToolContext, ToolRegistry};
@@ -280,7 +280,11 @@ pub fn run_wave_spawned(
         let child_cancel = cancel.child_token();
         let wave = wave.clone();
         let bus = bus.clone();
-        let inbox: mpsc::Receiver<BusMessage> = bus.register(task.label.clone());
+        // A poisoned bus lock yields a detached inbox (the child
+        // simply never receives steers) instead of panicking.
+        let inbox: mpsc::Receiver<BusMessage> = bus
+            .register(task.label.clone())
+            .unwrap_or_else(|_| mpsc::channel(INBOX_CAPACITY).1);
         handles.push(tokio::spawn(async move {
             let outcome = run_child(
                 provider,
@@ -294,7 +298,7 @@ pub fn run_wave_spawned(
                 bus.clone(),
             )
             .await;
-            bus.unregister(&outcome.label);
+            let _ = bus.unregister(&outcome.label);
             outcome
         }));
     }

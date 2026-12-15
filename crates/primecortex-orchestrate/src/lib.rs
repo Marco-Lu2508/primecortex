@@ -44,9 +44,10 @@ pub use catalog::{
 };
 pub use daemon::{
     DAEMON_HEARTBEATS_FILE, DAEMON_LOG_FILE, DAEMON_PID_FILE, DAEMON_TOKEN_ENV, DaemonHeartbeat,
-    DaemonPaths, DaemonStatus, daemon_status, follow_log_once, load_heartbeats,
-    parse_heartbeat_spec, pid_alive, pid_belongs_to_daemon, read_pid, read_pid_token,
-    run_daemon_loop, save_heartbeats, spawn_daemon, stop_daemon,
+    DaemonPaths, DaemonStatus, MIN_HEARTBEAT_INTERVAL_SECS, advance_tick, daemon_status,
+    follow_log_once, load_heartbeats, load_heartbeats_detailed, parse_heartbeat_spec, pid_alive,
+    pid_belongs_to_daemon, read_pid, read_pid_token, run_daemon_loop, save_heartbeats,
+    spawn_daemon, stop_daemon,
 };
 pub use delegation::{
     DEFAULT_DELEGATION_DEPTH, Delegation, DelegationContext, DelegationHub, DelegationStatus,

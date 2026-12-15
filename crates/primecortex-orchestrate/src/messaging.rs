@@ -21,7 +21,7 @@
 //! in-process bus for one wave run.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::mpsc;
 
 /// One message travelling on the bus.
@@ -57,6 +57,9 @@ pub enum BusSend {
     InboxFull,
     /// Channel closed (child finished and dropped its receiver).
     Closed,
+    /// The bus lock is poisoned (a thread panicked while holding
+    /// it). Reported as an error instead of panicking the caller.
+    LockPoisoned,
 }
 
 /// Shared bus state (senders + log).
@@ -101,79 +104,105 @@ impl MessageBus {
         }
     }
 
+    fn lock_inner(&self) -> Result<MutexGuard<'_, BusInner>, BusSend> {
+        self.inner.lock().map_err(|_| BusSend::LockPoisoned)
+    }
+
     /// Register a child and return its inbox receiver. Registering the
     /// same label again replaces the previous sender (the old receiver
     /// then sees its channel close once the old sender drops).
-    pub fn register(&self, label: impl Into<String>) -> mpsc::Receiver<BusMessage> {
+    ///
+    /// # Errors
+    /// [`BusSend::LockPoisoned`] when the bus lock is poisoned; the
+    /// child simply gets no inbox in that case (callers may substitute
+    /// a detached channel, as `wave` does).
+    pub fn register(
+        &self,
+        label: impl Into<String>,
+    ) -> Result<mpsc::Receiver<BusMessage>, BusSend> {
         let label = label.into();
         let (tx, rx) = mpsc::channel(INBOX_CAPACITY);
-        let mut inner = self.inner.lock().expect("bus lock");
+        let mut inner = self.lock_inner()?;
         inner.senders.insert(label, tx);
-        rx
+        Ok(rx)
     }
 
     /// Remove a child's sender (called when the child finishes, so
     /// later sends report [`BusSend::UnknownChild`] instead of queuing
     /// into a dead inbox).
-    pub fn unregister(&self, label: &str) {
-        let mut inner = self.inner.lock().expect("bus lock");
+    ///
+    /// # Errors
+    /// [`BusSend::LockPoisoned`] when the bus lock is poisoned.
+    pub fn unregister(&self, label: &str) -> Result<(), BusSend> {
+        let mut inner = self.lock_inner()?;
         inner.senders.remove(label);
+        Ok(())
     }
 
     /// Labels of currently registered children (insertion order is not
-    /// guaranteed; sorted for stable display).
+    /// guaranteed; sorted for stable display). Empty when the bus
+    /// lock is poisoned.
     #[must_use]
     pub fn children(&self) -> Vec<String> {
-        let inner = self.inner.lock().expect("bus lock");
+        let Ok(inner) = self.lock_inner() else {
+            return Vec::new();
+        };
         let mut labels: Vec<String> = inner.senders.keys().cloned().collect();
         labels.sort();
         labels
     }
 
     /// Snapshot of every message ever sent on this bus (in send order).
+    /// Empty when the bus lock is poisoned.
     #[must_use]
     pub fn log(&self) -> Vec<BusMessage> {
-        self.inner.lock().expect("bus lock").log.clone()
+        match self.lock_inner() {
+            Ok(inner) => inner.log.clone(),
+            Err(_) => Vec::new(),
+        }
     }
 
-    fn stamp(&self, from: &str, to: &str, text: &str) -> BusMessage {
-        let mut inner = self.inner.lock().expect("bus lock");
+    fn stamp(&self, from: &str, to: &str, text: &str) -> Result<BusMessage, BusSend> {
+        let mut inner = self.lock_inner()?;
         let seq = inner.next_seq;
         inner.next_seq += 1;
-        BusMessage {
+        Ok(BusMessage {
             from: from.to_owned(),
             to: to.to_owned(),
             text: text.to_owned(),
             seq,
-        }
+        })
     }
 
-    fn record(&self, msg: BusMessage) {
-        self.inner.lock().expect("bus lock").log.push(msg);
+    fn record(&self, msg: BusMessage) -> Result<(), BusSend> {
+        let mut inner = self.lock_inner()?;
+        inner.log.push(msg);
+        Ok(())
     }
 
-    fn sender_for(&self, label: &str) -> Option<mpsc::Sender<BusMessage>> {
-        self.inner
-            .lock()
-            .expect("bus lock")
-            .senders
-            .get(label)
-            .cloned()
+    fn sender_for(&self, label: &str) -> Result<Option<mpsc::Sender<BusMessage>>, BusSend> {
+        let inner = self.lock_inner()?;
+        Ok(inner.senders.get(label).cloned())
     }
 
     /// Send `text` from `from` to the child named `label`. Non-blocking:
     /// a full inbox reports [`BusSend::InboxFull`], a finished child
     /// reports [`BusSend::Closed`]/[`BusSend::UnknownChild`].
     pub fn send(&self, from: &str, label: &str, text: &str) -> BusSend {
-        let Some(tx) = self.sender_for(label) else {
-            return BusSend::UnknownChild;
+        let tx = match self.sender_for(label) {
+            Ok(Some(tx)) => tx,
+            Ok(None) => return BusSend::UnknownChild,
+            Err(e) => return e,
         };
-        let msg = self.stamp(from, label, text);
+        let msg = match self.stamp(from, label, text) {
+            Ok(msg) => msg,
+            Err(e) => return e,
+        };
         match tx.try_send(msg.clone()) {
-            Ok(()) => {
-                self.record(msg);
-                BusSend::Delivered
-            }
+            Ok(()) => match self.record(msg) {
+                Ok(()) => BusSend::Delivered,
+                Err(e) => e,
+            },
             Err(mpsc::error::TrySendError::Full(_)) => BusSend::InboxFull,
             Err(mpsc::error::TrySendError::Closed(_)) => BusSend::Closed,
         }
@@ -192,7 +221,7 @@ impl MessageBus {
         let labels = self.children();
         let mut delivered = 0usize;
         for label in &labels {
-            if let Some(tx) = self.sender_for(label)
+            if let Ok(Some(tx)) = self.sender_for(label)
                 && tx
                     .try_send(BusMessage {
                         from: from.to_owned(),
@@ -205,9 +234,14 @@ impl MessageBus {
                 delivered += 1;
             }
         }
-        let msg = self.stamp(from, "broadcast", text);
-        self.record(msg);
-        BusSend::Broadcast { delivered }
+        let msg = match self.stamp(from, "broadcast", text) {
+            Ok(msg) => msg,
+            Err(e) => return e,
+        };
+        match self.record(msg) {
+            Ok(()) => BusSend::Broadcast { delivered },
+            Err(e) => e,
+        }
     }
 
     /// Drain all currently-queued messages for one child without
@@ -228,8 +262,8 @@ mod tests {
     #[tokio::test]
     async fn steer_reaches_the_named_child_only() {
         let bus = MessageBus::new();
-        let mut rx_a = bus.register("a");
-        let mut rx_b = bus.register("b");
+        let mut rx_a = bus.register("a").expect("register a");
+        let mut rx_b = bus.register("b").expect("register b");
         assert_eq!(bus.steer("a", "focus on tests"), BusSend::Delivered);
         assert_eq!(bus.steer("nope", "hi"), BusSend::UnknownChild);
         let got_a = MessageBus::drain_now(&mut rx_a);
@@ -247,8 +281,8 @@ mod tests {
     #[tokio::test]
     async fn sibling_send_and_broadcast_are_logged() {
         let bus = MessageBus::new();
-        let mut rx_a = bus.register("a");
-        let mut rx_b = bus.register("b");
+        let mut rx_a = bus.register("a").expect("register a");
+        let mut rx_b = bus.register("b").expect("register b");
         assert_eq!(bus.send("a", "b", "found it"), BusSend::Delivered);
         match bus.broadcast("parent", "wrap up") {
             BusSend::Broadcast { delivered } => assert_eq!(delivered, 2),
@@ -266,14 +300,14 @@ mod tests {
         // broadcast message only for the log entry; inbox copies keep
         // seq 0 (documented: seq identifies log order, inbox copies
         // are per-child deliveries).
-        bus.unregister("a");
+        bus.unregister("a").expect("unregister a");
         assert_eq!(bus.steer("a", "late"), BusSend::UnknownChild);
     }
 
     #[tokio::test]
     async fn full_inbox_reports_instead_of_blocking() {
         let bus = MessageBus::new();
-        let mut rx = bus.register("x");
+        let mut rx = bus.register("x").expect("register x");
         for i in 0..INBOX_CAPACITY {
             assert_eq!(bus.steer("x", &format!("m{i}")), BusSend::Delivered);
         }
@@ -287,8 +321,26 @@ mod tests {
     #[tokio::test]
     async fn closed_receiver_reports_closed() {
         let bus = MessageBus::new();
-        let rx = bus.register("gone");
+        let rx = bus.register("gone").expect("register gone");
         drop(rx);
         assert_eq!(bus.steer("gone", "anyone?"), BusSend::Closed);
+    }
+
+    #[test]
+    fn poisoned_lock_is_reported_not_panicked() {
+        let bus = MessageBus::new();
+        let _rx = bus.register("a").expect("register a");
+        let bus2 = bus.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _guard = bus2.inner.lock().expect("lock inside thread");
+            panic!("intentional poison for test");
+        })
+        .join();
+        assert!(poisoned.is_err(), "poisoning thread must panic");
+        assert_eq!(bus.steer("a", "hi"), BusSend::LockPoisoned);
+        assert_eq!(bus.broadcast("parent", "hi"), BusSend::LockPoisoned);
+        assert!(matches!(bus.register("b"), Err(BusSend::LockPoisoned)));
+        assert!(bus.children().is_empty());
+        assert!(bus.log().is_empty());
     }
 }
