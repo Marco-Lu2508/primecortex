@@ -217,6 +217,41 @@ pub(in crate::agent) fn lesson_exclude_tokens(primary: &str, scope_glob: &str) -
     out
 }
 
+/// Whether an assembled reflection `block` rendered in full inside
+/// `dynamic` (LEARN-7): assemble truncates tail blocks at the cap,
+/// so a decided-included reflection may be partially (or not at
+/// all) present — its injection-plan row must say what rendered.
+pub(in crate::agent) fn reflection_fully_rendered(dynamic: &str, block: &str) -> bool {
+    !block.is_empty() && dynamic.contains(block)
+}
+
+/// Strip a partially rendered `block` tail from `dynamic`
+/// (LEARN-7): removes the longest prefix of `block` that forms a
+/// suffix of `dynamic`, so reflection rendering is all-or-nothing
+/// and the plan row (`included = false`, `store:budget`) matches
+/// what the provider actually saw.
+pub(in crate::agent) fn strip_partial_block_suffix(dynamic: &mut String, block: &str) {
+    if block.is_empty() || dynamic.is_empty() {
+        return;
+    }
+    if let Some(rest) = dynamic.strip_suffix(block) {
+        let keep = rest.len();
+        dynamic.truncate(keep);
+        return;
+    }
+    let mut keep = dynamic.len();
+    for (idx, _) in block.char_indices() {
+        if idx == 0 {
+            continue;
+        }
+        let prefix = &block[..idx];
+        if dynamic.ends_with(prefix) {
+            keep = dynamic.len() - prefix.len();
+        }
+    }
+    dynamic.truncate(keep);
+}
+
 /// Staleness gate (pc16, Opus Runde 3; LEARN-2 trigger-aware): true
 /// when the path literally referenced by the lesson's scope glob no
 /// longer exists under `cwd` AND the current triggering path does
@@ -610,21 +645,25 @@ pub(in crate::agent) fn append_lesson_injections(
     }
     let metas: Vec<InjectionCandidate> = planned
         .iter()
-        .map(|(eligible, line)| InjectionCandidate {
+        .enumerate()
+        .map(|(idx, (eligible, line))| InjectionCandidate {
             kind: "lesson",
             item_id: eligible.lesson.id.clone(),
             provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
-            chars: line.chars().count(),
+            chars: line.chars().count() + if idx == 0 { header.chars().count() } else { 0 },
         })
         .collect();
-    // Wave 4 dedicated lesson budget: plan against the remaining
-    // per-turn lesson chars only — deliberately NOT against the
-    // shared learned-context remainder, so a full preference pool
-    // cannot budget-drop lessons (the render tail below still caps
-    // each event at LESSON_INJECTION_MAX_CHARS).
+    // LEARN-7 ONE hard cap: lessons plan against BOTH the dedicated
+    // per-turn lesson budget AND the room left under the shared
+    // [`MAX_LEARNED_CONTEXT_CHARS`] cap in the current dynamic
+    // suffix (header charged to the first line) — a full shared
+    // pool budget-drops the lesson instead of appending past 6,000.
     let remaining_dedicated =
         LESSON_INJECTION_TURN_BUDGET_CHARS.saturating_sub(state.rendered_chars);
-    let flags = plan_injection_budget(&metas, remaining_dedicated);
+    let shared_remaining =
+        MAX_LEARNED_CONTEXT_CHARS.saturating_sub(dynamic_context.chars().count());
+    let budget = remaining_dedicated.min(shared_remaining);
+    let flags = plan_injection_budget(&metas, budget);
     let mut block = String::new();
     let mut charged_header = false;
     for ((eligible, line), included) in planned.into_iter().zip(&flags) {
@@ -742,6 +781,60 @@ mod tests {
             "existing prefix is not stale"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // LEARN-7: the learned-context hard cap is enforced across
+    // turn-start pool + lessons — a full shared pool leaves no room
+    // and the lesson is budget-dropped, never appended past the cap.
+    #[test]
+    fn lesson_append_respects_shared_hard_cap() {
+        let mut lesson = primecortex_memory::Lesson::new(
+            "hard cap advice for widget_check_symbol in crates/foo/widget.rs",
+            primecortex_memory::LessonProvenance::verified("s1".to_owned(), "s1".to_owned(), 1),
+        );
+        lesson.id = "lesson-cap-1".to_owned();
+        lesson.scope_glob = "crates/foo/**".to_owned();
+        lesson.probation = false;
+        let eligible = EligibleLesson {
+            lesson,
+            exclude: Vec::new(),
+        };
+        let mut state = LessonTurnState::default();
+        let mut dynamic = "x".repeat(MAX_LEARNED_CONTEXT_CHARS);
+        let mut plan: Vec<InjectionPlanRow> = Vec::new();
+        append_lesson_injections(
+            vec![eligible],
+            Vec::new(),
+            Vec::new(),
+            false,
+            LESSON_SCOPE_HEADER,
+            &mut dynamic,
+            &mut plan,
+            &mut state,
+            None,
+        );
+        assert_eq!(
+            dynamic.chars().count(),
+            MAX_LEARNED_CONTEXT_CHARS,
+            "nothing appended past the hard cap"
+        );
+        assert!(state.rendered.is_empty(), "lesson not rendered at cap");
+        assert!(
+            plan.iter().any(|r| r.3 == "store:budget" && !r.4),
+            "lesson logged budget-dropped: {plan:?}"
+        );
+    }
+
+    // LEARN-7: reflection rows must reflect the assembled output —
+    // a partially rendered reflection block is stripped whole and
+    // reports not-included.
+    #[test]
+    fn partial_reflection_block_is_stripped_and_not_rendered() {
+        let block = "\n\n## Reflections from earlier turns\n- [manual] partial text here\n";
+        let mut dynamic = format!("{}{}", "x".repeat(50), &block[..block.len() - 10]);
+        assert!(!reflection_fully_rendered(&dynamic, block));
+        strip_partial_block_suffix(&mut dynamic, block);
+        assert_eq!(dynamic, "x".repeat(50), "partial reflection tail removed");
     }
 
     // LEARN-2: a stale row must not mark its scope served for the

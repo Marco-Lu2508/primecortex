@@ -812,11 +812,12 @@ async fn lesson_genuinely_stale_scope_on_failure_logged_not_rendered() {
 }
 
 #[tokio::test]
-async fn lesson_renders_from_dedicated_budget_when_shared_pool_full() {
-    // Wave 4 dose/budget (was: shared-pool starvation logged
-    // `store:budget`): harness notes fill the shared 6_000-char pool,
-    // but lessons draw from the dedicated 1_200-char lesson budget
-    // inside `append_lesson_injections`, so the lesson still renders.
+async fn lesson_budget_dropped_at_shared_hard_cap() {
+    // LEARN-7 (was Wave 4 dedicated-budget rendering): ONE hard
+    // cap — harness notes fill the shared 6_000-char pool, so the
+    // lesson plans against the ~0 chars of shared room left and is
+    // budget-dropped (logged `store:budget`), never appended past
+    // the cap. The dedicated 1_200-char budget still applies too.
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -867,14 +868,13 @@ async fn lesson_renders_from_dedicated_budget_when_shared_pool_full() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
-        rows.iter().any(|r| r.item_id == lesson_id && r.included),
-        "dedicated 1_200-char lesson budget renders despite full shared pool: {rows:?}"
+        rows.iter()
+            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget" && !r.included),
+        "lesson budget-dropped at the shared hard cap: {rows:?}"
     );
     assert!(
-        !rows
-            .iter()
-            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
-        "no shared-pool budget drop under the dedicated budget: {rows:?}"
+        !rows.iter().any(|r| r.item_id == lesson_id && r.included),
+        "nothing renders past the 6,000-char hard cap: {rows:?}"
     );
 }
 
@@ -1039,11 +1039,11 @@ async fn lesson_force_and_plain_twins_skip_stale_on_matching_touch() {
 }
 
 #[tokio::test]
-async fn lesson_force_stale_scope_renders_from_dedicated_budget() {
-    // Wave 4 (was: stale-bypass force still dropped by the shared
-    // budget): force bypasses the stale check as before, and the
-    // dedicated 1_200-char lesson budget renders it even though the
-    // shared learned pool is full.
+async fn lesson_force_stale_scope_budget_dropped_at_hard_cap() {
+    // LEARN-7 (was Wave 4 dedicated-budget rendering): force still
+    // bypasses the stale check (no `store:stale` row), but the ONE
+    // hard cap applies to force lessons too — with the shared pool
+    // full the lesson is budget-dropped, not appended past 6,000.
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -1095,14 +1095,13 @@ async fn lesson_force_stale_scope_renders_from_dedicated_budget() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
-        rows.iter().any(|r| r.item_id == lesson_id && r.included),
-        "force lesson renders from the dedicated budget (not stale, not shared-pool dropped): {rows:?}"
+        rows.iter()
+            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget" && !r.included),
+        "force lesson budget-dropped at the shared hard cap: {rows:?}"
     );
     assert!(
-        !rows
-            .iter()
-            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
-        "no shared-pool budget drop under the dedicated budget: {rows:?}"
+        !rows.iter().any(|r| r.item_id == lesson_id && r.included),
+        "force does not bypass the hard cap: {rows:?}"
     );
     assert!(
         !rows.iter().any(|r| r.provenance == "store:stale"),
@@ -1190,10 +1189,10 @@ async fn lesson_force_on_failure_stale_scope_now_injects() {
 }
 
 #[tokio::test]
-async fn lesson_force_renders_from_dedicated_budget_when_pool_full() {
-    // Wave 4 (was: force does NOT bypass the shared budget cap):
-    // lessons draw from the dedicated 1_200-char budget, so a force
-    // lesson renders even with the shared pool full.
+async fn lesson_force_budget_dropped_when_pool_full() {
+    // LEARN-7 (was Wave 4): force does NOT bypass the shared hard
+    // cap — with the pool full the force lesson is budget-dropped
+    // like any other (force bypasses stale/probation only).
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -1244,14 +1243,13 @@ async fn lesson_force_renders_from_dedicated_budget_when_pool_full() {
         .filter(|r| r.item_id == lesson_id)
         .collect();
     assert!(
-        rows.iter().any(|r| r.item_id == lesson_id && r.included),
-        "force lesson renders from the dedicated budget despite full shared pool: {rows:?}"
+        rows.iter()
+            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget" && !r.included),
+        "force lesson budget-dropped at the shared hard cap: {rows:?}"
     );
     assert!(
-        !rows
-            .iter()
-            .any(|r| r.item_id == lesson_id && r.provenance == "store:budget"),
-        "no shared-pool budget drop under the dedicated budget: {rows:?}"
+        !rows.iter().any(|r| r.item_id == lesson_id && r.included),
+        "force does not bypass the hard cap: {rows:?}"
     );
 }
 

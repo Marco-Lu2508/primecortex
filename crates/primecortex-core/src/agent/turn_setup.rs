@@ -619,6 +619,24 @@ impl Agent {
             included_flags[drop_idx] = false;
             dynamic_context = build_dynamic(&included_flags);
         }
+        // LEARN-7: reflection rows must reflect the FINAL assembled
+        // output. `assemble_dynamic_context` truncates the tail
+        // (reflections render last), so a reflection decided
+        // "included" against the dedicated budget may be partial
+        // or absent here: strip any partial tail whole, un-charge
+        // the lesson budget, and flip its row to store:budget.
+        if !reflections_block.is_empty()
+            && !reflection_fully_rendered(&dynamic_context, &reflections_block)
+        {
+            strip_partial_block_suffix(&mut dynamic_context, &reflections_block);
+            reflections_charged = 0;
+            for row in reflection_rows.iter_mut() {
+                if row.0 == "reflection" && row.4 {
+                    row.3 = "store:budget".to_owned();
+                    row.4 = false;
+                }
+            }
+        }
         // Attribution lists follow the FINAL flags: only items that
         // actually rendered earn outcome credit at turn end (helpful
         // on verified success, harmful on failure).
