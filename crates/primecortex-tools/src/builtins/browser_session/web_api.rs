@@ -159,27 +159,40 @@ pub(crate) async fn web_browser_open_with(
     if let Some(ref disp) = x11_display {
         cmd.env("DISPLAY", disp);
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        PrimeCortexError::Tool(format!(
-            "live browser failed to spawn {}: {e}",
-            chromium.display()
-        ))
-    })?;
+    configure_process_group(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(dir) = &ephemeral_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(PrimeCortexError::Tool(format!(
+                "live browser failed to spawn {}: {e}",
+                chromium.display()
+            )));
+        }
+    };
     let capture = StderrCapture::attach(&mut child);
 
-    let ws_url = discover_page_diag(
+    let ws_url = match discover_page_diag(
         &mut child,
         &capture,
         port,
         Duration::from_secs(12),
         "live browser",
     )
-    .await?;
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => {
+            reap_launched_child(&mut child, &ephemeral_dir);
+            return Err(e);
+        }
+    };
     let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
         Ok(v) => v,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            reap_launched_child(&mut child, &ephemeral_dir);
             return Err(PrimeCortexError::Tool(format!(
                 "live browser ws connect: {e}"
             )));

@@ -51,6 +51,7 @@ pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
     optional_bool, optional_string, optional_usize, required_string, resolve_confined,
 };
+pub(crate) use super::proc::{configure_process_group_std as configure_process_group, kill_tree};
 pub(crate) use super::web_http::{guard_url_with_allowlist, parse_http_url};
 pub(crate) use crate::{Tool, ToolContext};
 
@@ -112,7 +113,8 @@ pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
 };
 pub(crate) use launch::{
-    ensure_x11_display, find_chromium_binary, launch_isolated_session, reclaim_stale_profile_locks,
+    ensure_x11_display, find_chromium_binary, launch_isolated_session, reap_launched_child,
+    reclaim_stale_profile_locks,
 };
 pub(crate) use profile::{
     browser_profile_data_dir, resolve_browser_data_dir, resolve_profile_dir, validate_profile_name,
@@ -120,15 +122,20 @@ pub(crate) use profile::{
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
     BrowserSession, apply_authentic_browser_identity, get_owned_session, lookup_web_browser,
-    session_key, sessions_table,
+    session_key, sessions_table, stop_session_sync,
+};
+pub use session::{
+    close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
 pub(crate) use view::{attach_session_to_target, fetch_page_targets};
 
 #[cfg(test)]
-pub(crate) use session::{fake_shared_lock, plant_fake_shared_session};
+pub(crate) use session::{fake_shared_lock, plant_fake_session, plant_fake_shared_session};
 
+#[cfg(test)]
+mod close_tests;
 #[cfg(test)]
 mod conn_flag_tests;
 #[cfg(test)]

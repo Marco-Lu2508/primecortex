@@ -100,3 +100,53 @@ purpose:
   and loopback targets stay refused. The opt-in exists so an
   operator can point the agent at their own local server without
   weakening the guard for everything else.
+
+## Agent loops on `tool_search` instead of calling the activated tool
+
+Symptom (default Smart profile): `primecortex run` with a browser
+task calls `tool_search` over and over ("browser open", "x",
+"dummy", …), each result saying the tools are already active, and
+the turn ends at the step limit with no answer.
+
+Cause (fixed): the turn loop cached the advertised tool
+definitions and only refreshed the cache when a hidden-deferred
+count changed. Smart-profile deferred tools live outside the
+registry layer that count covered, so activating `browser.open`
+never refreshed the snapshot — the next request never advertised
+the tool, and the model had no callable recipient to switch to.
+The refresh now keys on a definitions fingerprint covering every
+activation store, and the `tool_search` result names the exact
+callable names plus a one-line call example for an unambiguous
+best hit.
+
+Backstop: a per-turn `tool_search` budget allows 3 consecutive
+searches (no non-search call in between); further consecutive
+searches are refused with a result naming the activated tools to
+call now, and at 6 consecutive the turn aborts as a loop-guard
+stop. If you still see a search loop, check the refusal text in
+the transcript — it names what to call instead.
+
+## Chromium processes left running after PrimeCortex exits
+
+Symptom: after a `run`, bench, or web-server process exits,
+Chromium trees (`primecortex-browser-<pid>-<port>`,
+`primecortex-web-browser-<pid>-<port>` in their command lines,
+parented to init) keep running and their scratch profile dirs
+stay under the temp dir.
+
+Cause (fixed): browser sessions live in a process-global
+registry that is never dropped at process exit, and nothing
+closed them at command end; killing only the Chromium leader
+also orphaned its children. Sessions are now closed explicitly
+at the end of `run`, `batch`, `bench harness` (per task and at
+bank end), and the web server (plus a drop guard for panic
+paths), and launches run in their own process group so the
+whole tree is stopped before the profile dir is removed.
+Failed launches reap the child and remove the ephemeral profile
+dir on every error path too.
+
+If you find leftovers from an older build, they are safe to
+stop by pid and remove: the profile dirs are ephemeral scratch
+(`primecortex-browser-*` / `primecortex-web-browser-*` under the
+temp dir); persistent named profiles live under the data dir's
+`browser-profiles/` and are not scratch.

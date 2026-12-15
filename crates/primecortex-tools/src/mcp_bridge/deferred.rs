@@ -54,6 +54,13 @@ pub struct SearchHit {
 struct DeferredInner {
     entries: BTreeMap<String, DeferredEntry>,
     activated: BTreeSet<String>,
+    /// Bumped whenever a search newly activates at least one tool,
+    /// so registries caching `definitions()` snapshots can detect
+    /// "activation changed the advertised schemas" without counting
+    /// tools (T28 F1: the Smart-profile proxies live outside the
+    /// registry's own deferred layer, so a hidden-count fingerprint
+    /// never moved when they activated).
+    generation: u64,
 }
 
 /// Shared, mutex-guarded store of deferred definitions and the set of
@@ -164,10 +171,31 @@ impl DeferredStore {
                 .then_with(|| a.entry.exposed_name.cmp(&b.entry.exposed_name))
         });
         hits.truncate(limit.max(1));
+        let mut fresh = 0u64;
         for hit in &hits {
-            inner.activated.insert(hit.entry.exposed_name.clone());
+            if inner.activated.insert(hit.entry.exposed_name.clone()) {
+                fresh += 1;
+            }
+        }
+        if fresh > 0 {
+            inner.generation = inner.generation.wrapping_add(fresh);
         }
         hits
+    }
+
+    /// Activation generation: increases by the number of tools each
+    /// `search_and_activate` call newly activated (0 when a search
+    /// only re-matched already-active tools). Monotonic per store;
+    /// registries fold it into their definitions fingerprint.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Number of tools activated for this session so far.
+    #[must_use]
+    pub fn activated_count(&self) -> usize {
+        self.lock().activated.len()
     }
 }
 
@@ -184,6 +212,63 @@ fn tokenize(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// One-line call example for the unambiguous best hit: the exact
+/// wire name plus a minimal arguments object built from the
+/// schema's required properties (falling back to all properties,
+/// capped at 3), typed by each property's declared `type`.
+/// `None` when the ranking is tied or there are no hits.
+fn unambiguous_example(hits: &[SearchHit]) -> Option<String> {
+    let top = hits.first()?;
+    if hits.len() > 1 && hits[1].score >= top.score {
+        return None;
+    }
+    Some(call_example(&top.entry))
+}
+
+/// `` `<name>({<args>})` `` for one entry (see [`unambiguous_example`]).
+fn call_example(entry: &DeferredEntry) -> String {
+    let params = &entry.parameters;
+    let properties = params.get("properties").and_then(|v| v.as_object());
+    let mut args = serde_json::Map::new();
+    if let Some(properties) = properties {
+        let required: Vec<&str> = params
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let keys: Vec<&String> = if required.is_empty() {
+            properties.keys().take(3).collect()
+        } else {
+            required
+                .iter()
+                .filter_map(|r| properties.get_key_value(*r).map(|(k, _)| k))
+                .take(3)
+                .collect()
+        };
+        for key in keys {
+            let ty = properties
+                .get(key)
+                .and_then(|s| s.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            let value = match ty {
+                "string" => serde_json::json!("<string>"),
+                "integer" | "number" => serde_json::json!(0),
+                "boolean" => serde_json::json!(true),
+                "array" => serde_json::json!([]),
+                "object" => serde_json::json!({}),
+                _ => serde_json::Value::Null,
+            };
+            args.insert(key.clone(), value);
+        }
+    }
+    format!(
+        "`{}` with arguments {}",
+        entry.exposed_name,
+        serde_json::Value::Object(args)
+    )
 }
 
 /// The builtin `tool_search` tool: finds deferred MCP tools by
@@ -219,7 +304,9 @@ impl Tool for ToolSearchTool {
             description: "Search deferred tools (MCP or built-in extension tools) by keywords \
                  (matching tool name and description) and activate the matches for this session. \
                  Activated tools become callable under their full name from the next step, with \
-                 the schema returned here. Use when a needed tool is not active in the tool list yet."
+                 the schema returned here. After activating, call the tool by its full name in \
+                 your very next step — do not search again for a tool that is already active. \
+                 Use when a needed tool is not active in the tool list yet."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -286,19 +373,38 @@ impl Tool for ToolSearchTool {
             .filter(|h| !h.already_active)
             .map(|h| h.entry.exposed_name.as_str())
             .collect();
+        // Unambiguous best hit (sole hit, or strictly ahead of the
+        // runner-up): name the exact next call with a one-line
+        // example so the model switches recipient immediately
+        // instead of searching again (T28 F1 — the live loop spent
+        // 25 steps re-searching already-active tools).
+        let example = unambiguous_example(&hits);
         let text = if fresh.is_empty() {
-            format!(
-                "tool_search: matched tool(s) were already active: {}",
+            let mut text = format!(
+                "tool_search: matched tool(s) were already active and are callable NOW by \
+                 their full name: {}. Call one of them directly in your next step — do not \
+                 search again for them.",
                 hits.iter()
                     .map(|h| h.entry.exposed_name.as_str())
                     .collect::<Vec<_>>()
                     .join(", ")
-            )
+            );
+            if let Some(example) = example {
+                text.push_str(&format!(" Next step: call {example}."));
+            }
+            text
         } else {
-            format!(
-                "tool_search: activated deferred tool(s) {} — callable by their full name from the next step; schemas:",
+            let mut text = format!(
+                "tool_search: activated deferred tool(s) {} — callable by their full name \
+                 from the next step; schemas:",
                 fresh.join(", ")
-            )
+            );
+            if let Some(example) = example {
+                text.push_str(&format!(
+                    " Next step: call {example} now — do not call tool_search again for it."
+                ));
+            }
+            text
         };
         Ok(ToolOutput {
             content: serde_json::json!({ "text": text, "tools": tools_json }),
@@ -344,6 +450,10 @@ impl Tool for DeferredBuiltinTool {
 
     fn is_hidden_deferred(&self) -> bool {
         !self.store.is_activated(&self.full_def.name)
+    }
+
+    fn deferred_store(&self) -> Option<Arc<DeferredStore>> {
+        Some(Arc::clone(&self.store))
     }
 
     fn definition(&self) -> ToolDefinition {

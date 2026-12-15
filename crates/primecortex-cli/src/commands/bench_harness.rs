@@ -100,7 +100,7 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     }
     if !flags.positional.is_empty() {
         exit2(&format!(
-            "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--approval auto|deny] [--model M] [--provider P])",
+            "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--approval auto|deny] [--profile rich|smart|minimal|bash-only|plan] [--model M] [--provider P])",
             flags.positional
         ));
     }
@@ -122,6 +122,11 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
             )),
         },
     };
+    // --profile (T28 bench honesty): validated like `run` (unknown
+    // value = exit 2 with the supported list); default is the CLI
+    // default Smart, so a default bench measures what users get.
+    // Every row note stamps `profile=<name>`.
+    let profile = profile_or_exit2(&flags);
     let spend_file: PathBuf = flags
         .spend_file
         .as_ref()
@@ -204,8 +209,13 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         prices,
         model: flags.model.clone(),
         approval,
+        profile,
     };
+    // Bench-run browser cleanup (T28 F3): the runner closes per
+    // task and at bank end; this guard covers panic unwinds.
+    let _browser_guard = BrowserCleanupGuard;
     let rows = primecortex_eval::run_bank(&bank, provider, &opts).await;
+    primecortex_tools::close_all_browser_sessions().await;
     std::fs::create_dir_all(&out_dir)?;
     let results_path = out_dir.join("results.jsonl");
     append_rows_jsonl(&results_path, &rows)?;

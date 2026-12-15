@@ -34,6 +34,23 @@ use primecortex_types::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Drop guard closing every registered browser session
+/// (Chromium process trees killed, ephemeral profile dirs
+/// removed) when the owning CLI command ends — panic unwinds
+/// included, where an awaited close cannot run. Normal paths
+/// close explicitly first (the guard then finds an empty
+/// registry). This exists because browser sessions live in a
+/// process-global table that is never dropped at process exit,
+/// and `std::process::exit` paths bypass destructors entirely —
+/// callers must close explicitly BEFORE any process exit.
+pub(crate) struct BrowserCleanupGuard;
+
+impl Drop for BrowserCleanupGuard {
+    fn drop(&mut self) {
+        primecortex_tools::close_all_browser_sessions_sync();
+    }
+}
+
 pub mod acp;
 pub mod auth;
 pub mod batch;

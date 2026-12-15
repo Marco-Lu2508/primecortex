@@ -111,9 +111,23 @@ pub async fn web_browser_close_tab(id: &str, target_id: &str) -> Result<Vec<Brow
 }
 
 /// Close and terminate a live shared browser session.
+///
+/// Removes the registry entry and shuts the session down
+/// immediately when its lock is free (the common case: the caller
+/// just released it); when a tool still holds the lock, the
+/// session's `Drop` performs the same stop once the last
+/// clone is released. Either way the Chromium process tree is
+/// killed and the ephemeral profile dir removed — never left for
+/// process exit, which would orphan the tree on init.
 pub fn web_browser_close(id: &str) -> Result<bool> {
-    let mut table = sessions_table()
-        .lock()
-        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
-    Ok(table.remove(id).is_some())
+    let removed = {
+        let mut table = sessions_table()
+            .lock()
+            .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
+        table.remove(id)
+    };
+    if let Some(arc) = &removed {
+        stop_session_sync(arc);
+    }
+    Ok(removed.is_some())
 }

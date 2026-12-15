@@ -27,6 +27,8 @@ pub use guard::{
 pub use runner::{
     ApprovalPolicy, COMMAND_CHECK_TIMEOUT_SECS, RunBankOpts, chromium_configured, run_bank,
 };
-pub use schema::{BenchRow, SCHEMA_VERSION, pilot_record_to_row};
+pub use schema::{
+    BenchRow, SCHEMA_VERSION, format_tools_note, git_sha_and_source, pilot_record_to_row,
+};
 pub use score::render_report;
 pub use server::FixtureServer;

@@ -153,6 +153,7 @@ pub(crate) fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
 /// outcome). `--output -` (default when omitted) writes to stdout.
 /// Exit code: 0 when every task completed, 1 otherwise.
 pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
+    let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
     let Some(file) = flags.positional.first() else {
         eprintln!(
@@ -174,6 +175,9 @@ pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
     let cwd = cwd(&flags);
     let concurrency = flags.max_concurrent.unwrap_or(4);
     let records = run_batch_tasks(provider, tools, cfg, cwd, prompts, concurrency).await;
+    // One-shot command end: close every browser session the batch
+    // opened (the guard above only sync-closes on unwinds).
+    primecortex_tools::close_all_browser_sessions().await;
 
     let mut jsonl = String::new();
     let mut all_completed = true;

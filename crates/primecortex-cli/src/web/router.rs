@@ -361,13 +361,39 @@ pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String>
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
-    axum::serve(
+    let result = axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+        // Ctrl-C, plus SIGTERM on Unix so service stops (systemd,
+        // containers) also run the graceful path below instead of
+        // killing the process with browser sessions still open.
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut term) => {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     })
     .await
-    .map_err(|e| format!("serve: {e}"))
+    .map_err(|e| format!("serve: {e}"));
+    // Server end (graceful stop or serve error): close every
+    // browser session it opened — process trees killed, ephemeral
+    // profile dirs removed — instead of orphaning Chromium on
+    // init when this process exits.
+    primecortex_tools::close_all_browser_sessions().await;
+    result
 }

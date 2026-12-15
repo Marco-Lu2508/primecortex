@@ -34,7 +34,8 @@ pub use builtins::browser_allowlist::{
 pub use builtins::browser_diag::{ChromiumDoctorReport, chromium_doctor_report};
 pub use builtins::browser_session::{
     BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket, BrowserSessionInfo,
-    BrowserTabInfo, web_browser_action, web_browser_available, web_browser_close,
+    BrowserTabInfo, close_all_browser_sessions, close_all_browser_sessions_sync,
+    close_browser_session, web_browser_action, web_browser_available, web_browser_close,
     web_browser_close_tab, web_browser_cursor_at, web_browser_frame, web_browser_key,
     web_browser_key_fast, web_browser_list, web_browser_mouse, web_browser_mouse_fast,
     web_browser_navigate, web_browser_new_tab, web_browser_open, web_browser_resize,

@@ -198,7 +198,7 @@ pub(crate) fn print_turn(out: &primecortex_core::TurnOutcome) {
         println!("[quiet_stop: turn ended without text or tool calls — not counted as success]");
     }
     if out.loop_guard_stopped {
-        println!("[loop_guard: identical tool call repeated — turn aborted]");
+        println!("[loop_guard: repeated tool calls stopped the turn]");
     }
     if !out.tools_run.is_empty() {
         println!("[tools: {}]", out.tools_run.join(", "));
@@ -267,6 +267,10 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
         cwd: cwd.clone(),
         session_id: session.id.to_string(),
     };
+    // Browser sessions this run opens (global registry) must be
+    // closed when the command ends — see BrowserCleanupGuard.
+    // Every process-exit path below closes explicitly first.
+    let _browser_guard = BrowserCleanupGuard;
     let mut history: Vec<Message> = Vec::new();
     if flags.autonomous {
         // Bounded autonomous mode: each non-empty line of the prompt
@@ -280,6 +284,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             .collect();
         if goals.is_empty() {
             eprintln!("run --autonomous: prompt has no goals (empty lines only)");
+            primecortex_tools::close_all_browser_sessions().await;
             std::process::exit(2);
         }
         let out = primecortex_orchestrate::run_autonomous(
@@ -308,6 +313,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             print_autonomous(&out);
             println!("session: {}", session.id);
         }
+        primecortex_tools::close_all_browser_sessions().await;
         if !out.completed() || gate_failed {
             std::process::exit(1);
         }
@@ -325,6 +331,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             // Honest exit codes: a loop-guard abort or a quiet stop
             // is not a successful run (repl keeps the session alive;
             // one-shot `run` reports the failure to the caller).
+            primecortex_tools::close_all_browser_sessions().await;
             if out.loop_guard_stopped || out.quiet_stop {
                 std::process::exit(1);
             }
@@ -332,6 +339,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
         }
         Err(e) => {
             eprintln!("error: {e}");
+            primecortex_tools::close_all_browser_sessions().await;
             std::process::exit(1);
         }
     }
