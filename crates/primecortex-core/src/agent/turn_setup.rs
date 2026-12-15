@@ -552,7 +552,7 @@ impl Agent {
         // Attribution lists follow the FINAL flags: only items that
         // actually rendered earn outcome credit at turn end (helpful
         // on verified success, harmful on failure).
-        let mut injected_memory_ids: Vec<String> = picked_hits
+        let injected_memory_ids: Vec<String> = picked_hits
             .iter()
             .enumerate()
             .filter(|(i, _)| included_flags[recall_start + *i])
@@ -585,7 +585,7 @@ impl Agent {
         // injections append plan rows + dynamic-suffix blocks
         // mid-turn; see `inject_lessons_for_scope`).
         let mut lesson_state = LessonTurnState::default();
-        let mut lesson_call_log: Vec<String> = Vec::new();
+        let lesson_call_log: Vec<String> = Vec::new();
         // pc16 turn-start point: `task_start` lessons scoped to
         // paths named in the prompt ride the tail of the dynamic
         // suffix from the first provider call (probation-gated,
@@ -606,28 +606,28 @@ impl Agent {
         }
         self.hooks.session_start(&ctx.session_id);
         let turn_start_dynamic_len = dynamic_context.len();
-        let mut sent_annex_offset = turn_start_dynamic_len;
-        let mut mid_turn_annexes: Vec<(usize, String)> = Vec::new();
-        let mut all_text = String::new();
-        let mut tools_run: Vec<String> = Vec::new();
+        let sent_annex_offset = turn_start_dynamic_len;
+        let mid_turn_annexes: Vec<(usize, String)> = Vec::new();
+        let all_text = String::new();
+        let tools_run: Vec<String> = Vec::new();
         // Per-turn learning signal inputs: any error tool result this
         // turn (denied/blocked/malformed/nudged/failed dispatch) and
         // a user correction opening the turn.
         let user_correction = crate::reflect::is_user_correction(&user_text);
-        let mut turn_tool_error = false;
+        let turn_tool_error = false;
         // Costly-success inputs (pc12): a loop-guard NUDGE (the turn
         // may still finish cleanly) vs a genuine tool error that the
         // episode recovered from. The nudge branch below sets only
         // `loop_guard_nudged`; every other error site sets
         // `recovered_tool_error` alongside `turn_tool_error`.
-        let mut loop_guard_nudged = false;
-        let mut recovered_tool_error = false;
+        let loop_guard_nudged = false;
+        let recovered_tool_error = false;
         // State retrieval, point (b) on-error: fired once, at the
         // first tool error of the turn; `turn_touched_paths` feeds
         // its query signature (paths from tool arguments seen so
         // far this turn).
-        let mut state_on_error_done = false;
-        let mut turn_touched_paths: Vec<String> = Vec::new();
+        let state_on_error_done = false;
+        let turn_touched_paths: Vec<String> = Vec::new();
         // Tool-effect ledger coordinates for this turn: the turn index
         // is the 1-based count of user messages in the transcript
         // (current user message included, captured once here so
@@ -640,26 +640,26 @@ impl Agent {
         let ledger_turn_index =
             i64::try_from(history.iter().filter(|m| m.role == Role::User).count())
                 .unwrap_or(i64::MAX);
-        let mut ledger_call_index: i64 = 0;
-        let mut last_call_sig: Option<(String, String)> = None;
-        let mut repeats = 0usize;
+        let ledger_call_index: i64 = 0;
+        let last_call_sig: Option<(String, String)> = None;
+        let repeats = 0usize;
         // Loop guard: per-turn count of identical (tool name,
         // canonical-arguments hash) calls across ALL steps/batches
         // of this turn (not only consecutive ones like `repeats`).
-        let mut loop_counts: std::collections::HashMap<(String, u64), usize> =
+        let loop_counts: std::collections::HashMap<(String, u64), usize> =
             std::collections::HashMap::new();
         // Stall detection (Masterplan 2.6): progress tracker fed by
         // `finish_tool_result` for every result of every step and
         // judged at each step end. Runs AFTER the unchanged
         // identical-call loop guard (which is evaluated in Phase 1
         // of each batch, before any dispatch).
-        let mut stall_tracker = StallTracker::new();
+        let stall_tracker = StallTracker::new();
         // Stall shadow accounting (Opus Runde 3): would-trigger
         // facts for this turn (shadow mode only; stay `false` in
         // active mode and on every early-return path before a
         // trigger fired).
-        let mut stall_would_nudge = false;
-        let mut stall_would_abort = false;
+        let stall_would_nudge = false;
+        let stall_would_abort = false;
         // MemGPT paging tools (`memory.page_*`) are rich-only: under
         // minimal/bash-only paging stays off entirely instead of
         // swapping pages out that the model could never page back in.
@@ -671,12 +671,12 @@ impl Agent {
         } else {
             None
         };
-        let mut usage = UsageAccounting::new();
+        let usage = UsageAccounting::new();
         // Prompt-cache keepalive (Masterplan 1.3): wall time of the
         // last provider touch (turn start, then every finished model
         // stream and every keepalive). Long tool executions push the
         // next pre-call check over the threshold.
-        let mut last_provider_touch = std::time::Instant::now();
+        let last_provider_touch = std::time::Instant::now();
         // Config hash frozen at turn start (Opus Runde 3): snapshot
         // hash + toolset + mode/budgets as of NOW, stamped into
         // every step fact of this turn. Under ReadWrite the store

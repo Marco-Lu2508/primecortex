@@ -203,20 +203,15 @@ use futures::StreamExt;
 /// Lesson-store mode enum (defined in the memory crate beside the
 /// lessons; re-exported here so `AgentConfig` users need one path).
 pub use primecortex_memory::lessons::LessonStoreMode;
-use primecortex_provider::{
-    CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting, canonical_finish_reason,
-    malformed_arguments_detail,
-};
+use primecortex_provider::{CompletionRequest, Provider, ProviderEvent, Usage, UsageAccounting};
 /// Harness profile type (defined in the tools crate, which the core
 /// depends on — re-exported here so core-only callers need no second
 /// crate path).
 pub use primecortex_tools::HarnessProfile;
-use primecortex_tools::{ToolContext, ToolRegistry, profiled_registry};
 use primecortex_types::{
     ContentPart, Message, PrimeCortexError, Result, Role, SessionId, ToolCall,
 };
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 mod after_turn;
 mod approval;
 mod config;

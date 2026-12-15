@@ -1,18 +1,15 @@
 //! Agent tests: approval_hooks.
 
-use crate::Guardrails;
 use crate::hooks::HookPipeline;
 use async_trait::async_trait;
 use primecortex_provider::fake::FakeProvider;
 use primecortex_tools::builtins::ReadFileTool;
 use std::sync::Mutex;
 
+use primecortex_tools::{ToolContext, ToolRegistry};
+
 use super::super::*;
 
-use super::super::{
-    dynamic_context::*, guards::*, learning::*, lessons::inject::*, lessons::signatures::*,
-    lessons::subtraj::*, outcome::*,
-};
 use super::common::*;
 
 /// Gated tool (`shell.run`) needs approval; approver decides.

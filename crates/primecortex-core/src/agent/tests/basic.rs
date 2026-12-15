@@ -1,18 +1,14 @@
 //! Agent tests: basic.
 
-use crate::Guardrails;
 use crate::hooks::HookPipeline;
-use async_trait::async_trait;
 use primecortex_provider::fake::FakeProvider;
-use primecortex_tools::builtins::ReadFileTool;
 use std::sync::Mutex;
+
+use primecortex_tools::ToolContext;
+use tokio_util::sync::CancellationToken;
 
 use super::super::*;
 
-use super::super::{
-    dynamic_context::*, guards::*, learning::*, lessons::inject::*, lessons::signatures::*,
-    lessons::subtraj::*, outcome::*,
-};
 use super::common::*;
 
 pub(super) struct CompactOnce;

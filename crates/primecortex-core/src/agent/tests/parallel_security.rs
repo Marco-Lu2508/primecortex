@@ -1,18 +1,14 @@
 //! Agent tests: parallel_security.
 
 use crate::Guardrails;
-use crate::hooks::HookPipeline;
 use async_trait::async_trait;
-use primecortex_provider::fake::FakeProvider;
-use primecortex_tools::builtins::ReadFileTool;
 use std::sync::Mutex;
+
+use primecortex_tools::{ToolContext, ToolRegistry};
+use tokio_util::sync::CancellationToken;
 
 use super::super::*;
 
-use super::super::{
-    dynamic_context::*, guards::*, learning::*, lessons::inject::*, lessons::signatures::*,
-    lessons::subtraj::*, outcome::*,
-};
 use super::common::*;
 
 pub(super) fn cfg_with_trifecta(mode: crate::guardrails::TrifectaMode) -> AgentConfig {
@@ -27,7 +23,6 @@ pub(super) fn cfg_with_trifecta(mode: crate::guardrails::TrifectaMode) -> AgentC
 
 /// Provider replaying one whole batch of tool calls per round
 /// (empty round = plain text finish).
-
 pub(super) struct BatchScriptProvider {
     pub(super) rounds:
         Mutex<std::collections::VecDeque<Vec<primecortex_provider::ToolCallRequest>>>,

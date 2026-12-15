@@ -5,8 +5,9 @@ use primecortex_tools::builtins::{ReadFileTool, WriteFileTool};
 use primecortex_types::Session;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use primecortex_tools::{ToolContext, ToolRegistry};
+
 use super::super::*;
-use super::super::{approval::*, guards::*, learning::*, lessons::inject::*};
 
 /// Scripted provider: emits exactly one tool call, then plain text.
 struct OnceToolProvider {
