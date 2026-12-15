@@ -571,3 +571,98 @@ fn created_files_are_0600_on_unix() {
     assert!(checked >= 4, "checked only {checked} files");
     cleanup(&dir);
 }
+
+/// IoHook for DB-5: while armed, the second sync fails (the final
+/// sync of a rotation-spanning generation); every MANIFEST rename
+/// records which segment files exist at that instant.
+struct RollbackOrderHook {
+    armed: AtomicBool,
+    sync_calls: AtomicU64,
+    manifest_renames: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl IoHook for RollbackOrderHook {
+    fn on_sync(&self, _segment: &Path) -> std::io::Result<()> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let n = self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        if n == 1 {
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+
+    fn on_rename(&self, _from: &Path, to: &Path) -> std::io::Result<()> {
+        if self.armed.load(Ordering::SeqCst)
+            && to.file_name().map(|n| n == "MANIFEST").unwrap_or(false)
+            && let Some(parent) = to.parent()
+        {
+            let mut names: Vec<String> = std::fs::read_dir(parent)
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                    (name.starts_with("seg-") && name.ends_with(".log")).then_some(name)
+                })
+                .collect();
+            names.sort();
+            self.manifest_renames.lock().unwrap().push(names);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn group_rollback_restores_manifest_before_deleting_created_segments() {
+    // DB-5: at every instant during rollback the on-disk MANIFEST
+    // must not list a deleted segment. The rollback MANIFEST store
+    // must therefore be attempted while the created segment file
+    // still exists (deletion only afterwards).
+    let dir = temp_dir("rollback-order");
+    let hook = Arc::new(RollbackOrderHook {
+        armed: AtomicBool::new(false),
+        sync_calls: AtomicU64::new(0),
+        manifest_renames: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut opts = Options::default()
+        .segment_bytes(2048)
+        .durability(Durability::Full)
+        .auto_compact(false);
+    opts.io_hook = Some(hook.clone());
+    let db = Db::open(&dir, opts).unwrap();
+    db.put("t", b"a", &vec![b'A'; 700]).unwrap();
+    db.put("t", b"b", &vec![b'B'; 700]).unwrap();
+    hook.armed.store(true, Ordering::SeqCst);
+    // This put rotates to a new segment, then its final sync fails.
+    let failed = db.put("t", b"c", &vec![b'C'; 700]);
+    assert!(failed.is_err(), "sync failure must fail the write");
+    hook.armed.store(false, Ordering::SeqCst);
+    let renames = hook.manifest_renames.lock().unwrap().clone();
+    assert!(
+        renames.len() >= 2,
+        "rotation store + rollback store expected, got {renames:?}"
+    );
+    let created = "seg-000001-000002.log";
+    assert!(
+        renames[0].iter().any(|n| n == created),
+        "rotation store saw the created segment: {renames:?}"
+    );
+    assert!(
+        renames.last().unwrap().iter().any(|n| n == created),
+        "rollback manifest store must precede created-segment deletion: {renames:?}"
+    );
+    // The failed generation left no trace in the readable state.
+    assert_eq!(db.get("t", b"a").unwrap(), Some(vec![b'A'; 700]));
+    assert_eq!(db.get("t", b"c").unwrap(), None);
+    db.put("t", b"d", &vec![b'D'; 700]).unwrap();
+    drop(db);
+    let db = Db::open(
+        &dir,
+        Options::default().segment_bytes(2048).auto_compact(false),
+    )
+    .unwrap();
+    assert_eq!(db.get("t", b"a").unwrap(), Some(vec![b'A'; 700]));
+    assert_eq!(db.get("t", b"c").unwrap(), None);
+    assert_eq!(db.get("t", b"d").unwrap(), Some(vec![b'D'; 700]));
+    cleanup(&dir);
+}
