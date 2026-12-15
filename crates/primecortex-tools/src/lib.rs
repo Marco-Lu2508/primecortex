@@ -57,7 +57,8 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
-    BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool, CodeExecTool, CodeModeExecuteTool,
+    BrowserOpenProfileTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool, CodeExecTool,
+    CodeModeExecuteTool,
     CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
     EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
     ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
@@ -147,6 +148,7 @@ pub fn builtin_registry() -> ToolRegistry {
     // web route.
     registry.register(std::sync::Arc::new(BrowserCuaTool));
     registry.register(std::sync::Arc::new(BrowserOpenTool));
+    registry.register(std::sync::Arc::new(BrowserOpenProfileTool));
     registry.register(std::sync::Arc::new(BrowserSnapshotTool));
     registry.register(std::sync::Arc::new(BrowserScreenshotTool));
     registry.register(std::sync::Arc::new(BrowserEvalTool));
@@ -431,7 +433,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            48,
+            49,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -449,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_surface_is_the_consolidated_seven() {
+    fn browser_surface_is_the_consolidated_eight() {
         let reg = builtin_registry();
         let mut browser_names: Vec<String> = reg
             .definitions()
@@ -466,6 +468,7 @@ mod tests {
                 "browser.eval",
                 "browser.fetch",
                 "browser.open",
+                "browser.open_profile",
                 "browser.screenshot",
                 "browser.snapshot",
             ]
@@ -496,6 +499,11 @@ mod tests {
         };
         let open = def("browser.open");
         assert!(!open.requires_approval && open.mutates, "open: {open:?}");
+        let open_profile = def("browser.open_profile");
+        assert!(
+            open_profile.requires_approval && open_profile.mutates,
+            "open_profile: {open_profile:?}"
+        );
         let shot = def("browser.screenshot");
         assert!(
             !shot.requires_approval && !shot.mutates,

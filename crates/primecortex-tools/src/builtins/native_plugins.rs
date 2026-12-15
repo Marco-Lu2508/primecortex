@@ -203,6 +203,7 @@ pub fn builtin_plugin_catalog() -> Vec<NativePluginSpec> {
             fields: vec![],
             tools: vec![
                 "browser.open".into(),
+                "browser.open_profile".into(),
                 "browser.snapshot".into(),
                 "browser.cua".into(),
                 "browser.screenshot".into(),

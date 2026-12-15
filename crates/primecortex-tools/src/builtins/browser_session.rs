@@ -1,5 +1,6 @@
 //! Persistent, ultra-fast pure-Rust CDP browser sessions: model-facing
-//! `browser.open`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
+//! `browser.open` (ephemeral), `browser.open_profile` (persistent named
+//! profile), `browser.snapshot`, `browser.eval`, `browser.screenshot`,
 //! `browser.close` here (interaction goes through `browser.cua`); the internal
 //! `web_browser_*` functions serve the web UI route unchanged.
 //!
@@ -1801,34 +1802,223 @@ pub fn web_browser_close(id: &str) -> Result<bool> {
     Ok(table.remove(id).is_some())
 }
 
-/// `browser.open` — launch a persistent stealth Rust-CDP Chromium session.
+/// Validate a persistent-profile NAME for `browser.open_profile`:
+/// 1-64 chars of `[A-Za-z0-9_-]` only — no separators, dots or
+/// traversal, so a name can never escape the profiles root.
+pub(crate) fn validate_profile_name(name: &str) -> Result<String> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "browser.open_profile: profile name must be 1-64 chars of [A-Za-z0-9_-] \
+             (a name, not a path), got {name:?}"
+        )));
+    }
+    Ok(name.to_owned())
+}
+
+/// Map a validated profile name to `<data_dir>/browser-profiles/<name>`.
+/// Confinement is structural (single validated component) and checked:
+/// the result's parent must be exactly the profiles root.
+pub(crate) fn resolve_profile_dir(data_dir: &std::path::Path, name: &str) -> Result<PathBuf> {
+    let name = validate_profile_name(name)?;
+    let base = data_dir.join("browser-profiles");
+    let dir = base.join(&name);
+    if dir.parent() != Some(base.as_path()) {
+        return Err(PrimeCortexError::PermissionDenied(format!(
+            "browser.open_profile: profile {name:?} escapes the browser-profiles directory"
+        )));
+    }
+    Ok(dir)
+}
+
+/// Pure data-dir resolution for browser profiles (env values injected
+/// for tests), mirroring the CLI chain: `$PRIMECORTEX_DATA_DIR`, then
+/// `$XDG_DATA_HOME/primecortex`, then `<cwd>/primecortex-data`.
+fn resolve_browser_data_dir(
+    data_env: Option<std::ffi::OsString>,
+    xdg_home: Option<std::ffi::OsString>,
+    cwd: &std::path::Path,
+) -> PathBuf {
+    if let Some(dir) = data_env.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(base) = xdg_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(base).join("primecortex");
+    }
+    cwd.join("primecortex-data")
+}
+
+fn browser_profile_data_dir(ctx: &ToolContext) -> PathBuf {
+    resolve_browser_data_dir(
+        std::env::var_os("PRIMECORTEX_DATA_DIR"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::path::Path::new(&ctx.cwd),
+    )
+}
+
+/// Shared isolated-session launch for `browser.open` (ephemeral) and
+/// `browser.open_profile` (persistent): spawn Chromium on `profile_path`,
+/// attach with Fetch SSRF guard, register under `key`, return the
+/// session summary. `profile_name` is `Some` only for persistent profiles.
+async fn launch_isolated_session(
+    ctx: &ToolContext,
+    key: &str,
+    stealth: bool,
+    profile_path: PathBuf,
+    ephemeral_dir: Option<PathBuf>,
+    initial_url: Option<String>,
+    profile_name: Option<&str>,
+) -> Result<ToolOutput> {
+    let port = free_port().await?;
+    let chromium = find_chromium_binary()?;
+    let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
+    let chromium_str = chromium.to_string_lossy().into_owned();
+    let mut argv = chromium_argv(&chromium_str, port, &profile_path);
+    let tail_url = argv.pop();
+    if stealth {
+        argv.push("--disable-blink-features=AutomationControlled".to_owned());
+        argv.push("--window-size=1280,800".to_owned());
+    }
+    if let Some(u) = tail_url {
+        argv.push(u);
+    }
+    let mut cmd = Command::new(&chromium);
+    cmd.args(&argv[1..])
+        .env_clear()
+        .envs(chromium_env(&profile_path))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn().map_err(|e| {
+        PrimeCortexError::Tool(format!(
+            "browser session failed to spawn {}: {e}",
+            chromium.display()
+        ))
+    })?;
+    let ws_url = discover_page(port, Duration::from_secs(12)).await?;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("browser session ws connect: {e}")))?;
+    let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
+    let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: initial_url.clone().unwrap_or_default(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let conn = CdpConn::spawn(
+        ws,
+        frame_tx.clone(),
+        meta_tx.clone(),
+        Arc::clone(&diagnostics),
+        false,
+    );
+    let mut sess = BrowserSession {
+        owner: ctx.session_id.clone(),
+        child,
+        conn,
+        debug_port: port,
+        active_target_id: initial_target_id,
+        ephemeral_dir,
+        width: 1280,
+        height: 800,
+        dpr: 1.5,
+        cursor_x: 640.0,
+        cursor_y: 400.0,
+        refs: HashMap::new(),
+        last_ax_snapshot: None,
+        last_screenshot_hash: None,
+        diagnostics,
+        diagnostics_seen_ts: 0,
+        agent_created_tabs: std::collections::HashSet::new(),
+        kept_tabs: std::collections::HashSet::new(),
+        allow_private_fetch: false,
+        cursor_tx,
+        frame_tx,
+        meta_tx,
+    };
+    let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
+    let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
+    let _ = sess.cdp("Network.enable", serde_json::json!({})).await;
+    sess.enable_fetch_guard().await;
+    let _ = sess.cdp("DOM.enable", serde_json::json!({})).await;
+    let _ = sess
+        .cdp("Accessibility.enable", serde_json::json!({}))
+        .await;
+    if stealth {
+        apply_authentic_browser_identity(&mut sess).await;
+        let _ = sess
+            .cdp(
+                "Page.addScriptToEvaluateOnNewDocument",
+                serde_json::json!({ "source": STEALTH_INIT_SCRIPT }),
+            )
+            .await;
+    }
+    if let Some(ref u) = initial_url {
+        sess.cdp("Page.navigate", serde_json::json!({ "url": u }))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+    }
+    let title = eval_string(&mut sess, "document.title")
+        .await
+        .unwrap_or_default();
+    let current_url = eval_string(&mut sess, "location.href")
+        .await
+        .unwrap_or_else(|| initial_url.unwrap_or_default());
+    let arc = Arc::new(tokio::sync::Mutex::new(sess));
+    if let Ok(mut table) = sessions_table().lock() {
+        table.insert(key.to_owned(), arc);
+    }
+    let mut payload = serde_json::json!({
+        "session": key,
+        "url": current_url,
+        "title": title,
+        "stealth": stealth,
+        "persistent_profile": profile_name.is_some(),
+    });
+    if let Some(name) = profile_name {
+        payload["profile"] = serde_json::json!(name);
+    }
+    Ok(ToolOutput::ok(payload))
+}
+
+/// `browser.open` — launch an ephemeral stealth Rust-CDP Chromium session.
 pub struct BrowserOpenTool;
+
+/// `browser.open_profile` — launch a session on a persistent named profile
+/// (`<data-dir>/browser-profiles/<name>`): logins/cookies survive restarts.
+/// Approval-gated (static definition), unlike ephemeral `browser.open`.
+pub struct BrowserOpenProfileTool;
 
 #[async_trait]
 impl Tool for BrowserOpenTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "browser.open".to_owned(),
-            description: "Launch a persistent pure-Rust CDP Chromium session (cookies, logins & \
-                tabs stay alive across calls; stealth webdriver masking enabled by default). \
-                Optionally navigate to an initial URL. Ephemeral sessions need no approval; \
-                attaching a persistent `profile_dir` requires approval and is refused \
-                without it (fail-closed: definitions cannot express per-argument approval)."
+            description: "Launch an ephemeral pure-Rust CDP Chromium session (cookies, logins & \
+                tabs stay alive for the session; stealth webdriver masking enabled by default). \
+                Optionally navigate to an initial URL. Ephemeral only: persistent logged-in \
+                profiles go through `browser.open_profile`."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "session": {"type": "string", "description": "Optional browser session id (default: current agent session id)."},
                     "url": {"type": "string", "description": "Optional initial http(s) URL to open."},
-                    "profile_dir": {"type": "string", "description": "Optional workspace-relative persistent user-data-dir for cookies/logins."},
+                    "profile_dir": {"type": "string", "description": "Rejected on browser.open; use browser.open_profile with a profile name for persistent logins."},
                     "stealth": {"type": "boolean", "description": "Inject stealth init script hiding navigator.webdriver (default: true)."}
                 },
                 "additionalProperties": false
             }),
-            // Ephemeral default is approval-free; the run() gate below
-            // refuses persistent-profile attaches fail-closed (see the
-            // description): static definitions cannot key approval on
-            // arguments.
+            // Ephemeral-only and approval-free; persistent profiles are
+            // the separate approval-gated `browser.open_profile` tool.
             requires_approval: false,
             mutates: true,
         }
@@ -1840,7 +2030,8 @@ impl Tool for BrowserOpenTool {
             optional_string(&arguments, "profile_dir")?.filter(|s| !s.trim().is_empty());
         if let Some(ref rel) = explicit_profile {
             return Err(PrimeCortexError::PermissionDenied(format!(
-                "browser.open: attaching persistent profile_dir {rel:?} requires approval;                  retry without profile_dir for an approval-free ephemeral session, or ask                  the user to approve/open the persistent profile in the Live Browser"
+                "browser.open is ephemeral-only: profile_dir argument rejected; use \
+                 browser.open_profile with a profile name for a persistent logged-in session"
             )));
         }
         let initial_url = optional_string(&arguments, "url")?;
@@ -1852,9 +2043,7 @@ impl Tool for BrowserOpenTool {
         // Seamless Human+Agent co-browsing: when no isolated custom session/profile is requested,
         // ALWAYS attach to (or launch) the shared live browser ("shared") so the user watches the
         // agent's human-like mouse glide live in the split-pane and shares persistent logins/cookies.
-        if explicit_profile.is_none()
-            && (explicit_session.is_none() || explicit_session.as_deref() == Some("shared"))
-        {
+        if explicit_session.is_none() || explicit_session.as_deref() == Some("shared") {
             let res = web_browser_open("shared", initial_url.as_deref(), None, 1280, 800).await?;
             let mut dismissed: Option<String> = None;
             let mut ax_state = String::new();
@@ -1881,135 +2070,64 @@ impl Tool for BrowserOpenTool {
 
         let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
-        let chromium = find_chromium_binary()?;
         let port = free_port().await?;
-
-        let (profile_path, ephemeral_dir) = if let Some(rel) = explicit_profile {
-            let p = resolve_confined(&ctx.cwd, &rel)?;
-            std::fs::create_dir_all(&p)
-                .map_err(|e| PrimeCortexError::Tool(format!("browser.open mkdir profile: {e}")))?;
-            (p, None)
-        } else {
-            let dir = std::env::temp_dir()
-                .join(format!("primecortex-browser-{}-{port}", std::process::id()));
-            std::fs::create_dir_all(&dir).map_err(|e| {
-                PrimeCortexError::Tool(format!("browser.open mkdir temp profile: {e}"))
-            })?;
-            (dir.clone(), Some(dir))
-        };
-
-        let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
-        let chromium_str = chromium.to_string_lossy().into_owned();
-        let mut argv = chromium_argv(&chromium_str, port, &profile_path);
-        let tail_url = argv.pop();
-        if stealth {
-            argv.push("--disable-blink-features=AutomationControlled".to_owned());
-            argv.push("--window-size=1280,800".to_owned());
-        }
-        if let Some(u) = tail_url {
-            argv.push(u);
-        }
-
-        let mut cmd = Command::new(&chromium);
-        cmd.args(&argv[1..])
-            .env_clear()
-            .envs(chromium_env(&profile_path))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = cmd.spawn().map_err(|e| {
-            PrimeCortexError::Tool(format!(
-                "browser.open failed to spawn {}: {e}",
-                chromium.display()
-            ))
+        let dir = std::env::temp_dir()
+            .join(format!("primecortex-browser-{}-{port}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            PrimeCortexError::Tool(format!("browser.open mkdir temp profile: {e}"))
         })?;
-
-        let ws_url = discover_page(port, Duration::from_secs(12)).await?;
-        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        launch_isolated_session(ctx, &key, stealth, dir.clone(), Some(dir), initial_url, None)
             .await
-            .map_err(|e| PrimeCortexError::Tool(format!("browser.open ws connect: {e}")))?;
+    }
+}
 
-        let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
-        let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
-        let (frame_tx, _) = watch::channel(None);
-        let (meta_tx, _) = watch::channel(BrowserPageMeta {
-            url: initial_url.clone().unwrap_or_default(),
-            title: String::new(),
-            width: 1280,
-            height: 800,
-        });
-        let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-        let conn = CdpConn::spawn(
-            ws,
-            frame_tx.clone(),
-            meta_tx.clone(),
-            Arc::clone(&diagnostics),
-            false,
-        );
-        let mut sess = BrowserSession {
-            owner: ctx.session_id.clone(),
-            child,
-            conn,
-            debug_port: port,
-            active_target_id: initial_target_id,
-            ephemeral_dir,
-            width: 1280,
-            height: 800,
-            dpr: 1.5,
-            cursor_x: 640.0,
-            cursor_y: 400.0,
-            refs: HashMap::new(),
-            last_ax_snapshot: None,
-            last_screenshot_hash: None,
-            diagnostics,
-            diagnostics_seen_ts: 0,
-            agent_created_tabs: std::collections::HashSet::new(),
-            kept_tabs: std::collections::HashSet::new(),
-            allow_private_fetch: false,
-            cursor_tx,
-            frame_tx,
-            meta_tx,
-        };
-        let _ = sess.cdp("Page.enable", serde_json::json!({})).await;
-        let _ = sess.cdp("Runtime.enable", serde_json::json!({})).await;
-        let _ = sess.cdp("Network.enable", serde_json::json!({})).await;
-        sess.enable_fetch_guard().await;
-        let _ = sess.cdp("DOM.enable", serde_json::json!({})).await;
-        let _ = sess
-            .cdp("Accessibility.enable", serde_json::json!({}))
-            .await;
-        if stealth {
-            apply_authentic_browser_identity(&mut sess).await;
-            let _ = sess
-                .cdp(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    serde_json::json!({ "source": STEALTH_INIT_SCRIPT }),
-                )
-                .await;
+#[async_trait]
+impl Tool for BrowserOpenProfileTool {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            name: "browser.open_profile".to_owned(),
+            description: "Launch a browser session on a PERSISTENT named profile                 (`<data-dir>/browser-profiles/<name>`): cookies/logins survive restarts.                 Approval-gated. The name is 1-64 chars of [A-Za-z0-9_-] (never a path).                 Optionally navigate to an initial URL."
+                .to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id)."},
+                    "profile": {"type": "string", "description": "Profile NAME (1-64 chars, [A-Za-z0-9_-]); mapped under the data dir's browser-profiles folder."},
+                    "url": {"type": "string", "description": "Optional initial http(s) URL to open."},
+                    "stealth": {"type": "boolean", "description": "Inject stealth init script hiding navigator.webdriver (default: true)."}
+                },
+                "required": ["profile"],
+                "additionalProperties": false
+            }),
+            requires_approval: true,
+            mutates: true,
         }
+    }
+
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let profile = required_string(&arguments, "profile")?;
+        let name = validate_profile_name(&profile)?;
+        let profile_dir = resolve_profile_dir(&browser_profile_data_dir(ctx), &name)?;
+        std::fs::create_dir_all(&profile_dir).map_err(|e| {
+            PrimeCortexError::Tool(format!("browser.open_profile mkdir profile: {e}"))
+        })?;
+        let initial_url = optional_string(&arguments, "url")?;
         if let Some(ref u) = initial_url {
-            sess.cdp("Page.navigate", serde_json::json!({ "url": u }))
-                .await?;
-            tokio::time::sleep(Duration::from_millis(900)).await;
+            let parsed = parse_http_url(u)?;
+            guard_url(&parsed, false)?;
         }
-
-        let title = eval_string(&mut sess, "document.title")
-            .await
-            .unwrap_or_default();
-        let current_url = eval_string(&mut sess, "location.href")
-            .await
-            .unwrap_or_else(|| initial_url.unwrap_or_default());
-
-        let arc = Arc::new(tokio::sync::Mutex::new(sess));
-        if let Ok(mut table) = sessions_table().lock() {
-            table.insert(key.clone(), arc);
-        }
-        Ok(ToolOutput::ok(serde_json::json!({
-            "session": key,
-            "url": current_url,
-            "title": title,
-            "stealth": stealth,
-        })))
+        let key = session_key(ctx, &arguments);
+        let stealth = optional_bool(&arguments, "stealth", true)?;
+        launch_isolated_session(
+            ctx,
+            &key,
+            stealth,
+            profile_dir,
+            None,
+            initial_url,
+            Some(&name),
+        )
+        .await
     }
 }
 
@@ -3097,7 +3215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_open_persistent_profile_dir_refuses_fail_closed() {
+    async fn browser_open_rejects_profile_dir_naming_open_profile() {
         let ctx = ToolContext {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
             session_id: "browser-test".into(),
@@ -3110,7 +3228,80 @@ mod tests {
             matches!(err, PrimeCortexError::PermissionDenied(_)),
             "got: {err:?}"
         );
-        assert!(format!("{err}").contains("requires approval"), "got: {err}");
+        assert!(
+            format!("{err}").contains("browser.open_profile"),
+            "rejection must name the persistent-profile tool, got: {err}"
+        );
+    }
+
+    #[test]
+    fn profile_name_validation_table() {
+        for ok in ["work", "Team-1_2", "a", "A0_-x", &"x".repeat(64)] {
+            assert_eq!(validate_profile_name(ok).expect("valid name"), ok);
+        }
+        for bad in [
+            "",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a b",
+            "a.b",
+            ".hidden",
+            "a:b",
+            "café",
+            &"x".repeat(65)[..],
+        ] {
+            let err = validate_profile_name(bad).expect_err("invalid name must refuse");
+            assert!(
+                matches!(err, PrimeCortexError::InvalidInput(_)),
+                "{bad:?} -> {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_dir_is_confined_under_browser_profiles() {
+        let data = std::path::Path::new("data-root");
+        let dir = resolve_profile_dir(data, "work").expect("valid profile");
+        assert_eq!(dir, data.join("browser-profiles").join("work"));
+        assert_eq!(dir.parent(), Some(data.join("browser-profiles").as_path()));
+        for bad in ["..", "../escape", "a/b", ""] {
+            assert!(resolve_profile_dir(data, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn browser_data_dir_resolution_mirrors_cli_chain() {
+        let cwd = std::path::Path::new("ws");
+        assert_eq!(
+            resolve_browser_data_dir(
+                Some(std::ffi::OsString::from("explicit-data")),
+                Some(std::ffi::OsString::from("xdg")),
+                cwd,
+            ),
+            PathBuf::from("explicit-data")
+        );
+        assert_eq!(
+            resolve_browser_data_dir(
+                Some(std::ffi::OsString::from("")),
+                Some(std::ffi::OsString::from("xdg")),
+                cwd,
+            ),
+            PathBuf::from("xdg").join("primecortex")
+        );
+        assert_eq!(
+            resolve_browser_data_dir(None, None, cwd),
+            cwd.join("primecortex-data")
+        );
+    }
+
+    #[test]
+    fn browser_open_profile_definition_is_approval_gated_and_mutating() {
+        let def = BrowserOpenProfileTool.definition();
+        assert_eq!(def.name, "browser.open_profile");
+        assert!(def.requires_approval);
+        assert!(def.mutates);
     }
 
     #[test]

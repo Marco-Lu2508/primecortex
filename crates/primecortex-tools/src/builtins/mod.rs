@@ -752,7 +752,8 @@ pub use shell::{is_secret_key, scrubbed_env};
 pub use browser_cdp::BrowserFetchTool;
 pub use browser_cua::BrowserCuaTool;
 pub use browser_session::{
-    BrowserCloseTool, BrowserEvalTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
+    BrowserCloseTool, BrowserEvalTool, BrowserOpenProfileTool, BrowserOpenTool,
+    BrowserScreenshotTool, BrowserSnapshotTool,
 };
 pub use code_exec::CodeExecTool;
 pub use codemode::{
