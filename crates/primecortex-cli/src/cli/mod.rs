@@ -31,6 +31,9 @@ pub mod flags_strict;
 pub mod provider;
 pub mod usage;
 
+#[cfg(test)]
+mod flags_table_tests;
+
 pub(crate) use agent_build::*;
 pub(crate) use flags::*;
 pub(crate) use provider::*;

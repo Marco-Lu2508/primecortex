@@ -11,7 +11,7 @@ use super::flags::{Flags, parse_flags_inner};
 
 /// Value-taking flag names (space and `=` forms) for the strict
 /// pre-scan in [`parse_flags_inner`].
-const VALUE_FLAGS: &[&str] = &[
+pub(crate) const VALUE_FLAGS: &[&str] = &[
     "cwd",
     "model",
     "reasoning",
@@ -56,7 +56,7 @@ const VALUE_FLAGS: &[&str] = &[
 ];
 
 /// Boolean flag names for the strict pre-scan.
-const BOOL_FLAGS: &[&str] = &[
+pub(crate) const BOOL_FLAGS: &[&str] = &[
     "acp",
     "latest",
     "force",

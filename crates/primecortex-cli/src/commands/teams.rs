@@ -4,7 +4,15 @@
 use super::*;
 
 pub(crate) async fn cmd_team_sync(args: &[String]) -> anyhow::Result<()> {
-    let flags = parse_flags(args)?;
+    // `--topic`/`--tags`/`--author`/`--hub`/`--token`/`--peers` are
+    // team-sync-local (scanned from the raw args below); peel them
+    // so the strict shared parser never sees them.
+    let parser_args = peel_local_flags(
+        args,
+        &["topic", "tags", "author", "hub", "token", "peers"],
+        &[],
+    );
+    let flags = parse_flags(&parser_args)?;
     let dir = data_dir(&flags);
     let vault = primecortex_vault::SharedVault::open(dir.join("vault"), "local").ok();
     let store = primecortex_vault::TeamSyncStore::open(&dir, vault)
@@ -134,7 +142,10 @@ pub(crate) async fn cmd_team_sync(args: &[String]) -> anyhow::Result<()> {
 }
 
 pub(crate) fn cmd_inbox(args: &[String]) -> anyhow::Result<()> {
-    let flags = parse_flags(args)?;
+    // `--priority` is inbox-local (scanned from the raw args in the
+    // `push` arm); peel it for the strict shared parser.
+    let parser_args = peel_local_flags(args, &["priority"], &[]);
+    let flags = parse_flags(&parser_args)?;
     let dir = data_dir(&flags);
     let store = primecortex_orchestrate::InboxStore::open(&dir)
         .map_err(|e| anyhow::anyhow!("open inbox: {e}"))?;

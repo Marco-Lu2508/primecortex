@@ -92,10 +92,10 @@ pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   teams list|add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\"|run \"<name>\" \"<goal>\" [--data-dir DIR] [--fake]\n\
   routines list|add-webhook \"<id>\" \"<secret-env>\" \"<prompt>\"|add-digest \"<id>\" \"<topic>\" \"<prompt>\" [--data-dir DIR]\n\
   plugins list|catalog|install <name|path>|enable <name>|disable <name>|remove <name>|init \"<name>\" \"<desc>\" [--data-dir DIR]\n\
-  audit [--days=90] [--limit=50] [--otel=SESSION_ID] [--data-dir DIR]   (90-day action recording + OTLP JSON export)\
+  audit [--days=90] [--limit=50] [--otel=SESSION_ID] [--data-dir DIR]   (90-day action recording + OTLP JSON export)\n\
   trust [PATH] [--list] [--data-dir DIR]   (trust a workspace: its .primecortex/hooks.toml may load; untrusted workspaces load hooks never and rules tighten-only)\n\
   untrust [PATH] [--data-dir DIR]   (remove a workspace from the trust store)\n\
-  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
+  schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
   daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--daemon-heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
