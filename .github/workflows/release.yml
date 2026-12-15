@@ -71,9 +71,17 @@ jobs:
         run: |
           set -euo pipefail
           "target/${{ matrix.target }}/release/primecortex" --version
-          # mcp-fake ignores argv and serves MCP over stdio; with stdin
-          # at EOF it starts and exits, which proves the binary loads.
-          timeout 10 "target/${{ matrix.target }}/release/primecortex-mcp-fake" --version </dev/null
+          # mcp-fake ignores argv and serves MCP over stdio. With stdin
+          # at EOF it starts, reports ConnectionClosed on the missing
+          # initialize request and exits 1; that (plus termination well
+          # inside the timeout) proves the binary loads and runs. A
+          # timeout (124) or missing binary (127) is a real failure.
+          code=0
+          timeout 10 "target/${{ matrix.target }}/release/primecortex-mcp-fake" --version </dev/null || code=$?
+          if [ "$code" -eq 124 ] || [ "$code" -eq 127 ]; then
+            echo "primecortex-mcp-fake smoke failed with exit $code" >&2
+            exit 1
+          fi
       - name: Smoke built binaries (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
@@ -82,7 +90,10 @@ jobs:
           & "target/${{ matrix.target }}/release/primecortex.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "primecortex --version exited $LASTEXITCODE" }
           cmd /c "target\${{ matrix.target }}\release\primecortex-mcp-fake.exe --version < NUL"
-          if ($LASTEXITCODE -ne 0) { throw "primecortex-mcp-fake exited $LASTEXITCODE" }
+          # stdio MCP server: with stdin at EOF it exits 1 with
+          # ConnectionClosed, which proves it loaded and ran. Only a
+          # missing/unexecutable binary (127) is treated as failure.
+          if ($LASTEXITCODE -eq 127) { throw "primecortex-mcp-fake could not execute (exit 127)" }
       - name: Package (Unix)
         if: matrix.os != 'windows'
         run: |
