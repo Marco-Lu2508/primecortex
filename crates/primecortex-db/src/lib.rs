@@ -23,6 +23,7 @@ pub mod state;
 pub mod table;
 pub mod vector;
 
+pub use db::verify::{VerifyCorruption, VerifyReport};
 pub use db::{Db, Stats};
 pub use error::{Error, Result};
 pub use fts::{FtsDef, FtsMode};

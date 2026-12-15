@@ -46,9 +46,17 @@ impl FtsTable {
                 out.push(u8::from(posting.tombstone));
             }
         }
-        encode_u64(self.docs.len() as u64, &mut out);
-        for (seq, entry) in &self.docs {
-            encode_u64(u64::from(*seq), &mut out);
+        encode_u64(
+            self.docs.iter().filter(|e| e.is_some()).count() as u64,
+            &mut out,
+        );
+        for (seq, entry) in self
+            .docs
+            .iter()
+            .enumerate()
+            .filter_map(|(seq, e)| e.as_ref().map(|e| (seq, e)))
+        {
+            encode_u64(seq as u64, &mut out);
             out.push(u8::from(entry.live));
             encode_u64(u64::from(entry.len), &mut out);
             put_bytes(&mut out, &entry.key);
@@ -125,7 +133,16 @@ impl FtsTable {
             tombstone_counts.insert(term, tombstones);
         }
         let doc_count = get_var(body, &mut pos)?;
-        let mut docs = std::collections::BTreeMap::new();
+        // The dense doc array is sized by next_seq; bound the gap
+        // over the encoded doc count so a crafted (CRC-valid but
+        // adversarial) header cannot force a huge allocation.
+        // Snapshots written by snapshot_bytes are dense
+        // (next_seq == doc_count).
+        let next_seq_usize = usize::try_from(next_seq).ok()?;
+        if next_seq_usize > (doc_count as usize).saturating_add(1_000_000) {
+            return None;
+        }
+        let mut docs: Vec<Option<DocEntry>> = vec![None; next_seq_usize];
         let mut key_to_seq: HashMap<Vec<u8>, u32> = HashMap::new();
         let mut live_total: u64 = 0;
         let mut len_total: u64 = 0;
@@ -150,19 +167,15 @@ impl FtsTable {
             if key_to_seq.insert(key.clone(), seq32).is_some() {
                 return None;
             }
-            if docs
-                .insert(
-                    seq32,
-                    DocEntry {
-                        key,
-                        len: len.try_into().ok()?,
-                        live,
-                    },
-                )
-                .is_some()
-            {
+            let slot = &mut docs[seq as usize];
+            if slot.is_some() {
                 return None;
             }
+            *slot = Some(DocEntry {
+                key,
+                len: len.try_into().ok()?,
+                live,
+            });
         }
         if pos != body.len() || live_total != live_docs || len_total != total_len {
             return None;
@@ -170,7 +183,10 @@ impl FtsTable {
         // Every posting must reference a known doc.
         for postings in terms.values() {
             for posting in postings {
-                if !docs.contains_key(&posting.doc_seq) {
+                if !docs
+                    .get(posting.doc_seq as usize)
+                    .is_some_and(|slot| slot.is_some())
+                {
                     return None;
                 }
             }

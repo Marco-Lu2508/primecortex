@@ -1,0 +1,161 @@
+//! Shared commit-sequence file (`COMMITSEQ`): the in-process
+//! analogue of SQLite's `-shm` index. Two `u64` slots in a
+//! page-sized memory-mapped file, visible to every process that has
+//! the database open:
+//!
+//! - slot 0 (`epoch`): bumped whenever the on-disk layout changes
+//!   without a commit advancing `last_txid` (compaction, snapshot
+//!   record, segment rotation, rollback, open-time reset), so a
+//!   reader whose applied state matches both slots knows its
+//!   mirrored manifest is current;
+//! - slot 1 (`seq`): the `last_txid` of the most recent committed
+//!   generation, stored by the commit leader after the frames are
+//!   written (and synced, for `Full`) and applied, before the
+//!   writers are released.
+//!
+//! Readers compare the pair against what they last applied: equal
+//! means "nothing new anywhere", and the read takes no write lock
+//! and makes no syscall. Any mismatch falls back to the full
+//! catch-up scan. The sequence is advisory coherence state only —
+//! it is reset from the recovered `last_txid` at every open (under
+//! the exclusive file lock), so a stale value after a power loss
+//! can only cause one extra catch-up, never a skipped one that
+//! matters: equality is only ever reached by a process whose
+//! applied state genuinely matches the committed head it saw.
+
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Sequence file name inside the database directory.
+pub(crate) const SEQ_FILE_NAME: &str = "COMMITSEQ";
+/// Mapped size: one page covers both slots on every platform.
+const SEQ_FILE_LEN: usize = 4096;
+/// Slot holding the layout epoch.
+const EPOCH_SLOT: usize = 0;
+/// Slot holding the committed `last_txid`.
+const SEQ_SLOT: usize = 1;
+
+/// Memory-mapped view of the `COMMITSEQ` file.
+pub(crate) struct SeqFile {
+    // Kept alive so the mapping's backing file handle stays open
+    // for the mapping's lifetime on Windows.
+    _file: File,
+    map: memmap2::MmapMut,
+}
+
+impl std::fmt::Debug for SeqFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeqFile").finish_non_exhaustive()
+    }
+}
+
+impl SeqFile {
+    /// Open (creating and sizing when absent) and map the sequence
+    /// file. `None` on any failure: callers fall back to always
+    /// running the full catch-up, exactly as before this file
+    /// existed.
+    pub(crate) fn open(dir: &Path) -> Option<Self> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(SEQ_FILE_NAME))
+            .ok()?;
+        if file.metadata().ok()?.len() < SEQ_FILE_LEN as u64 {
+            file.set_len(SEQ_FILE_LEN as u64).ok()?;
+        }
+        // SAFETY (memmap2 owns the mapping lifetime in `Self`; the
+        // file handle is retained alongside it above).
+        let map = unsafe { memmap2::MmapMut::map_mut(&file).ok()? };
+        Some(Self { _file: file, map })
+    }
+
+    fn slot(&self, index: usize) -> &AtomicU64 {
+        let ptr = self.map.as_ptr().wrapping_add(index * 8) as *const AtomicU64;
+        // SAFETY: the mapping is page-aligned, so slots at byte
+        // offsets 0 and 8 are 8-byte aligned; the file is sized to
+        // a full page before mapping and never truncated while
+        // mapped (only this module sizes it, before mapping), so
+        // both slots always denote initialized file-backed memory.
+        // Cross-process access goes through the shared mapping:
+        // atomic loads/stores on these slots are the intended
+        // communication mechanism between processes.
+        unsafe { &*ptr }
+    }
+
+    /// Current `(epoch, seq)` pair.
+    pub(crate) fn load(&self) -> (u64, u64) {
+        (
+            self.slot(EPOCH_SLOT).load(Ordering::Acquire),
+            self.slot(SEQ_SLOT).load(Ordering::Acquire),
+        )
+    }
+
+    /// Publish `(epoch, seq)`. Callers hold the exclusive file lock
+    /// (commit leaders and layout changers), so stores from two
+    /// writers cannot interleave.
+    pub(crate) fn store(&self, epoch: u64, seq: u64) {
+        self.slot(EPOCH_SLOT).store(epoch, Ordering::Release);
+        self.slot(SEQ_SLOT).store(seq, Ordering::Release);
+    }
+
+    /// Reset at open (caller holds the exclusive lock): advance the
+    /// epoch past anything a previous, possibly crashed, holder
+    /// published, and set `seq` to the recovered head. Returns the
+    /// stored pair.
+    pub(crate) fn reset(&self, seq: u64) -> (u64, u64) {
+        let (epoch, _) = self.load();
+        let pair = (epoch.wrapping_add(1), seq);
+        self.store(pair.0, pair.1);
+        pair
+    }
+
+    /// Advance the epoch (layout changed without a new commit),
+    /// keeping `seq`. Returns the stored pair.
+    pub(crate) fn bump_epoch(&self, seq: u64) -> (u64, u64) {
+        let (epoch, _) = self.load();
+        let pair = (epoch.wrapping_add(1), seq);
+        self.store(pair.0, pair.1);
+        pair
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SEQ_FILE_LEN;
+    use crate::db::seqfile::SeqFile;
+
+    #[test]
+    fn two_mappings_observe_each_others_stores() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcx3-seqfile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = SeqFile::open(&dir);
+        let b = SeqFile::open(&dir);
+        if let (Some(a), Some(b)) = (a, b) {
+            assert_eq!(a.load(), (0, 0));
+            a.store(7, 42);
+            assert_eq!(b.load(), (7, 42));
+            let pair = b.bump_epoch(43);
+            assert_eq!(pair, (8, 43));
+            assert_eq!(a.load(), (8, 43));
+            let pair = a.reset(100);
+            assert_eq!(pair, (9, 100));
+            assert_eq!(b.load(), (9, 100));
+        }
+        // The file is page-sized regardless of mapping support.
+        let len = std::fs::metadata(dir.join(crate::db::seqfile::SEQ_FILE_NAME))
+            .unwrap()
+            .len();
+        assert_eq!(len, SEQ_FILE_LEN as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

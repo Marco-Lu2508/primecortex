@@ -5,7 +5,7 @@
 use super::{DbShared, FrameOp};
 use crate::codec::frame::OpKind;
 use crate::maintainer::Maintainer;
-use crate::state::{SYSTEM_TABLE_ID, State, ValueRef};
+use crate::state::{SYSTEM_TABLE_ID, ValueRef};
 
 impl DbShared {
     /// Notify the index maintainer and any custom maintainers for
@@ -64,73 +64,61 @@ impl DbShared {
     }
 }
 
-/// Extract `(segment, offset, len)` cache keys from refs about to be
-/// replaced/removed by `fop`, without cloning inline bytes.
-fn stale_cache_keys(state: &State, fop: &FrameOp) -> Vec<(usize, u64, u64)> {
-    fn key_of(value_ref: &ValueRef) -> Option<(usize, u64, u64)> {
-        match value_ref {
-            ValueRef::File {
-                segment,
-                offset,
-                len,
-                ..
-            } => Some((*segment, *offset, *len)),
-            ValueRef::Inline { .. } => None,
-        }
+/// Invalidate the value cache for one replaced ref (inline refs
+/// are never cached).
+fn invalidate_ref(shared: &DbShared, value_ref: &ValueRef) {
+    if let ValueRef::File {
+        segment,
+        offset,
+        len,
+        ..
+    } = value_ref
+    {
+        shared.cache.invalidate(&(*segment, *offset, *len));
     }
-    let mut keys = Vec::new();
-    match fop.op.kind {
-        OpKind::DeletePrefix => {
-            if let Some(map) = state.data.get(&fop.op.table_id) {
-                for (key, value_ref) in map.range(fop.op.key.clone()..) {
-                    if !key.starts_with(&fop.op.key) {
-                        break;
-                    }
-                    if let Some(k) = key_of(value_ref) {
-                        keys.push(k);
-                    }
-                }
-            }
-        }
-        _ => {
-            if let Some(value_ref) = state.get_ref(fop.op.table_id, &fop.op.key)
-                && let Some(k) = key_of(value_ref)
-            {
-                keys.push(k);
-            }
-        }
-    }
-    keys
 }
 
-/// Apply one op to state (cache invalidation, index update, maintainer
-/// notification). Caller holds the state write lock.
-pub(crate) fn apply_one(
+/// Apply one owned op to state (maintainer notification, index
+/// update, cache invalidation from the replaced refs). Caller
+/// holds the state write lock. Notification runs before the op
+/// is consumed (maintainers observe the same values as before);
+/// the observed-table gate still skips name resolution entirely
+/// for plain KV tables.
+pub(crate) fn apply_one_owned(
     shared: &DbShared,
     inner: &mut super::DbInner,
-    fop: &FrameOp,
-    loc: &crate::codec::frame::OpLoc,
+    fop: FrameOp,
+    loc: crate::codec::frame::OpLoc,
     seg_idx: usize,
     frame_offset: u64,
     frame_len: u64,
 ) {
-    for key in stale_cache_keys(&inner.state, fop) {
-        shared.cache.invalidate(&key);
+    let table_id = fop.op.table_id;
+    let mut observed = table_id != SYSTEM_TABLE_ID && inner.observed_tables.contains(&table_id);
+    if !observed
+        && table_id != SYSTEM_TABLE_ID
+        && !inner.observed_names.is_empty()
+        && let Some(name) = inner.state.table_name(table_id)
+        && inner.observed_names.contains(name)
+    {
+        inner.observed_tables.insert(table_id);
+        observed = true;
     }
-    let table_name = if fop.op.table_id == SYSTEM_TABLE_ID {
-        None
-    } else {
-        inner.state.table_name(fop.op.table_id).map(str::to_string)
-    };
-    inner.state.apply_op(
-        &fop.op,
-        loc,
+    if observed && let Some(name) = inner.state.table_name(table_id).map(str::to_string) {
+        shared.notify(inner, &name, &fop);
+    }
+    let outcome = inner.state.apply_op_owned(
+        fop.op,
+        &loc,
         seg_idx,
         frame_offset,
         frame_len,
         shared.options.inline_max,
     );
-    if let Some(name) = &table_name {
-        shared.notify(inner, name, fop);
+    if let Some(old) = &outcome.replaced {
+        invalidate_ref(shared, old);
+    }
+    for old in &outcome.replaced_prefix {
+        invalidate_ref(shared, old);
     }
 }

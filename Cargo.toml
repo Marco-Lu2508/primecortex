@@ -59,6 +59,8 @@ tokio = { version = "1", features = ["full"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# Shared-memory commit sequence for lock-free read catch-up checks (T1E; pure-Rust mmap, no C build)
+memmap2 = "0.9"
 # HTTP / providers
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "stream"] }
 bytes = "1"

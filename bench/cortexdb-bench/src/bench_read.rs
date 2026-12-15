@@ -40,10 +40,16 @@ pub const SCAN_TIMED: u64 = 200;
 
 /// Run rows (c) for all sizes and (d) once at 200 B.
 pub fn run(ctx: &mut Ctx) -> BenchResult<()> {
-    for &size in &VALUE_SIZES {
-        run_gets(ctx, size)?;
-    }
+    run_gets(ctx)?;
     crate::bench_scan::run(ctx)
+}
+
+/// Row (c) only (profiling subsets via `--only gets`).
+pub fn run_gets(ctx: &mut Ctx) -> BenchResult<()> {
+    for &size in &VALUE_SIZES {
+        run_gets_size(ctx, size)?;
+    }
+    Ok(())
 }
 
 fn query_stream(seed_case: u64, count: u64, n: u64) -> Vec<u64> {
@@ -51,7 +57,7 @@ fn query_stream(seed_case: u64, count: u64, n: u64) -> Vec<u64> {
     (0..count).map(|_| rng.below(n)).collect()
 }
 
-fn run_gets(ctx: &mut Ctx, size: usize) -> BenchResult<()> {
+fn run_gets_size(ctx: &mut Ctx, size: usize) -> BenchResult<()> {
     let n = seed_count(size);
     let queries = get_queries(size);
     let cortex_dir = ctx.fresh_dir("gets-cortex");

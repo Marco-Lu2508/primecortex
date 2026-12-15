@@ -17,13 +17,31 @@ use crate::segment::scan_frames;
 
 impl DbShared {
     /// Apply peer-appended frames when `read_catch_up` is enabled.
+    /// Fast path: when the shared commit sequence still matches
+    /// what this handle applied, nothing was committed or changed
+    /// layout anywhere — return without locks or syscalls. The
+    /// pair is captured before the slow path and only marked seen
+    /// when the slow path fully synced (not when a reload was
+    /// deferred behind an in-flight local generation), so a peer
+    /// commit landing mid-catch-up is picked up by the next read.
     pub(crate) fn catch_up(&self) -> Result<()> {
         if !self.options.read_catch_up {
             return Ok(());
         }
+        if self.seq_matches_seen() {
+            return Ok(());
+        }
+        let captured = self.seq_snapshot();
         let mut group = self.lock_group();
         let mut inner = self.lock_state_write();
-        catch_up_inner(self, &mut inner, &mut group)
+        let result = catch_up_inner(self, &mut inner, &mut group);
+        if result.is_ok()
+            && !group.catch_up_deferred
+            && let Some((epoch, seq)) = captured
+        {
+            self.seq_mark_seen(epoch, seq);
+        }
+        result
     }
 }
 
@@ -47,10 +65,16 @@ pub(crate) fn catch_up_inner(
     inner: &mut DbInner,
     group: &mut GroupInner,
 ) -> Result<()> {
+    group.catch_up_deferred = false;
     let mut result = catch_up_inner_once(shared, inner, group);
     for _ in 0..3 {
         match result {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if group.file_held && !group.catch_up_deferred {
+                    group.caught_up_in_flock = true;
+                }
+                return Ok(());
+            }
             Err(error) => {
                 if !is_stale_generation_error(&error) {
                     return Err(error);
@@ -70,6 +94,9 @@ pub(crate) fn catch_up_inner(
                 result = reload(shared, inner, group);
             }
         }
+    }
+    if result.is_ok() && group.file_held && !group.catch_up_deferred {
+        group.caught_up_in_flock = true;
     }
     result
 }
@@ -102,6 +129,7 @@ fn catch_up_inner_once(
         if !group.frames.is_empty() || group.leader_active {
             // A local generation is in flight; applying it on top of a
             // reloaded state would corrupt positions. Retry next time.
+            group.catch_up_deferred = true;
             shared.ensure_segment_readers(&inner.state);
             return Ok(());
         }
@@ -140,27 +168,33 @@ fn catch_up_inner_once(
     while seg_idx < seg_count {
         let name = disk_manifest.segments[seg_idx].clone();
         let outcome = scan_frames(&shared.dir.join(&name), offset)?;
-        for frame in &outcome.frames {
+        let crate::segment::ScanOutcome {
+            frames: scanned_frames,
+            end: scan_end,
+            file_len: scan_file_len,
+        } = outcome;
+        for frame in scanned_frames {
             if frame.txid <= inner.state.last_txid {
                 return Err(Error::Corruption {
                     segment: name,
                     offset: frame.offset,
                 });
             }
+            let (frame_offset, frame_len, txid) = (frame.offset, frame.frame_len, frame.txid);
             apply_peer_frame(shared, inner, frame, seg_idx)?;
-            inner.state.last_txid = frame.txid;
-            inner.appended_since_snapshot += frame.frame_len;
-            offset = frame.offset + frame.frame_len;
+            inner.state.last_txid = txid;
+            inner.appended_since_snapshot += frame_len;
+            offset = frame_offset + frame_len;
             inner.state.applied_segment = seg_idx;
             inner.state.applied_offset = offset;
             if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
                 meta.len = offset;
             }
         }
-        match outcome.end {
+        match scan_end {
             crate::segment::ScanEnd::Eof => {
                 if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
-                    meta.len = outcome.file_len;
+                    meta.len = scan_file_len;
                 }
                 seg_idx += 1;
                 offset = 0;
@@ -202,16 +236,23 @@ fn sync_allocators(inner: &DbInner, group: &mut GroupInner) {
 fn apply_peer_frame(
     shared: &DbShared,
     inner: &mut DbInner,
-    frame: &crate::segment::ScannedFrame,
+    frame: crate::segment::ScannedFrame,
     seg_idx: usize,
 ) -> Result<()> {
     use crate::codec::frame::OpKind as Kind;
-    for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
+    let crate::segment::ScannedFrame {
+        offset: frame_offset,
+        frame_len,
+        txid: _,
+        ops,
+        locs,
+    } = frame;
+    for (op, loc) in ops.into_iter().zip(locs) {
         let fop = match op.kind {
             Kind::Put | Kind::Delete => FrameOp {
                 old: shared.materialize(&inner.state, op.table_id, &op.key)?,
                 removed: Vec::new(),
-                op: op.clone(),
+                op,
             },
             Kind::DeletePrefix => {
                 let mut removed = Vec::new();
@@ -227,19 +268,11 @@ fn apply_peer_frame(
                 FrameOp {
                     old: None,
                     removed,
-                    op: op.clone(),
+                    op,
                 }
             }
         };
-        super::apply::apply_one(
-            shared,
-            inner,
-            &fop,
-            loc,
-            seg_idx,
-            frame.offset,
-            frame.frame_len,
-        );
+        super::apply::apply_one_owned(shared, inner, fop, loc, seg_idx, frame_offset, frame_len);
     }
     Ok(())
 }
@@ -263,10 +296,7 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     inner.maintainer_restore_head = restore_head;
     shared.cache.clear();
     shared.clear_verified_frames();
-    {
-        let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
-        readers.clear();
-    }
+    shared.clear_segment_readers();
     shared.ensure_segment_readers(&inner.state);
     group.overlay.clear();
     group.new_tables.clear();
@@ -352,6 +382,21 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
             None => Vec::new(),
         };
         maintainer.rebuild(name, Box::new(entries.into_iter()));
+    }
+    // Rebuild the notification-observed sets for the new state.
+    inner.observed_tables.clear();
+    inner.observed_names.clear();
+    let def_names: Vec<String> = inner.table_defs.keys().cloned().collect();
+    for name in &def_names {
+        DbShared::refresh_observed(inner, name);
+    }
+    let custom_names: Vec<String> = inner
+        .maintainers
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &custom_names {
+        DbShared::refresh_observed(inner, name);
     }
     shared.refresh_stamp(inner);
     Ok(())

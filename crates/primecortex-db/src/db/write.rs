@@ -100,7 +100,15 @@ impl Db {
                 return Err($e);
             }};
         }
-        if let Err(e) = super::catch_up::catch_up_inner(shared, &mut inner, &mut group) {
+        if group.file_held && group.caught_up_in_flock {
+            // Already synced with the on-disk log during this
+            // file-lock tenure; no peer can have committed since.
+        } else if group.file_held && shared.seq_matches_seen() {
+            // The shared sequence still matches our applied state:
+            // no peer commit or layout change landed since the
+            // last sync, so the disk checks are a no-op.
+            group.caught_up_in_flock = true;
+        } else if let Err(e) = super::catch_up::catch_up_inner(shared, &mut inner, &mut group) {
             abort!(e)
         }
         if group.next_table_id < inner.state.next_table_id {
@@ -169,8 +177,11 @@ impl Db {
                 completed: Some(sender),
             });
             group.est_bytes += est;
-            for (key, value) in own_overlay {
-                group.overlay.insert(key, (generation, value));
+            for (tid, entries) in own_overlay {
+                let group_entries = group.overlay.entry(tid).or_default();
+                for (key, value) in entries {
+                    group_entries.insert(key, (generation, value));
+                }
             }
             for (id, name) in new_tables {
                 group.new_tables.push((id, name, generation));
@@ -284,7 +295,8 @@ impl Db {
                     .rebuild(&def.name, Box::new(entries.into_iter()));
             }
         }
-        inner.table_defs.insert(def.name.clone(), def);
+        inner.table_defs.insert(name.clone(), def);
+        DbShared::refresh_observed(&mut inner, &name);
         Ok(())
     }
 
@@ -322,6 +334,7 @@ impl Db {
             maintainer.rebuild(table, Box::new(entries.into_iter()));
         }
         inner.maintainers.push((table.to_string(), maintainer));
+        DbShared::refresh_observed(&mut inner, table);
         Ok(())
     }
 

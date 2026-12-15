@@ -23,7 +23,12 @@ pub(crate) struct DocEntry {
     pub(crate) live: bool,
 }
 
-/// The inverted index for one table.
+/// The inverted index for one table. `docs` is a dense array
+/// indexed by doc sequence (`docs[seq]`, length `next_seq` with
+/// `None` only for gaps a restored snapshot may carry): sequences
+/// are allocated monotonically and never reused, so query-time
+/// doc length/liveness/key lookups are O(1) array accesses
+/// instead of tree descents per posting.
 pub(crate) struct FtsTable {
     extract: super::FtsExtractFn,
     pub(crate) terms: BTreeMap<String, Vec<Posting>>,
@@ -31,7 +36,7 @@ pub(crate) struct FtsTable {
     /// flags so compaction checks are O(1) instead of rescanning the
     /// whole posting list on every delete.
     pub(crate) tombstone_counts: HashMap<String, u64>,
-    pub(crate) docs: BTreeMap<u32, DocEntry>,
+    pub(crate) docs: Vec<Option<DocEntry>>,
     pub(crate) key_to_seq: HashMap<Vec<u8>, u32>,
     pub(crate) next_seq: u32,
     pub(crate) total_len: u64,
@@ -53,7 +58,7 @@ impl FtsTable {
             extract,
             terms: BTreeMap::new(),
             tombstone_counts: HashMap::new(),
-            docs: BTreeMap::new(),
+            docs: Vec::new(),
             key_to_seq: HashMap::new(),
             next_seq: 0,
             total_len: 0,
@@ -72,7 +77,7 @@ impl FtsTable {
         for (term, postings) in &self.terms {
             bytes += (term.len() + 24 + postings.len() * 12) as u64;
         }
-        for entry in self.docs.values() {
+        for entry in self.docs.iter().flatten() {
             bytes += (entry.key.len() + 24) as u64;
         }
         bytes += (self.key_to_seq.len() * 16) as u64;
@@ -128,7 +133,11 @@ impl FtsTable {
                         .collect();
                     self.tombstone_terms(seq, old_terms);
                 }
-                match self.docs.get_mut(&seq) {
+                match self
+                    .docs
+                    .get_mut(seq as usize)
+                    .and_then(|slot| slot.as_mut())
+                {
                     Some(entry) => {
                         if entry.live {
                             self.total_len -= u64::from(entry.len);
@@ -139,14 +148,12 @@ impl FtsTable {
                         entry.len = doc_len;
                     }
                     None => {
-                        self.docs.insert(
-                            seq,
-                            DocEntry {
-                                key: key.to_vec(),
-                                len: doc_len,
-                                live: true,
-                            },
-                        );
+                        self.docs.resize_with((seq as usize) + 1, || None);
+                        self.docs[seq as usize] = Some(DocEntry {
+                            key: key.to_vec(),
+                            len: doc_len,
+                            live: true,
+                        });
                         self.live_docs += 1;
                     }
                 }
@@ -156,14 +163,13 @@ impl FtsTable {
                 let seq = self.next_seq;
                 self.next_seq = self.next_seq.saturating_add(1);
                 self.key_to_seq.insert(key.to_vec(), seq);
-                self.docs.insert(
-                    seq,
-                    DocEntry {
-                        key: key.to_vec(),
-                        len: doc_len,
-                        live: true,
-                    },
-                );
+                debug_assert_eq!(self.docs.len(), seq as usize);
+                self.docs.resize_with((seq as usize) + 1, || None);
+                self.docs[seq as usize] = Some(DocEntry {
+                    key: key.to_vec(),
+                    len: doc_len,
+                    live: true,
+                });
                 self.live_docs += 1;
                 seq
             }
@@ -212,7 +218,10 @@ impl FtsTable {
         };
         let terms: BTreeSet<String> = term_counts(&(self.extract)(old)).into_keys().collect();
         self.tombstone_terms(seq, terms);
-        if let Some(entry) = self.docs.get_mut(&seq)
+        if let Some(entry) = self
+            .docs
+            .get_mut(seq as usize)
+            .and_then(|slot| slot.as_mut())
             && entry.live
         {
             entry.live = false;

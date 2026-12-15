@@ -1,5 +1,7 @@
 //! Consistent read view handed to `Db::read` closures.
 
+use std::ops::Bound;
+
 use serde::de::DeserializeOwned;
 
 use super::DbShared;
@@ -68,9 +70,9 @@ impl<'a> ReadView<'a> {
         let mut out = Vec::new();
         if let Some(map) = self.inner.state.data.get(&tid) {
             let range: Box<dyn Iterator<Item = (&Vec<u8>, &ValueRef)>> = if end.is_empty() {
-                Box::new(map.range(start.to_vec()..))
+                Box::new(map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)))
             } else {
-                Box::new(map.range(start.to_vec()..end.to_vec()))
+                Box::new(map.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))))
             };
             for (key, value_ref) in range {
                 out.push((
@@ -90,7 +92,7 @@ impl<'a> ReadView<'a> {
         };
         match self.inner.state.data.get(&tid) {
             Some(map) => map
-                .range(prefix.to_vec()..)
+                .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
                 .take_while(|(key, _)| key.starts_with(prefix))
                 .count(),
             None => 0,
@@ -140,6 +142,26 @@ impl<'a> ReadView<'a> {
             .ok_or_else(|| Error::IndexNotFound(format!("{table}/fts")))
     }
 
+    /// Full-text BM25 search with last-term prefix expansion (see
+    /// [`crate::FtsMaintainer::search_term_prefix`]).
+    pub fn search_text_term_prefix(
+        &self,
+        table: &str,
+        query: &str,
+        mode: crate::fts::FtsMode,
+        prefix: Option<&[u8]>,
+        k: usize,
+        max_expanded_terms: usize,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        if self.table_id(table).is_none() {
+            return Err(Error::TableNotFound(table.to_string()));
+        }
+        self.inner
+            .fts_maintainer
+            .search_term_prefix(table, query, mode, prefix, k, max_expanded_terms)
+            .ok_or_else(|| Error::IndexNotFound(format!("{table}/fts")))
+    }
+
     /// Brute-force cosine vector search: `(primary_key, score)` by
     /// score descending, then key. `prefix` optionally restricts
     /// results to primary keys starting with it. A wrong-dimension or
@@ -163,7 +185,9 @@ impl<'a> ReadView<'a> {
     fn scan_keys(&self, tid: u64, prefix: &[u8], reverse: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = Vec::new();
         if let Some(map) = self.inner.state.data.get(&tid) {
-            for (key, value_ref) in map.range(prefix.to_vec()..) {
+            for (key, value_ref) in
+                map.range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            {
                 if !key.starts_with(prefix) {
                     break;
                 }

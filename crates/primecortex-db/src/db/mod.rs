@@ -12,14 +12,16 @@ pub mod catch_up;
 pub mod commit;
 pub mod read;
 pub mod rotate;
+pub mod seqfile;
 pub mod tx;
+pub mod verify;
 pub mod view;
 pub mod write;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex, RwLock};
 
 pub use tx::Tx;
@@ -70,9 +72,12 @@ pub struct PreparedFrame {
     pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
 }
 
-/// Visible unapplied writes for queued generations:
-/// `(table_id, key) -> (generation, value)`.
-pub type OverlayMap = BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>;
+/// Visible unapplied writes for queued generations, grouped by
+/// table: `table_id -> key -> (generation, value)`. Per-table
+/// inner maps let transaction reads probe with a borrowed key
+/// slice (no owned-key allocation per lookup); hash maps keep
+/// bulk-transaction overlay inserts O(1) instead of tree descents.
+pub type OverlayMap = BTreeMap<u64, HashMap<Vec<u8>, (u64, Option<Vec<u8>>)>>;
 
 /// In-flight group-commit accumulation (writers encode under this lock).
 #[derive(Debug)]
@@ -105,6 +110,16 @@ pub struct GroupInner {
     /// wait on the condvar until this is set, guaranteeing their
     /// catch-up + closure run while no peer can commit.
     pub file_held: bool,
+    /// The last catch-up of this file-lock tenure was deferred (a
+    /// peer generation change could not be reloaded while local
+    /// frames were in flight), so `caught_up_in_flock` stays false
+    /// and readers must not advance their sequence watermark.
+    pub catch_up_deferred: bool,
+    /// State was caught up with the on-disk log during the current
+    /// file-lock tenure and no peer can commit until the tenure
+    /// ends, so later catch-ups in the same tenure can skip the
+    /// manifest/segment checks. Cleared at tenure end.
+    pub caught_up_in_flock: bool,
 }
 
 /// Database state behind the `state` RwLock.
@@ -124,6 +139,17 @@ pub struct DbInner {
     pub vector_maintainer: Arc<crate::vector::VectorMaintainer>,
     /// Custom maintainers by table name.
     pub maintainers: Vec<(String, Arc<dyn Maintainer>)>,
+    /// Table ids with at least one maintainer to notify (a def
+    /// with indexes/FTS/vector, or a custom maintainer). Tables
+    /// absent here skip maintainer notification entirely — the
+    /// common case for plain KV tables. Maintained by
+    /// [`DbShared::refresh_observed`] at registration points.
+    pub observed_tables: std::collections::HashSet<u64>,
+    /// Names of observed tables whose id was not yet known at
+    /// registration time (maintainer registered before the table
+    /// was created); `apply_one` promotes them to
+    /// `observed_tables` on first sight of the id.
+    pub observed_names: std::collections::HashSet<String>,
     /// Registered table definitions (for rebuilds after reload).
     pub table_defs: HashMap<String, TableDef>,
     /// Log bytes appended since the last snapshot this process wrote
@@ -177,8 +203,32 @@ pub struct DbShared {
     pub verified_frames: Mutex<std::collections::HashSet<(usize, u64, u64)>>,
     /// `LOCK` file handle for inter-process locking.
     pub lock_file: File,
-    /// Read handles for segment files, by name.
-    pub seg_readers: Mutex<HashMap<String, File>>,
+    /// Shared commit-sequence mapping (`COMMITSEQ`), when the
+    /// platform/filesystem supports it. `None` disables the fast
+    /// catch-up checks (every read runs the full scan checks).
+    pub(crate) seq_file: Option<seqfile::SeqFile>,
+    /// `(epoch, seq)` pair this handle's applied state is known to
+    /// match; valid only when `seq_seen_valid` is set.
+    pub seq_seen_epoch: AtomicU64,
+    /// `seq` half of the seen pair (see `seq_seen_epoch`).
+    pub seq_seen_seq: AtomicU64,
+    /// Whether the seen pair is meaningful (sequence file present
+    /// and a sync completed since open).
+    pub seq_seen_valid: AtomicBool,
+    /// Cached append handle for the active segment, reused across
+    /// commit generations (name-checked on take: a rotation or
+    /// rollback that changed the active segment reopens instead
+    /// of writing through a stale handle).
+    pub writer_file: Mutex<Option<(String, File)>>,
+    /// Read handles for segment files, indexed by segment position:
+    /// slot `i` serves `state.segments[i]` (name-checked on use, so
+    /// a layout change without a clear reopens instead of reading
+    /// the wrong file).
+    pub seg_readers: Mutex<Vec<Option<(String, File)>>>,
+    /// Segment count the reader slots were last ensured for (0 =
+    /// not ensured / just cleared): lets the read path skip the
+    /// reader mutex entirely when slots already cover the state.
+    pub seg_reader_slots: AtomicUsize,
     /// Bytes dropped by recovery during `open` (torn tail or repair).
     pub repaired_bytes: u64,
     /// Commits delayed by the hard-watermark writer throttle.
@@ -304,6 +354,112 @@ impl DbShared {
         inner.manifest_stamp = manifest_stamp_of(&self.dir);
     }
 
+    /// Current `(epoch, seq)` pair from the shared sequence file.
+    pub(crate) fn seq_snapshot(&self) -> Option<(u64, u64)> {
+        self.seq_file.as_ref().map(seqfile::SeqFile::load)
+    }
+
+    /// Take the cached append handle for `segment_name`, opening a
+    /// fresh one when the cache holds a different segment (or
+    /// nothing). The leader stores it back via
+    /// [`Self::store_append_handle`] on success.
+    pub(crate) fn take_append_handle(&self, segment_name: &str) -> Result<File> {
+        let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.take() {
+            Some((name, file)) if name == segment_name => Ok(file),
+            _ => Ok(std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.dir.join(segment_name))?),
+        }
+    }
+
+    /// Return an append handle to the cache for the next generation.
+    pub(crate) fn store_append_handle(&self, segment_name: String, file: File) {
+        let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some((segment_name, file));
+    }
+
+    /// Whether applied state is known to match the shared sequence
+    /// (no peer commit or layout change since the last sync): the
+    /// read fast path. False when sequence support is absent.
+    pub(crate) fn seq_matches_seen(&self) -> bool {
+        if !self
+            .seq_seen_valid
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        match self.seq_snapshot() {
+            Some((epoch, seq)) => {
+                epoch
+                    == self
+                        .seq_seen_epoch
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    && seq == self.seq_seen_seq.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            None => false,
+        }
+    }
+
+    /// Record the sequence pair applied state now matches.
+    pub(crate) fn seq_mark_seen(&self, epoch: u64, seq: u64) {
+        self.seq_seen_epoch
+            .store(epoch, std::sync::atomic::Ordering::Relaxed);
+        self.seq_seen_seq
+            .store(seq, std::sync::atomic::Ordering::Relaxed);
+        self.seq_seen_valid
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Forget the seen pair (next check runs the full catch-up).
+    pub(crate) fn seq_invalidate(&self) {
+        self.seq_seen_valid
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Publish a just-applied commit generation: `seq` becomes
+    /// `last_txid`, epoch unchanged. Caller holds the file lock.
+    pub(crate) fn note_commit_seq(&self, last_txid: u64) {
+        if let Some(file) = &self.seq_file {
+            let (epoch, _) = file.load();
+            file.store(epoch, last_txid);
+            self.seq_mark_seen(epoch, last_txid);
+        }
+    }
+
+    /// Publish a layout change that stores a new MANIFEST without
+    /// a commit advancing `seq` (compaction, snapshot record,
+    /// rotation, rollback): advance the epoch. Caller holds the
+    /// file lock.
+    pub(crate) fn note_epoch_bump(&self, seq: u64) {
+        if let Some(file) = &self.seq_file {
+            let pair = file.bump_epoch(seq);
+            self.seq_mark_seen(pair.0, pair.1);
+        }
+    }
+
+    /// Recompute whether `table` needs maintainer notification
+    /// (its def has indexes/FTS/vector, or a custom maintainer is
+    /// registered) and update the observed sets. Called at every
+    /// registration point (define, add_maintainer, reload).
+    pub(crate) fn refresh_observed(inner: &mut DbInner, table: &str) {
+        let has_def = inner.table_defs.get(table).is_some_and(|def| {
+            !def.indexes.is_empty() || def.fts.is_some() || def.vector.is_some()
+        });
+        let has_custom = inner.maintainers.iter().any(|(name, _)| name == table);
+        if has_def || has_custom {
+            inner.observed_names.insert(table.to_string());
+            if let Some(id) = inner.state.table_id(table) {
+                inner.observed_tables.insert(id);
+            }
+        } else {
+            inner.observed_names.remove(table);
+            if let Some(id) = inner.state.table_id(table) {
+                inner.observed_tables.remove(&id);
+            }
+        }
+    }
+
     /// Ordinal of a maintainer among those registered for `table`
     /// (registration order), matching snapshot blob ordinals.
     pub(crate) fn maintainer_ordinal(inner: &DbInner, table: &str) -> u64 {
@@ -387,14 +543,34 @@ impl DbShared {
     /// the unlinked file readable, and on Windows the delete fails
     /// while held open and lands in the trash list instead.
     pub(crate) fn ensure_segment_readers(&self, state: &State) {
+        if self
+            .seg_reader_slots
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == state.segments.len()
+        {
+            return;
+        }
         let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
-        for meta in &state.segments {
-            if !readers.contains_key(&meta.name)
-                && let Ok(file) = File::open(self.dir.join(&meta.name))
-            {
-                readers.insert(meta.name.clone(), file);
+        readers.resize_with(state.segments.len(), || None);
+        for (idx, meta) in state.segments.iter().enumerate() {
+            let slot = &mut readers[idx];
+            let fresh = slot.as_ref().is_none_or(|(name, _)| name != &meta.name);
+            if fresh && let Ok(file) = File::open(self.dir.join(&meta.name)) {
+                *slot = Some((meta.name.clone(), file));
             }
         }
+        self.seg_reader_slots
+            .store(state.segments.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Drop all cached segment readers and mark them unensured
+    /// (segment layout changed meaning).
+    pub(crate) fn clear_segment_readers(&self) {
+        let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        readers.clear();
+        drop(readers);
+        self.seg_reader_slots
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this frame's CRC was already verified by this process.
@@ -430,7 +606,14 @@ impl DbShared {
     pub(crate) fn force_catch_up(&self) -> Result<()> {
         let mut group = self.lock_group();
         let mut inner = self.lock_state_write();
-        crate::db::catch_up::catch_up_inner(self, &mut inner, &mut group)
+        let result = crate::db::catch_up::catch_up_inner(self, &mut inner, &mut group);
+        if result.is_ok() {
+            // The watermark relation to the shared sequence is
+            // unclear after a forced reload; the next read takes
+            // the full path once and re-marks it.
+            self.seq_invalidate();
+        }
+        result
     }
 }
 
@@ -448,9 +631,18 @@ impl Db {
             .create(true)
             .truncate(false)
             .open(dir.join("LOCK"))?;
-        let outcome = {
+        let seq_file = seqfile::SeqFile::open(&dir);
+        let (outcome, seq_seen) = {
             let _guard = ExclusiveLock::acquire(&lock_file)?;
-            crate::recovery::load(&dir, &options, true)?
+            let outcome = crate::recovery::load(&dir, &options, true)?;
+            // Reset the shared sequence from the recovered head
+            // while still holding the exclusive lock: peers that
+            // were mid-read see an epoch mismatch and take the
+            // full catch-up path.
+            let seen = seq_file
+                .as_ref()
+                .map(|file| file.reset(outcome.state.last_txid));
+            (outcome, seen)
         };
         let stamp = manifest_stamp_of(&dir);
         let restore_head = if outcome.snapshot_size > 0 {
@@ -471,6 +663,8 @@ impl Db {
                 leader_active: false,
                 generation_open: false,
                 file_held: false,
+                catch_up_deferred: false,
+                caught_up_in_flock: false,
             }),
             state: RwLock::new(DbInner {
                 state: outcome.state,
@@ -480,6 +674,8 @@ impl Db {
                 fts_maintainer: Arc::new(crate::fts::FtsMaintainer::new()),
                 vector_maintainer: Arc::new(crate::vector::VectorMaintainer::new()),
                 maintainers: Vec::new(),
+                observed_tables: std::collections::HashSet::new(),
+                observed_names: std::collections::HashSet::new(),
                 table_defs: HashMap::new(),
                 appended_since_snapshot: outcome.bytes_since_snapshot,
                 last_snapshot_size: outcome.snapshot_size,
@@ -494,7 +690,13 @@ impl Db {
             gen_cond: std::sync::Condvar::new(),
             cache: ShardedCache::new(options.cache_bytes),
             verified_frames: Mutex::new(std::collections::HashSet::new()),
-            seg_readers: Mutex::new(HashMap::new()),
+            seq_file,
+            seq_seen_epoch: AtomicU64::new(seq_seen.map_or(0, |(epoch, _)| epoch)),
+            seq_seen_seq: AtomicU64::new(seq_seen.map_or(0, |(_, seq)| seq)),
+            seq_seen_valid: AtomicBool::new(seq_seen.is_some()),
+            writer_file: Mutex::new(None),
+            seg_readers: Mutex::new(Vec::new()),
+            seg_reader_slots: AtomicUsize::new(0),
             repaired_bytes: outcome.repaired_bytes,
             throttled_commits: AtomicU64::new(0),
             compactions: AtomicU64::new(0),

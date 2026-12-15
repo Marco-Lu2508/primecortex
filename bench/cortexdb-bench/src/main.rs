@@ -14,7 +14,8 @@ use cortexdb_bench::ctx::Ctx;
 use cortexdb_bench::ctx::append_jsonl;
 use cortexdb_bench::metrics::load1;
 use cortexdb_bench::{
-    BenchResult, bench_contention, bench_fts, bench_open, bench_read, bench_single, selfcheck,
+    BenchResult, bench_contention, bench_fts, bench_open, bench_read, bench_scan, bench_single,
+    selfcheck,
 };
 use serde_json::json;
 
@@ -42,14 +43,16 @@ fn real_main() -> BenchResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let self_check = args.iter().any(|a| a == "--self-check");
     let mut out: Option<PathBuf> = None;
+    let mut only: Option<String> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--out" => out = iter.next().map(PathBuf::from),
+            "--only" => only = iter.next().map(|s| s.to_string()),
             "--self-check" => {}
             other => {
                 return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
-                    "unknown argument {other} (usage: --self-check | --out PATH)"
+                    "unknown argument {other} (usage: --self-check | --out PATH | --only GROUP)"
                 )));
             }
         }
@@ -66,11 +69,27 @@ fn real_main() -> BenchResult<()> {
     let _ = std::fs::remove_file(&out_path);
     append_jsonl(&out_path, &meta_line())?;
     let mut ctx = Ctx::new(&base)?;
-    bench_single::run(&mut ctx)?;
-    bench_read::run(&mut ctx)?;
-    bench_fts::run(&mut ctx)?;
-    bench_open::run(&mut ctx)?;
-    bench_contention::run(&mut ctx)?;
+    match only.as_deref() {
+        None => {
+            bench_single::run(&mut ctx)?;
+            bench_read::run(&mut ctx)?;
+            bench_fts::run(&mut ctx)?;
+            bench_open::run(&mut ctx)?;
+            bench_contention::run(&mut ctx)?;
+        }
+        Some("single") => bench_single::run_single(&mut ctx)?,
+        Some("bulk") => bench_single::run_bulk_only(&mut ctx)?,
+        Some("gets") => bench_read::run_gets(&mut ctx)?,
+        Some("scan") => bench_scan::run(&mut ctx)?,
+        Some("fts") => bench_fts::run(&mut ctx)?,
+        Some("open") => bench_open::run(&mut ctx)?,
+        Some("contention") => bench_contention::run(&mut ctx)?,
+        Some(other) => {
+            return Err(Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                "unknown --only group {other} (single|bulk|gets|scan|fts|open|contention)"
+            )));
+        }
+    }
     for row in &ctx.rows {
         append_jsonl(&out_path, &row.to_json())?;
     }

@@ -105,6 +105,77 @@ pub struct OpLoc {
     pub record_len: u64,
 }
 
+/// Borrowed view of one op for encoding without cloning key/value
+/// payloads (the commit leader encodes from `FrameOp`s directly).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpRef<'a> {
+    /// Operation kind.
+    pub kind: OpKind,
+    /// Numeric table id.
+    pub table_id: u64,
+    /// Raw key bytes.
+    pub key: &'a [u8],
+    /// Value bytes; present iff `kind == Put`.
+    pub value: Option<&'a [u8]>,
+}
+
+/// Encode one transaction frame from borrowed ops, appending it to
+/// `out` and returning per-op locations. See [`encode_frame_into`].
+pub(crate) fn encode_frame_into_iter<'a>(
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+    txid: u64,
+    op_count: usize,
+    ops: impl Iterator<Item = OpRef<'a>>,
+) -> Result<Vec<OpLoc>> {
+    scratch.clear();
+    // Encode the payload directly into `out` behind a 12-byte
+    // header placeholder (backpatched below once the length and
+    // CRC are known), avoiding a staging copy of every payload.
+    let header_start = out.len();
+    out.extend_from_slice(&[0u8; 12]);
+    let payload_start = out.len();
+    out.extend_from_slice(&txid.to_le_bytes());
+    encode_u64(op_count as u64, out);
+    let mut locs = Vec::with_capacity(op_count);
+    for op in ops {
+        let record_start = out.len() - payload_start;
+        out.push(op.kind as u8);
+        encode_u64(op.table_id, out);
+        encode_u64(op.key.len() as u64, out);
+        out.extend_from_slice(op.key);
+        let value_offset = match (op.kind, op.value) {
+            (OpKind::Put, Some(value)) => {
+                encode_u64(value.len() as u64, out);
+                let at = (out.len() - payload_start) as u64;
+                out.extend_from_slice(value);
+                Some(at)
+            }
+            (OpKind::Put, None) => {
+                return Err(Error::Codec("put op without value".into()));
+            }
+            _ => None,
+        };
+        locs.push(OpLoc {
+            value_offset,
+            record_len: (out.len() - payload_start - record_start) as u64,
+        });
+    }
+    let payload_len = out.len() - payload_start;
+    let payload_len_u32 =
+        u32::try_from(payload_len).map_err(|_| Error::Codec("frame payload too large".into()))?;
+    let len_bytes = payload_len_u32.to_le_bytes();
+    out[header_start + 4..header_start + 8].copy_from_slice(&len_bytes);
+    // CRC covers payload_len ‖ payload (the placeholder CRC slot
+    // between them is not part of the covered bytes).
+    let mut hasher = super::crc::Crc32c::new();
+    hasher.update(&out[header_start + 4..header_start + 8]);
+    hasher.update(&out[header_start + 12..]);
+    out[header_start..header_start + 4].copy_from_slice(&MAGIC);
+    out[header_start + 8..header_start + 12].copy_from_slice(&hasher.finish().to_le_bytes());
+    Ok(locs)
+}
+
 /// Encode one transaction frame, appending it to `out` (the caller's
 /// reusable encode buffer) and returning per-op locations (offsets
 /// relative to the payload start). `scratch` is a reusable payload
@@ -116,44 +187,18 @@ pub fn encode_frame_into(
     txid: u64,
     ops: &[Op],
 ) -> Result<Vec<OpLoc>> {
-    scratch.clear();
-    scratch.extend_from_slice(&txid.to_le_bytes());
-    encode_u64(ops.len() as u64, scratch);
-    let mut locs = Vec::with_capacity(ops.len());
-    for op in ops {
-        let record_start = scratch.len();
-        scratch.push(op.kind as u8);
-        encode_u64(op.table_id, scratch);
-        encode_u64(op.key.len() as u64, scratch);
-        scratch.extend_from_slice(&op.key);
-        let value_offset = match (&op.kind, &op.value) {
-            (OpKind::Put, Some(value)) => {
-                encode_u64(value.len() as u64, scratch);
-                let at = scratch.len() as u64;
-                scratch.extend_from_slice(value);
-                Some(at)
-            }
-            (OpKind::Put, None) => {
-                return Err(Error::Codec("put op without value".into()));
-            }
-            _ => None,
-        };
-        locs.push(OpLoc {
-            value_offset,
-            record_len: (scratch.len() - record_start) as u64,
-        });
-    }
-    let payload_len =
-        u32::try_from(scratch.len()).map_err(|_| Error::Codec("frame payload too large".into()))?;
-    let len_bytes = payload_len.to_le_bytes();
-    let mut hasher = super::crc::Crc32c::new();
-    hasher.update(&len_bytes);
-    hasher.update(scratch);
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&len_bytes);
-    out.extend_from_slice(&hasher.finish().to_le_bytes());
-    out.extend_from_slice(scratch);
-    Ok(locs)
+    encode_frame_into_iter(
+        out,
+        scratch,
+        txid,
+        ops.len(),
+        ops.iter().map(|op| OpRef {
+            kind: op.kind,
+            table_id: op.table_id,
+            key: &op.key,
+            value: op.value.as_deref(),
+        }),
+    )
 }
 
 /// Encode one transaction frame into a fresh buffer.

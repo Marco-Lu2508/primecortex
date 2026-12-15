@@ -52,14 +52,20 @@ fn order(rep: u32) -> [Pair; 3] {
     }
 }
 
-/// Run rows (a) and (b) for every value size.
+/// Run rows (a) and (b) for every value size, then the bulk row.
 pub fn run(ctx: &mut Ctx) -> BenchResult<()> {
+    run_single(ctx)?;
+    run_bulk(ctx)
+}
+
+/// Rows (a)/(b) only (profiling subsets via `--only single`).
+pub fn run_single(ctx: &mut Ctx) -> BenchResult<()> {
     warmup(ctx)?;
     for &size in &VALUE_SIZES {
         run_pair(ctx, size, Durability::Full, "FULL", full_puts(size))?;
         run_pair(ctx, size, Durability::Normal, "NORMAL", normal_puts(size))?;
     }
-    run_bulk(ctx)
+    Ok(())
 }
 
 fn run_pair(
@@ -188,6 +194,12 @@ fn warmup(ctx: &Ctx) -> BenchResult<()> {
         let _ = std::fs::remove_dir_all(&dir);
     }
     Ok(())
+}
+
+/// Run the one-transaction bulk row only (`--only bulk`).
+pub fn run_bulk_only(ctx: &mut Ctx) -> BenchResult<()> {
+    warmup(ctx)?;
+    run_bulk(ctx)
 }
 
 fn run_bulk(ctx: &mut Ctx) -> BenchResult<()> {

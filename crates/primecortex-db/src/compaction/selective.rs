@@ -163,11 +163,7 @@ pub(crate) fn selective_locked(
     inner.manifest = new_manifest;
     shared.cache.clear();
     shared.clear_verified_frames();
-    shared
-        .seg_readers
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    shared.clear_segment_readers();
     shared.ensure_segment_readers(&inner.state);
     inner.last_snapshot_size = snap_bytes.len() as u64;
     inner.appended_since_snapshot = 0;
@@ -196,6 +192,9 @@ pub(crate) fn selective_locked(
         let _ = inner.manifest.store(dir, hook);
         shared.refresh_stamp(inner);
     }
+    // Generation swapped: peers must reload instead of trusting
+    // their mirrored segment list.
+    shared.note_epoch_bump(inner.state.last_txid);
     Ok(())
 }
 

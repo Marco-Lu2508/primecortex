@@ -143,6 +143,7 @@ pub(crate) fn retry_trash_persist(shared: &DbShared, inner: &mut DbInner) -> Vec
         inner.manifest.trash = trash.clone();
         let _ = inner.manifest.store(&shared.dir, shared.hook());
         shared.refresh_stamp(inner);
+        shared.note_epoch_bump(inner.state.last_txid);
     }
     trash
 }
@@ -215,6 +216,9 @@ pub(crate) fn write_snapshot_locked(shared: &DbShared, inner: &mut DbInner) -> R
         .snapshots_taken
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     shared.refresh_stamp(inner);
+    // The MANIFEST changed without a commit advancing the
+    // sequence: peers must not trust their mirrored snapshot name.
+    shared.note_epoch_bump(inner.state.last_txid);
     Ok(())
 }
 
@@ -254,6 +258,20 @@ pub(crate) fn compact_db(db: &Db) -> Result<()> {
 pub(crate) fn maybe_maintain(db: &Db) -> Result<()> {
     let shared = db.shared_ref();
     if !shared.options.auto_compact {
+        return Ok(());
+    }
+    // Fast path: decide from the local applied state, without the
+    // file lock. Maintenance not due locally costs one read-lock
+    // snapshot check per commit instead of a lock + catch-up
+    // round trip. A peer commit that makes maintenance due is
+    // picked up by the next local commit, whose Phase B catch-up
+    // refreshed this state first.
+    let due = {
+        let inner = shared.lock_state_read();
+        snapshot_due(&inner, &shared.options)
+            || !plan_selective(&inner.state, &shared.options).is_empty()
+    };
+    if !due {
         return Ok(());
     }
     let _admin = shared.lock_admin();

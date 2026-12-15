@@ -130,27 +130,24 @@ pub(super) fn replay_scanned(
     }
     let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
     let mut tail = tail;
-    for frame in &outcome.frames[..apply_count] {
-        for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
+    // Consume the scanned ops: apply moves keys/values into the
+    // index instead of cloning them out of the frame buffers.
+    for frame in outcome.frames.into_iter().take(apply_count) {
+        let crate::segment::ScannedFrame {
+            offset: frame_offset,
+            frame_len,
+            txid,
+            ops,
+            locs,
+        } = frame;
+        for (op, loc) in ops.into_iter().zip(locs) {
             if let Some(tail) = tail.as_deref_mut() {
-                tail.push(state.capture_op(
-                    dir,
-                    op.table_id,
-                    op.kind,
-                    &op.key,
-                    op.value.clone(),
-                )?);
+                let new_value = op.value.clone();
+                tail.push(state.capture_op(dir, op.table_id, op.kind, &op.key, new_value)?);
             }
-            state.apply_op(
-                op,
-                loc,
-                idx,
-                frame.offset,
-                frame.frame_len,
-                options.inline_max,
-            );
+            state.apply_op_owned(op, &loc, idx, frame_offset, frame_len, options.inline_max);
         }
-        state.last_txid = frame.txid;
+        state.last_txid = txid;
     }
     if bad_at.is_none() && violation_at.is_none() {
         state.segments[idx].len = valid_len;

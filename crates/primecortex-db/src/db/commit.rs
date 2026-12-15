@@ -12,13 +12,12 @@
 //! A frame never straddles segment rotation (rotate before writing;
 //! oversized frames get their own segment).
 
-use std::fs::{File, OpenOptions};
 use std::io::Write;
 
-use super::apply::apply_one;
+use super::apply::apply_one_owned;
 use super::rotate::{rollback, rotate};
-use super::{Db, DbShared, GroupInner, PreparedFrame};
-use crate::codec::frame::encode_frame_into;
+use super::{Db, DbShared, GroupInner, OverlayMap, PreparedFrame};
+use crate::codec::frame::{OpRef, encode_frame_into_iter};
 use crate::error::{Error, Result};
 use crate::options::Durability;
 
@@ -37,6 +36,8 @@ pub(crate) fn end_generation(shared: &DbShared, group: &mut GroupInner) {
     group.leader_active = false;
     group.generation_open = false;
     group.file_held = false;
+    group.caught_up_in_flock = false;
+    group.catch_up_deferred = false;
     let _ = shared.lock_file.unlock();
     shared.gen_cond.notify_all();
 }
@@ -79,10 +80,13 @@ pub(crate) fn abort_if_generator(
     }
 }
 
-fn open_append(shared: &DbShared, segment_name: &str) -> Result<File> {
-    Ok(OpenOptions::new()
-        .append(true)
-        .open(shared.dir.join(segment_name))?)
+/// Drop one generation's overlay contributions (applied or rolled
+/// back), pruning per-table maps that become empty.
+fn retain_overlay_generation(overlay: &mut OverlayMap, generation: u64) {
+    overlay.retain(|_, entries| {
+        entries.retain(|_, (g, _)| *g != generation);
+        !entries.is_empty()
+    });
 }
 
 fn fail_frames(frames: &mut [PreparedFrame], message: &str) {
@@ -137,16 +141,40 @@ fn encode_generation(
     frames: &mut [PreparedFrame],
 ) -> Result<()> {
     let mut group = shared.lock_group();
-    let mut inner = shared.lock_state_write();
-    super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
-    let base_txid = inner.state.last_txid + 1;
+    let base_txid = if group.caught_up_in_flock {
+        // Synced during this file-lock tenure (every queued
+        // writer's Phase B caught up before queueing, and no peer
+        // can commit while the lock is held): only the table-id
+        // allocator needs re-syncing here.
+        let inner = shared.lock_state_write();
+        if group.next_table_id < inner.state.next_table_id {
+            group.next_table_id = inner.state.next_table_id;
+        }
+        inner.state.last_txid + 1
+    } else {
+        let mut inner = shared.lock_state_write();
+        super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
+        if group.next_table_id < inner.state.next_table_id {
+            group.next_table_id = inner.state.next_table_id;
+        }
+        inner.state.last_txid + 1
+    };
     write_buf.clear();
     for (idx, frame) in frames.iter_mut().enumerate() {
         let txid = base_txid + idx as u64;
-        let ops_only: Vec<crate::codec::frame::Op> =
-            frame.ops.iter().map(|f| f.op.clone()).collect();
         frame.start = write_buf.len();
-        frame.locs = encode_frame_into(write_buf, scratch, txid, &ops_only)?;
+        frame.locs = encode_frame_into_iter(
+            write_buf,
+            scratch,
+            txid,
+            frame.ops.len(),
+            frame.ops.iter().map(|f| OpRef {
+                kind: f.op.kind,
+                table_id: f.op.table_id,
+                key: &f.op.key,
+                value: f.op.value.as_deref(),
+            }),
+        )?;
         frame.len = write_buf.len() - frame.start;
         frame.txid = txid;
     }
@@ -184,11 +212,21 @@ fn write_and_apply(
     let outcome: Result<()> = (|| {
         let mut cur_seg = start_seg.clone();
         let mut cur_len = start_len;
-        let mut cur_file = open_append(shared, &cur_seg)?;
+        let mut cur_file = shared.take_append_handle(&cur_seg)?;
+        let hook = shared.hook();
+        // Contiguous run of frame bytes in `write_buf` not yet
+        // written (no-hook path batches one write per segment;
+        // with a hook, frames are written one by one exactly as
+        // before so fault injection sees the same calls).
+        let mut run_lo: Option<usize> = None;
+        let mut run_hi = 0usize;
         for frame in frames.iter_mut() {
-            let bytes = &write_buf[frame.start..frame.start + frame.len];
-            if cur_len > 0 && cur_len + bytes.len() as u64 > shared.options.segment_bytes {
-                if let Some(hook) = shared.hook() {
+            let bytes_len = frame.len as u64;
+            if cur_len > 0 && cur_len + bytes_len > shared.options.segment_bytes {
+                if let Some(lo) = run_lo.take() {
+                    cur_file.write_all(&write_buf[lo..run_hi])?;
+                }
+                if let Some(hook) = hook {
                     hook.on_sync(&shared.dir.join(&cur_seg))?;
                 }
                 cur_file.sync_all()?;
@@ -201,20 +239,36 @@ fn write_and_apply(
             }
             frame.seg_name = cur_seg.clone();
             frame.frame_offset = cur_len;
-            if let Some(hook) = shared.hook()
-                && let Some(result) = hook.on_write(&shared.dir.join(&cur_seg), cur_len, bytes)
-            {
-                result?;
+            if let Some(hook) = hook {
+                if let Some(lo) = run_lo.take() {
+                    cur_file.write_all(&write_buf[lo..run_hi])?;
+                }
+                let bytes = &write_buf[frame.start..frame.start + frame.len];
+                if let Some(result) = hook.on_write(&shared.dir.join(&cur_seg), cur_len, bytes) {
+                    result?;
+                }
+                cur_file.write_all(bytes)?;
+            } else {
+                if run_lo.is_none() {
+                    run_lo = Some(frame.start);
+                }
+                run_hi = frame.start + frame.len;
             }
-            cur_file.write_all(bytes)?;
-            cur_len += bytes.len() as u64;
+            cur_len += bytes_len;
+        }
+        if let Some(lo) = run_lo.take() {
+            cur_file.write_all(&write_buf[lo..run_hi])?;
         }
         if shared.options.durability == Durability::Full {
-            if let Some(hook) = shared.hook() {
+            if let Some(hook) = hook {
                 hook.on_sync(&shared.dir.join(&cur_seg))?;
             }
             cur_file.sync_data()?;
         }
+        // Cache the handle for the next generation (the leader is
+        // the only writer thread, and O_APPEND positions each
+        // write at the then-current end of file).
+        shared.store_append_handle(cur_seg, cur_file);
         Ok(())
     })();
     match outcome {
@@ -232,9 +286,7 @@ fn write_and_apply(
                 &created,
             );
             let mut group = shared.lock_group();
-            group
-                .overlay
-                .retain(|_, (old_gen, _)| *old_gen != generation);
+            retain_overlay_generation(&mut group.overlay, generation);
             group
                 .new_tables
                 .retain(|(_, _, old_gen)| *old_gen != generation);
@@ -245,16 +297,19 @@ fn write_and_apply(
 
 /// Apply a written generation to in-memory state and clear its overlay
 /// contributions. Caller holds the file lock + commit serial.
-fn apply_frames(shared: &DbShared, frames: &[PreparedFrame]) {
+fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
     let generation = frames.first().map(|f| f.generation);
     let mut group = shared.lock_group();
     let mut inner = shared.lock_state_write();
-    for frame in frames {
+    for frame in frames.iter_mut() {
         let Some(&seg_idx) = inner.state.seg_index.get(&frame.seg_name) else {
             continue;
         };
-        for (fop, loc) in frame.ops.iter().zip(frame.locs.iter()) {
-            apply_one(
+        // Drain ops: apply moves keys/values into the index
+        // instead of cloning them a second time.
+        let ops = std::mem::take(&mut frame.ops);
+        for (fop, loc) in ops.into_iter().zip(frame.locs.iter().copied()) {
+            apply_one_owned(
                 shared,
                 &mut inner,
                 fop,
@@ -274,7 +329,12 @@ fn apply_frames(shared: &DbShared, frames: &[PreparedFrame]) {
         }
     }
     if let Some(gen_id) = generation {
-        group.overlay.retain(|_, (old, _)| *old != gen_id);
+        retain_overlay_generation(&mut group.overlay, gen_id);
         group.new_tables.retain(|(_, _, old)| *old != gen_id);
     }
+    // Publish before the generation's writers are released (the
+    // leader signals completions after this, still under the file
+    // lock): any peer reader that observes the new sequence and
+    // catches up will find these frames complete on disk.
+    shared.note_commit_seq(inner.state.last_txid);
 }

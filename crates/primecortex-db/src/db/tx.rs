@@ -1,7 +1,8 @@
 //! Transaction closure handle: reads see own writes, queued
 //! generations, then applied state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use super::{DbShared, FrameOp, OverlayMap, validate_table_name};
@@ -19,7 +20,7 @@ pub struct Tx<'a> {
     pub(crate) group_overlay: &'a OverlayMap,
     pub(crate) group_new_tables: &'a [(u64, String, u64)],
     pub(crate) next_table_id: &'a mut u64,
-    pub(crate) own_overlay: BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>>,
+    pub(crate) own_overlay: BTreeMap<u64, HashMap<Vec<u8>, Option<Vec<u8>>>>,
     pub(crate) ops: Vec<FrameOp>,
     pub(crate) new_tables: Vec<(u64, String)>,
     pub(crate) index_maintainer: Arc<IndexMaintainer>,
@@ -56,13 +57,28 @@ impl<'a> Tx<'a> {
     }
 
     fn visible(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(value) = self.own_overlay.get(&(table_id, key.to_vec())) {
+        if let Some(value) = self
+            .own_overlay
+            .get(&table_id)
+            .and_then(|entries| entries.get(key))
+        {
             return Ok(value.clone());
         }
-        if let Some((_, value)) = self.group_overlay.get(&(table_id, key.to_vec())) {
+        if let Some((_, value)) = self
+            .group_overlay
+            .get(&table_id)
+            .and_then(|entries| entries.get(key))
+        {
             return Ok(value.clone());
         }
         self.shared.materialize(self.state, table_id, key)
+    }
+
+    fn own_put(&mut self, table_id: u64, key: &[u8], value: Option<Vec<u8>>) {
+        self.own_overlay
+            .entry(table_id)
+            .or_default()
+            .insert(key.to_vec(), value);
     }
 
     /// Fetch the visible value for `(table, key)`.
@@ -77,8 +93,7 @@ impl<'a> Tx<'a> {
     pub fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
         let tid = self.ensure_table(table)?;
         let old = self.visible(tid, key)?;
-        self.own_overlay
-            .insert((tid, key.to_vec()), Some(value.to_vec()));
+        self.own_put(tid, key, Some(value.to_vec()));
         self.ops.push(FrameOp {
             op: Op::put(tid, key.to_vec(), value.to_vec()),
             old,
@@ -117,7 +132,7 @@ impl<'a> Tx<'a> {
         };
         let old = self.visible(tid, key)?;
         let existed = old.is_some();
-        self.own_overlay.insert((tid, key.to_vec()), None);
+        self.own_put(tid, key, None);
         if existed {
             self.ops.push(FrameOp {
                 op: Op::delete(tid, key.to_vec()),
@@ -136,20 +151,24 @@ impl<'a> Tx<'a> {
         let mut candidates: BTreeSet<Vec<u8>> = BTreeSet::new();
         if let Some(map) = self.state.data.get(&tid) {
             for (key, _) in map
-                .range(prefix.to_vec()..)
+                .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
                 .take_while(|(k, _)| k.starts_with(prefix))
             {
                 candidates.insert(key.clone());
             }
         }
-        for ((owner, key), (_, value)) in self.group_overlay.iter() {
-            if *owner == tid && value.is_some() && key.starts_with(prefix) {
-                candidates.insert(key.clone());
+        if let Some(entries) = self.group_overlay.get(&tid) {
+            for (key, (_, value)) in entries {
+                if value.is_some() && key.starts_with(prefix) {
+                    candidates.insert(key.clone());
+                }
             }
         }
-        for ((owner, key), value) in self.own_overlay.iter() {
-            if *owner == tid && value.is_some() && key.starts_with(prefix) {
-                candidates.insert(key.clone());
+        if let Some(entries) = self.own_overlay.get(&tid) {
+            for (key, value) in entries {
+                if value.is_some() && key.starts_with(prefix) {
+                    candidates.insert(key.clone());
+                }
             }
         }
         let mut removed: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -159,7 +178,7 @@ impl<'a> Tx<'a> {
             }
         }
         for (key, _) in &removed {
-            self.own_overlay.insert((tid, key.clone()), None);
+            self.own_put(tid, key, None);
         }
         let count = removed.len() as u64;
         if count > 0 {
@@ -178,27 +197,31 @@ impl<'a> Tx<'a> {
         let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
         if let Some(map) = self.state.data.get(&tid) {
             for (key, _) in map
-                .range(prefix.to_vec()..)
+                .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
                 .take_while(|(k, _)| k.starts_with(prefix))
             {
                 keys.insert(key.clone());
             }
         }
-        for ((owner, key), (_, value)) in self.group_overlay.iter() {
-            if *owner == tid && key.starts_with(prefix) {
-                if value.is_some() {
-                    keys.insert(key.clone());
-                } else {
-                    keys.remove(key);
+        if let Some(entries) = self.group_overlay.get(&tid) {
+            for (key, (_, value)) in entries {
+                if key.starts_with(prefix) {
+                    if value.is_some() {
+                        keys.insert(key.clone());
+                    } else {
+                        keys.remove(key);
+                    }
                 }
             }
         }
-        for ((owner, key), value) in self.own_overlay.iter() {
-            if *owner == tid && key.starts_with(prefix) {
-                if value.is_some() {
-                    keys.insert(key.clone());
-                } else {
-                    keys.remove(key);
+        if let Some(entries) = self.own_overlay.get(&tid) {
+            for (key, value) in entries {
+                if key.starts_with(prefix) {
+                    if value.is_some() {
+                        keys.insert(key.clone());
+                    } else {
+                        keys.remove(key);
+                    }
                 }
             }
         }
@@ -250,19 +273,23 @@ impl<'a> Tx<'a> {
                 candidates.insert(primary);
             }
         }
-        for ((owner, key), (_, value)) in self.group_overlay.iter() {
-            if *owner == tid && value.is_some() {
-                let visible_now = self.visible(tid, key)?;
-                if let Some(bytes) = visible_now
-                    && extract(&bytes).iter().any(|k| k.starts_with(prefix))
-                {
-                    candidates.insert(key.clone());
+        if let Some(entries) = self.group_overlay.get(&tid) {
+            for (key, (_, value)) in entries {
+                if value.is_some() {
+                    let visible_now = self.visible(tid, key)?;
+                    if let Some(bytes) = visible_now
+                        && extract(&bytes).iter().any(|k| k.starts_with(prefix))
+                    {
+                        candidates.insert(key.clone());
+                    }
                 }
             }
         }
-        for ((owner, key), value) in self.own_overlay.iter() {
-            if *owner == tid && value.is_some() {
-                candidates.insert(key.clone());
+        if let Some(entries) = self.own_overlay.get(&tid) {
+            for (key, value) in entries {
+                if value.is_some() {
+                    candidates.insert(key.clone());
+                }
             }
         }
         let mut hits: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();

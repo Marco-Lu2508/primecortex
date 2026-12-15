@@ -110,7 +110,30 @@ pub fn build_snapshot(
     for tid in table_ids {
         if let Some(map) = state.data.get(&tid) {
             for (key, value_ref) in map {
-                entries.push((tid, key.clone(), value_ref.clone()));
+                // Inline refs with a segment position encode
+                // position-only (kind 1) and load back as file
+                // refs, so store the file form directly instead
+                // of cloning the inline bytes into the snapshot
+                // buffer first (the bulk-write snapshot path).
+                let snap_ref = match value_ref {
+                    ValueRef::Inline {
+                        bytes,
+                        segment,
+                        record_len,
+                        offset,
+                        frame_offset,
+                        frame_len,
+                    } if *frame_len > 0 => ValueRef::File {
+                        segment: *segment,
+                        offset: *offset,
+                        len: bytes.len() as u64,
+                        record_len: *record_len,
+                        frame_offset: *frame_offset,
+                        frame_len: *frame_len,
+                    },
+                    other => other.clone(),
+                };
+                entries.push((tid, key.clone(), snap_ref));
             }
         }
     }
