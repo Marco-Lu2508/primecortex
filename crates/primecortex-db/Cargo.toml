@@ -1,0 +1,19 @@
+[package]
+name = "primecortex-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+authors.workspace = true
+description = "CortexDB: pure-Rust log-structured embedded database (primecortex-db)"
+keywords = ["database", "embedded", "log-structured"]
+categories = ["database-implementations"]
+
+[dependencies]
+# Typed JSON value codec for the Table<V> layer (self-describing values).
+serde.workspace = true
+serde_json.workspace = true
+# Error enum ergonomics for Db errors.
+thiserror.workspace = true

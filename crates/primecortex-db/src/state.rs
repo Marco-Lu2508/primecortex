@@ -1,0 +1,258 @@
+//! In-memory state: ordered per-table indexes over value references.
+//!
+//! `ValueRef::Inline` keeps small values in memory; `File` points at the
+//! value bytes inside a segment frame. Every ref carries its segment index
+//! and encoded record length so per-segment live/dead counters stay exact
+//! enough for stats and (later) compaction triggers.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::codec::frame::{Op, OpKind, OpLoc, HEADER_LEN};
+use crate::segment::SegmentMeta;
+
+/// Table id of the system table mapping names to ids.
+pub const SYSTEM_TABLE_ID: u64 = 0;
+/// Name of the system table.
+pub const SYSTEM_TABLE_NAME: &str = "__tables";
+
+/// Where a value lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueRef {
+    /// Bytes held in memory.
+    Inline {
+        /// The value bytes.
+        bytes: Vec<u8>,
+        /// Index into [`State::segments`].
+        segment: usize,
+        /// Encoded op length in the segment (live accounting).
+        record_len: u64,
+    },
+    /// Bytes held in a segment at a known offset.
+    File {
+        /// Index into [`State::segments`].
+        segment: usize,
+        /// Absolute offset of the value bytes in the segment file.
+        offset: u64,
+        /// Value length in bytes.
+        len: u64,
+        /// Encoded op length in the segment (live accounting).
+        record_len: u64,
+    },
+}
+
+impl ValueRef {
+    /// Segment index this ref's record occupies.
+    #[must_use]
+    pub const fn segment(&self) -> usize {
+        match self {
+            Self::Inline { segment, .. } | Self::File { segment, .. } => *segment,
+        }
+    }
+
+    /// Encoded record length in its segment.
+    #[must_use]
+    pub const fn record_len(&self) -> u64 {
+        match self {
+            Self::Inline { record_len, .. } | Self::File { record_len, .. } => *record_len,
+        }
+    }
+
+    /// Inline bytes, when present.
+    #[must_use]
+    pub fn inline_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Inline { bytes, .. } => Some(bytes),
+            Self::File { .. } => None,
+        }
+    }
+}
+
+/// Full in-memory view of the database at `applied_*`.
+#[derive(Debug)]
+pub struct State {
+    /// Table name → id.
+    pub tables_by_name: HashMap<String, u64>,
+    /// Table id → name.
+    pub tables_by_id: HashMap<u64, String>,
+    /// Per-table ordered key → value-ref maps.
+    pub data: HashMap<u64, BTreeMap<Vec<u8>, ValueRef>>,
+    /// Segments in replay order.
+    pub segments: Vec<SegmentMeta>,
+    /// Segment name → index into `segments`.
+    pub seg_index: HashMap<String, usize>,
+    /// Index of the segment `applied_offset` points into.
+    pub applied_segment: usize,
+    /// Byte offset just past the last applied frame.
+    pub applied_offset: u64,
+    /// Highest transaction id applied (0 before the first commit).
+    pub last_txid: u64,
+    /// Next table id to allocate (0 is the system table).
+    pub next_table_id: u64,
+}
+
+impl State {
+    /// Empty state over the given segment names.
+    #[must_use]
+    pub fn new(segment_names: &[String]) -> Self {
+        let mut state = Self {
+            tables_by_name: HashMap::new(),
+            tables_by_id: HashMap::new(),
+            data: HashMap::new(),
+            segments: Vec::new(),
+            seg_index: HashMap::new(),
+            applied_segment: 0,
+            applied_offset: 0,
+            last_txid: 0,
+            next_table_id: 1,
+        };
+        for name in segment_names {
+            state.register_segment(name.clone());
+        }
+        state
+    }
+
+    /// Append a segment meta and index it.
+    pub fn register_segment(&mut self, name: String) {
+        let idx = self.segments.len();
+        self.seg_index.insert(name.clone(), idx);
+        self.segments.push(SegmentMeta::new(name));
+    }
+
+    /// Rebuild the name → index map after `segments` changed length.
+    pub fn rebuild_seg_index(&mut self) {
+        self.seg_index.clear();
+        for (idx, meta) in self.segments.iter().enumerate() {
+            self.seg_index.insert(meta.name.clone(), idx);
+        }
+    }
+
+    /// Table id for `name`, if registered.
+    #[must_use]
+    pub fn table_id(&self, name: &str) -> Option<u64> {
+        self.tables_by_name.get(name).copied()
+    }
+
+    /// Table name for `id`, if known.
+    #[must_use]
+    pub fn table_name(&self, id: u64) -> Option<&str> {
+        self.tables_by_id.get(&id).map(String::as_str)
+    }
+
+    /// Total number of live keys across all tables (including `__tables`).
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.data.values().map(BTreeMap::len).sum()
+    }
+
+    /// Look up one value reference.
+    #[must_use]
+    pub fn get_ref(&self, table_id: u64, key: &[u8]) -> Option<&ValueRef> {
+        self.data.get(&table_id)?.get(key)
+    }
+
+    fn adjust_live(&mut self, segment: usize, delta: i64) {
+        if let Some(meta) = self.segments.get_mut(segment) {
+            meta.live_bytes = (i64::try_from(meta.live_bytes).unwrap_or(i64::MAX) + delta)
+                .max(0) as u64;
+        }
+    }
+
+    fn make_ref(
+        value: &[u8],
+        loc: &OpLoc,
+        segment: usize,
+        frame_offset: u64,
+        inline_max: usize,
+    ) -> ValueRef {
+        if value.len() <= inline_max {
+            ValueRef::Inline {
+                bytes: value.to_vec(),
+                segment,
+                record_len: loc.record_len,
+            }
+        } else {
+            let value_offset =
+                frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
+            ValueRef::File {
+                segment,
+                offset: value_offset,
+                len: value.len() as u64,
+                record_len: loc.record_len,
+            }
+        }
+    }
+
+    fn remove_key(&mut self, table_id: u64, key: &[u8]) {
+        if let Some(map) = self.data.get_mut(&table_id) {
+            if let Some(old) = map.remove(key) {
+                let (seg, len) = (old.segment(), old.record_len());
+                self.adjust_live(seg, -(len as i64));
+            }
+        }
+    }
+
+    /// Apply one op to the state. `seg_idx`/`frame_offset` locate the op's
+    /// frame; `loc` gives payload-relative value/record locations.
+    /// Maintainer notification is the caller's job (it needs the old value
+    /// bytes materialized before this mutation).
+    pub fn apply_op(
+        &mut self,
+        op: &Op,
+        loc: &OpLoc,
+        seg_idx: usize,
+        frame_offset: u64,
+        inline_max: usize,
+    ) {
+        match op.kind {
+            OpKind::Put => {
+                let Some(value) = &op.value else {
+                    return;
+                };
+                if op.table_id == SYSTEM_TABLE_ID {
+                    self.register_system_entry(&op.key, value);
+                }
+                let new_ref = Self::make_ref(value, loc, seg_idx, frame_offset, inline_max);
+                let map = self.data.entry(op.table_id).or_default();
+                if let Some(old) = map.insert(op.key.clone(), new_ref) {
+                    let (seg, len) = (old.segment(), old.record_len());
+                    self.adjust_live(seg, -(len as i64));
+                }
+                self.adjust_live(seg_idx, loc.record_len as i64);
+            }
+            OpKind::Delete => {
+                self.remove_key(op.table_id, &op.key);
+            }
+            OpKind::DeletePrefix => {
+                let keys: Vec<Vec<u8>> = match self.data.get(&op.table_id) {
+                    Some(map) => map
+                        .keys()
+                        .filter(|k| k.starts_with(&op.key))
+                        .cloned()
+                        .collect(),
+                    None => Vec::new(),
+                };
+                for key in keys {
+                    self.remove_key(op.table_id, &key);
+                }
+            }
+        }
+    }
+
+    fn register_system_entry(&mut self, name_bytes: &[u8], value: &[u8]) {
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return;
+        };
+        if value.len() != 8 {
+            return;
+        }
+        let id = u64::from_le_bytes(value.try_into().unwrap_or_default());
+        if id == SYSTEM_TABLE_ID {
+            return;
+        }
+        self.tables_by_name.insert(name.to_string(), id);
+        self.tables_by_id.insert(id, name.to_string());
+        if id >= self.next_table_id {
+            self.next_table_id = id + 1;
+        }
+    }
+}
