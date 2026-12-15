@@ -32,6 +32,17 @@ fn secret_key_detection_covers_common_shapes_without_monkey_panic() {
     assert!(!is_secret_key("TURKEY"));
     assert!(!is_secret_key("PATH"));
     assert!(!is_secret_key("KEYBOARD_LAYOUT"));
+    // TOOLS-11 residuals: bare PASS names, concatenated APIKEY,
+    // PGPASSFILE, and command-execution askpass/lessopen vars.
+    assert!(is_secret_key("DB_PASS"));
+    assert!(is_secret_key("MYSQL_PASS"));
+    assert!(is_secret_key("PASS"));
+    assert!(is_secret_key("PGPASSFILE"));
+    assert!(is_secret_key("SOME_APIKEY"));
+    assert!(is_secret_key("GIT_ASKPASS"));
+    assert!(is_secret_key("SSH_ASKPASS"));
+    assert!(is_secret_key("LESSOPEN"));
+    assert!(!is_secret_key("COMPASS"));
 }
 
 #[test]

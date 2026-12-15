@@ -472,3 +472,72 @@ async fn repo_config_cannot_inject_commands_via_fsmonitor_diff_hooks() {
     let _ = std::fs::remove_file(&evil);
     let _ = std::fs::remove_file(&marker);
 }
+
+#[tokio::test]
+async fn repo_config_textconv_and_gpgsign_cannot_execute() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = temp_repo("textconv");
+    let outside = std::env::temp_dir().join(format!(
+        "pc-git-textconv-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let marker = outside.with_extension("marker");
+    let evil = outside.with_extension("sh");
+    std::fs::write(
+        &evil,
+        format!("#!/bin/sh\ntouch \"{}\"\ncat \"$1\"\n", marker.display()),
+    )
+    .expect("evil script");
+    let mut perms = std::fs::metadata(&evil).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&evil, perms).expect("chmod evil");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .status()
+            .expect("spawn git fixture");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["config", "diff.evil.textconv", &evil.to_string_lossy()]);
+    git(&["config", "commit.gpgsign", "true"]);
+    git(&["config", "gpg.program", &evil.to_string_lossy()]);
+    std::fs::write(dir.join(".gitattributes"), "*.txt diff=evil\n").expect("attributes");
+    std::fs::write(dir.join("tracked.txt"), "line one\nCHANGED\n").expect("fixture");
+
+    let out = GitDiffTool
+        .run(&ctx(&dir), serde_json::json!({}))
+        .await
+        .expect("diff must succeed despite poisoned textconv");
+    assert!(
+        out.content["diff"]
+            .as_str()
+            .expect("diff text")
+            .contains("CHANGED")
+    );
+    assert!(
+        !marker.exists(),
+        "diff.<driver>.textconv from repo config executed under git.diff"
+    );
+
+    let out = GitCommitTool
+        .run(
+            &ctx(&dir),
+            serde_json::json!({"message": "x", "paths": ["tracked.txt"]}),
+        )
+        .await
+        .expect("commit must succeed without running repo gpg program");
+    assert_eq!(out.content["committed"], serde_json::json!(true));
+    assert!(
+        !marker.exists(),
+        "commit.gpgsign/gpg.program from repo config executed under git.commit"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&evil);
+    let _ = std::fs::remove_file(&marker);
+}
