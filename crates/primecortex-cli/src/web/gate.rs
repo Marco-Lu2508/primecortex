@@ -58,14 +58,16 @@ impl ApprovalMode {
     }
 }
 
+/// One parked approval ask: `(session_id, tool, arguments, responder)`.
+type PendingApproval = (String, String, serde_json::Value, oneshot::Sender<bool>);
+
 /// Approval hub: gated-tool asks park here until the browser (or a
 /// test) answers via `POST /api/sessions/:id/approve`. Each pending
 /// entry remembers its owning session so per-session consumers
 /// (the idle watchdog) do not count other sessions' approvals.
 #[derive(Default)]
 pub struct ApprovalHub {
-    pub(crate) pending:
-        Mutex<HashMap<String, (String, String, serde_json::Value, oneshot::Sender<bool>)>>,
+    pub(crate) pending: Mutex<HashMap<String, PendingApproval>>,
     pub(crate) mode: std::sync::atomic::AtomicU8,
     /// Optional data dir for saved exact-args approvals
     /// (`remember` answers): set from the web builder's data dir.
@@ -456,7 +458,7 @@ mod gate_tests {
         // Plain answer: approved once, nothing saved.
         let (id, rx) = hub.register_with_args("sess-1", "shell.run", args.clone());
         assert!(hub.answer(&id, true));
-        assert_eq!(rx.await.expect("receiver"), true);
+        assert!(rx.await.expect("receiver"));
         assert!(
             !PolicyRuleSet::data_dir_rules_path(&base).exists(),
             "plain yes must not save a rule"
@@ -464,7 +466,7 @@ mod gate_tests {
         // Remembered answer: approved AND exact rule saved.
         let (id, rx) = hub.register_with_args("sess-1", "shell.run", args.clone());
         assert!(hub.answer_remembered(&id, true, true));
-        assert_eq!(rx.await.expect("receiver"), true);
+        assert!(rx.await.expect("receiver"));
         let set = PolicyRuleSet::load_default(Some(&base), None).expect("load saved");
         assert_eq!(set.rules.len(), 1);
         assert_eq!(
@@ -474,7 +476,7 @@ mod gate_tests {
         // Denied+remembered saves nothing.
         let (id, rx) = hub.register_with_args("sess-1", "shell.run", args.clone());
         assert!(hub.answer_remembered(&id, false, true));
-        assert_eq!(rx.await.expect("receiver"), false);
+        assert!(!rx.await.expect("receiver"));
         let set = PolicyRuleSet::load_default(Some(&base), None).expect("reload");
         assert_eq!(set.rules.len(), 1, "denied answer must not save");
         let _ = std::fs::remove_dir_all(&base);
