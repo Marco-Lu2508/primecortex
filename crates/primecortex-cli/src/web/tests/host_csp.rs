@@ -24,7 +24,9 @@ fn fake_state(token: Option<&str>) -> Arc<WebState> {
 }
 
 async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let srv = tokio::spawn(async move {
         let _ = axum::serve(
@@ -39,7 +41,7 @@ async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
 /// H3(a): with `PRIMECORTEX_PUBLIC_URL` set, its host is allowed.
 #[tokio::test]
 async fn public_url_host_joins_allowlist() {
-    let _env_guard = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_guard = super::ENV_LOCK.lock().await;
     unsafe { std::env::set_var("PRIMECORTEX_PUBLIC_URL", "http://primecortex-hub:8765") };
     let (base, abort) = serve(fake_state(None)).await;
     let client = reqwest::Client::new();
@@ -67,7 +69,10 @@ async fn host_421_body_names_host_and_env_var() {
         .expect("send");
     assert_eq!(resp.status(), 421);
     let body = resp.text().await.expect("body");
-    assert!(body.contains("evil.example.com"), "body must name host:\n{body}");
+    assert!(
+        body.contains("evil.example.com"),
+        "body must name host:\n{body}"
+    );
     assert!(
         body.contains("PRIMECORTEX_WEB_ALLOWED_HOSTS"),
         "body must name the env var:\n{body}"
@@ -82,7 +87,11 @@ async fn connect_src_pinned_to_validated_host() {
     let (base, abort) = serve(fake_state(None)).await;
     let authority = base.strip_prefix("http://").expect("base").to_owned();
     let client = reqwest::Client::new();
-    let resp = client.get(format!("{base}/health")).send().await.expect("health");
+    let resp = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .expect("health");
     let csp = resp
         .headers()
         .get("content-security-policy")
@@ -99,8 +108,14 @@ async fn connect_src_pinned_to_validated_host() {
     );
     // No bare any-host scheme tokens: `ws:`/`wss:` as a whole token
     // (followed by space or `;`), as opposed to `ws://<host>`.
-    assert!(!csp.contains(" ws: ") && !csp.contains(" wss: "), "bare ws:\n{csp}");
-    assert!(!csp.contains("ws:;") && !csp.contains("wss:;"), "bare ws:\n{csp}");
+    assert!(
+        !csp.contains(" ws: ") && !csp.contains(" wss: "),
+        "bare ws:\n{csp}"
+    );
+    assert!(
+        !csp.contains("ws:;") && !csp.contains("wss:;"),
+        "bare ws:\n{csp}"
+    );
     assert!(!csp.contains("ws: wss:"), "bare ws pair:\n{csp}");
     abort.abort();
 }

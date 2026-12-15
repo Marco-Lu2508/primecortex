@@ -258,9 +258,9 @@ async fn mcp_add_requires_step_up() {
 
 /// Items 1/10 builder facts: loopback default, unknown host rejected,
 /// default step budget 25 (was 1000 setting), 1 h turn timeout gone.
-#[test]
-fn builder_defaults_are_hardened() {
-    let _env_guard = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+#[tokio::test]
+async fn builder_defaults_are_hardened() {
+    let _env_guard = super::ENV_LOCK.lock().await;
     unsafe {
         std::env::remove_var("PRIMECORTEX_WEB_TURN_IDLE_SECS");
         std::env::remove_var("PRIMECORTEX_WEB_TURN_TIMEOUT_SECS");

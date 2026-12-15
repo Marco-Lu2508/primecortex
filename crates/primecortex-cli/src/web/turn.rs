@@ -731,7 +731,9 @@ where
         if idle_secs > 0 && !approval_waiting && now >= next_deadline {
             return Err(TurnWatchdogError::Stopped(TurnStop::Idle));
         }
-        let wake_in = (started + cap).min(next_deadline).saturating_duration_since(now);
+        let wake_in = (started + cap)
+            .min(next_deadline)
+            .saturating_duration_since(now);
         tokio::select! {
             res = &mut turn_fut => {
                 return res.map_err(TurnWatchdogError::Turn);

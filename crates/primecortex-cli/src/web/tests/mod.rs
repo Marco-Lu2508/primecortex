@@ -10,8 +10,9 @@ pub mod security_limits;
 pub mod security_privileged;
 pub mod turn_watchdog;
 
-/// Serializes tests that mutate process env vars.
-pub(super) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes tests that mutate process env vars (async mutex:
+/// held across awaits in the watchdog scenarios).
+pub(super) static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Test helper: hex HMAC-SHA256 for webhook signature cases.
 pub(super) fn hmac_sha256(secret: &str, msg: &[u8]) -> String {
     use hmac::{Hmac, Mac};

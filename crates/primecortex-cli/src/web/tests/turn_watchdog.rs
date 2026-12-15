@@ -45,7 +45,9 @@ impl TurnRunner for EmitRunner {
         let (n, gap, text) = (self.n, self.gap, self.text.clone());
         Box::pin(async move {
             for i in 0..n {
-                let _ = events.send(TurnUiEvent::TextDelta(format!("chunk-{i}"))).await;
+                let _ = events
+                    .send(TurnUiEvent::TextDelta(format!("chunk-{i}")))
+                    .await;
                 tokio::time::sleep(gap).await;
             }
             Ok(outcome(&text))
@@ -109,11 +111,20 @@ impl TurnRunner for ApprovalWaitRunner {
 
 fn state_with(runner: Arc<dyn TurnRunner>) -> Arc<WebState> {
     let store = Arc::new(SessionStore::in_memory().expect("store"));
-    Arc::new(WebState::new(store, runner, "fake", "m", None::<String>, "/tmp"))
+    Arc::new(WebState::new(
+        store,
+        runner,
+        "fake",
+        "m",
+        None::<String>,
+        "/tmp",
+    ))
 }
 
 async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let srv = tokio::spawn(async move {
         let _ = axum::serve(
@@ -160,7 +171,7 @@ fn clear_watchdog_envs() {
 /// silent, and approval-wait turns under a 1 s idle window / 30 s cap.
 #[tokio::test]
 async fn turn_watchdog_scenarios() {
-    let _env_guard = super::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_guard = super::ENV_LOCK.lock().await;
     let client = reqwest::Client::new();
 
     // 1. Emitting every 100 ms for ~1.2 s: watchdog must not fire.
@@ -175,7 +186,10 @@ async fn turn_watchdog_scenarios() {
         set_watchdog_envs();
         let body = chat_and_collect(&client, &base, id).await;
         clear_watchdog_envs();
-        assert!(body.contains("done-emitting"), "clean finish expected:\n{body}");
+        assert!(
+            body.contains("done-emitting"),
+            "clean finish expected:\n{body}"
+        );
         assert!(!body.contains("idle"), "watchdog must not fire:\n{body}");
         abort.abort();
     }

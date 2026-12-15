@@ -7,7 +7,9 @@
 use super::*;
 
 async fn serve(state: Arc<WebState>) -> (String, tokio::task::AbortHandle) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let srv = tokio::spawn(async move {
         let _ = axum::serve(
@@ -27,7 +29,14 @@ fn fake_state() -> Arc<WebState> {
         Arc::new(ToolRegistry::new()),
         Default::default(),
     ));
-    Arc::new(WebState::new(store, runner, "fake", "m", None::<String>, "/tmp"))
+    Arc::new(WebState::new(
+        store,
+        runner,
+        "fake",
+        "m",
+        None::<String>,
+        "/tmp",
+    ))
 }
 
 /// H1: the reflected-XSS payload must stay escaped inside the JSON
@@ -44,10 +53,7 @@ async fn oauth_callback_escapes_reflected_error_payload() {
     let payload = "</script><script>alert(1)</script>";
     let resp = client
         .get(format!("{base}/api/plugins/oauth/callback"))
-        .query(&[
-            ("error", "x"),
-            ("error_description", payload),
-        ])
+        .query(&[("error", "x"), ("error_description", payload)])
         .send()
         .await
         .expect("callback");
