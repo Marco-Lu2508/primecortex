@@ -10,6 +10,10 @@ pub(crate) struct BrowserSession {
     #[allow(dead_code)]
     pub(crate) proxy: Option<crate::builtins::browser_proxy::ProxyHandle>,
     pub(crate) owner: String,
+    /// Last-used wall-clock millis (session launch or last owned
+    /// access); the idle-TTL reaper drops non-shared sessions that
+    /// pass `BROWSER_SESSION_IDLE_TTL_MS` without use (TOOLS-7).
+    pub(crate) last_used_ms: u64,
     pub(crate) child: Child,
     pub(crate) conn: Arc<CdpConn>,
     pub(crate) debug_port: u16,
@@ -214,6 +218,84 @@ pub(crate) fn sessions_table()
     BROWSER_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Current wall-clock time in epoch millis (0 on clock failure).
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+/// Hard cap on simultaneously registered non-shared browser
+/// sessions (TOOLS-7, mirroring the PTY/REPL 32-session caps): a
+/// looping caller opening fresh session ids must not launch an
+/// unbounded number of Chromium trees. The web-UI `"shared"`
+/// session is exempt (one well-known slot, replaced in place).
+pub(crate) const MAX_BROWSER_SESSIONS: usize = 32;
+
+/// Idle TTL for non-shared browser sessions: unused sessions older
+/// than this are reaped at the next insert (TOOLS-7, like the PTY
+/// 30-minute idle TTL).
+pub(crate) const BROWSER_SESSION_IDLE_TTL_MS: u64 = 30 * 60 * 1000;
+
+fn session_expired(last_used_ms: u64, now: u64) -> bool {
+    now.saturating_sub(last_used_ms) > BROWSER_SESSION_IDLE_TTL_MS
+}
+
+/// Remove expired non-shared sessions from `table`, returning their
+/// arcs for stop-after-unlock. A session whose lock is held (a tool
+/// call is running on it) is treated as active and kept.
+fn drain_expired_sessions(
+    table: &mut HashMap<String, Arc<tokio::sync::Mutex<BrowserSession>>>,
+) -> Vec<Arc<tokio::sync::Mutex<BrowserSession>>> {
+    let now = now_ms();
+    let keys: Vec<String> = table
+        .iter()
+        .filter(|(key, _)| key.as_str() != "shared")
+        .filter_map(|(key, arc)| {
+            arc.try_lock()
+                .ok()
+                .filter(|sess| session_expired(sess.last_used_ms, now))
+                .map(|_| key.clone())
+        })
+        .collect();
+    keys.iter().filter_map(|key| table.remove(key)).collect()
+}
+
+/// Reap idle-expired non-shared browser sessions (TOOLS-7): removes
+/// them from the registry and stops their process trees.
+pub(crate) fn reap_expired_browser_sessions() {
+    let drained = match sessions_table().lock() {
+        Ok(mut table) => drain_expired_sessions(&mut table),
+        Err(poisoned) => drain_expired_sessions(&mut poisoned.into_inner()),
+    };
+    for arc in &drained {
+        stop_session_sync(arc);
+    }
+}
+
+/// Insert a launched session into the registry, enforcing the
+/// session cap (after an expiry reap) for non-shared keys
+/// (TOOLS-7). On failure the caller drops its `Arc`, and the
+/// session's `Drop` stops its Chromium tree.
+pub(crate) fn insert_browser_session(
+    key: &str,
+    arc: Arc<tokio::sync::Mutex<BrowserSession>>,
+) -> Result<()> {
+    reap_expired_browser_sessions();
+    let mut table = sessions_table()
+        .lock()
+        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
+    if key != "shared" && !table.contains_key(key) && table.len() >= MAX_BROWSER_SESSIONS {
+        return Err(PrimeCortexError::Tool(format!(
+            "browser session limit reached ({MAX_BROWSER_SESSIONS} live sessions); \
+             close one with browser.close before opening another"
+        )));
+    }
+    table.insert(key.to_owned(), arc);
+    Ok(())
+}
+
 pub(crate) fn session_key(ctx: &ToolContext, args: &serde_json::Value) -> String {
     optional_string(args, "session")
         .ok()
@@ -222,31 +304,42 @@ pub(crate) fn session_key(ctx: &ToolContext, args: &serde_json::Value) -> String
         .unwrap_or_else(|| ctx.session_id.clone())
 }
 
-pub(crate) fn get_owned_session(
+/// Resolve the session for a model-facing browser tool call.
+///
+/// Ownership (TOOLS-3): the session registered under the exact
+/// `key` is served only when its `owner` is this caller's
+/// `session_id`, or when `key` is the explicitly requested
+/// `"shared"` session owned by `"shared"`. A missing key is a
+/// `NotFound` — the previous silent fallbacks (to `"shared"`, or
+/// to the single registered session whatever it was) let a
+/// subagent read the human's logged-in browser without ever being
+/// granted it, and are gone.
+pub(crate) async fn get_owned_session(
     ctx: &ToolContext,
     key: &str,
 ) -> Result<Arc<tokio::sync::Mutex<BrowserSession>>> {
-    let table = sessions_table()
-        .lock()
-        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
-    // Allow seamless human -> agent hand-off: if the agent's own session id isn't open,
-    // fall back to the shared human-authenticated browser session ("shared") or any single active session.
-    let found = table.get(key).or_else(|| table.get("shared")).or_else(|| {
-        if table.len() == 1 {
-            table.values().next()
-        } else {
-            None
-        }
-    });
-    let Some(s) = found else {
+    let arc = {
+        let table = sessions_table()
+            .lock()
+            .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
+        table.get(key).cloned()
+    };
+    let Some(arc) = arc else {
         return Err(PrimeCortexError::NotFound(format!(
             "browser session {key:?} not found (open one via browser.open or Workspace -> Live Browser)"
         )));
     };
-    let s_clone = Arc::clone(s);
-    drop(table);
-    let _ = ctx;
-    Ok(s_clone)
+    {
+        let mut sess = arc.lock().await;
+        sess.last_used_ms = now_ms();
+        let owner_ok = sess.owner == ctx.session_id || (key == "shared" && sess.owner == "shared");
+        if !owner_ok {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "browser session {key:?} is owned by another session"
+            )));
+        }
+    }
+    Ok(arc)
 }
 
 pub(crate) fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<BrowserSession>>> {
@@ -382,6 +475,7 @@ pub(crate) async fn plant_fake_session(
     let sess = BrowserSession {
         proxy: None,
         owner: key.to_owned(),
+        last_used_ms: now_ms(),
         child,
         conn,
         debug_port: 0,

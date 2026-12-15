@@ -258,6 +258,7 @@ pub(crate) async fn launch_isolated_session(
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
         owner: ctx.session_id.clone(),
+        last_used_ms: now_ms(),
         child,
         conn,
         debug_port: port,
@@ -311,9 +312,7 @@ pub(crate) async fn launch_isolated_session(
         .await
         .unwrap_or_else(|| initial_url.unwrap_or_default());
     let arc = Arc::new(tokio::sync::Mutex::new(sess));
-    if let Ok(mut table) = sessions_table().lock() {
-        table.insert(key.to_owned(), arc);
-    }
+    insert_browser_session(key, arc)?;
     let mut payload = serde_json::json!({
         "session": key,
         "url": current_url,

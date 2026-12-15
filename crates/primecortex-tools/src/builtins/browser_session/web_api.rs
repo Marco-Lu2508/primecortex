@@ -220,6 +220,7 @@ pub(crate) async fn web_browser_open_with(
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
         owner: "shared".to_owned(),
+        last_used_ms: now_ms(),
         child,
         conn,
         debug_port: port,
@@ -302,8 +303,6 @@ pub(crate) async fn web_browser_open_with(
         height: h,
         persistent_profile: sess.ephemeral_dir.is_none(),
     };
-    if let Ok(mut table) = sessions_table().lock() {
-        table.insert(id.to_owned(), Arc::new(tokio::sync::Mutex::new(sess)));
-    }
+    insert_browser_session(id, Arc::new(tokio::sync::Mutex::new(sess)))?;
     Ok(info)
 }

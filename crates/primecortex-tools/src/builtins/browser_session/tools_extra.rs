@@ -32,7 +32,7 @@ impl Tool for BrowserEvalTool {
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let key = session_key(ctx, &arguments);
         let expr = required_string(&arguments, "expression")?;
-        let arc = get_owned_session(ctx, &key)?;
+        let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
         let res = sess
             .cdp(
@@ -78,7 +78,9 @@ impl Tool for BrowserScreenshotTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            // TOOLS-12: writes/truncates the output_path file
+            // (checkpoint/ledger coverage, no parallel-write race).
+            mutates: true,
         }
     }
 
@@ -88,7 +90,7 @@ impl Tool for BrowserScreenshotTool {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "browser-screenshot.png".to_owned());
         let full_page = optional_bool(&arguments, "full_page", false)?;
-        let arc = get_owned_session(ctx, &key)?;
+        let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
         let shot = sess
             .cdp(
@@ -107,7 +109,7 @@ impl Tool for BrowserScreenshotTool {
         let url = eval_string(&mut sess, "location.href")
             .await
             .unwrap_or_default();
-        let out_path = resolve_confined(&ctx.cwd, &out_rel)?;
+        let out_path = resolve_confined_no_git(&ctx.cwd, &out_rel)?;
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| PrimeCortexError::Tool(format!("browser.screenshot mkdir: {e}")))?;
@@ -141,7 +143,8 @@ impl Tool for BrowserCloseTool {
                 "additionalProperties": false
             }),
             requires_approval: false,
-            mutates: false,
+            // TOOLS-12: closing kills a live browser session.
+            mutates: true,
         }
     }
 
