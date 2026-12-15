@@ -229,21 +229,45 @@ fn is_known_flag_token(token: &str) -> bool {
 /// numeric values must parse, including the `--flag=value` form.
 fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
     fn check_numeric(flag: &str, value: &str) -> anyhow::Result<()> {
-        let bad = |want: &str| anyhow::anyhow!("invalid value for {flag}: {value:?} (expected {want})");
+        let bad =
+            |want: &str| anyhow::anyhow!("invalid value for {flag}: {value:?} (expected {want})");
         match flag {
-            "--at" | "--limit" | "--max-concurrent" | "--self-refine"
-            | "--max-context-tokens" | "--keep-recent" | "--agents" | "--page-budget"
+            "--at"
+            | "--limit"
+            | "--max-concurrent"
+            | "--self-refine"
+            | "--max-context-tokens"
+            | "--keep-recent"
+            | "--agents"
+            | "--page-budget"
             | "--max-turns" => {
-                value.parse::<usize>().map_err(|_| bad("a non-negative integer"))?;
+                value
+                    .parse::<usize>()
+                    .map_err(|_| bad("a non-negative integer"))?;
             }
-            "--interval" | "--heartbeat" | "--max-tokens" | "--max-seconds" => {
-                value.parse::<u64>().map_err(|_| bad("a non-negative integer"))?;
+            "--interval" | "--max-tokens" | "--max-seconds" => {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| bad("a non-negative integer"))?;
+            }
+            // Legacy compat: `daemon start --heartbeat "id|prompt|secs"`
+            // predates `--daemon-heartbeat`; the pipe form is routed
+            // to `daemon_heartbeats` by the parser loop (the daemon
+            // handler strictly validates the spec). Bare junk errors.
+            "--heartbeat" => {
+                if value.parse::<u64>().is_err() && !value.contains('|') {
+                    return Err(bad("a non-negative integer"));
+                }
             }
             "--port" => {
-                value.parse::<u16>().map_err(|_| bad("a port number (0..=65535)"))?;
+                value
+                    .parse::<u16>()
+                    .map_err(|_| bad("a port number (0..=65535)"))?;
             }
             "--delegation-depth" => {
-                value.parse::<u8>().map_err(|_| bad("an integer (0..=255)"))?;
+                value
+                    .parse::<u8>()
+                    .map_err(|_| bad("an integer (0..=255)"))?;
             }
             "--days" => {
                 value.parse::<i64>().map_err(|_| bad("an integer"))?;
@@ -414,7 +438,16 @@ fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             }
             "--heartbeat" => {
                 i += 1;
-                flags.heartbeat = args.get(i).and_then(|v| v.parse().ok());
+                // Legacy daemon form `--heartbeat "id|prompt|secs"`:
+                // route pipe specs to `daemon_heartbeats` (strictly
+                // validated by the daemon handler); numeric values
+                // stay the schedule-run interval.
+                if let Some(v) = args.get(i) {
+                    match v.parse::<u64>() {
+                        Ok(n) => flags.heartbeat = Some(n),
+                        Err(_) => flags.daemon_heartbeats.push(v.clone()),
+                    }
+                }
             }
             "--agents" => {
                 i += 1;
@@ -565,7 +598,10 @@ fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 } else if let Some(v) = other.strip_prefix("--daemon-heartbeat=") {
                     flags.daemon_heartbeats.push(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--heartbeat=") {
-                    flags.heartbeat = v.parse().ok();
+                    match v.parse::<u64>() {
+                        Ok(n) => flags.heartbeat = Some(n),
+                        Err(_) => flags.daemon_heartbeats.push(v.to_owned()),
+                    }
                 } else if let Some(v) = other.strip_prefix("--agents=") {
                     flags.agents = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--page-budget=") {
@@ -845,5 +881,12 @@ mod strict_parse_tests {
         assert_eq!(f.positional, vec!["--help".to_owned()]);
         let f = parse_flags_inner(&args(&["--allow-any-sender"])).expect("any sender");
         assert!(f.allow_any_sender);
+        // Legacy `daemon start --heartbeat "id|prompt|secs"` routes
+        // to daemon_heartbeats; numeric stays the interval.
+        let f = parse_flags_inner(&args(&["--heartbeat", "probe|ping|3600"])).expect("legacy hb");
+        assert_eq!(f.daemon_heartbeats, vec!["probe|ping|3600".to_owned()]);
+        assert_eq!(f.heartbeat, None);
+        let f = parse_flags_inner(&args(&["--heartbeat", "30"])).expect("numeric hb");
+        assert_eq!(f.heartbeat, Some(30));
     }
 }

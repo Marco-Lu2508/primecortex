@@ -10,16 +10,40 @@
 #[must_use]
 pub(crate) fn usage_for_command(command: &str) -> Option<&'static str> {
     let command = command.strip_prefix("--").unwrap_or(command);
+    // Pass 1: the line's leading token names the command, possibly
+    // as `|`-alternatives (`repl|chat`, `eval|bench`).
     for raw in USAGE.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with("Env:") {
+        if line.is_empty() || line.starts_with("Env:") || line.starts_with("usage:") {
             continue;
         }
-        // First whitespace-delimited token holds the command word(s)
-        // (possibly `a|b|c`); everything after is its spec.
         let head = line.split_whitespace().next().unwrap_or("");
         if head.split('|').any(|alt| alt == command) {
             return Some(line);
+        }
+    }
+    // Pass 2: packed heads (`eval|bench […]|serve […]|acp …`) — a
+    // later top-level command follows a bracketed flag group. The
+    // bracket requirement keeps subcommand words of single-command
+    // lines (`mcp …|serve …`) from matching.
+    for raw in USAGE.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("Env:") || line.starts_with("usage:") {
+            continue;
+        }
+        let prefix: String = line
+            .split_whitespace()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut seen_bracket = false;
+        for seg in prefix.split('|') {
+            if seg.split_whitespace().next() == Some(command) && seen_bracket {
+                return Some(line);
+            }
+            if seg.contains('[') {
+                seen_bracket = true;
+            }
         }
     }
     // Alias spellings whose USAGE line is led by a sibling command.
@@ -42,23 +66,6 @@ pub(crate) fn usage_for_command(command: &str) -> Option<&'static str> {
         return usage_for_command("providers");
     }
     None
-}
-
-#[cfg(test)]
-mod usage_tests {
-    use super::usage_for_command;
-
-    #[test]
-    fn usage_lookup_finds_subcommand_lines() {
-        let run = usage_for_command("run").expect("run line");
-        assert!(run.starts_with("run "), "{run}");
-        assert!(usage_for_command("repl").expect("repl").starts_with("repl|chat"));
-        assert!(usage_for_command("chat").expect("chat alias").starts_with("repl|chat"));
-        assert!(usage_for_command("web").expect("web").contains("[--port"));
-        assert!(usage_for_command("serve").expect("serve").contains("--acp"));
-        assert!(usage_for_command("acp").expect("acp").contains("--acp"));
-        assert!(usage_for_command("bogus-command").is_none());
-    }
 }
 
 pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
@@ -105,3 +112,28 @@ pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   web [--host H] [--port 8765] [--data-dir DIR] [--cwd DIR] [--fake]   (loopback web UI/API server)\n\
   nextcloud-talk [--host H] [--port 8768] [--data-dir DIR] [--cwd DIR] [--allow-any-sender]   (Nextcloud Talk OCS gateway; PRIMECORTEX_NEXTCLOUD_URL, _ALLOWED_ROOMS, _ALLOWED_USERS)\n\
 Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_PROVIDER, PRIMECORTEX_REASONING, PRIMECORTEX_DATA_DIR, PRIMECORTEX_CONFIG, PRIMECORTEX_ROLE, PRIMECORTEX_MAX_CONTEXT_TOKENS, PRIMECORTEX_KEEP_RECENT, PRIMECORTEX_EMBEDDER, PRIMECORTEX_EMBEDDING_MODEL, PRIMECORTEX_PERSONALITY, PRIMECORTEX_PERSONALITY_FILE, PRIMECORTEX_LEARNING (0=off), PRIMECORTEX_EFFECT_LEDGER (0=off), PRIMECORTEX_PAGE_BUDGET, PRIMECORTEX_PROFILE (smart|rich|minimal|bash-only), PRIMECORTEX_SANDBOX_BACKEND (local|docker|remote), PRIMECORTEX_IMAGE_BASE_URL, PRIMECORTEX_AUDIO_BASE_URL, PRIMECORTEX_TELEGRAM_BOT_TOKEN, PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS, PRIMECORTEX_TELEGRAM_API_BASE, PRIMECORTEX_TRIFECTA=off|confirm|block (lethal-trifecta egress policy; --approve-all is explicit riskier opt-in), AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION";
+
+#[cfg(test)]
+mod usage_tests {
+    use super::usage_for_command;
+
+    #[test]
+    fn usage_lookup_finds_subcommand_lines() {
+        let run = usage_for_command("run").expect("run line");
+        assert!(run.starts_with("run "), "{run}");
+        assert!(
+            usage_for_command("repl")
+                .expect("repl")
+                .starts_with("repl|chat")
+        );
+        assert!(
+            usage_for_command("chat")
+                .expect("chat alias")
+                .starts_with("repl|chat")
+        );
+        assert!(usage_for_command("web").expect("web").contains("[--port"));
+        assert!(usage_for_command("serve").expect("serve").contains("--acp"));
+        assert!(usage_for_command("acp").expect("acp").contains("--acp"));
+        assert!(usage_for_command("bogus-command").is_none());
+    }
+}

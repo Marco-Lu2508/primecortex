@@ -237,8 +237,7 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
         .map(ToOwned::to_owned)
         .collect();
     // `*` rooms/users are the any-sender opt-in: only with the flag.
-    let wildcard = allowed_rooms.iter().any(|s| s == "*")
-        || allowed_users.iter().any(|s| s == "*");
+    let wildcard = allowed_rooms.iter().any(|s| s == "*") || allowed_users.iter().any(|s| s == "*");
     if wildcard && !flags.allow_any_sender {
         anyhow::bail!(
             "nextcloud-talk: '*' in PRIMECORTEX_NEXTCLOUD_ALLOWED_ROOMS/USERS rejected: pass --allow-any-sender to open the gateway"

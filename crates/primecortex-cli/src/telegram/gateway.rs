@@ -181,19 +181,19 @@ pub async fn handle_message(
                 };
             };
             match driver.run_turn(msg.chat_id, &prompt).await {
-            Ok(text) => {
-                let reply = if text.trim().is_empty() {
-                    "(the turn produced no text)".to_owned()
-                } else {
-                    text
-                };
-                send_text(client, msg.chat_id, &reply).await;
-                Handled::Turn { text: reply }
-            }
-            Err(e) => {
-                send_text(client, msg.chat_id, &format!("error running turn: {e}")).await;
-                Handled::Failed { message: e }
-            }
+                Ok(text) => {
+                    let reply = if text.trim().is_empty() {
+                        "(the turn produced no text)".to_owned()
+                    } else {
+                        text
+                    };
+                    send_text(client, msg.chat_id, &reply).await;
+                    Handled::Turn { text: reply }
+                }
+                Err(e) => {
+                    send_text(client, msg.chat_id, &format!("error running turn: {e}")).await;
+                    Handled::Failed { message: e }
+                }
             }
         }
     }
@@ -386,9 +386,7 @@ impl TurnDriver for AgentDriver {
             .await
         {
             Ok(out) => {
-                if self.max_history_messages > 0
-                    && slot.history.len() > self.max_history_messages
-                {
+                if self.max_history_messages > 0 && slot.history.len() > self.max_history_messages {
                     let drop = slot.history.len() - self.max_history_messages;
                     slot.history.drain(..drop);
                 }

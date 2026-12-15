@@ -65,12 +65,7 @@ impl AgentGatewayDriver {
         new_session: impl Fn() -> Session + Send + Sync + 'static,
         cwd: impl Into<String>,
     ) -> Self {
-        Self::with_limits(
-            build_agent,
-            new_session,
-            cwd,
-            DEFAULT_MAX_HISTORY_MESSAGES,
-        )
+        Self::with_limits(build_agent, new_session, cwd, DEFAULT_MAX_HISTORY_MESSAGES)
     }
 
     /// Build a driver with an explicit per-session history cap.
@@ -170,8 +165,7 @@ pub fn parse_allowlist_gated(
     let val = raw.map(str::trim).unwrap_or("");
     if val.is_empty() {
         return Err(
-            "allowlist env var is unset or empty (fail-closed; set comma-separated IDs)"
-                .into(),
+            "allowlist env var is unset or empty (fail-closed; set comma-separated IDs)".into(),
         );
     }
     if val == "*" {
@@ -410,10 +404,7 @@ impl GatewayLimits {
     /// [`DEFAULT_MAX_CONCURRENT_TURNS`] concurrent turns.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_limits(
-            DEFAULT_MAX_TURNS_PER_MINUTE,
-            DEFAULT_MAX_CONCURRENT_TURNS,
-        )
+        Self::with_limits(DEFAULT_MAX_TURNS_PER_MINUTE, DEFAULT_MAX_CONCURRENT_TURNS)
     }
 
     /// Explicit caps (both clamped to at least 1).
@@ -432,17 +423,11 @@ impl GatewayLimits {
     /// rate, then claims a global permit without blocking. Returns
     /// the permit to hold for the turn's duration, or `None` when
     /// either limit is hit (caller drops/refuses the turn).
-    pub async fn try_admit(
-        &self,
-        sender: &str,
-    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    pub async fn try_admit(&self, sender: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
         if !self.rate_limiter.try_acquire(sender).await {
             return None;
         }
-        match Arc::clone(&self.turn_semaphore).try_acquire_owned() {
-            Ok(permit) => Some(permit),
-            Err(_) => None,
-        }
+        Arc::clone(&self.turn_semaphore).try_acquire_owned().ok()
     }
 }
 
@@ -478,7 +463,9 @@ mod tests {
         let exact = parse_allowlist(Some("ch1, ch2")).unwrap();
         assert!(exact.contains("ch1"));
         assert!(!exact.contains("ch3"));
-        assert!(is_wildcard_allowlist(&parse_allowlist_gated(Some("*"), true).unwrap()));
+        assert!(is_wildcard_allowlist(
+            &parse_allowlist_gated(Some("*"), true).unwrap()
+        ));
         assert!(!is_wildcard_allowlist(&exact));
     }
 
@@ -501,7 +488,10 @@ mod tests {
         assert!(lim.try_acquire_at("alice", t0).await);
         assert!(lim.try_acquire_at("alice", t0).await);
         assert!(!lim.try_acquire_at("alice", t0).await, "third turn refused");
-        assert!(lim.try_acquire_at("bob", t0).await, "other sender unaffected");
+        assert!(
+            lim.try_acquire_at("bob", t0).await,
+            "other sender unaffected"
+        );
         let later = t0 + Duration::from_secs(61);
         assert!(lim.try_acquire_at("alice", later).await, "window slides");
     }

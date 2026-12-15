@@ -267,6 +267,28 @@ mod tests {
         assert_eq!(chal.status(), 200);
         assert_eq!(chal.text().await.unwrap(), "9988");
 
+        let unsigned_body = json!({
+            "entry": [{
+                "changes": [{
+                    "value": {
+                        "messages": [{"from": "49170123456", "text": {"body": "unsigned hi"}}]
+                    }
+                }]
+            }]
+        })
+        .to_string();
+        let unsigned = client
+            .post(format!("http://{gw_addr}/whatsapp/webhook"))
+            .body(unsigned_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unsigned.status(),
+            401,
+            "unsigned WhatsApp webhook POST must be refused (app secret mandatory, C8)"
+        );
+
         let body = json!({
             "entry": [{
                 "changes": [{
