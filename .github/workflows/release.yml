@@ -94,6 +94,9 @@ jobs:
           # ConnectionClosed, which proves it loaded and ran. Only a
           # missing/unexecutable binary (127) is treated as failure.
           if ($LASTEXITCODE -eq 127) { throw "primecortex-mcp-fake could not execute (exit 127)" }
+          # pwsh reports the last native exit code as the step result; the
+          # expected EOF exit 1 above must not fail the step.
+          exit 0
       - name: Package (Unix)
         if: matrix.os != 'windows'
         run: |
