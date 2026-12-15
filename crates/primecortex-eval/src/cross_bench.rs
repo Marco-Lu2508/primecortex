@@ -192,6 +192,22 @@ pub fn which_binary(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Cap per external-harness output stream (PROV-12).
+const MAX_EXTERNAL_OUTPUT_BYTES: u64 = 1024 * 1024;
+
+/// Drain one child pipe to EOF, keeping at most `cap` bytes.
+async fn drain_capped<R>(pipe: Option<R>, cap: u64) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let mut buf: Vec<u8> = Vec::new();
+    if let Some(mut p) = pipe {
+        let _ = (&mut p).take(cap).read_to_end(&mut buf).await;
+    }
+    buf
+}
+
 /// Run one external harness on one scenario: spawn, measure, judge.
 /// Missing binary ⇒ [`HarnessOutcome::NotInstalled`] (never a guess).
 /// The harness gets the prompt on argv (after `prompt_args`); stdin is
@@ -215,7 +231,11 @@ pub async fn run_external_scenario(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = match cmd.spawn() {
+    // PROV-12: own process group so a timeout kill reaches the
+    // harness's children too, not just the leader.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             return HarnessOutcome::Failed {
@@ -224,24 +244,46 @@ pub async fn run_external_scenario(
             };
         }
     };
-    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(Ok(out)) => out,
+    // PROV-12: drain stdout/stderr concurrently into CAPPED buffers
+    // (an endless-speaking harness cannot OOM the runner), and on
+    // timeout KILL the child explicitly — dropping the wait future
+    // alone lets it keep running (and spending).
+    let out_task = tokio::spawn(drain_capped(child.stdout.take(), MAX_EXTERNAL_OUTPUT_BYTES));
+    let err_task = tokio::spawn(drain_capped(child.stderr.take(), MAX_EXTERNAL_OUTPUT_BYTES));
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(s)) => s,
         Ok(Err(e)) => {
+            out_task.abort();
+            err_task.abort();
             return HarnessOutcome::Failed {
                 millis: start.elapsed().as_millis(),
                 reason: format!("wait failed: {e}"),
             };
         }
         Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{pid}")])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
             return HarnessOutcome::Failed {
                 millis: start.elapsed().as_millis(),
                 reason: format!("timed out after {}", timeout.as_secs()),
             };
         }
     };
+    let stdout_bytes = out_task.await.unwrap_or_default();
+    let stderr_bytes = err_task.await.unwrap_or_default();
     let millis = start.elapsed().as_millis();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let combined = format!("{stdout}\n{stderr}").to_lowercase();
     let missing: Vec<&str> = scenario
         .must_contain
@@ -249,10 +291,10 @@ pub async fn run_external_scenario(
         .filter(|needle| !combined.contains(&needle.to_lowercase()))
         .map(String::as_str)
         .collect();
-    if !output.status.success() {
+    if !status.success() {
         return HarnessOutcome::Failed {
             millis,
-            reason: format!("exit code {:?}", output.status.code()),
+            reason: format!("exit code {:?}", status.code()),
         };
     }
     if !missing.is_empty() {
@@ -298,15 +340,19 @@ pub async fn run_fake_bench(
             session_id: format!("bench-{}", scenario.name),
         };
         let mut history: Vec<Message> = Vec::new();
-        let (score, millis) = match agent
-            .run_turn(&mut history, scenario.prompt.clone(), &ctx)
-            .await
-        {
-            Ok(out) => (
+        // PROV-11: per-run deadline (shared turn_timeout) so a
+        // drip-feeding provider cannot hang the bench forever.
+        let outcome = tokio::time::timeout(
+            crate::scenario::turn_timeout(),
+            agent.run_turn(&mut history, scenario.prompt.clone(), &ctx),
+        )
+        .await;
+        let (score, millis) = match outcome {
+            Ok(Ok(out)) => (
                 scenario.score(&history, &out.text, &out.tools_run),
                 start.elapsed().as_millis(),
             ),
-            Err(_) => (0.0, start.elapsed().as_millis()),
+            Ok(Err(_)) | Err(_) => (0.0, start.elapsed().as_millis()),
         };
         rows.push(FakeBenchRow {
             scenario: scenario.name.clone(),
@@ -366,6 +412,42 @@ mod tests {
             HarnessOutcome::NotInstalled {
                 binary: "primecortex-no-such-binary-xyz".to_owned()
             }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_harness_timeout_kills_the_child() {
+        // PROV-12 regression: on timeout the child must be killed,
+        // not left running (it would create the marker below).
+        let marker = std::env::temp_dir().join(format!(
+            "pcx-cross-kill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let harness = ExternalHarness {
+            name: "sleeper".to_owned(),
+            binary: "sh".to_owned(),
+            prompt_args: vec![
+                "-c".to_owned(),
+                format!("sleep 1; touch {}", marker.display()),
+            ],
+        };
+        let scenario = BenchScenario::shared()[0].clone();
+        let outcome =
+            run_external_scenario(&harness, &scenario, Duration::from_millis(150)).await;
+        assert!(
+            matches!(&outcome, HarnessOutcome::Failed { reason, .. } if reason.contains("timed out")),
+            "{outcome:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(
+            !marker.exists(),
+            "timed-out external harness must be killed, not left running"
         );
     }
 

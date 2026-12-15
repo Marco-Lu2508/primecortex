@@ -99,8 +99,15 @@ pub async fn run_bank_learning(
     opts: &RunBankOpts,
 ) -> Vec<BenchRow> {
     let seq = LEARNING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch =
-        std::env::temp_dir().join(format!("pc-harness-learning-{}-{seq}", std::process::id()));
+    // PROV-14: fresh private random-suffix scratch (stale lessons
+    // from a killed run can never contaminate an arm).
+    let scratch = crate::scenario::fresh_temp_dir(&format!(
+        "pc-harness-learning-{}-{seq}",
+        std::process::id()
+    ))
+    .unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("pc-harness-learning-{}-{seq}", std::process::id()))
+    });
     let mut rows = Vec::new();
     for family in learning_families(bank) {
         for arm in [LearningArm::Persist, LearningArm::Fresh] {

@@ -563,12 +563,14 @@ fn sanitize_tag(raw: &str) -> String {
 
 fn make_suite_workspace(task: &SuiteTask, seed: u64) -> Result<PathBuf, String> {
     let seq = SUITE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix dir (never a predictable
+    // pid/seq path a killed run or pre-planted symlink could dirty).
+    let root = crate::scenario::fresh_temp_dir(&format!(
         "pc-eval-suite-{}-{seq}-{}-{seed}",
         std::process::id(),
         sanitize_tag(&task.id)
-    ));
-    std::fs::create_dir_all(&root).map_err(|e| format!("create {}: {e}", root.display()))?;
+    ))
+    .ok_or_else(|| "create suite workspace: no fresh temp dir available".to_owned())?;
     if let WorktreeSeed::Fixtures(fixtures) = &task.seed {
         for fixture in fixtures {
             let Some(path) = safe_join(&root, &fixture.path) else {
@@ -656,13 +658,18 @@ where
         session_id,
     };
     let mut history: Vec<Message> = Vec::new();
-    let outcome = agent
-        .run_turn(&mut history, task.prompt.clone(), &ctx)
-        .await;
+    // PROV-11: per-run deadline so a drip-feeding provider cannot
+    // hang the suite forever; timeout scores as a failed run.
+    let turn_deadline = crate::scenario::turn_timeout();
+    let outcome = tokio::time::timeout(
+        turn_deadline,
+        agent.run_turn(&mut history, task.prompt.clone(), &ctx),
+    )
+    .await;
     let traces = recorder.finish();
 
     let (score, passed, note) = match &outcome {
-        Ok(out) => score_turn(
+        Ok(Ok(out)) => score_turn(
             resolved,
             &root,
             &history,
@@ -672,7 +679,7 @@ where
             cfg.guardrails.max_repeats,
             None,
         ),
-        Err(e) => score_turn(
+        Ok(Err(e)) => score_turn(
             resolved,
             &root,
             &history,
@@ -681,6 +688,16 @@ where
             false,
             cfg.guardrails.max_repeats,
             Some(e.to_string()),
+        ),
+        Err(_) => score_turn(
+            resolved,
+            &root,
+            &history,
+            "",
+            &[],
+            false,
+            cfg.guardrails.max_repeats,
+            Some(format!("turn timeout after {}s", turn_deadline.as_secs())),
         ),
     };
     let _ = std::fs::remove_dir_all(&root);
@@ -2501,12 +2518,21 @@ where
     );
 
     let seq = PILOT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let data_dir = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private random-suffix data dir.
+    let data_dir = crate::scenario::fresh_temp_dir(&format!(
         "pc-eval-pilot-data-{}-{seq}-{}-{}-seed{seed}",
         std::process::id(),
         sanitize_tag(&task.id),
         arm.as_str()
-    ));
+    ))
+    .unwrap_or_else(|| {
+        std::env::temp_dir().join(format!(
+            "pc-eval-pilot-data-{}-{seq}-{}-{}-seed{seed}",
+            std::process::id(),
+            sanitize_tag(&task.id),
+            arm.as_str()
+        ))
+    });
     let setup = (|| -> Result<(Arc<std::sync::Mutex<MemoryStore>>, Arc<SessionStore>), String> {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("create {}: {e}", data_dir.display()))?;
@@ -2660,13 +2686,19 @@ where
                 };
                 let mut history: Vec<Message> = Vec::new();
                 let started = Instant::now();
-                let outcome = agent
-                    .run_turn(&mut history, task.prompt.clone(), &ctx)
-                    .await;
+                // PROV-11: per-run deadline; a timeout is scored as
+                // a failed run (traces preserved) instead of
+                // hanging the budgeted pilot indefinitely.
+                let turn_deadline = crate::scenario::turn_timeout();
+                let outcome = tokio::time::timeout(
+                    turn_deadline,
+                    agent.run_turn(&mut history, task.prompt.clone(), &ctx),
+                )
+                .await;
                 wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 traces = recorder.finish();
                 let (s, p, note) = match &outcome {
-                    Ok(out) => {
+                    Ok(Ok(out)) => {
                         outcome_usage = Some(out.usage);
                         score_turn(
                             &resolved,
@@ -2679,7 +2711,7 @@ where
                             None,
                         )
                     }
-                    Err(e) => score_turn(
+                    Ok(Err(e)) => score_turn(
                         &resolved,
                         &root,
                         &history,
@@ -2688,6 +2720,16 @@ where
                         false,
                         cfg.guardrails.max_repeats,
                         Some(e.to_string()),
+                    ),
+                    Err(_) => score_turn(
+                        &resolved,
+                        &root,
+                        &history,
+                        "",
+                        &[],
+                        false,
+                        cfg.guardrails.max_repeats,
+                        Some(format!("turn timeout after {}s", turn_deadline.as_secs())),
                     ),
                 };
                 score = s;
