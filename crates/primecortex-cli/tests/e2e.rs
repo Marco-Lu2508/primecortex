@@ -1971,6 +1971,19 @@ fn daemon_start_status_stop_round_trip() {
         !data.join("daemon.pid").exists(),
         "pid file removed by stop"
     );
+    // The recorded pid must be gone, not just unlinked (T28 F3):
+    // a stop that removes the file but leaves the daemon running
+    // would leak it past this test — fail loudly here instead.
+    for _ in 0..40 {
+        if !common::pid_alive(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !common::pid_alive(pid),
+        "daemon pid {pid} still alive after stop"
+    );
 
     // status after stop: not running again.
     let out = run(&data, &["daemon", "status"]);

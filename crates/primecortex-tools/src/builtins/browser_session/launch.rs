@@ -143,6 +143,22 @@ pub(crate) async fn ensure_x11_display() -> Option<String> {
     None
 }
 
+/// Reap a just-spawned Chromium whose launch failed before a
+/// [`BrowserSession`] could take ownership (discovery/connect
+/// errors): kill the whole process group, reap the leader, and
+/// remove the ephemeral profile dir when one was created for this
+/// launch. Persistent profile dirs (`ephemeral_dir == None`) are
+/// never removed here. Without this, a failed launch leaks both
+/// the process tree and its scratch dir (T28 F3).
+pub(crate) fn reap_launched_child(child: &mut Child, ephemeral_dir: &Option<PathBuf>) {
+    kill_tree(child.id() as i32);
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Some(dir) = ephemeral_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Shared isolated-session launch for `browser.open` (ephemeral) and
 /// `browser.open_profile` (persistent): spawn Chromium on `profile_path`,
 /// attach with Fetch SSRF guard, register under `key`, return the
@@ -183,26 +199,39 @@ pub(crate) async fn launch_isolated_session(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| {
-        PrimeCortexError::Tool(format!(
-            "browser session failed to spawn {}: {e}",
-            chromium.display()
-        ))
-    })?;
+    configure_process_group(&mut cmd);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(dir) = &ephemeral_dir {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            return Err(PrimeCortexError::Tool(format!(
+                "browser session failed to spawn {}: {e}",
+                chromium.display()
+            )));
+        }
+    };
     let capture = StderrCapture::attach(&mut child);
-    let ws_url = discover_page_diag(
+    let ws_url = match discover_page_diag(
         &mut child,
         &capture,
         port,
         Duration::from_secs(12),
         "browser session",
     )
-    .await?;
+    .await
+    {
+        Ok(w) => w,
+        Err(e) => {
+            reap_launched_child(&mut child, &ephemeral_dir);
+            return Err(e);
+        }
+    };
     let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
         Ok(v) => v,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            reap_launched_child(&mut child, &ephemeral_dir);
             return Err(PrimeCortexError::Tool(format!(
                 "browser session ws connect: {e}"
             )));

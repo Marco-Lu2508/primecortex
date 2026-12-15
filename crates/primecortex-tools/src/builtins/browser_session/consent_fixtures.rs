@@ -50,6 +50,19 @@ fn fixture_html(path: &str) -> &'static str {
     }
 }
 
+/// Drop guard for the fixture session (T28 F3): a failing
+/// assertion panics past the explicit close at the test end, and
+/// without this guard the shared Chromium (and its profile dir)
+/// would outlive the test. On drop — panic unwinds included —
+/// the session is removed from the registry and shut down.
+struct ConsentSessionGuard;
+
+impl Drop for ConsentSessionGuard {
+    fn drop(&mut self) {
+        let _ = web_browser_close("consent-fixture");
+    }
+}
+
 async fn load_and_handle(
     arc: &Arc<tokio::sync::Mutex<BrowserSession>>,
     url: &str,
@@ -128,6 +141,10 @@ async fn consent_policy_real_chromium_fixtures() {
     )
     .await
     .expect("open shared chromium");
+    // Declared after the session exists and dropped with every
+    // exit path (assert panics included): closes the fixture
+    // Chromium instead of leaking it into the test process.
+    let _session_guard = ConsentSessionGuard;
     let arc = lookup_web_browser("consent-fixture").expect("lookup fixture session");
     // (path, label a RejectOnly click may produce; "" = none)
     let cases: [(&str, &str); 4] = [

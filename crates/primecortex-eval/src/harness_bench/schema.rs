@@ -90,18 +90,70 @@ pub fn now_unix() -> i64 {
 }
 
 /// Short git SHA of the current checkout (`HEAD`), or `"unknown"`.
+/// Build-time SHA wins (see `git_sha_and_source`); the cwd lookup
+/// is only the fallback when the build had no git.
 #[must_use]
 pub fn current_git_sha() -> String {
+    git_sha_and_source().0
+}
+
+/// The build-time git SHA stamped by `build.rs`, if the build ran
+/// inside a checkout with git available.
+#[must_use]
+pub fn build_git_sha() -> Option<&'static str> {
+    option_env!("PC_BUILD_GIT_SHA").filter(|s| !s.is_empty())
+}
+
+/// Resolve the row `git_sha` + its source label: the build-time
+/// stamp when present (`"build"`), else cwd `HEAD`
+/// (`"cwd-head"`), else `"unknown"` (`"unknown"`). Pure seam over
+/// the two lookups so the fallback order is unit-tested.
+fn resolve_git_sha(build: Option<&str>, cwd_head: Option<String>) -> (String, &'static str) {
+    if let Some(sha) = build.filter(|s| !s.is_empty()) {
+        return (sha.to_owned(), "build");
+    }
+    match cwd_head.filter(|s| !s.trim().is_empty()) {
+        Some(sha) => (sha.trim().to_owned(), "cwd-head"),
+        None => ("unknown".to_owned(), "unknown"),
+    }
+}
+
+/// `(git_sha, source)` for bench rows: build-time first, cwd
+/// `HEAD` only as fallback, and the source label (`build` |
+/// `cwd-head` | `unknown`) so a row note can say which produced
+/// its SHA (T28 bench honesty).
+#[must_use]
+pub fn git_sha_and_source() -> (String, &'static str) {
+    resolve_git_sha(build_git_sha(), cwd_head_sha())
+}
+
+fn cwd_head_sha() -> Option<String> {
     match Command::new("git").args(["rev-parse", "HEAD"]).output() {
         Ok(out) if out.status.success() => {
             let sha = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if sha.is_empty() {
-                "unknown".to_owned()
-            } else {
-                sha
-            }
+            (!sha.is_empty()).then_some(sha)
         }
-        _ => "unknown".to_owned(),
+        _ => None,
+    }
+}
+
+/// Bounded executed-tool sequence for a row note (T28 bench
+/// honesty): `tools=tool_search,browser.open,fs.write`, at most
+/// 20 names, then `+N` for the remainder; `tools=none` when the
+/// turn executed nothing. Step gaps in a trace explain
+/// themselves against this list.
+#[must_use]
+pub fn format_tools_note(tools_run: &[String]) -> String {
+    const MAX_SHOWN: usize = 20;
+    if tools_run.is_empty() {
+        return "tools=none".to_owned();
+    }
+    let shown = &tools_run[..tools_run.len().min(MAX_SHOWN)];
+    let extra = tools_run.len() - shown.len();
+    if extra > 0 {
+        format!("tools={}+{extra}", shown.join(","))
+    } else {
+        format!("tools={}", shown.join(","))
     }
 }
 
@@ -149,5 +201,45 @@ pub fn pilot_record_to_row(record: &PilotRecord, report: &PilotReport) -> BenchR
         git_sha: current_git_sha(),
         host_cpu: host_cpu_label(),
         note: record.note.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_sha_resolution_prefers_build_then_cwd_then_unknown() {
+        assert_eq!(
+            resolve_git_sha(Some("buildsha"), Some("cwdsha".to_owned())),
+            ("buildsha".to_owned(), "build")
+        );
+        assert_eq!(
+            resolve_git_sha(None, Some("cwdsha".to_owned())),
+            ("cwdsha".to_owned(), "cwd-head")
+        );
+        assert_eq!(
+            resolve_git_sha(Some(""), Some("  ".to_owned())),
+            ("unknown".to_owned(), "unknown")
+        );
+        assert_eq!(
+            resolve_git_sha(None, None),
+            ("unknown".to_owned(), "unknown")
+        );
+    }
+
+    #[test]
+    fn tools_note_is_bounded_at_twenty_names() {
+        assert_eq!(format_tools_note(&[]), "tools=none");
+        assert_eq!(
+            format_tools_note(&["tool_search".to_owned(), "browser.open".to_owned()]),
+            "tools=tool_search,browser.open"
+        );
+        let many: Vec<String> = (0..23).map(|i| format!("t{i}")).collect();
+        let note = format_tools_note(&many);
+        let shown: Vec<&str> = note.strip_prefix("tools=").expect("prefix").split(',').collect();
+        assert_eq!(shown.len(), 20, "at most 20 names shown: {note}");
+        assert!(note.ends_with("+3"), "remainder counted: {note}");
+        assert!(note.contains("t19+3"), "boundary name then +N: {note}");
     }
 }

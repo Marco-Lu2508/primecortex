@@ -1,7 +1,9 @@
 //! PrimeCortex library runner for the neutral bank (T18 item 3).
 //!
 //! Per task (× `runs`): fresh temp workspace seeded from `seed/`,
-//! one agent turn under the rich profile with the caller's guardrail
+//! one agent turn under `opts.profile` (default Smart, the CLI
+//! default — T28 bench honesty: the bench now measures what
+//! users get) with the caller's guardrail
 //! budgets (no retries anywhere — the rig-v2 rule), then rig-v2
 //! artifact checks scored from the post-run workspace. Browser
 //! tasks serve their `site/` page (never copied into the
@@ -14,7 +16,9 @@
 //! none, never estimated.
 
 use super::bank::{HarnessBank, HarnessTask, TaskKind};
-use super::schema::{BenchRow, SCHEMA_VERSION, current_git_sha, host_cpu_label, now_unix};
+use super::schema::{
+    BenchRow, SCHEMA_VERSION, format_tools_note, git_sha_and_source, host_cpu_label, now_unix,
+};
 use super::server::FixtureServer;
 use super::support::{evaluate_checks, first_html_rel, make_workspace};
 use crate::scenario::TraceInfo;
@@ -88,6 +92,13 @@ pub struct RunBankOpts {
     pub model: Option<String>,
     /// Approval policy stamped on every row (`approval=auto|deny`).
     pub approval: ApprovalPolicy,
+    /// Harness profile the agent turns run under, stamped on every
+    /// row as `profile=<name>`. Default [`ToolsProfile::Smart`] —
+    /// the CLI default (`primecortex run` with no `--profile`) —
+    /// so a default bench measures what users actually get;
+    /// `--profile rich` on `bench harness` reproduces the old
+    /// all-schemas-upfront numbers.
+    pub profile: ToolsProfile,
 }
 
 impl Default for RunBankOpts {
@@ -100,14 +111,72 @@ impl Default for RunBankOpts {
             prices: None,
             model: None,
             approval: ApprovalPolicy::Auto,
+            profile: ToolsProfile::Smart,
         }
     }
+}
+
+/// Row-note fragments present on every row this runner emits:
+/// `profile=<name>` (the profile the turn actually ran under).
+fn profile_note(opts: &RunBankOpts) -> String {
+    format!("profile={}", opts.profile.as_str())
 }
 
 /// Row-note fragment for the approval policy (`approval=auto|deny`),
 /// present on every row this runner emits.
 fn approval_note(opts: &RunBankOpts) -> String {
     format!("approval={}", opts.approval.as_str())
+}
+
+/// `git_src=build|cwd-head|unknown` fragment for row notes: which
+/// source produced the row's `git_sha` (build-time stamp unless
+/// the build had no git — see `schema::git_sha_and_source`).
+fn git_src_note(git_src: &str) -> String {
+    format!("git_src={git_src}")
+}
+
+/// The `profile=…; tools=…; git_src=…` fragment block present on
+/// every row note this runner emits (T28 bench honesty).
+fn row_fragments(opts: &RunBankOpts, git_src: &str, tools_run: &[String]) -> String {
+    format!(
+        "{}; {}; {}",
+        profile_note(opts),
+        format_tools_note(tools_run),
+        git_src_note(git_src)
+    )
+}
+
+/// Executed-tool names from a partial (error/timeout) history:
+/// assistant tool calls that received a result, in call order.
+/// Used only when no `TurnOutcome` exists; the outcome's
+/// `tools_run` stays authoritative for finished turns.
+fn executed_tools_from_history(history: &[Message]) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut resulted: HashSet<&str> = HashSet::new();
+    for msg in history {
+        if msg.role != primecortex_types::Role::Tool {
+            continue;
+        }
+        for part in &msg.content {
+            if let ContentPart::ToolResult { tool_call_id, .. } = part {
+                resulted.insert(tool_call_id.as_str());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for msg in history {
+        if msg.role != primecortex_types::Role::Assistant {
+            continue;
+        }
+        for part in &msg.content {
+            if let ContentPart::ToolCall { id, name, .. } = part
+                && resulted.contains(id.as_str())
+            {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
 }
 
 /// True when the turn history holds a headless approval denial
@@ -139,18 +208,24 @@ pub async fn run_bank(
     provider: Arc<dyn Provider>,
     opts: &RunBankOpts,
 ) -> Vec<BenchRow> {
-    let git_sha = current_git_sha();
+    let (git_sha, git_src) = git_sha_and_source();
     let tools = Arc::new(profiled_registry(
         &primecortex_tools::builtin_registry(),
-        ToolsProfile::Rich,
+        opts.profile,
     ));
     let runs = opts.runs.max(1);
     let mut rows = Vec::new();
     for task in &bank.tasks {
         for rep in 0..runs {
-            rows.push(run_one(bank, task, &provider, &tools, opts, rep, &git_sha).await);
+            rows.push(
+                run_one(bank, task, &provider, &tools, opts, rep, &git_sha, git_src).await,
+            );
         }
     }
+    // Bench-run end (T28 F3): close every browser session the
+    // bank opened — per-task closes in `run_one` handle the
+    // normal path; this backstop covers any other registry key.
+    primecortex_tools::close_all_browser_sessions().await;
     rows
 }
 
@@ -163,6 +238,7 @@ async fn run_one(
     opts: &RunBankOpts,
     rep: usize,
     git_sha: &str,
+    git_src: &str,
 ) -> BenchRow {
     let started = now_unix();
     let wall = Instant::now();
@@ -198,8 +274,9 @@ async fn run_one(
     if task.kind == TaskKind::Browser && !chromium_configured() {
         row.note = Some(format!(
             "unsupported: PRIMECORTEX_CHROMIUM is not set to an existing Chromium \
-             binary; browser task not run (no fabricated pass); {}",
-            approval_note(opts)
+             binary; browser task not run (no fabricated pass); {}; {}",
+            approval_note(opts),
+            row_fragments(opts, git_src, &[])
         ));
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
@@ -209,16 +286,18 @@ async fn run_one(
         // instead of serving the workspace (which must not hold
         // the page) if a task was built by hand.
         row.note = Some(format!(
-            "infra: browser task site dir missing (site/ is served, never seeded); {}",
-            approval_note(opts)
+            "infra: browser task site dir missing (site/ is served, never seeded); {}; {}",
+            approval_note(opts),
+            row_fragments(opts, git_src, &[])
         ));
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
     }
     let Some(root) = make_workspace(task) else {
         row.note = Some(format!(
-            "infra: could not seed temp workspace; {}",
-            approval_note(opts)
+            "infra: could not seed temp workspace; {}; {}",
+            approval_note(opts),
+            row_fragments(opts, git_src, &[])
         ));
         row.wall_ms = u64::try_from(wall.elapsed().as_millis()).unwrap_or(u64::MAX);
         return row;
@@ -256,7 +335,7 @@ async fn run_one(
     }
     let cfg = AgentConfig {
         checkpoints: false,
-        profile: ToolsProfile::Rich,
+        profile: opts.profile,
         ..Default::default()
     };
     let recorder = Arc::new(TraceRecorder::new(
@@ -289,6 +368,14 @@ async fn run_one(
     .await;
     let records = recorder.finish();
     clear_browser_private_allowlist(&session_id);
+    // Task end (T28 F3): close this task's browser sessions —
+    // the shared session `browser.open` defaults to, and the
+    // per-session key — so no Chromium tree or ephemeral profile
+    // dir outlives the task (or leaks into the next task's run).
+    if task.kind == TaskKind::Browser {
+        primecortex_tools::close_browser_session("shared").await;
+        primecortex_tools::close_browser_session(&session_id).await;
+    }
     row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens));
     row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens));
     let mut note_parts: Vec<String> = Vec::new();
@@ -299,13 +386,15 @@ async fn run_one(
         }
         Ok(Err(e)) => {
             note_parts.push(format!("turn error: {e}"));
-            (Vec::new(), false, false)
+            (executed_tools_from_history(&history), false, false)
         }
         Err(_) => {
             note_parts.push(format!("turn timeout after {}s", task.timeout_secs));
-            (Vec::new(), false, false)
+            (executed_tools_from_history(&history), false, false)
         }
     };
+    // Formatted before `tools_run` moves into the trace info below.
+    let row_fragments_text = row_fragments(opts, git_src, &tools_run);
     let trace = TraceInfo {
         tools_run,
         tool_error_seen: history.iter().any(|m| {
@@ -350,6 +439,7 @@ async fn run_one(
         note_parts.push(err);
     }
     note_parts.push(approval_note(opts));
+    note_parts.push(row_fragments_text);
     if !note_parts.is_empty() {
         row.note = Some(note_parts.join("; "));
     }

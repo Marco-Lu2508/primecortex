@@ -7,6 +7,7 @@ use super::classify::{classify_chromium_stderr, most_relevant_stderr_line};
 use super::poll::wait_for_version_diag;
 use crate::builtins::browser_cdp::{chromium_argv, chromium_env, ephemeral_profile_dir, free_port};
 use crate::builtins::browser_session::find_chromium_binary;
+use crate::builtins::proc::{configure_process_group_std, kill_tree};
 use primecortex_types::{PrimeCortexError, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -54,6 +55,7 @@ pub(crate) async fn probe_chromium_binary_diag(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    configure_process_group_std(&mut cmd);
     let mut child = {
         // A binary replaced moments ago can briefly report
         // `ExecutableFileBusy` on some filesystems; retry briefly
@@ -84,6 +86,7 @@ pub(crate) async fn probe_chromium_binary_diag(
     let result = wait_for_version_diag(&mut child, &capture, port, budget, "doctor").await;
     let elapsed = started.elapsed();
     let snapshot = capture.snapshot();
+    kill_tree(child.id() as i32);
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&profile);

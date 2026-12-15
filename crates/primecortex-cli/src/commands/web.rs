@@ -11,6 +11,10 @@ use super::*;
 /// There is no HTTPS in the binary — a reverse proxy belongs in
 /// front for anything beyond loopback.
 pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
+    // Backstop for panic paths: `serve` closes browser sessions
+    // explicitly on its normal/error ends; this guard sync-closes
+    // whatever remains if the command unwinds instead.
+    let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;

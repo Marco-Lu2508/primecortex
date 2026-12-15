@@ -122,6 +122,15 @@ impl BrowserSession {
     }
 
     pub(crate) fn shutdown(&mut self) {
+        // Kill the whole process GROUP first (a launched Chromium
+        // is a process tree: killing only the leader orphans its
+        // children on init when this process exits). The group
+        // signal is a no-op when the child was not spawned grouped
+        // (fake test sessions); `child.kill()` then still reaps the
+        // leader directly. Idempotent: a reaped child errors and is
+        // ignored, and `ephemeral_dir` is taken on first call.
+        let pid = self.child.id();
+        kill_tree(pid as i32);
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(dir) = self.ephemeral_dir.take() {
@@ -250,6 +259,71 @@ pub(crate) fn lookup_web_browser(id: &str) -> Result<Arc<tokio::sync::Mutex<Brow
         .ok_or_else(|| PrimeCortexError::NotFound(format!("browser session {id:?} not found")))
 }
 
+/// Shut one session down synchronously when its lock is free.
+/// When a tool currently holds the lock, the shutdown happens via
+/// [`BrowserSession`]'s `Drop` once the last `Arc` clone is
+/// released (the table entry is already removed by the caller, so
+/// no new clones can appear).
+pub(crate) fn shutdown_session_sync(arc: &Arc<tokio::sync::Mutex<BrowserSession>>) {
+    if let Ok(mut sess) = arc.try_lock() {
+        sess.shutdown();
+    }
+}
+
+/// Close one browser session by id: remove it from the registry
+/// and shut its Chromium process tree down (locks the session, so
+/// an in-flight tool call finishes its current step first).
+/// Returns `true` when a session was registered under `id`.
+/// Idempotent — a second call finds nothing and returns `false`.
+pub async fn close_browser_session(id: &str) -> bool {
+    let removed = match sessions_table().lock() {
+        Ok(mut table) => table.remove(id),
+        Err(poisoned) => poisoned.into_inner().remove(id),
+    };
+    if let Some(arc) = removed {
+        let mut sess = arc.lock().await;
+        sess.shutdown();
+        true
+    } else {
+        false
+    }
+}
+
+/// Close EVERY registered browser session (process trees killed,
+/// ephemeral profile dirs removed). The one-shot `run`, bench and
+/// web-server ends call this: the registry is a process-global
+/// table whose statics are never dropped at process exit, so
+/// without an explicit close every launched Chromium outlives the
+/// agent process (reparented to init) with its profile dir left
+/// on disk.
+pub async fn close_all_browser_sessions() {
+    let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> =
+        match sessions_table().lock() {
+            Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
+            Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
+        };
+    for arc in drained {
+        let mut sess = arc.lock().await;
+        sess.shutdown();
+    }
+}
+
+/// Synchronous best-effort [`close_all_browser_sessions`] for
+/// `Drop` guards (panic unwinds, where no async context may be
+/// awaited): drains the registry and shuts down every session
+/// whose lock is free; a still-locked session shuts down via its
+/// `Drop` when the last clone releases it.
+pub fn close_all_browser_sessions_sync() {
+    let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> =
+        match sessions_table().lock() {
+            Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
+            Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
+        };
+    for arc in &drained {
+        shutdown_session_sync(arc);
+    }
+}
+
 /// Test-only: serialize tests that plant a fake `"shared"` session
 /// (the session table is global, so parallel planting would race).
 #[cfg(test)]
@@ -263,6 +337,20 @@ pub(crate) fn fake_shared_lock() -> &'static tokio::sync::Mutex<()> {
 /// `browser.cua` batch semantics can be exercised without Chromium.
 #[cfg(test)]
 pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
+    plant_fake_session("shared", ws_url, None).await
+}
+
+/// Test-only: `plant_fake_shared_session` generalized to any
+/// registry key with an optional ephemeral profile dir, so the
+/// close-path tests (T28 F3) can assert the child is reaped and
+/// the dir removed by a registry close even while the test still
+/// holds an `Arc` clone of the session.
+#[cfg(test)]
+pub(crate) async fn plant_fake_session(
+    key: &str,
+    ws_url: &str,
+    ephemeral_dir: Option<PathBuf>,
+) -> Result<()> {
     let (ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("fake session ws connect: {e}")))?;
@@ -294,12 +382,12 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
     );
     let sess = BrowserSession {
         proxy: None,
-        owner: "shared".to_owned(),
+        owner: key.to_owned(),
         child,
         conn,
         debug_port: 0,
         active_target_id: "fake-target".to_owned(),
-        ephemeral_dir: None,
+        ephemeral_dir,
         width: 1280,
         height: 800,
         dpr: 1.5,
@@ -320,7 +408,7 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
         meta_tx,
     };
     if let Ok(mut table) = sessions_table().lock() {
-        table.insert("shared".to_owned(), Arc::new(tokio::sync::Mutex::new(sess)));
+        table.insert(key.to_owned(), Arc::new(tokio::sync::Mutex::new(sess)));
     }
     Ok(())
 }

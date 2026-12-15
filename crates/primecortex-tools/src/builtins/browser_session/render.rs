@@ -31,7 +31,9 @@ pub(crate) async fn fetch_rendered_via_session(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    configure_process_group(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| {
+        let _ = std::fs::remove_dir_all(&profile_dir);
         PrimeCortexError::Tool(format!("browser.fetch: cannot spawn {binary:?}: {e}"))
     })?;
     // Bounded stderr capture + exit-aware discovery: a Chromium
@@ -44,18 +46,14 @@ pub(crate) async fn fetch_rendered_via_session(
     {
         Ok(w) => w,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&profile_dir);
+            reap_launched_child(&mut child, &Some(profile_dir.clone()));
             return Err(e);
         }
     };
     let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
         Ok(v) => v,
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_dir_all(&profile_dir);
+            reap_launched_child(&mut child, &Some(profile_dir.clone()));
             return Err(PrimeCortexError::Tool(format!(
                 "browser.fetch: CDP connect failed: {e}"
             )));

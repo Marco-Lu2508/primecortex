@@ -419,6 +419,13 @@ async fn fake_dry_run_over_committed_bank() {
         assert_eq!(row.harness, "primecortex", "{row:?}");
         assert_eq!(row.schema_version, 1);
         assert!((0.0..=1.0).contains(&row.score), "score in range: {row:?}");
+        // T28 bench honesty: every row note stamps the profile the
+        // turn ran under (default Smart = CLI default), a bounded
+        // executed-tool sequence, and the git_sha source.
+        let note = row.note.clone().unwrap_or_default();
+        assert!(note.contains("profile=smart"), "profile stamp: {row:?}");
+        assert!(note.contains("tools="), "tools stamp: {row:?}");
+        assert!(note.contains("git_src="), "git source stamp: {row:?}");
     }
     if std::env::var("PRIMECORTEX_CHROMIUM").is_err() {
         for row in rows.iter().filter(|r| r.kind == "browser") {
@@ -500,6 +507,9 @@ async fn approval_auto_runs_gated_shell_and_deny_records_denial() {
     assert!(rows[0].passed, "auto must pass: {rows:?}");
     let note = rows[0].note.clone().unwrap_or_default();
     assert!(note.contains("approval=auto"), "note: {note}");
+    assert!(note.contains("profile=smart"), "profile stamp: {note}");
+    assert!(note.contains("tools=shell.run"), "executed tools stamp: {note}");
+    assert!(note.contains("git_src=build"), "build git stamp: {note}");
     // deny: the gated call is denied headless, the file never
     // lands, the row fails and records the denial in its note.
     let opts = primecortex_eval::RunBankOpts {
