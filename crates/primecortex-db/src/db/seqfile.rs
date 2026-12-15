@@ -18,7 +18,8 @@
 //!   where the log ends, so catch-up scans only up to `seg_len`).
 //!   Publishers store slots 2/3 before slots 0/1; readers verifying
 //!   a full snapshot reload slots 0/1 and accept only a stable pair
-//!   (a torn full snapshot falls back to an unbounded scan).
+//!   (a torn full snapshot falls back to the full catch-up checks,
+//!   which never apply active-segment frames past a published head).
 //!
 //! Readers compare the pair against what they last applied: equal
 //! means "nothing new anywhere", and the read takes no write lock
@@ -120,7 +121,7 @@ impl SeqFile {
     /// Verified `(epoch, seq, seg, seg_len)` snapshot: slots 0/1
     /// are loaded before and after slots 2/3 and must be stable,
     /// otherwise the snapshot may tear across a publish and `None`
-    /// tells the caller to scan unbounded instead.
+    /// tells the caller to run the full catch-up checks instead.
     pub(crate) fn load_full_verified(&self) -> Option<(u64, u64, u64, u64)> {
         for _ in 0..8 {
             let epoch = self.slot(EPOCH_SLOT).load(Ordering::Acquire);

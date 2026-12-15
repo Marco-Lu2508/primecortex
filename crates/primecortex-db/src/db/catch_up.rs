@@ -215,6 +215,17 @@ fn catch_up_inner_once(
             Some((_, _, _, head_len)) => {
                 scan_segment_upto(shared, inner, seg_idx, &name, offset, head_len)?
             }
+            // DB-7: never unbounded-scan the active (last) segment.
+            // Without a published committed head for it, frames at
+            // the physical end may be written but not yet synced;
+            // applying them could resurrect a transaction the writer
+            // rolls back (and poison cache/verified keys at the
+            // reused offset). Closed segments are immutable and were
+            // synced before rotation stored their manifest entry, so
+            // a full scan of those is safe. The next catch-up with a
+            // published head (or after rotation closes it) applies
+            // the held-back frames.
+            None if seg_idx == active_idx => break,
             None => crate::segment::scan_frames_fast(&shared.dir.join(&name), offset)?,
         };
         let crate::segment::ScanOutcome {
@@ -430,11 +441,14 @@ fn apply_peer_frame(
 /// rebuilds. Only runs when no local generation is in flight.
 fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Result<()> {
     // Bound the replay scan by the verified published head so a
-    // reload racing peer compactions stays fast (see load_bounded).
+    // reload racing peer compactions stays fast (see load_bounded),
+    // and run read-only (DB-6): a reload holds no file lock, so it
+    // must never truncate the log or rewrite the MANIFEST, even on
+    // a repair-opened handle.
     let head = shared
         .seq_full_snapshot()
         .map(|(_, _, seg, len)| (seg as usize, len));
-    let outcome = crate::recovery::load_bounded(&shared.dir, &shared.options, false, head)?;
+    let outcome = crate::recovery::load_bounded(&shared.dir, &shared.options, false, head, true)?;
     let restore_head = if outcome.snapshot_size > 0 {
         Some(outcome.state.last_txid)
     } else {
@@ -498,20 +512,23 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         let needs_entries = !def.indexes.is_empty() || !fts_restored || !vector_restored;
         if needs_entries && let Some(tid) = inner.state.table_id(name) {
             let entries = shared.table_entries(&inner.state, tid)?;
+            // DB-1: isolate rebuild/extractor panics during reload
+            // so they cannot unwind a catch-up (or a write tenure
+            // whose Phase B triggered the reload) mid-flight.
             if !def.indexes.is_empty() {
-                inner
-                    .index_maintainer
-                    .rebuild(name, Box::new(entries.clone().into_iter()));
+                let maintainer = inner.index_maintainer.clone();
+                let iter = Box::new(entries.clone().into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(name, iter));
             }
             if !fts_restored {
-                inner
-                    .fts_maintainer
-                    .rebuild(name, Box::new(entries.clone().into_iter()));
+                let maintainer = inner.fts_maintainer.clone();
+                let iter = Box::new(entries.clone().into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(name, iter));
             }
             if !vector_restored {
-                inner
-                    .vector_maintainer
-                    .rebuild(name, Box::new(entries.into_iter()));
+                let maintainer = inner.vector_maintainer.clone();
+                let iter = Box::new(entries.into_iter());
+                DbShared::call_guarded(move || maintainer.rebuild(name, iter));
             }
         }
     }
@@ -535,7 +552,9 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
             Some(tid) => shared.table_entries(&inner.state, tid)?,
             None => Vec::new(),
         };
-        maintainer.rebuild(name, Box::new(entries.into_iter()));
+        // DB-1: isolate rebuild callback panics (see above).
+        let entries = Box::new(entries.into_iter());
+        DbShared::call_guarded(move || maintainer.rebuild(name, entries));
     }
     // Rebuild the notification-observed sets for the new state.
     inner.observed_tables.clear();

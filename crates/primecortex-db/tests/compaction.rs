@@ -705,3 +705,133 @@ fn selective_crash_injection_between_every_step() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn selective_layout_replays_and_verifies_without_snapshot() {
+    // DB-2: selective compaction writes fresh txids at the first
+    // selected position, before unselected segments with older
+    // txids. Positions are identity, so replay/verify must not
+    // require global txid monotonicity across segment boundaries.
+    let dir = temp_dir("sel-replay");
+    let (mut model, seg1_len, _) = selective_seed(&dir);
+    let db = selective_handle(&dir, seg1_len, None);
+    db.put("t", b"probe", b"trigger").unwrap();
+    model.insert(("t".into(), b"probe".to_vec()), b"trigger".to_vec());
+    assert_eq!(db.stats().unwrap().generation, 2, "selective ran");
+    let report = db.verify().unwrap();
+    assert_eq!(
+        report.first_corruption, None,
+        "healthy selective layout must verify clean"
+    );
+    // A peer handle caught up before the next commit (exercises the
+    // incremental txid check against the post-selective head).
+    let peer = Db::open(&dir, Options::default()).unwrap();
+    assert_model(&peer, &model, &["t"]);
+    drop(db);
+    drop(peer);
+
+    // Remove the snapshot selective compaction wrote: full replay
+    // must still succeed although every frame is intact.
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("snap-") && name.ends_with(".idx") {
+            std::fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_model(&db, &model, &["t"]);
+    assert_eq!(db.verify().unwrap().first_corruption, None);
+    let peer = Db::open(&dir, Options::default()).unwrap();
+    db.put("t", b"after", b"post-selective").unwrap();
+    model.insert(("t".into(), b"after".to_vec()), b"post-selective".to_vec());
+    assert_eq!(
+        peer.get("t", b"after").unwrap(),
+        Some(b"post-selective".to_vec()),
+        "peer catch-up accepts post-selective commits"
+    );
+    assert_model(&peer, &model, &["t"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// IoHook failing snapshot renames while armed (DB-3).
+struct FailSnapRename {
+    armed: AtomicBool,
+}
+
+impl IoHook for FailSnapRename {
+    fn on_rename(&self, _from: &Path, to: &Path) -> std::io::Result<()> {
+        let name = file_name(to);
+        if self.armed.load(Ordering::SeqCst) && name.starts_with("snap-") {
+            return Err(std::io::Error::other("injected snapshot rename failure"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn failed_selective_compaction_leaves_handle_state_unpoisoned() {
+    // DB-3: when the snapshot store fails, selective compaction
+    // aborted by restoring candidate.data (refs into the deleted
+    // new segments). The same handle must keep serving the
+    // pre-compaction refs exactly.
+    let dir = temp_dir("sel-fail-snap");
+    let hook = Arc::new(FailSnapRename {
+        armed: AtomicBool::new(false),
+    });
+    let mut model: Model = BTreeMap::new();
+    let seg0_len;
+    {
+        let db = Db::open(
+            &dir,
+            Options::default().segment_bytes(4096).auto_compact(false),
+        )
+        .unwrap();
+        for i in 0..12u64 {
+            let key = format!("a{i:02}").into_bytes();
+            let value = vec![0xA0u8 + i as u8; 700];
+            db.put("t", &key, &value).unwrap();
+            model.insert(("t".into(), key), value);
+        }
+        // Churn the first keys so segment 0 is at least 25% dead.
+        for i in 0..3u64 {
+            let key = format!("a{i:02}").into_bytes();
+            let value = vec![0xEEu8; 700];
+            db.put("t", &key, &value).unwrap();
+            model.insert(("t".into(), key), value);
+        }
+        drop(db);
+        seg0_len = std::fs::metadata(dir.join("seg-000001-000001.log"))
+            .unwrap()
+            .len();
+    }
+    let mut opts = Options::default()
+        .segment_bytes(4096)
+        .compact_soft_bytes(1024)
+        .compact_max_bytes_per_run(seg0_len);
+    opts.io_hook = Some(hook.clone());
+    let db = Db::open(&dir, opts).unwrap();
+    let segments_before = db.stats().unwrap().segments;
+    assert!(segments_before >= 2);
+    hook.armed.store(true, Ordering::SeqCst);
+    // Triggering commit lands; commit-time maintenance fails inside
+    // selective compaction at the snapshot store.
+    db.put("t", b"probe", b"trigger").unwrap();
+    model.insert(("t".into(), b"probe".to_vec()), b"trigger".to_vec());
+    hook.armed.store(false, Ordering::SeqCst);
+    assert_eq!(
+        db.stats().unwrap().generation,
+        1,
+        "failed selective compaction must not swap generation"
+    );
+    // Same-handle reads of file-backed (>512B) values whose refs
+    // were candidates for rewrite must return the original bytes.
+    assert_model(&db, &model, &["t"]);
+    db.put("t", b"after", b"still-live").unwrap();
+    assert_eq!(db.get("t", b"after").unwrap(), Some(b"still-live".to_vec()));
+    drop(db);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    model.insert(("t".into(), b"after".to_vec()), b"still-live".to_vec());
+    assert_model(&db, &model, &["t"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

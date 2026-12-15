@@ -11,7 +11,6 @@ use serde::de::DeserializeOwned;
 use crate::Db;
 use crate::db::validate_table_name;
 use crate::error::Result;
-use crate::maintainer::TableDef;
 
 /// A typed JSON table over CortexDB raw byte storage.
 #[derive(Clone)]
@@ -22,11 +21,14 @@ pub struct Table<V> {
 }
 
 impl<V: Serialize + DeserializeOwned> Table<V> {
-    /// Open (creating if needed) a typed table on `db`.
+    /// Open (creating if needed) a typed table on `db`. Ensures the
+    /// table row exists without touching any registered definition:
+    /// secondary indexes/FTS/vector registered via [`crate::Db::define`]
+    /// for this table stay installed (DB-9).
     pub fn new(db: Db, name: impl Into<String>) -> Result<Self> {
         let name = name.into();
         validate_table_name(&name)?;
-        db.define(TableDef::new(name.clone()))?;
+        db.write(|tx| tx.ensure_table(&name).map(|_| ()))?;
         Ok(Self {
             db,
             name,

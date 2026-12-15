@@ -51,8 +51,18 @@ pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str
     }
 }
 
-/// Undo a failed generation: delete segments it created, truncate the
-/// start segment back to the group start, and restore state/manifest.
+/// Undo a failed generation: truncate the start segment back to the
+/// group start, restore the pre-group MANIFEST on disk, and only
+/// then delete the segments the generation created (DB-5). At every
+/// instant the on-disk MANIFEST therefore lists only files that
+/// exist: a crash before the manifest store leaves the created
+/// segments listed and present (replay truncates a torn tail as the
+/// last segment), and a crash after it leaves them as orphans the
+/// opener cleans up. If the manifest store itself fails, the
+/// created files are left in place for the same reason; the
+/// in-memory state is restored to the pre-group shape regardless,
+/// and the next manifest store by this handle orphans them for
+/// cleanup at open instead of leaving a dangling entry.
 pub(crate) fn rollback(
     shared: &DbShared,
     pre_manifest: &Manifest,
@@ -61,10 +71,6 @@ pub(crate) fn rollback(
     start_len: u64,
     created: &[String],
 ) {
-    for name in created {
-        let _ = std::fs::remove_file(shared.dir.join(name));
-        crate::hint::remove_hint(&shared.dir, name);
-    }
     if let Ok(file) = OpenOptions::new()
         .write(true)
         .open(shared.dir.join(start_seg))
@@ -77,6 +83,16 @@ pub(crate) fn rollback(
             let _ = file.set_len(target);
         }
         let _ = file.sync_all();
+    }
+    // Best effort: if the failure was a failed rename, the on-disk
+    // manifest is already the pre-group one and this store is a
+    // harmless rewrite of the same contents.
+    let stored = pre_manifest.store(&shared.dir, shared.hook()).is_ok();
+    if stored {
+        for name in created {
+            let _ = std::fs::remove_file(shared.dir.join(name));
+            crate::hint::remove_hint(&shared.dir, name);
+        }
     }
     {
         let _group = shared.lock_group();
@@ -91,9 +107,6 @@ pub(crate) fn rollback(
         inner.manifest = pre_manifest.clone();
         shared.refresh_stamp(&mut inner);
     }
-    // Best effort: if the failure was a failed rename, the on-disk
-    // manifest is already the pre-group one.
-    let _ = pre_manifest.store(&shared.dir, shared.hook());
     let _group = shared.lock_group();
     let mut inner = shared.lock_state_write();
     shared.refresh_stamp(&mut inner);

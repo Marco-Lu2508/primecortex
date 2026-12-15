@@ -99,6 +99,40 @@ fn fail_frames(frames: &mut [PreparedFrame], message: &str) {
     }
 }
 
+/// DB-8: fail every frame still queued behind a failed generation
+/// and drop its overlay/new-table contributions. Such a frame's
+/// closure may have run against the failed generation's overlay
+/// (materialized writes, tables it created); committing it on top
+/// of rolled-back state would persist phantom-based updates and
+/// puts to a table id whose registration was rolled back. Frames
+/// that queue after this drain run their closures on clean state
+/// under the next tenure instead. Caller holds the group lock.
+fn fail_queued_frames(group: &mut GroupInner, message: &str) {
+    if group.frames.is_empty() {
+        return;
+    }
+    let queued = std::mem::take(&mut group.frames);
+    let mut generations: Vec<u64> = Vec::new();
+    for mut frame in queued {
+        group.est_bytes = group.est_bytes.saturating_sub(frame.est);
+        if !frame.overlay_done {
+            group.unmaterialized_frames = group.unmaterialized_frames.saturating_sub(1);
+        }
+        if !generations.contains(&frame.generation) {
+            generations.push(frame.generation);
+        }
+        if let Some(sender) = frame.completed.take() {
+            let _ = sender.send(Err(message.to_string()));
+        }
+    }
+    for generation in generations {
+        retain_overlay_generation(&mut group.overlay, generation);
+        group
+            .new_tables
+            .retain(|(_, _, old_gen)| *old_gen != generation);
+    }
+}
+
 /// Run commit generations until the group queue drains. Called by the
 /// generator thread with the writer gate and file lock already held;
 /// releases the file lock (via [`end_generation`]) when the queue
@@ -110,7 +144,21 @@ pub(crate) fn run_leader(db: &Db, first: Taken) {
     let mut scratch = std::mem::take(&mut shared.lock_group().scratch);
     let mut taken = first;
     loop {
-        let result = write_and_apply(shared, &mut write_buf, &mut scratch, &mut taken.frames);
+        // DB-1: a panic anywhere in the physical write/apply (an
+        // IoHook callback, rotation, encode) must not unwind past
+        // the leader leaving generation_open/file_held set and the
+        // flock held for the process lifetime. Convert it to a
+        // generation failure: waiters get an error, queued frames
+        // are drained and failed (DB-8), and the loop bottom ends
+        // the tenure like any other failure.
+        let result: std::result::Result<(), String> =
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                write_and_apply(shared, &mut write_buf, &mut scratch, &mut taken.frames)
+            })) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("commit generation panicked".into()),
+            };
         match &result {
             Ok(()) => {
                 for frame in taken.frames.iter_mut() {
@@ -119,13 +167,17 @@ pub(crate) fn run_leader(db: &Db, first: Taken) {
                     }
                 }
             }
-            Err(e) => {
-                fail_frames(&mut taken.frames, &e.to_string());
+            Err(message) => {
+                fail_frames(&mut taken.frames, message);
                 // Rolled-back unmaterialized frames will never be
-                // applied; release their follower wait now.
+                // applied; release their follower wait now. Frames
+                // still queued behind the failed generation are
+                // failed and dropped too (DB-8): their closures may
+                // have observed its overlay or its new tables.
                 let mut group = shared.lock_group();
                 let dropped = taken.frames.iter().filter(|f| !f.overlay_done).count();
                 group.unmaterialized_frames = group.unmaterialized_frames.saturating_sub(dropped);
+                fail_queued_frames(&mut group, message);
                 if group.unmaterialized_frames == 0 {
                     shared.gen_cond.notify_all();
                 }

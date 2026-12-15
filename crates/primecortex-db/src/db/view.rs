@@ -69,6 +69,11 @@ impl<'a> ReadView<'a> {
         let Some(map) = self.inner.state.data.get(&tid) else {
             return Ok(Vec::new());
         };
+        if !end.is_empty() && start >= end {
+            // Inverted/equal non-empty bounds are an empty range;
+            // BTreeMap::range panics when start > end (DB-4).
+            return Ok(Vec::new());
+        }
         if end.is_empty() {
             self.shared.materialize_scan_rows(
                 &self.inner.state,

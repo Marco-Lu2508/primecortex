@@ -54,7 +54,11 @@ pub(super) fn cleanup_orphan_files(dir: &Path, manifest: &Manifest) {
 
 /// Scan-apply one segment from `from`. Returns `Some(drop_from)` when
 /// repair truncated the log at this segment. `upto` bounds the scan
-/// at a published logical end (see `load_bounded`).
+/// at a published logical end (see `load_bounded`). `read_only`
+/// (catch-up reloads, DB-6) never truncates or drops segments:
+/// damage in a closed segment is corruption for the caller's
+/// stale-generation retry, and a torn tail of the last segment
+/// simply stops the scan at the torn offset.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_scanned(
     state: &mut State,
@@ -66,6 +70,7 @@ pub(super) fn replay_scanned(
     from: u64,
     upto: Option<u64>,
     options: &Options,
+    read_only: bool,
     tail: Option<&mut Vec<crate::state::AppliedOp>>,
 ) -> Result<Option<usize>> {
     let outcome = match upto {
@@ -78,7 +83,17 @@ pub(super) fn replay_scanned(
     let bad_at = match outcome.end {
         ScanEnd::Eof => None,
         ScanEnd::TornTail { at } => {
-            if is_last {
+            if read_only {
+                if is_last {
+                    state.segments[idx].len = at;
+                    Some(at)
+                } else {
+                    return Err(Error::Corruption {
+                        segment: name.into(),
+                        offset: at,
+                    });
+                }
+            } else if is_last {
                 *repaired += outcome.file_len.saturating_sub(at);
                 truncate_segment(dir, name, at)?;
                 state.segments[idx].len = at;
@@ -97,6 +112,12 @@ pub(super) fn replay_scanned(
             }
         }
         ScanEnd::Corrupt { at } => {
+            if read_only {
+                return Err(Error::Corruption {
+                    segment: name.into(),
+                    offset: at,
+                });
+            }
             if options.repair {
                 *repaired += outcome.file_len.saturating_sub(at);
                 truncate_segment(dir, name, at)?;
@@ -111,8 +132,14 @@ pub(super) fn replay_scanned(
             }
         }
     };
-    // txid is an order check only (identity is segment position).
-    let mut prev_txid = state.last_txid;
+    // txid order is required only WITHIN one segment scan (DB-2):
+    // selective compaction rewrites a block at the first selected
+    // position with fresh txids, ahead of unselected segments whose
+    // frames carry older txids. Position is identity, so a decrease
+    // across a segment boundary is legitimate layout, not damage.
+    // `last_txid` tracks the maximum seen so later commits never
+    // reuse a txid the rewritten block already carries.
+    let mut prev_txid = 0u64;
     let mut apply_count = outcome.frames.len();
     let mut violation_at: Option<u64> = None;
     for (fi, frame) in outcome.frames.iter().enumerate() {
@@ -126,6 +153,11 @@ pub(super) fn replay_scanned(
     if let Some(at) = violation_at {
         if bad_at.is_some() {
             apply_count = outcome.frames.len();
+        } else if read_only {
+            return Err(Error::Corruption {
+                segment: name.into(),
+                offset: at,
+            });
         } else if options.repair {
             *repaired += outcome.file_len.saturating_sub(at);
             truncate_segment(dir, name, at)?;
@@ -157,7 +189,7 @@ pub(super) fn replay_scanned(
             }
             state.apply_op_owned(op, &loc, idx, frame_offset, frame_len, options.inline_max);
         }
-        state.last_txid = txid;
+        state.last_txid = state.last_txid.max(txid);
     }
     if bad_at.is_none() && violation_at.is_none() {
         state.segments[idx].len = valid_len;

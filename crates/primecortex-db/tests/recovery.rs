@@ -5,8 +5,9 @@
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use primecortex_db::{Db, Durability, Error, IoHook, Options};
 
@@ -569,5 +570,403 @@ fn created_files_are_0600_on_unix() {
         }
     }
     assert!(checked >= 4, "checked only {checked} files");
+    cleanup(&dir);
+}
+
+/// IoHook for DB-5: while armed, the second sync fails (the final
+/// sync of a rotation-spanning generation); every MANIFEST rename
+/// records which segment files exist at that instant.
+struct RollbackOrderHook {
+    armed: AtomicBool,
+    sync_calls: AtomicU64,
+    manifest_renames: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+impl IoHook for RollbackOrderHook {
+    fn on_sync(&self, _segment: &Path) -> std::io::Result<()> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let n = self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        if n == 1 {
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+
+    fn on_rename(&self, _from: &Path, to: &Path) -> std::io::Result<()> {
+        if self.armed.load(Ordering::SeqCst)
+            && to.file_name().map(|n| n == "MANIFEST").unwrap_or(false)
+            && let Some(parent) = to.parent()
+        {
+            let mut names: Vec<String> = std::fs::read_dir(parent)
+                .unwrap()
+                .filter_map(|e| {
+                    let name = e.ok()?.file_name().to_string_lossy().into_owned();
+                    (name.starts_with("seg-") && name.ends_with(".log")).then_some(name)
+                })
+                .collect();
+            names.sort();
+            self.manifest_renames.lock().unwrap().push(names);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn group_rollback_restores_manifest_before_deleting_created_segments() {
+    // DB-5: at every instant during rollback the on-disk MANIFEST
+    // must not list a deleted segment. The rollback MANIFEST store
+    // must therefore be attempted while the created segment file
+    // still exists (deletion only afterwards).
+    let dir = temp_dir("rollback-order");
+    let hook = Arc::new(RollbackOrderHook {
+        armed: AtomicBool::new(false),
+        sync_calls: AtomicU64::new(0),
+        manifest_renames: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut opts = Options::default()
+        .segment_bytes(2048)
+        .durability(Durability::Full)
+        .auto_compact(false);
+    opts.io_hook = Some(hook.clone());
+    let db = Db::open(&dir, opts).unwrap();
+    db.put("t", b"a", &vec![b'A'; 700]).unwrap();
+    db.put("t", b"b", &vec![b'B'; 700]).unwrap();
+    hook.armed.store(true, Ordering::SeqCst);
+    // This put rotates to a new segment, then its final sync fails.
+    let failed = db.put("t", b"c", &vec![b'C'; 700]);
+    assert!(failed.is_err(), "sync failure must fail the write");
+    hook.armed.store(false, Ordering::SeqCst);
+    let renames = hook.manifest_renames.lock().unwrap().clone();
+    assert!(
+        renames.len() >= 2,
+        "rotation store + rollback store expected, got {renames:?}"
+    );
+    let created = "seg-000001-000002.log";
+    assert!(
+        renames[0].iter().any(|n| n == created),
+        "rotation store saw the created segment: {renames:?}"
+    );
+    assert!(
+        renames.last().unwrap().iter().any(|n| n == created),
+        "rollback manifest store must precede created-segment deletion: {renames:?}"
+    );
+    // The failed generation left no trace in the readable state.
+    assert_eq!(db.get("t", b"a").unwrap(), Some(vec![b'A'; 700]));
+    assert_eq!(db.get("t", b"c").unwrap(), None);
+    db.put("t", b"d", &vec![b'D'; 700]).unwrap();
+    drop(db);
+    let db = Db::open(
+        &dir,
+        Options::default().segment_bytes(2048).auto_compact(false),
+    )
+    .unwrap();
+    assert_eq!(db.get("t", b"a").unwrap(), Some(vec![b'A'; 700]));
+    assert_eq!(db.get("t", b"c").unwrap(), None);
+    assert_eq!(db.get("t", b"d").unwrap(), Some(vec![b'D'; 700]));
+    cleanup(&dir);
+}
+
+/// One-shot rendezvous for IoHook pause tests: the hook marks entry
+/// and blocks until the test releases it.
+struct Gate {
+    state: Mutex<(bool, bool)>,
+    cv: Condvar,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn enter_and_wait(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.0 = true;
+        self.cv.notify_all();
+        while !guard.1 {
+            guard = self.cv.wait(guard).unwrap();
+        }
+    }
+
+    fn wait_entered(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut guard = self.state.lock().unwrap();
+        while !guard.0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self.cv.wait_timeout(guard, deadline - now).unwrap();
+            guard = next;
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut guard = self.state.lock().unwrap();
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+}
+
+/// IoHook that fails the first sync after arming, pausing at the
+/// gate first so a peer handle can read mid-generation (DB-7).
+struct SyncGateHook {
+    armed_once: AtomicBool,
+    gate: Arc<Gate>,
+}
+
+impl IoHook for SyncGateHook {
+    fn on_sync(&self, _segment: &Path) -> std::io::Result<()> {
+        if self.armed_once.swap(false, Ordering::SeqCst) {
+            self.gate.enter_and_wait();
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn seq_less_reader_never_applies_unsynced_phantom_frame() {
+    // DB-7: with no COMMITSEQ head bounding the active segment, a
+    // reader must not apply a frame the writer has written but not
+    // yet synced. If that write then fails and rolls back (offset
+    // reused for a different value), the phantom value must never
+    // be served by the reader.
+    let dir = temp_dir("phantom");
+    let gate = Arc::new(Gate::new());
+    let hook: Arc<SyncGateHook> = Arc::new(SyncGateHook {
+        armed_once: AtomicBool::new(false),
+        gate: gate.clone(),
+    });
+    let hook_dyn: Arc<dyn IoHook> = hook.clone();
+    let writer_opts = Options::default()
+        .durability(Durability::Full)
+        .auto_compact(false)
+        .io_hook(hook_dyn);
+    let writer = Db::open(&dir, writer_opts).unwrap();
+    let original = vec![b'O'; 600];
+    writer.put("t", b"k", &original).unwrap();
+    drop(writer);
+    // Make COMMITSEQ unopenable so new handles have no published
+    // head (the seq-less platform/FS case DB-7 calls out).
+    let _ = std::fs::remove_file(dir.join("COMMITSEQ"));
+    std::fs::create_dir(dir.join("COMMITSEQ")).unwrap();
+
+    let hook_dyn: Arc<dyn IoHook> = hook.clone();
+    let writer = Db::open(
+        &dir,
+        Options::default()
+            .durability(Durability::Full)
+            .auto_compact(false)
+            .io_hook(hook_dyn),
+    )
+    .unwrap();
+    let reader = Db::open(&dir, Options::default().auto_compact(false)).unwrap();
+    assert_eq!(reader.get("t", b"k").unwrap(), Some(original.clone()));
+
+    hook.armed_once.store(true, Ordering::SeqCst);
+
+    let phantom = vec![b'P'; 600];
+    let writer_thread = {
+        let w = writer.clone();
+        let phantom = phantom.clone();
+        std::thread::spawn(move || w.put("t", b"k", &phantom))
+    };
+    let entered = gate.wait_entered();
+    // Read while the writer is paused after write, before sync.
+    let during = reader.get("t", b"k");
+    gate.release();
+    let write_result = writer_thread.join().unwrap();
+    assert!(entered, "writer reached the sync gate");
+    assert!(write_result.is_err(), "injected sync failure must fail");
+    assert_ne!(
+        during.unwrap(),
+        Some(phantom.clone()),
+        "reader applied an unsynced phantom frame"
+    );
+    // Rolled-back offset is reused for a different value.
+    let replacement = vec![b'R'; 600];
+    writer.put("t", b"k", &replacement).unwrap();
+    let after = reader.get("t", b"k").unwrap();
+    assert_ne!(
+        after,
+        Some(phantom),
+        "reader served the rolled-back phantom value"
+    );
+    drop(writer);
+    drop(reader);
+    let reopened = Db::open(&dir, Options::default().auto_compact(false)).unwrap();
+    assert_eq!(reopened.get("t", b"k").unwrap(), Some(replacement));
+    cleanup(&dir);
+}
+
+/// IoHook that writes a partial frame head into the segment then
+/// pauses (simulating a writer stopped mid-append) (DB-6).
+struct PartialWriteHook {
+    armed_once: AtomicBool,
+    gate: Arc<Gate>,
+    partial: Arc<Mutex<Vec<u8>>>,
+    partial_offset: Arc<Mutex<u64>>,
+}
+
+impl IoHook for PartialWriteHook {
+    fn on_write(&self, segment: &Path, offset: u64, data: &[u8]) -> Option<std::io::Result<()>> {
+        if !self.armed_once.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        let head = &data[..data.len().min(6)];
+        let write_result = (|| {
+            let mut file = std::fs::OpenOptions::new().write(true).open(segment)?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(head)?;
+            file.sync_all()?;
+            Ok::<(), std::io::Error>(())
+        })();
+        *self.partial.lock().unwrap() = head.to_vec();
+        *self.partial_offset.lock().unwrap() = offset;
+        self.gate.enter_and_wait();
+        match write_result {
+            Ok(()) => Some(Err(std::io::Error::other("injected write failure"))),
+            Err(e) => Some(Err(e)),
+        }
+    }
+}
+
+#[test]
+fn seq_less_repair_reader_reload_never_truncates_live_segment() {
+    // DB-6: a catch-up reload holds no file lock, so it must never
+    // truncate the log or rewrite the MANIFEST — even on a handle
+    // opened with repair=true. Here a repair reader reloads (peer
+    // selective compaction changed the generation) while a writer
+    // is paused mid-append in the active segment; the segment file
+    // must be byte-for-byte untouched by the reload.
+    let dir = temp_dir("reload-ntruncate");
+    // Seed: 48 keys + churn, segment_bytes 2048 (closed churned
+    // segment 0, more closed segments, one active).
+    let seg0_len;
+    {
+        let db = Db::open(
+            &dir,
+            Options::default().segment_bytes(2048).auto_compact(false),
+        )
+        .unwrap();
+        for i in 0..48u64 {
+            db.put("t", format!("k{i:02}").as_bytes(), &[i as u8; 150])
+                .unwrap();
+        }
+        for i in 0..6u64 {
+            db.put("t", format!("k{i:02}").as_bytes(), &[0xEEu8; 150])
+                .unwrap();
+        }
+        for i in 12..15u64 {
+            db.put("t", format!("k{i:02}").as_bytes(), &[0xDDu8; 150])
+                .unwrap();
+        }
+        drop(db);
+        seg0_len = std::fs::metadata(dir.join("seg-000001-000001.log"))
+            .unwrap()
+            .len();
+    }
+    // Seq-less handles (no COMMITSEQ head to bound reload scans).
+    let _ = std::fs::remove_file(dir.join("COMMITSEQ"));
+    std::fs::create_dir(dir.join("COMMITSEQ")).unwrap();
+
+    let gate = Arc::new(Gate::new());
+    let partial: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let partial_offset: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
+    let hook: Arc<PartialWriteHook> = Arc::new(PartialWriteHook {
+        armed_once: AtomicBool::new(false),
+        gate: gate.clone(),
+        partial: partial.clone(),
+        partial_offset: partial_offset.clone(),
+    });
+    let hook_dyn: Arc<dyn IoHook> = hook.clone();
+    let writer = Db::open(
+        &dir,
+        Options::default()
+            .segment_bytes(2048)
+            .compact_soft_bytes(1024)
+            .compact_max_bytes_per_run(seg0_len)
+            .io_hook(hook_dyn),
+    )
+    .unwrap();
+    let reader = Db::open(&dir, Options::default().segment_bytes(2048).repair(true)).unwrap();
+    assert_eq!(reader.get("t", b"k00").unwrap(), Some(vec![0xEEu8; 150]));
+    // Peer selective compaction bumps the generation; the reader
+    // has not caught up yet.
+    writer.put("t", b"probe", b"trigger").unwrap();
+    assert_eq!(writer.stats().unwrap().generation, 2, "selective ran");
+    let manifest = primecortex_db::manifest::Manifest::load(&dir)
+        .unwrap()
+        .expect("manifest exists");
+    let active_name = manifest.segments.last().expect("active segment").clone();
+    let active_path = dir.join(&active_name);
+    assert_eq!(
+        std::fs::metadata(&active_path).unwrap().len(),
+        2048,
+        "active segment is preallocated at segment_bytes"
+    );
+    let logical_end = writer.stats().unwrap().active_segment_bytes;
+
+    hook.armed_once.store(true, Ordering::SeqCst);
+    let writer_thread = {
+        let w = writer.clone();
+        std::thread::spawn(move || w.put("t", b"partial", &[7u8; 50]))
+    };
+    let entered = gate.wait_entered();
+    // Reader reloads now (generation changed), racing the paused
+    // mid-append writer.
+    let read_result = reader.get("t", b"k00");
+    let len_after_reload = std::fs::metadata(&active_path).unwrap().len();
+    let offset = *partial_offset.lock().unwrap();
+    let bytes_after_reload = {
+        use std::io::Read;
+        let mut file = std::fs::File::open(&active_path).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        let mut buf = vec![0u8; 6];
+        // A truncating reload shrinks the file to `offset`, so a
+        // short read here is itself the failure evidence; record
+        // the count instead of panicking on read_exact.
+        let count = file.read(&mut buf).unwrap_or(0);
+        (count, buf)
+    };
+    let partial_bytes = partial.lock().unwrap().clone();
+    gate.release();
+    let write_result = writer_thread.join().unwrap();
+    assert!(entered, "writer paused mid-append at the gate");
+    assert!(write_result.is_err(), "injected write failure must fail");
+    assert_eq!(offset, logical_end);
+    assert_eq!(
+        read_result.unwrap(),
+        Some(vec![0xEEu8; 150]),
+        "reader still serves pre-append values"
+    );
+    assert_eq!(
+        len_after_reload, 2048,
+        "reload truncated the live segment file"
+    );
+    assert_eq!(
+        bytes_after_reload.1[..bytes_after_reload.0],
+        partial_bytes[..],
+        "reload mutated the in-flight frame bytes"
+    );
+    assert_eq!(bytes_after_reload.0, 6, "in-flight frame head truncated");
+    // Writer rolled back and can commit cleanly afterwards.
+    writer.put("t", b"after", b"ok").unwrap();
+    drop(writer);
+    drop(reader);
+    let reopened = Db::open(
+        &dir,
+        Options::default().segment_bytes(2048).auto_compact(false),
+    )
+    .unwrap();
+    assert_eq!(reopened.get("t", b"partial").unwrap(), None);
+    assert_eq!(reopened.get("t", b"after").unwrap(), Some(b"ok".to_vec()));
+    assert_eq!(reopened.get("t", b"k00").unwrap(), Some(vec![0xEEu8; 150]));
     cleanup(&dir);
 }
