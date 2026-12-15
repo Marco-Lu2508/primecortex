@@ -546,30 +546,12 @@ impl StallTracker {
 /// Canonical JSON rendering for loop-guard signatures: object keys
 /// sorted recursively, so argument key order never creates or
 /// hides a repeat. Arrays keep their order (order is meaning).
+/// This is the one canonical rendering — it delegates to
+/// [`crate::guardrails::canonical_args`] (finding A20 removed the
+/// duplicate implementation that lived here).
 #[must_use]
 pub fn canonical_arguments(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let inner: Vec<String> = entries
-                .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap_or_default(),
-                        canonical_arguments(v)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", inner.join(","))
-        }
-        serde_json::Value::Array(items) => {
-            let inner: Vec<String> = items.iter().map(canonical_arguments).collect();
-            format!("[{}]", inner.join(","))
-        }
-        other => other.to_string(),
-    }
+    crate::guardrails::canonical_args(value)
 }
 
 /// Loop-guard signature for one call: (tool name, hash of the

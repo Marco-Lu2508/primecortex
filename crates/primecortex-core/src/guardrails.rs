@@ -20,14 +20,26 @@
 //! Changed args produce a different key, i.e. a fresh approval request.
 //! The clock is injected (`Instant` parameters) so tests never sleep.
 //!
+//! Decision order (finding A2, [`Guardrails::decide_with_args`]):
+//! step/repeat limits → sensitive paths → rules deny/ask →
+//! `requires_approval` floor → entitled rules allow. Only data-dir
+//! (operator) rules may lower the floor with a plain `allow`;
+//! workspace rules never do (even when trusted, unless the rule sets
+//! `override_approval = true` AND the workspace is trusted — see
+//! [`crate::rules::PolicyRuleSet::evaluate_for_decision`]).
+//!
 //! # Lethal-trifecta policy (deterministic, no LLM classification)
 //!
 //! Provenance is tracked per turn by [`TurnProvenance`]:
 //! *private* = user session history / profile / memory / context files,
-//! *untrusted* = results of `web.*` / `browser.*` / `mcp.*` tools and of
-//! file reads outside the workspace, *egress* = network and external
-//! write tools ([`is_egress_tool`]). When private **and** untrusted are
-//! mixed in the current context and an egress tool is called, the mode
+//! *untrusted* = results of egress tools classified untrusted
+//! ([`primecortex_tools::ToolCapabilities`] — web/browser/MCP and
+//! friends, see [`TurnProvenance::note_tool_result_with_caps`]) and of
+//! file reads outside the workspace, *egress* = tools whose
+//! capabilities say `egress`
+//! ([`primecortex_tools::ToolCapabilities::derive_from_definition`]
+//! by default). When private **and** untrusted are mixed in the
+//! current context and an egress tool is called, the mode
 //! from `$PRIMECORTEX_TRIFECTA` (`off|confirm|block`, default `confirm`)
 //! decides. Results of untrusted tools carry a one-sentence provenance
 //! marker ([`mark_untrusted_content`]).
@@ -190,17 +202,32 @@ impl Guardrails {
         self.decide_with_args(def, None, step, repeats)
     }
 
-    /// Argument-aware decision: like [`Guardrails::decide`], plus a
-    /// mutating filesystem tool (`fs.*` with `mutates`) whose path
-    /// argument lands under `.git/` or `.primecortex/checkpoints/`
-    /// always needs a human yes ([`GuardrailDecision::NeedsApproval`]),
-    /// even though the tool definition itself is approval-free. A
-    /// repo config (`.git/config`) or a checkpoint snapshot must never
-    /// be writable on the model's say-so alone — that chain
-    /// (write `.git/config` + unapproved `git.status`) would otherwise
-    /// be approval-free code execution. Path matching is lexical
-    /// (`.`/`..` folded, both separators); symlink-based detours are
-    /// the resolver's job, this is the approval layer on top.
+    /// Argument-aware decision, in the fixed order (finding A2):
+    ///
+    /// 1. **Step/repeat limits** (`step >= max_steps` or
+    ///    `repeats >= max_repeats`) → `Deny` — nothing outranks budget.
+    /// 2. **Sensitive paths**: a mutating filesystem tool whose path
+    ///    argument lands under `.git/` or `.primecortex/checkpoints/`
+    ///    → `NeedsApproval`, even though the definition is
+    ///    approval-free. A repo config (`.git/config`) or a checkpoint
+    ///    snapshot must never be writable on the model's say-so alone
+    ///    — that chain (write `.git/config` + unapproved `git.status`)
+    ///    would otherwise be approval-free code execution. Path
+    ///    matching is lexical (`.`/`..` folded, both separators);
+    ///    symlink-based detours are the resolver's job, this is the
+    ///    approval layer on top.
+    /// 3. **Rules deny/ask** → `Deny` / `NeedsApproval` (any matching
+    ///    rule, whatever its source — workspace rules may tighten).
+    /// 4. **`requires_approval` floor** → `NeedsApproval`, unless an
+    ///    *entitled* rules allow (below) lowers it.
+    /// 5. **Entitled rules allow** → `Allow`: a data-dir (operator)
+    ///    rule always counts; a workspace rule counts only when the
+    ///    workspace is trusted AND the rule sets
+    ///    `override_approval = true`. Without an entitled allow the
+    ///    floor from step 4 stands.
+    ///
+    /// Before this order existed, rules ran *before* the floor, so a
+    /// workspace `allow shell.run` silently removed approval (A2).
     #[must_use]
     pub fn decide_with_args(
         &self,
@@ -209,17 +236,23 @@ impl Guardrails {
         step: usize,
         repeats: usize,
     ) -> GuardrailDecision {
+        // 1. Step/repeat limits.
         if step >= self.max_steps || repeats >= self.max_repeats {
             return GuardrailDecision::Deny;
         }
+        // 2. Sensitive paths.
         if def.mutates && arguments.is_some_and(|args| sensitive_path_in_args(&def.name, args)) {
             return GuardrailDecision::NeedsApproval;
         }
+        // 3–5. Rules (deny/ask > entitled allow > approval floor),
+        // resolved with the definition's floor by the rules layer.
         if let Some(rules) = &self.rules
-            && let Some(decision) = rules.evaluate(&def.name, arguments)
+            && let Some(decision) =
+                rules.evaluate_for_decision(&def.name, arguments, def.requires_approval)
         {
             return decision;
         }
+        // 4. The floor itself (no rules attached).
         if def.requires_approval {
             return GuardrailDecision::NeedsApproval;
         }
@@ -232,6 +265,21 @@ impl Guardrails {
     #[must_use]
     pub fn trifecta_action(&self, provenance: &TurnProvenance, tool: &str) -> TrifectaAction {
         provenance.action_for(tool, self.trifecta)
+    }
+
+    /// [`Guardrails::trifecta_action`] with the call's resolved
+    /// capabilities (finding A6): egress comes from
+    /// [`primecortex_tools::ToolCapabilities`] (the registry's
+    /// per-tool override, or the definition-derived classification),
+    /// not from a name-prefix list.
+    #[must_use]
+    pub fn trifecta_action_for_caps(
+        &self,
+        provenance: &TurnProvenance,
+        tool: &str,
+        caps: primecortex_tools::ToolCapabilities,
+    ) -> TrifectaAction {
+        provenance.action_for_caps(tool, caps, self.trifecta)
     }
 }
 
@@ -463,6 +511,13 @@ pub enum TrifectaAction {
 }
 
 /// Tool-name prefixes whose *results* are untrusted external content.
+/// Historical fallback for callers holding only a name (history
+/// replay, [`TurnProvenance::note_tool_result`]); live dispatch uses
+/// [`ToolCapabilities`] instead (see
+/// [`TurnProvenance::note_tool_result_with_caps`]). The capability
+/// classification in the tools crate is the single source of truth
+/// for egress; this prefix list only answers "does this result class
+/// carry untrusted content" for name-only call sites.
 const UNTRUSTED_TOOL_PREFIXES: &[&str] = &["web.", "browser.", "mcp."];
 
 /// Read-only tools whose results are untrusted when the target path
@@ -472,17 +527,6 @@ const READ_TOOLS: &[&str] = &["fs.read", "fs.ls", "fs.grep", "diff.view", "image
 /// Argument keys carrying the read target path, in priority order.
 const PATH_ARG_KEYS: &[&str] = &["path", "file", "target"];
 
-/// Exact egress tools beyond the network prefixes: they can reach the
-/// network or act on the outside world, so a mixed context must not
-/// reach them unreviewed.
-const EGRESS_EXACT_TOOLS: &[&str] = &[
-    "shell.run",
-    "shell.open",
-    "shell.write",
-    "code.exec",
-    "programmatic",
-];
-
 /// Whether results of `tool` (by name alone) are untrusted content:
 /// `web.*`, `browser.*`, `mcp.*` (MCP tool-poisoning surface).
 #[must_use]
@@ -490,13 +534,34 @@ pub fn is_untrusted_tool_name(tool: &str) -> bool {
     UNTRUSTED_TOOL_PREFIXES.iter().any(|p| tool.starts_with(p))
 }
 
-/// Whether `tool` sends data out or acts on the outside world:
-/// network prefixes (`web.`/`browser.`/`mcp.`) plus the exact list in
-/// [`EGRESS_EXACT_TOOLS`]. Local workspace writes (`fs.write`…) are
-/// deliberately not egress.
+/// Capabilities for `tool` when only a name (and optionally its
+/// definition) is available (history replay): derive from the
+/// definition when one is known, else from a minimal synthetic
+/// definition carrying just the name.
+#[must_use]
+pub fn capabilities_for_name(
+    tool: &str,
+    def: Option<&ToolDefinition>,
+) -> primecortex_tools::ToolCapabilities {
+    match def {
+        Some(d) => primecortex_tools::ToolCapabilities::derive_from_definition(d),
+        None => primecortex_tools::ToolCapabilities::derive_from_definition(&ToolDefinition {
+            name: tool.to_owned(),
+            description: String::new(),
+            parameters: serde_json::json!({}),
+            requires_approval: false,
+            mutates: false,
+        }),
+    }
+}
+
+/// Whether `tool` sends data out or acts on the outside world, by
+/// name alone. Prefer the capability-based call
+/// ([`Guardrails::trifecta_action_for_caps`]) on live paths; this
+/// name-only form stays for history replay and diagnostics.
 #[must_use]
 pub fn is_egress_tool(tool: &str) -> bool {
-    is_untrusted_tool_name(tool) || EGRESS_EXACT_TOOLS.contains(&tool)
+    capabilities_for_name(tool, None).egress
 }
 
 /// Whether a result of `tool` invoked with `args` in `cwd` counts as
@@ -504,7 +569,22 @@ pub fn is_egress_tool(tool: &str) -> bool {
 /// path argument resolves outside `cwd` (lexical resolution, no I/O).
 #[must_use]
 pub fn is_untrusted_result_tool(tool: &str, args: Option<&serde_json::Value>, cwd: &str) -> bool {
-    if is_untrusted_tool_name(tool) {
+    is_untrusted_result_with_caps(tool, args, cwd, capabilities_for_name(tool, None))
+}
+
+/// [`is_untrusted_result_tool`] with resolved capabilities: an
+/// egress-classified tool from the untrusted families
+/// (web/browser/MCP by name) poisons the context; any other egress
+/// tool (shell/code) does not by itself — its output is the agent's
+/// own work product, not external content.
+#[must_use]
+pub fn is_untrusted_result_with_caps(
+    tool: &str,
+    args: Option<&serde_json::Value>,
+    cwd: &str,
+    caps: primecortex_tools::ToolCapabilities,
+) -> bool {
+    if caps.egress && is_untrusted_tool_name(tool) {
         return true;
     }
     if READ_TOOLS.contains(&tool)
@@ -661,6 +741,21 @@ impl TurnProvenance {
         }
     }
 
+    /// [`TurnProvenance::note_tool_result`] with the call's resolved
+    /// capabilities (the live-dispatch path; see
+    /// [`is_untrusted_result_with_caps`]).
+    pub fn note_tool_result_with_caps(
+        &mut self,
+        tool: &str,
+        args: Option<&serde_json::Value>,
+        cwd: &str,
+        caps: primecortex_tools::ToolCapabilities,
+    ) {
+        if is_untrusted_result_with_caps(tool, args, cwd, caps) {
+            self.untrusted = true;
+        }
+    }
+
     /// Whether private material is present in this turn's context.
     #[must_use]
     pub const fn has_private(self) -> bool {
@@ -679,10 +774,24 @@ impl TurnProvenance {
         self.private && self.untrusted
     }
 
-    /// Trifecta verdict for a proposed call to `tool` under `mode`.
+    /// Trifecta verdict for a proposed call to `tool` under `mode`
+    /// (name-derived capabilities; prefer
+    /// [`TurnProvenance::action_for_caps`] on live paths).
     #[must_use]
     pub fn action_for(&self, tool: &str, mode: TrifectaMode) -> TrifectaAction {
-        if mode == TrifectaMode::Off || !self.has_mix() || !is_egress_tool(tool) {
+        self.action_for_caps(tool, capabilities_for_name(tool, None), mode)
+    }
+
+    /// [`TurnProvenance::action_for`] with resolved capabilities:
+    /// only `caps.egress` decides whether the mix gates this call.
+    #[must_use]
+    pub fn action_for_caps(
+        &self,
+        tool: &str,
+        caps: primecortex_tools::ToolCapabilities,
+        mode: TrifectaMode,
+    ) -> TrifectaAction {
+        if mode == TrifectaMode::Off || !self.has_mix() || !caps.egress {
             return TrifectaAction::Allow;
         }
         match mode {
@@ -730,91 +839,17 @@ pub fn mark_untrusted_content(content: serde_json::Value) -> serde_json::Value {
 }
 
 // ---------------------------------------------------------------------------
-// SHA-256 (self-contained: binding keys need no new dependency)
+// SHA-256 (via the `sha2` crate — finding A20: no hand-rolled hash)
 // ---------------------------------------------------------------------------
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-/// Lowercase-hex SHA-256 of `data` (FIPS 180-4).
+/// Lowercase-hex SHA-256 of `data` (FIPS 180-4), via `sha2`.
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    // Padding: 0x80, zeros, 64-bit big-endian bit length.
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded: Vec<u8> = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
-            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
-        );
-        for i in 0..64 {
-            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(big_s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = big_s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(data);
     let mut out = String::with_capacity(64);
-    for word in state {
-        out.push_str(&format!("{word:08x}"));
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
     }
     out
 }
@@ -839,6 +874,163 @@ mod tests {
         assert_eq!(g.decide(&def(true), 0, 0), GuardrailDecision::NeedsApproval);
         assert_eq!(g.decide(&def(false), 0, 0), GuardrailDecision::Allow);
         assert_eq!(g.decide(&def(false), 25, 0), GuardrailDecision::Deny);
+    }
+
+    fn shell_def(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_owned(),
+            description: "d".into(),
+            parameters: serde_json::json!({}),
+            requires_approval: true,
+            mutates: true,
+        }
+    }
+
+    fn rule(
+        tool: &str,
+        action: crate::rules::RuleAction,
+        override_approval: bool,
+    ) -> crate::rules::PolicyRule {
+        crate::rules::PolicyRule {
+            tool: tool.to_owned(),
+            pattern: None,
+            action,
+            override_approval,
+        }
+    }
+
+    #[test]
+    fn decision_order_limits_sensitive_rules_floor_entitled_allow() {
+        use crate::rules::{RuleAction, RuleSource};
+        let args = serde_json::json!({"command": "cargo test"});
+        let shell = shell_def("shell.run");
+        let mut g = Guardrails::default();
+
+        // No rules: the floor decides.
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::NeedsApproval
+        );
+
+        // (A2 regression) An untrusted WORKSPACE allow must not remove
+        // approval — under the old order (rules before the floor) it did.
+        g.rules = Some(crate::rules::PolicyRuleSet {
+            rules: vec![rule("shell.run", RuleAction::Allow, false)],
+            sources: vec![RuleSource::Workspace],
+            workspace_trusted: false,
+        });
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::NeedsApproval,
+            "untrusted workspace allow must never lower the floor"
+        );
+
+        // Trusted workspace allow WITHOUT override_approval: still floored.
+        g.rules.as_mut().expect("rules").workspace_trusted = true;
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::NeedsApproval
+        );
+
+        // Trusted + override_approval=true: the one entitled workspace allow.
+        g.rules = Some(crate::rules::PolicyRuleSet {
+            rules: vec![rule("shell.run", RuleAction::Allow, true)],
+            sources: vec![RuleSource::Workspace],
+            workspace_trusted: true,
+        });
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::Allow
+        );
+
+        // override_approval=true but UNtrusted: floor stands.
+        g.rules.as_mut().expect("rules").workspace_trusted = false;
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::NeedsApproval
+        );
+
+        // Operator (data-dir) allow lowers the floor, trust bit irrelevant.
+        g.rules = Some(crate::rules::PolicyRuleSet {
+            rules: vec![rule("shell.run", RuleAction::Allow, false)],
+            sources: vec![RuleSource::DataDir],
+            workspace_trusted: false,
+        });
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::Allow
+        );
+
+        // Rules deny beats an entitled allow; rules ask beats the floor-free path.
+        g.rules
+            .as_mut()
+            .expect("rules")
+            .rules
+            .push(rule("shell.run", RuleAction::Deny, false));
+        g.rules.as_mut().expect("rules").sources.push(RuleSource::Workspace);
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 0, 0),
+            GuardrailDecision::Deny
+        );
+
+        // Step limit outranks everything, entitled allow included.
+        g.rules = None;
+        assert_eq!(
+            g.decide_with_args(&shell, Some(&args), 25, 0),
+            GuardrailDecision::Deny
+        );
+
+        // Sensitive path outranks an entitled operator allow.
+        let write = fs_def("fs.write", true);
+        g.rules = Some(crate::rules::PolicyRuleSet {
+            rules: vec![rule("fs.write", RuleAction::Allow, false)],
+            sources: vec![RuleSource::DataDir],
+            workspace_trusted: false,
+        });
+        assert_eq!(
+            g.decide_with_args(
+                &write,
+                Some(&serde_json::json!({"path": ".git/config"})),
+                0,
+                0
+            ),
+            GuardrailDecision::NeedsApproval,
+            "sensitive paths are decided before rules allow"
+        );
+    }
+
+    #[test]
+    fn trifecta_uses_capabilities_not_name_prefixes() {
+        let mut p = TurnProvenance::new();
+        p.mark_private();
+        p.note_tool_result("web.fetch", None, "/tmp/ws");
+        assert!(p.has_mix());
+        let caps = |egress: bool| primecortex_tools::ToolCapabilities {
+            egress,
+            interactive: false,
+            idempotent_read: false,
+        };
+        // A tool whose name the old prefix list missed (codemode,
+        // subagent, native plugin) gates on its capability egress flag.
+        for name in ["codemode.execute", "subagent.delegate", "github.create_issue"] {
+            assert!(matches!(
+                p.action_for_caps(name, caps(true), TrifectaMode::Block),
+                TrifectaAction::Block(_)
+            ), "{name} egress caps must gate");
+            assert_eq!(
+                p.action_for_caps(name, caps(false), TrifectaMode::Block),
+                TrifectaAction::Allow,
+                "{name} without egress caps must pass"
+            );
+        }
+        // Name-only fallback now derives the same capability classes.
+        assert!(matches!(
+            p.action_for("codemode.execute", TrifectaMode::Block),
+            TrifectaAction::Block(_)
+        ));
+        assert!(is_egress_tool("subagent.delegate"));
+        assert!(is_egress_tool("git.push"));
+        assert!(!is_egress_tool("git.status"));
     }
 
     fn fs_def(name: &str, mutates: bool) -> ToolDefinition {

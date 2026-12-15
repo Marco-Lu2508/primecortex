@@ -28,6 +28,159 @@ impl GateVerdict {
     }
 }
 
+/// Static capability facts about a tool (finding A6/A16): what a call
+/// can do to the outside world, independent of its current arguments.
+///
+/// - `egress`: the call can send data out or act on the outside world
+///   (network fetches, shell/code execution, MCP calls, delegations).
+///   The lethal-trifecta policy keys on this flag instead of tool-name
+///   prefixes, so new tools are classified in one place
+///   ([`ToolCapabilities::derive_from_definition`]) instead of being
+///   missed by a prefix list.
+/// - `interactive`: the call drives a live interactive surface
+///   (PTY sessions, browser sessions, computer control) whose state
+///   changes between calls — repeats of such a call are not the same
+///   action twice, and speculative pre-dispatch must not run them.
+/// - `idempotent_read`: the call only reads local state and repeating
+///   it with the same arguments returns the same result; safe for
+///   speculative pre-dispatch and parallel batching.
+///
+/// Every flag defaults to `false` (the local, non-interactive,
+/// non-idempotent default); [`ToolRegistry::capabilities`] derives
+/// the known-tool classifications by name (see
+/// [`ToolCapabilities::derive_from_definition`]) and individual tools
+/// override [`Tool::capabilities`] where their own behaviour is known
+/// more precisely than the name rules.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolCapabilities {
+    /// The call can reach outside the workspace (network, processes,
+    /// remote services, spawned agents).
+    pub egress: bool,
+    /// The call drives a live interactive surface whose state changes
+    /// between invocations (PTY, browser session, computer control).
+    pub interactive: bool,
+    /// Repeating the call with identical arguments is a pure read:
+    /// no state change, same result.
+    pub idempotent_read: bool,
+}
+
+impl ToolCapabilities {
+    /// Explicit capability set.
+    #[must_use]
+    pub const fn new(egress: bool, interactive: bool, idempotent_read: bool) -> Self {
+        Self {
+            egress,
+            interactive,
+            idempotent_read,
+        }
+    }
+
+    /// Capabilities inferred from a [`ToolDefinition`] alone.
+    ///
+    /// This is the single classification table the guardrails consume:
+    /// well-known names get their honest class here (web/browser/MCP
+    /// egress, shell/code/programmatic egress + interactive,
+    /// `codemode.execute` and `subagent.delegate` egress, git network
+    /// subcommands egress, native-plugin prefixes egress), and the
+    /// known local read tools get `idempotent_read`. Unknown names
+    /// get the conservative local default (no flags) — capabilities
+    /// are a classification for policy that already denies unknown
+    /// tools, never a trust grant.
+    #[must_use]
+    pub fn derive_from_definition(def: &ToolDefinition) -> Self {
+        let name = def.name.as_str();
+        let mut caps = Self::default();
+        // Egress: network-reaching families and exact tools that can
+        // act on the outside world.
+        caps.egress = name.starts_with("web.")
+            || name.starts_with("browser.")
+            || name.starts_with("mcp.")
+            || name.starts_with("a2a.")
+            || matches!(
+                name,
+                "shell.run"
+                    | "shell.open"
+                    | "shell.write"
+                    | "code.exec"
+                    | "programmatic"
+                    | "codemode.execute"
+                    | "subagent.delegate"
+                    | "vault.sync"
+                    | "team.share"
+            )
+            || NATIVE_PLUGIN_EGRESS_PREFIXES
+                .iter()
+                .any(|p| name.starts_with(p))
+            || is_git_network_tool(name);
+        // Interactive: live surfaces whose state moves between calls.
+        caps.interactive = name.starts_with("browser.")
+            || name.starts_with("shell.")
+            || matches!(name, "programmatic" | "computer.click" | "computer.type" | "clarify");
+        // Idempotent local reads: known read-only tools whose repeat
+        // with identical arguments changes nothing.
+        caps.idempotent_read = !def.mutates
+            && !def.requires_approval
+            && IDEMPOTENT_READ_TOOLS.contains(&name);
+        caps
+    }
+}
+
+/// Native-plugin tool prefixes whose calls reach a remote service
+/// (`github.*`, `gmail.*`, ...). Plugin tools are registered under
+/// `<prefix>.<action>` names by the native/enterprise plugin loaders;
+/// a remote-service call is egress by construction.
+const NATIVE_PLUGIN_EGRESS_PREFIXES: &[&str] = &[
+    "github.",
+    "gmail.",
+    "gdrive.",
+    "gcal.",
+    "gdocs.",
+    "gsheets.",
+    "gcp.",
+    "outlook.",
+    "msteams.",
+    "onedrive.",
+    "sharepoint.",
+    "slack.",
+    "notion.",
+    "discord.",
+    "telegram.",
+    "linear.",
+    "email.",
+];
+
+/// Git subcommand names that reach a remote (`git.push`, `git.fetch`,
+/// ...). The built-in git tools are local-only (`git.status` etc.);
+/// this keeps a future network git tool classified egress by name.
+const GIT_NETWORK_SUBCOMMANDS: &[&str] = &["push", "fetch", "pull", "clone", "remote", "ls-remote"];
+
+fn is_git_network_tool(name: &str) -> bool {
+    name.strip_prefix("git.")
+        .is_some_and(|sub| GIT_NETWORK_SUBCOMMANDS.contains(&sub))
+}
+
+/// Known local read tools that are safe to pre-dispatch speculatively
+/// and to batch in parallel: pure reads of workspace/session state.
+const IDEMPOTENT_READ_TOOLS: &[&str] = &[
+    "fs.read",
+    "fs.ls",
+    "fs.grep",
+    "diff.view",
+    "repo.map",
+    "git.status",
+    "git.diff",
+    "git.log",
+    "todo.list",
+    "image.read",
+    "memory.recall",
+    "memory.graph",
+    "session.search",
+    "skill.list",
+    "skill.view",
+    "codemode.search",
+    "tool_search",
+];
+
 /// Authorization hook for tools invoked *inside* `codemode.execute`
 /// scripts.
 ///
@@ -282,6 +435,16 @@ impl ToolRegistry {
         self.get(name).is_some()
     }
 
+    /// Capabilities of the visible tool `name`, if one is registered:
+    /// the tool's own [`Tool::capabilities`] override when present,
+    /// otherwise [`ToolCapabilities::derive_from_definition`] over its
+    /// definition. `None` for unknown names (callers deny unknown
+    /// tools anyway; there is no default trust to hand out).
+    #[must_use]
+    pub fn capabilities(&self, name: &str) -> Option<ToolCapabilities> {
+        self.get(name).map(|tool| tool.capabilities())
+    }
+
     /// Dispatch one call against active (or activated deferred) tools.
     pub async fn dispatch(&self, ctx: &ToolContext, call: &ToolCall) -> Result<ToolOutput> {
         let Some(tool) = self.get(&call.name) else {
@@ -363,5 +526,80 @@ mod tests {
             .try_register_deferred_shared(Arc::new(WriteFileTool))
             .expect_err("deferred collision must be an error");
         assert!(err.to_string().contains("fs.write"), "got: {err}");
+    }
+
+    fn def_named(name: &str, mutates: bool, requires_approval: bool) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_owned(),
+            description: "synthetic".to_owned(),
+            parameters: serde_json::json!({}),
+            requires_approval,
+            mutates,
+        }
+    }
+
+    #[test]
+    fn capabilities_classify_known_families_by_definition() {
+        let caps = |name: &str| ToolCapabilities::derive_from_definition(&def_named(name, false, false));
+        // Egress families (A6): web/browser/mcp plus the exact tools
+        // the old prefix list missed.
+        for name in [
+            "web.fetch",
+            "browser.fetch",
+            "mcp.fake.echo",
+            "shell.run",
+            "code.exec",
+            "programmatic",
+            "codemode.execute",
+            "subagent.delegate",
+            "github.create_issue",
+            "gmail.send",
+            "git.push",
+            "git.fetch",
+        ] {
+            assert!(caps(name).egress, "{name} must classify as egress");
+        }
+        // Local tools stay non-egress.
+        for name in ["fs.read", "fs.write", "git.status", "git.commit", "memory.add"] {
+            assert!(!caps(name).egress, "{name} must not classify as egress");
+        }
+        // Interactive surfaces.
+        for name in ["browser.click", "shell.open", "shell.run", "programmatic"] {
+            assert!(caps(name).interactive, "{name} must be interactive");
+        }
+        assert!(!caps("fs.read").interactive);
+        // Idempotent reads require the known-read name AND an honest
+        // non-mutating/approval-free definition.
+        assert!(caps("fs.read").idempotent_read);
+        assert!(caps("fs.grep").idempotent_read);
+        assert!(!caps("fs.write").idempotent_read);
+        let mutating_read = ToolCapabilities::derive_from_definition(&def_named("fs.read", true, false));
+        assert!(!mutating_read.idempotent_read, "mutating defs never idempotent");
+        let gated_read = ToolCapabilities::derive_from_definition(&def_named("fs.read", false, true));
+        assert!(!gated_read.idempotent_read, "approval-gated defs never idempotent");
+        // Unknown names get the conservative local default.
+        assert_eq!(
+            caps("totally.custom.tool"),
+            ToolCapabilities {
+                egress: false,
+                interactive: false,
+                idempotent_read: false,
+            }
+        );
+    }
+
+    #[test]
+    fn registry_capabilities_look_up_visible_tools_only() {
+        let mut reg = ToolRegistry::new();
+        reg.register(Arc::new(ReadFileTool));
+        assert_eq!(
+            reg.capabilities("fs.read"),
+            Some(ToolCapabilities {
+                egress: false,
+                interactive: false,
+                idempotent_read: true,
+            })
+        );
+        assert_eq!(reg.capabilities("nope"), None);
     }
 }

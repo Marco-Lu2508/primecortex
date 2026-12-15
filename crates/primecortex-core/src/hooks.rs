@@ -161,6 +161,47 @@ impl HookNotifier {
         self.hooks.pre_tool_use(call, def_name, session_id)
     }
 
+    /// [`HookNotifier::pre_tool_use`] on a blocking thread (finding
+    /// A8): configured hooks spawn shell processes and sleep-poll
+    /// them, which must never occupy an async runtime worker. The
+    /// call is owned (cloned) into `spawn_blocking`; a join failure
+    /// fails closed (`Block`) for this pre-dispatch verdict.
+    pub async fn pre_tool_use_blocking(
+        &self,
+        call: ToolCall,
+        def_name: Option<String>,
+        session_id: String,
+    ) -> HookVerdict {
+        let hooks = Arc::clone(&self.hooks);
+        let joined = tokio::task::spawn_blocking(move || {
+            hooks.pre_tool_use(&call, def_name.as_deref(), &session_id)
+        })
+        .await;
+        match joined {
+            Ok(verdict) => verdict,
+            Err(e) => HookVerdict::Block {
+                reason: format!("hook pipeline join failed (fail-closed): {e}"),
+            },
+        }
+    }
+
+    /// [`HookNotifier::pre_model_call`] on a blocking thread (same
+    /// rationale as [`HookNotifier::pre_tool_use_blocking`]); a join
+    /// failure fails closed (`Block` aborts the turn).
+    pub async fn pre_model_call_blocking(&self, step: usize, message_count: usize) -> HookVerdict {
+        let hooks = Arc::clone(&self.hooks);
+        let joined = tokio::task::spawn_blocking(move || {
+            hooks.pre_model_call(step, message_count)
+        })
+        .await;
+        match joined {
+            Ok(verdict) => verdict,
+            Err(e) => HookVerdict::Block {
+                reason: format!("hook pipeline join failed (fail-closed): {e}"),
+            },
+        }
+    }
+
     /// Forward `post_tool_use`, then redact secrets from the resulting
     /// content (hook replacement or the tool's own output). This is the
     /// fail-closed default: tool outputs never enter history — or any

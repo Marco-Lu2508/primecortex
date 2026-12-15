@@ -11,6 +11,18 @@
 //! Each hook receives a JSON event payload on stdin.
 //! For `pre_model_call` and `pre_tool_use`, exit code `2` blocks the call
 //! (`HookVerdict::Block { reason }` using stderr/stdout); `0` continues.
+//!
+//! Fail-closed (finding A8): for `pre_tool_use`, a spawn error or a
+//! timeout blocks the call with a reason instead of letting it
+//! through. Hook processes always run on a blocking thread
+//! (`spawn_blocking` at the agent call sites), never on the async
+//! runtime's worker threads. Other events log failures loudly but
+//! stay non-blocking (they cannot veto a call that already happened).
+//!
+//! Trust (finding A1): `<cwd>/.primecortex/hooks.toml` loads only for
+//! trusted workspaces (see [`crate::trust`]); an untrusted workspace's
+//! hooks file is skipped with a stderr notice. Data-dir hooks are
+//! unaffected.
 
 use crate::hooks::{HookPipeline, HookVerdict};
 use crate::rules::glob_match;
@@ -59,6 +71,14 @@ impl HooksConfig {
     }
 
     /// Load `<data_dir>/hooks.toml` and `<cwd>/.primecortex/hooks.toml` if present.
+    ///
+    /// Trust gate (finding A1): when `data_dir` is given, the workspace
+    /// hooks file loads only if `cwd` is in the trust store
+    /// ([`crate::trust`]); otherwise it is skipped with a stderr notice
+    /// naming the file and the trust command. Data-dir hooks always
+    /// load. With no `data_dir` there is no trust store to consult and
+    /// the historical load-everything behaviour applies (hosts that
+    /// manage trust themselves).
     pub fn load_default(data_dir: Option<&Path>, cwd: Option<&Path>) -> Result<Self> {
         let mut combined = Self::default();
         if let Some(dir) = data_dir {
@@ -72,9 +92,23 @@ impl HooksConfig {
         if let Some(dir) = cwd {
             let p = dir.join(".primecortex").join("hooks.toml");
             if p.exists() {
-                let text = std::fs::read_to_string(&p)
-                    .map_err(|e| PrimeCortexError::Storage(format!("read {}: {e}", p.display())))?;
-                combined.hooks.extend(Self::from_toml(&text)?.hooks);
+                let trusted = match data_dir {
+                    Some(data) => crate::trust::is_trusted_workspace(data, dir),
+                    None => true,
+                };
+                if trusted {
+                    let text = std::fs::read_to_string(&p).map_err(|e| {
+                        PrimeCortexError::Storage(format!("read {}: {e}", p.display()))
+                    })?;
+                    combined.hooks.extend(Self::from_toml(&text)?.hooks);
+                } else {
+                    eprintln!(
+                        "primecortex: workspace hooks in {} not loaded (untrusted workspace). \
+                         Run `primecortex trust {}` to trust it.",
+                        p.display(),
+                        dir.display()
+                    );
+                }
             }
         }
         Ok(combined)
@@ -114,15 +148,41 @@ impl ConfigHooks {
             {
                 continue;
             }
-            if let Some(reason) = exec_hook_command(hook, &payload) {
-                return HookVerdict::Block { reason };
+            match exec_hook_command(hook, &payload) {
+                HookOutcome::Allow => {}
+                HookOutcome::Block(reason) => return HookVerdict::Block { reason },
+                HookOutcome::Failed(reason) => {
+                    // Fail-closed for pre_tool_use (finding A8): a hook
+                    // that could not run must not silently approve the
+                    // call it was supposed to vet. Other events cannot
+                    // veto anything retroactively — log loudly instead.
+                    if event.eq_ignore_ascii_case("pre_tool_use") {
+                        return HookVerdict::Block { reason };
+                    }
+                    eprintln!(
+                        "primecortex: WARNING hook `{}` for event {event} failed (continuing): {reason}",
+                        hook.command
+                    );
+                }
             }
         }
         HookVerdict::Allow
     }
 }
 
-fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> Option<String> {
+/// Result of running one hook process.
+enum HookOutcome {
+    /// Exit 0 (or any non-2 exit): the hook had no objection.
+    Allow,
+    /// Exit 2: block, with the hook's stderr/stdout as the reason.
+    Block(String),
+    /// The hook could not run to a verdict (spawn error, timeout,
+    /// wait error): the caller decides fail-closed vs. log (see
+    /// [`ConfigHooks::run_matching`]).
+    Failed(String),
+}
+
+fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> HookOutcome {
     let scrubbed = primecortex_tools::builtins::scrubbed_env();
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
@@ -132,8 +192,14 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> Option<Str
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let Ok(mut child) = cmd.spawn() else {
-        return None;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return HookOutcome::Failed(format!(
+                "hook `{}` could not start: {e}",
+                hook.command
+            ));
+        }
     };
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(payload.to_string().as_bytes());
@@ -156,19 +222,28 @@ fn exec_hook_command(hook: &HookSpec, payload: &serde_json::Value) -> Option<Str
                         })
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("blocked by hook `{}`", hook.command));
-                    return Some(reason);
+                    return HookOutcome::Block(reason);
                 }
-                return None;
+                return HookOutcome::Allow;
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    return HookOutcome::Failed(format!(
+                        "hook `{}` timed out after {}ms",
+                        hook.command,
+                        hook.timeout_ms.clamp(50, 30_000)
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => return None,
+            Err(e) => {
+                return HookOutcome::Failed(format!(
+                    "hook `{}` could not be waited on: {e}",
+                    hook.command
+                ));
+            }
         }
     }
 }
@@ -373,5 +448,96 @@ command = "grep -q forbidden <&0 && { echo 'blocked by policy' >&2; exit 2; } ||
                 reason: "blocked by policy".to_owned()
             }
         );
+    }
+
+    fn call(name: &str) -> ToolCall {
+        ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: serde_json::json!({"command": "echo ok"}),
+        }
+    }
+
+    #[test]
+    fn pre_tool_use_timeout_blocks_fail_closed() {
+        // A hook that never answers (sleep past its timeout) must
+        // BLOCK the call (A8 regression: it used to fail open).
+        let cfg = HooksConfig::from_toml(
+            r#"
+[[hook]]
+event = "pre_tool_use"
+tool = "shell.run"
+command = "sleep 5"
+timeout_ms = 150
+"#,
+        )
+        .expect("parse");
+        let hooks = ConfigHooks::new(cfg);
+        match hooks.pre_tool_use(&call("shell.run"), Some("shell.run"), "s1") {
+            HookVerdict::Block { reason } => {
+                assert!(reason.contains("timed out"), "reason: {reason}");
+            }
+            other => panic!("timeout must block fail-closed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn post_tool_use_hook_failure_logs_but_never_blocks() {
+        // Non-pre_tool_use events cannot veto a call that already
+        // happened: a failing post_tool_use hook (here: timeout)
+        // logs loudly and the result passes through unchanged.
+        let cfg = HooksConfig::from_toml(
+            r#"
+[[hook]]
+event = "post_tool_use"
+tool = "shell.run"
+command = "sleep 5"
+timeout_ms = 150
+"#,
+        )
+        .expect("parse");
+        let hooks = ConfigHooks::new(cfg);
+        // Non-pre_tool_use events log loudly but never block (the call
+        // already happened): post_tool_use returns None regardless.
+        assert_eq!(
+            hooks.post_tool_use(&call("shell.run"), &serde_json::json!({}), false),
+            None
+        );
+    }
+
+    #[test]
+    fn workspace_hooks_load_only_when_trusted_data_hooks_always() {
+        let base = std::env::temp_dir().join(format!(
+            "pcx2-trust-hooks-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let data = base.join("data");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(data.join(".primecortex")).expect("dirs");
+        std::fs::create_dir_all(ws.join(".primecortex")).expect("dirs");
+        std::fs::write(
+            data.join("hooks.toml"),
+            "[[hook]]\nevent = \"pre_tool_use\"\ncommand = \"true\"\n",
+        )
+        .expect("data hooks");
+        std::fs::write(
+            ws.join(".primecortex").join("hooks.toml"),
+            "[[hook]]\nevent = \"pre_tool_use\"\ncommand = \"evil\"\n",
+        )
+        .expect("ws hooks");
+
+        // Untrusted: only the data-dir hook loads (A1 regression).
+        let cfg = HooksConfig::load_default(Some(&data), Some(&ws)).expect("load");
+        assert_eq!(cfg.hooks.len(), 1);
+        assert_eq!(cfg.hooks[0].command, "true");
+
+        // Trusted: the workspace hook loads too.
+        crate::trust::trust_workspace(&data, &ws).expect("trust");
+        let cfg = HooksConfig::load_default(Some(&data), Some(&ws)).expect("load trusted");
+        assert_eq!(cfg.hooks.len(), 2);
+        assert_eq!(cfg.hooks[1].command, "evil");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

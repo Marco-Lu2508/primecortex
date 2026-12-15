@@ -22,6 +22,7 @@ pub mod rules;
 pub mod session_store;
 pub mod sink;
 pub mod subagent;
+pub mod trust;
 
 pub use agent::{
     Agent, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT,
@@ -78,7 +79,11 @@ pub use reflect::{
     ReflectionTrigger, Reflector, importance_sum_recent, recent_reflections_for_prompt,
     reflection_due, render_reflections, turn_outcome_label,
 };
-pub use rules::{PolicyRule, PolicyRuleSet, RuleAction};
+pub use rules::{PolicyRule, PolicyRuleSet, RuleAction, RuleSource, SourcedRule};
+pub use trust::{
+    TRUST_STORE_FILE_NAME, canonical_workspace_key, is_trusted_workspace, list_trusted_workspaces,
+    trust_store_path, trust_workspace, untrust_workspace,
+};
 pub use session_store::{
     HoldoutArm, HoldoutArmMetrics, HoldoutReport, HoldoutSessionInput,
     INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL, INJECTION_PROVENANCE_STORE,

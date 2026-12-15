@@ -18,7 +18,7 @@
 //! the start; truly hiding names would need interior mutability in the
 //! registry itself (outside this change's file scope).
 
-use super::super::{Tool, ToolContext};
+use super::super::{Tool, ToolCapabilities, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{Result, ToolDefinition, ToolOutput};
 use std::collections::{BTreeMap, BTreeSet};
@@ -371,6 +371,10 @@ impl Tool for DeferredBuiltinTool {
             )));
         }
         self.inner.run(ctx, arguments).await
+    }
+
+    fn capabilities(&self) -> ToolCapabilities {
+        self.inner.capabilities()
     }
 }
 

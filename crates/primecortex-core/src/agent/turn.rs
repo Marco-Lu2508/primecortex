@@ -198,7 +198,11 @@ impl Agent {
                 *history = compacted;
                 self.hooks.post_compact(before, history.len());
             }
-            if let HookVerdict::Block { reason } = self.hooks.pre_model_call(step, history.len()) {
+            if let HookVerdict::Block { reason } = self
+                .hooks
+                .pre_model_call_blocking(step, history.len())
+                .await
+            {
                 let err = PrimeCortexError::PermissionDenied(format!(
                     "model call blocked by hook: {reason}"
                 ));
@@ -443,21 +447,30 @@ impl Agent {
                                         "memory.page_in" | "memory.page_out"
                                     )
                                 {
-                                    let hv = self.hooks.pre_tool_use(
-                                        &call,
-                                        Some(&d.name),
-                                        &ctx.session_id,
-                                    );
+                                    let hv = self
+                                        .hooks
+                                        .pre_tool_use_blocking(
+                                            call.clone(),
+                                            Some(d.name.clone()),
+                                            ctx.session_id.clone(),
+                                        )
+                                        .await;
                                     let gd = self.cfg.guardrails.decide_with_args(
                                         d,
                                         Some(&call.arguments),
                                         step,
                                         stream_repeats,
                                     );
-                                    let ta = self
-                                        .cfg
-                                        .guardrails
-                                        .trifecta_action(&stream_provenance, &call.name);
+                                    let ta = self.cfg.guardrails.trifecta_action_for_caps(
+                                        &stream_provenance,
+                                        &call.name,
+                                        self.tools.capabilities(&call.name).unwrap_or_else(|| {
+                                            crate::guardrails::capabilities_for_name(
+                                                &call.name,
+                                                defs.iter().find(|d| d.name == call.name),
+                                            )
+                                        }),
+                                    );
                                     if hv == HookVerdict::Allow
                                         && gd == GuardrailDecision::Allow
                                         && matches!(ta, crate::guardrails::TrifectaAction::Allow)
@@ -922,28 +935,37 @@ impl Agent {
                 // Nudged/aborted calls are not added to `tools_run`
                 // (that list holds calls actually executed).
                 let sig = tool_call_signature(&call.name, &call.arguments);
-                // Interactive live-browser tools observe mutable web state: executing a
-                // *different* browser action (e.g. clicking the next quiz answer) changes the
-                // page, so reset prior browser loop counts for other signatures while still
-                // catching genuine back-to-back stuck repetitions.
-                let is_browser = call.name.starts_with("browser.");
-                if is_browser {
-                    loop_counts.retain(|k, _| !k.0.starts_with("browser.") || *k == sig);
+                // Interactive tools (capability `interactive`: browser
+                // sessions, PTY shells, ...) observe mutable live state:
+                // executing a *different* action (e.g. clicking the next
+                // quiz answer) changes that state, so reset prior
+                // interactive loop counts for other signatures while
+                // still catching genuine back-to-back stuck repetitions
+                // (finding A16: keyed on the capability, not the name).
+                let call_caps = self.tools.capabilities(&call.name).unwrap_or_else(|| {
+                    crate::guardrails::capabilities_for_name(&call.name, None)
+                });
+                let is_interactive = call_caps.interactive;
+                if is_interactive {
+                    loop_counts.retain(|k, _| {
+                        !crate::guardrails::capabilities_for_name(&k.0, None).interactive
+                            || *k == sig
+                    });
                 }
                 let loop_count = {
                     let entry = loop_counts.entry(sig).or_insert(0);
                     *entry += 1;
                     *entry
                 };
-                // Interactive browser flows legitimately repeat identical clicks across consecutive
-                // pages (e.g. clicking "Next" / flipping cards 4-5 times in a row), so allow a higher
+                // Interactive flows legitimately repeat identical actions across consecutive
+                // state changes (e.g. clicking "Next" / flipping cards 4-5 times in a row), so allow a higher
                 // consecutive threshold before nudging/aborting while still catching real infinite loops.
-                let nudge_at = if is_browser {
+                let nudge_at = if is_interactive {
                     LOOP_GUARD_NUDGE_AT + 3
                 } else {
                     LOOP_GUARD_NUDGE_AT
                 };
-                let abort_at = if is_browser {
+                let abort_at = if is_interactive {
                     LOOP_GUARD_ABORT_AT + 5
                 } else {
                     LOOP_GUARD_ABORT_AT
@@ -975,12 +997,21 @@ impl Agent {
                 // Hook verdicts compose with guardrails: a hook Block wins
                 // over everything; RequireApproval forces the human path.
                 // Reuse the cached verdict when pre-dispatch already ran it.
-                let hook_verdict = pre_hook_verdicts
+                let hook_verdict = match pre_hook_verdicts
                     .get_mut(call_idx)
                     .and_then(Option::take)
-                    .unwrap_or_else(|| {
-                        self.hooks.pre_tool_use(call, def_for_hook, &ctx.session_id)
-                    });
+                {
+                    Some(cached) => cached,
+                    None => {
+                        self.hooks
+                            .pre_tool_use_blocking(
+                                call.clone(),
+                                def_for_hook.map(str::to_owned),
+                                ctx.session_id.clone(),
+                            )
+                            .await
+                    }
+                };
                 let mut decision = match &def {
                     // decide_with_args (minimal guardrail-API wiring):
                     // mutating fs tools on .git/ or checkpoint paths
@@ -1020,10 +1051,11 @@ impl Agent {
                 // serial loop saw it.
                 let mut trifecta_block_reason: Option<String> = None;
                 if decision != GuardrailDecision::Deny {
-                    match self
-                        .cfg
-                        .guardrails
-                        .trifecta_action(&tentative_provenance, &call.name)
+                    match self.cfg.guardrails.trifecta_action_for_caps(
+                        &tentative_provenance,
+                        &call.name,
+                        call_caps,
+                    )
                     {
                         crate::guardrails::TrifectaAction::Allow => {}
                         crate::guardrails::TrifectaAction::Confirm
@@ -1041,10 +1073,11 @@ impl Agent {
                 // Tentative provenance note for LATER calls of this
                 // batch (name+args only — see Phase-1 note above).
                 if decision != GuardrailDecision::Deny {
-                    tentative_provenance.note_tool_result(
+                    tentative_provenance.note_tool_result_with_caps(
                         &call.name,
                         Some(&call.arguments),
                         &ctx.cwd,
+                        call_caps,
                     );
                 }
                 if let Some(reason) = &hook_block_reason {

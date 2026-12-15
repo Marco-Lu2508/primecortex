@@ -73,7 +73,7 @@ pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
     load_mcp_config, load_mcp_into, mcp_config_path,
 };
-pub use registry::{CallGate, GateVerdict, ToolRegistry};
+pub use registry::{CallGate, GateVerdict, ToolCapabilities, ToolRegistry};
 
 /// Build a [`ToolRegistry`] pre-populated with every built-in:
 /// `fs.read`, `fs.write`, `fs.edit`, `fs.ls`, `fs.grep`, `shell.run`,
@@ -361,6 +361,16 @@ pub struct ToolContext {
 pub trait Tool: Send + Sync {
     /// Static definition advertised to the provider.
     fn definition(&self) -> ToolDefinition;
+
+    /// Static capability facts (egress / interactive / idempotent
+    /// read) used by the guardrails instead of tool-name prefixes.
+    /// The default derives from [`Tool::definition`]
+    /// ([`ToolCapabilities::derive_from_definition`]); override where
+    /// the tool's own behaviour is known more precisely than its name
+    /// (e.g. a plugin tool whose prefix the name table cannot know).
+    fn capabilities(&self) -> ToolCapabilities {
+        ToolCapabilities::derive_from_definition(&self.definition())
+    }
 
     /// Run the tool with validated JSON arguments.
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput>;
