@@ -2189,8 +2189,13 @@ mod compat_tests {
         );
 
         // Opt-in on: compat-only loads as Compat; own skill beats compat.
-        let merged = SkillRegistry::load_layered_compat(&personal, None, None, &[compat.clone()])
-            .expect("compat load");
+        let merged = SkillRegistry::load_layered_compat(
+            &personal,
+            None,
+            None,
+            std::slice::from_ref(&compat),
+        )
+        .expect("compat load");
         assert_eq!(
             merged.get("shared-name").expect("own wins").description,
             "personal version",
