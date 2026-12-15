@@ -2260,6 +2260,30 @@ mod tests {
         assert!(!passed.quarantined);
     }
 
+    // LEARN-13 (partial): the automatic open-time prune also drops
+    // negative-attribution lessons (the manual `prune_lessons_at`
+    // rule), not only never-injected TTL rows.
+    #[test]
+    fn open_prune_drops_negative_attribution_lessons() {
+        let store = MemoryStore::in_memory().expect("store");
+        let id = store
+            .upsert_lesson(&lesson("negative attribution lesson", ""))
+            .expect("insert");
+        for _ in 0..LESSON_PRUNE_MIN_INJECTIONS {
+            store
+                .record_injection_outcome(&id, true, InjectionOutcome::Failed)
+                .expect("harmful attribution");
+        }
+        let bad = store.get_lesson(&id).expect("get").expect("row");
+        assert!(bad.harmful > bad.helpful && bad.injections >= LESSON_PRUNE_MIN_INJECTIONS);
+        let pruned = store.prune_expired_lessons_on_open().expect("open prune");
+        assert!(pruned >= 1, "negative-attribution lesson pruned on open");
+        assert!(
+            store.get_lesson(&id).expect("get").is_none(),
+            "pruned lesson is gone"
+        );
+    }
+
     #[test]
     fn graduation_requires_helpful_at_twenty_injections() {
         // Wave 4 item 5b: 20 injections with helpful == 0 (all

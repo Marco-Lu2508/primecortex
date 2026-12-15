@@ -156,6 +156,20 @@ impl Tool for MemoryRecallTool {
     }
 }
 
+/// Bounds for model-addressable durable writes (LEARN-9):
+/// `memory.add` text cap in chars — generous for a memory, finite
+/// against unbounded cross-session payloads.
+pub const MEMORY_ADD_MAX_TEXT_CHARS: usize = 4_000;
+/// Max tags on one `memory.add` call.
+pub const MEMORY_ADD_MAX_TAGS: usize = 16;
+/// Max chars in one `memory.add` tag.
+pub const MEMORY_ADD_MAX_TAG_CHARS: usize = 64;
+/// Max `skill.manage` body chars (a SKILL.md body; render caps
+/// apply again at injection).
+pub const SKILL_MANAGE_MAX_BODY_CHARS: usize = 32_000;
+/// Max `skill.manage` description chars.
+pub const SKILL_MANAGE_MAX_DESCRIPTION_CHARS: usize = 500;
+
 /// `memory.add` — store a durable fact/preference/lesson/procedure across sessions.
 pub struct MemoryAddTool {
     store: Arc<Mutex<MemoryStore>>,
@@ -193,6 +207,13 @@ impl Tool for MemoryAddTool {
             .ok_or_else(|| {
                 PrimeCortexError::InvalidInput("memory.add requires non-empty `text`".into())
             })?;
+        // LEARN-9 bounds: durable writes are capped — oversized
+        // payloads are refused, never persisted at arbitrary size.
+        if text.chars().count() > MEMORY_ADD_MAX_TEXT_CHARS {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "memory.add text exceeds {MEMORY_ADD_MAX_TEXT_CHARS} chars"
+            )));
+        }
         let kind = match arguments
             .get("kind")
             .and_then(|v| v.as_str())
@@ -215,10 +236,21 @@ impl Tool for MemoryAddTool {
             .and_then(|v| v.as_array())
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|t| t.as_str().map(str::to_owned))
+                    .filter_map(|t| t.as_str().map(|s| s.trim().to_owned()))
+                    .filter(|s| !s.is_empty())
                     .collect()
             })
             .unwrap_or_default();
+        if tags.len() > MEMORY_ADD_MAX_TAGS
+            || tags
+                .iter()
+                .any(|t| t.chars().count() > MEMORY_ADD_MAX_TAG_CHARS)
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "memory.add tags exceed caps (max {MEMORY_ADD_MAX_TAGS} tags, \
+                 {MEMORY_ADD_MAX_TAG_CHARS} chars each)"
+            )));
+        }
 
         let mut entry = MemoryEntry::new(kind, text.to_owned());
         entry.tags = tags;
@@ -657,6 +689,21 @@ impl Tool for SkillManageTool {
     }
 
     async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        // LEARN-9 bounds on the durable-write payload fields.
+        if let Some(body) = arguments.get("body").and_then(|v| v.as_str())
+            && body.chars().count() > SKILL_MANAGE_MAX_BODY_CHARS
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "skill.manage body exceeds {SKILL_MANAGE_MAX_BODY_CHARS} chars"
+            )));
+        }
+        if let Some(desc) = arguments.get("description").and_then(|v| v.as_str())
+            && desc.chars().count() > SKILL_MANAGE_MAX_DESCRIPTION_CHARS
+        {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "skill.manage description exceeds {SKILL_MANAGE_MAX_DESCRIPTION_CHARS} chars"
+            )));
+        }
         let action = arguments
             .get("action")
             .and_then(|v| v.as_str())
@@ -1070,6 +1117,51 @@ mod tests {
             DEFAULT_SUBAGENT_MAX_DEPTH,
         );
         assert!(!deep.contains("subagent.delegate"));
+    }
+
+    // LEARN-9: model-addressable durable writes are bounded — an
+    // oversized text or an unbounded tag list is refused, never
+    // persisted cross-session at arbitrary size.
+    #[tokio::test]
+    async fn memory_add_caps_text_and_tags() {
+        let mem = Arc::new(Mutex::new(MemoryStore::in_memory().expect("mem")));
+        let tool = MemoryAddTool { store: mem };
+        let huge = "x".repeat(MEMORY_ADD_MAX_TEXT_CHARS + 1);
+        let err = tool
+            .run(
+                &ctx(),
+                serde_json::json!({"text": huge, "kind": "preference"}),
+            )
+            .await;
+        assert!(err.is_err(), "oversized memory.add text must be refused");
+        let many_tags: Vec<String> = (0..=MEMORY_ADD_MAX_TAGS)
+            .map(|i| format!("tag-{i}"))
+            .collect();
+        let err = tool
+            .run(
+                &ctx(),
+                serde_json::json!({"text": "short text", "tags": many_tags}),
+            )
+            .await;
+        assert!(err.is_err(), "oversized tag list must be refused");
+        let err = tool
+            .run(
+                &ctx(),
+                serde_json::json!({
+                    "text": "short text",
+                    "tags": ["t".repeat(MEMORY_ADD_MAX_TAG_CHARS + 1)],
+                }),
+            )
+            .await;
+        assert!(err.is_err(), "oversized single tag must be refused");
+        // Within caps still stores (pin the accepting shape).
+        let ok = tool
+            .run(
+                &ctx(),
+                serde_json::json!({"text": "within caps", "tags": ["a"]}),
+            )
+            .await;
+        assert!(ok.is_ok(), "within-caps memory.add still works: {ok:?}");
     }
 
     #[test]
