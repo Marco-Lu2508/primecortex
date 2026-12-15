@@ -33,6 +33,11 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Env var naming the local Chromium/Chrome binary to drive.
 pub(crate) const CHROMIUM_ENV: &str = "PRIMECORTEX_CHROMIUM";
+/// Env var opting a non-root user into Chromium `--no-sandbox`.
+/// Intended for containers, where the container itself is the
+/// sandbox boundary and Docker's default seccomp profile blocks
+/// Chromium's own sandbox for non-root users (see `chromium_argv`).
+pub(crate) const CHROMIUM_NO_SANDBOX_ENV: &str = "PRIMECORTEX_CHROMIUM_NO_SANDBOX";
 /// Default total budget for one browser fetch (spawn + navigate + extract).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Hard cap on the browser fetch budget (seconds).
@@ -251,16 +256,20 @@ pub(crate) fn ephemeral_profile_dir() -> PathBuf {
 /// the rendered page, and the profile is deleted after the call.
 ///
 /// `--no-sandbox` is added only when running as root (effective uid
-/// 0): Chromium's setuid sandbox cannot engage for root, and
-/// disabling it for ordinary users would strip a real isolation
-/// boundary for no reason.
+/// 0) or when the operator explicitly opted in via
+/// `PRIMECORTEX_CHROMIUM_NO_SANDBOX=1`: Chromium's setuid sandbox
+/// cannot engage for root, and in a container Docker's default
+/// seccomp profile blocks it for non-root users too (the container
+/// is the boundary there). For ordinary desktop users the sandbox
+/// stays on — disabling it would strip a real isolation boundary
+/// for no reason.
 pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<String> {
     let mut argv = vec![
         binary.to_owned(),
         "--headless=new".to_owned(),
         "--disable-gpu".to_owned(),
     ];
-    if running_as_root() {
+    if running_as_root() || chromium_no_sandbox_opted_in() {
         argv.push("--no-sandbox".to_owned());
     }
     argv.push("--mute-audio".to_owned());
@@ -269,6 +278,29 @@ pub(crate) fn chromium_argv(binary: &str, port: u16, profile_dir: &Path) -> Vec<
     argv.push(format!("--user-data-dir={}", profile_dir.to_string_lossy()));
     argv.push("about:blank".to_owned());
     argv
+}
+
+/// Parse a `PRIMECORTEX_CHROMIUM_NO_SANDBOX` value: only an explicit
+/// yes (`1`, `true`, `yes`; trimmed, case-insensitive) opts in.
+/// Unset, empty, `0`/`false`/`no` and any other value stay off, so a
+/// stray or misspelled variable cannot silently strip Chromium's
+/// sandbox. Pure function so the parsing is unit-testable.
+pub(crate) fn chromium_no_sandbox_from_value(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) => {
+            v.eq_ignore_ascii_case("1")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        }
+        None => false,
+    }
+}
+
+/// Whether the operator explicitly opted into `--no-sandbox` via
+/// `PRIMECORTEX_CHROMIUM_NO_SANDBOX` (see `chromium_argv` for why
+/// containers need this and desktops must not set it).
+pub(crate) fn chromium_no_sandbox_opted_in() -> bool {
+    chromium_no_sandbox_from_value(std::env::var(CHROMIUM_NO_SANDBOX_ENV).ok().as_deref())
 }
 
 /// Whether this process runs with effective uid 0. On Linux the

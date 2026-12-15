@@ -193,6 +193,9 @@ async fn browser_fetch_refuses_private_start_urls_before_launch() {
 
 #[test]
 fn chromium_argv_pins_ephemeral_profile_and_dirs_are_unique() {
+    // Held because the assertion reads PRIMECORTEX_CHROMIUM_NO_SANDBOX,
+    // which the opt-in test mutates under the same lock.
+    let _guard = ENV_LOCK.lock().expect("env lock");
     let profile = ephemeral_profile_dir();
     let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
     let expected = format!("--user-data-dir={}", profile.to_string_lossy());
@@ -204,11 +207,12 @@ fn chromium_argv_pins_ephemeral_profile_and_dirs_are_unique() {
         argv.iter().any(|a| a == "--remote-debugging-port=9222"),
         "argv must carry the debug port: {argv:?}"
     );
-    // `--no-sandbox` only when running as root (effective uid 0).
+    // `--no-sandbox` only when running as root (effective uid 0) or
+    // when the operator explicitly opted in via the env var.
     assert_eq!(
         argv.iter().any(|a| a == "--no-sandbox"),
-        running_as_root(),
-        "no-sandbox flag must match root status: {argv:?}"
+        running_as_root() || chromium_no_sandbox_opted_in(),
+        "no-sandbox flag must match root/opt-in status: {argv:?}"
     );
     // Per call: two calls never share a profile (no cookie persistence
     // across calls, no ambient operator profile).
@@ -266,4 +270,56 @@ fn chromium_env_is_scrubbed_and_home_is_ephemeral() {
         Some(profile.to_string_lossy().as_ref()),
         "HOME must be pinned to the ephemeral profile"
     );
+}
+
+#[test]
+fn chromium_no_sandbox_env_parsing_accepts_only_explicit_yes_values() {
+    for yes in ["1", "true", "TRUE", "Yes", " yes ", "1 "] {
+        assert!(
+            chromium_no_sandbox_from_value(Some(yes)),
+            "{yes:?} must opt into --no-sandbox"
+        );
+    }
+    // Unset/empty/off-like/unknown values must never opt in: a stray
+    // variable must not silently strip Chromium's sandbox.
+    for no in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("false"),
+        Some("no"),
+        Some("2"),
+        Some("enabled"),
+    ] {
+        assert!(
+            !chromium_no_sandbox_from_value(no),
+            "{no:?} must not opt into --no-sandbox"
+        );
+    }
+}
+
+#[test]
+fn chromium_argv_adds_no_sandbox_only_with_explicit_opt_in() {
+    let _guard = ENV_LOCK.lock().expect("env lock");
+    let previous = std::env::var(CHROMIUM_NO_SANDBOX_ENV).ok();
+    let profile = ephemeral_profile_dir();
+    // SAFETY: ENV_LOCK held; restored before it drops.
+    unsafe { std::env::set_var(CHROMIUM_NO_SANDBOX_ENV, "1") };
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
+    assert!(
+        argv.iter().any(|a| a == "--no-sandbox"),
+        "explicit opt-in must add --no-sandbox: {argv:?}"
+    );
+    // SAFETY: still under ENV_LOCK.
+    unsafe { std::env::remove_var(CHROMIUM_NO_SANDBOX_ENV) };
+    let argv = chromium_argv("/usr/bin/chromium", 9222, &profile);
+    assert_eq!(
+        argv.iter().any(|a| a == "--no-sandbox"),
+        running_as_root(),
+        "without opt-in, --no-sandbox must follow root status only: {argv:?}"
+    );
+    if let Some(value) = previous {
+        // SAFETY: still under ENV_LOCK; restoring the original value.
+        unsafe { std::env::set_var(CHROMIUM_NO_SANDBOX_ENV, value) };
+    }
 }
