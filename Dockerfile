@@ -30,8 +30,9 @@ COPY crates/primecortex-acp/Cargo.toml crates/primecortex-acp/Cargo.toml
 COPY crates/primecortex-a2a/Cargo.toml crates/primecortex-a2a/Cargo.toml
 COPY crates/primecortex-vault/Cargo.toml crates/primecortex-vault/Cargo.toml
 COPY crates/primecortex-eval/Cargo.toml crates/primecortex-eval/Cargo.toml
+COPY crates/primecortex-db/Cargo.toml crates/primecortex-db/Cargo.toml
 COPY crates/primecortex-cli/Cargo.toml crates/primecortex-cli/Cargo.toml
-RUN for crate in primecortex-types primecortex-provider primecortex-tools primecortex-memory primecortex-skills primecortex-core primecortex-orchestrate primecortex-acp primecortex-a2a primecortex-vault primecortex-eval primecortex-cli; do \
+RUN for crate in primecortex-types primecortex-provider primecortex-tools primecortex-memory primecortex-skills primecortex-core primecortex-orchestrate primecortex-acp primecortex-a2a primecortex-vault primecortex-eval primecortex-db primecortex-cli; do \
       mkdir -p "crates/$crate/src"; \
       : > "crates/$crate/src/lib.rs"; \
     done \
