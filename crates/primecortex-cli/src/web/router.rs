@@ -145,6 +145,7 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/settings",
             get(settings_api::get_settings_handler).post(settings_api::set_settings_handler),
         )
+        .route("/api/settings/theme", post(settings_api::set_theme_handler))
         .route(
             "/api/settings/reset",
             post(settings_api::reset_settings_handler),

@@ -1,7 +1,9 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { activateView } from "./core-views.js";
 import { addMsg, renderMarkdown } from "./markdown.js";
-import { $, busy, currentId, currentLang, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
+import { t } from "./i18n.js";
+import { $, busy, currentId, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
+import { formatRelativeTime } from "./ui-helpers.js";
 import { addThinkingBlock, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
 
 async function loadModelsHeader() {
@@ -28,13 +30,13 @@ function renderSessionsList() {
   const ul = $("sessions");
   ul.innerHTML = "";
   const filtered = sessionsCache.filter((s) => {
-    const title = (s.title || "New thread").toLowerCase();
+    const title = (s.title || t("new_chat")).toLowerCase();
     return !q || title.includes(q) || s.id.toLowerCase().includes(q);
   });
   if (!filtered.length) {
     const empty = document.createElement("li");
     empty.className = "sessions-empty";
-    empty.textContent = q ? "No matching threads." : "No threads yet. Send a prompt or click New thread.";
+    empty.textContent = q ? t("dyn_no_matching") : t("dyn_no_threads_yet");
     ul.appendChild(empty);
     return;
   }
@@ -43,13 +45,12 @@ function renderSessionsList() {
     li.className = "session-row" + (s.id === currentId ? " active" : "");
     const span = document.createElement("span");
     span.className = "stitle";
-    const de = (typeof currentLang !== "undefined" && currentLang === "de");
-    span.textContent = s.title || (de ? "Neuer Chat" : "New chat");
-    span.title = s.title || (de ? "Doppelklick zum Umbenennen" : "Double-click to rename");
+    span.textContent = s.title || t("new_chat");
+    span.title = s.title || t("dyn_dbl_rename");
     const doRename = async (ev) => {
       ev.stopPropagation();
       const cur = s.title || "";
-      const next = window.prompt(de ? "Chat umbenennen:" : "Rename chat:", cur);
+      const next = window.prompt(t("dyn_rename_prompt"), cur);
       if (!next || !next.trim() || next.trim() === cur) return;
       await fetch("/api/sessions/" + encodeURIComponent(s.id), {
         method: "PATCH",
@@ -60,10 +61,10 @@ function renderSessionsList() {
     };
     span.ondblclick = doRename;
     const ren = document.createElement("button");
-    ren.type = "button"; ren.className = "sdel"; ren.title = de ? "Umbenennen" : "Rename"; ren.textContent = "✎";
+    ren.type = "button"; ren.className = "sdel"; ren.title = t("dyn_rename_btn"); ren.textContent = "✎";
     ren.onclick = doRename;
     const del = document.createElement("button");
-    del.type = "button"; del.className = "sdel"; del.title = de ? "Chat löschen" : "Delete thread"; del.textContent = "×";
+    del.type = "button"; del.className = "sdel"; del.title = t("dyn_delete_thread"); del.textContent = "×";
     del.onclick = async (ev) => {
       ev.stopPropagation();
       await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
@@ -73,16 +74,12 @@ function renderSessionsList() {
     const age = document.createElement("span");
     age.className = "sage";
     if (s.updated_at) {
-      const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(s.updated_at));
-      age.textContent = diff < 60 ? "now"
-        : diff < 3600 ? Math.floor(diff / 60) + "m"
-        : diff < 86400 ? Math.floor(diff / 3600) + "h"
-        : diff < 2592000 ? Math.floor(diff / 86400) + "d"
-        : Math.floor(diff / 2592000) + "mo";
+      age.textContent = formatRelativeTime(s.updated_at, Date.now(), t("dyn_now"));
+      if (s.updated_at) age.title = new Date(Number(s.updated_at) * 1000).toLocaleString();
     }
     if (s.running) {
       const dot = document.createElement("span");
-      dot.title = "Agent arbeitet im Hintergrund";
+      dot.title = t("dyn_agent_bg");
       dot.style.cssText = "width:7px;height:7px;border-radius:999px;background:#3fb950;flex:0 0 auto;box-shadow:0 0 0 3px rgba(63,185,80,0.22);";
       li.append(dot, span, age, ren, del);
     } else {
@@ -103,7 +100,7 @@ async function openSession(id) {
   const data = await res.json();
   transcript.innerHTML = "";
   resetWorkGroup();
-  if (!(data.messages || []).length) addMsg("system", "Empty session (" + id.slice(0, 8) + ")", "empty-session-note");
+  if (!(data.messages || []).length) addMsg("system", t("dyn_empty_session", id.slice(0, 8)), "empty-session-note");
   for (const m of data.messages || []) {
     if (m.role === "user") {
       finalizeOpenToolCards();
@@ -149,7 +146,7 @@ async function attachLiveSessionStream(id) {
   if (busy) return;
   setBusy(true);
   $("stop-turn").style.display = "inline-flex";
-  $("prompt").placeholder = "Hintergrund-Agent läuft weiter — tippe zum live Steuern...";
+  $("prompt").placeholder = t("dyn_bg_running_ph");
   let assistantNode = null;
   let assistantText = "";
   let reattachThinkingNode = null;
@@ -210,7 +207,7 @@ async function attachLiveSessionStream(id) {
   finally {
     setBusy(false);
     $("stop-turn").style.display = "none";
-    $("prompt").placeholder = "Frag PrimeCortex etwas...";
+    $("prompt").placeholder = t("dyn_ask_pc");
     loadSessions().catch(() => {});
   }
 }

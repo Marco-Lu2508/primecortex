@@ -132,9 +132,25 @@ async fn health_and_empty_session_list_over_http() {
         dictation_body.contains("isSecureContext"),
         "secure-context gate missing:\n{dictation_body}"
     );
+    // The secure-context hint text itself lives in the i18n catalog
+    // (js/i18n-strings-dyn-*.js); dictation.js references it by key.
     assert!(
-        dictation_body.contains("localhost or HTTPS"),
-        "secure-context hint missing:\n{dictation_body}"
+        dictation_body.contains("dyn_dict_unavailable_secure"),
+        "secure-context hint key missing:\n{dictation_body}"
+    );
+    let mut catalog_body = String::new();
+    for part in ["dyn-a", "dyn-b"] {
+        let res = client
+            .get(format!("{base}/ui/js/i18n-strings-{part}.js"))
+            .send()
+            .await
+            .expect("catalog fetch");
+        assert!(res.status().is_success());
+        catalog_body.push_str(&res.text().await.expect("catalog body"));
+    }
+    assert!(
+        catalog_body.contains("localhost or HTTPS"),
+        "secure-context hint text missing from catalog"
     );
 
     handle.abort();

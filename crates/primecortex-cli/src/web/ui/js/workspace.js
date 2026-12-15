@@ -3,6 +3,7 @@ import { addMsg, escapeHtml } from "./markdown.js";
 import { addAllowedModelsFromInput } from "./modelpicker.js";
 import { loadProviders } from "./providers-a.js";
 import { openSession } from "./sessions.js";
+import { t } from "./i18n.js";
 import { $, currentId, editingAllowedModels, selectedWorkspaceFile, setSelectedWorkspaceFile, setWorkspaceFiles, workspaceFiles } from "./state.js";
 
 $("prov-save")?.addEventListener("click", async () => {
@@ -27,19 +28,19 @@ $("prov-save")?.addEventListener("click", async () => {
     }),
   });
   const d = await res.json().catch(() => ({}));
-  $("prov-status").textContent = res.ok ? `Gespeichert: ${d.provider} (${d.model})` : (d.error || "Failed");
+  $("prov-status").textContent = res.ok ? t("dyn_saved_provider", d.provider, d.model) : (d.error || t("dyn_failed_word"));
   if (res.ok) { $("prov-key").value = ""; $("prov-modal")?.classList.remove("open"); await loadProviders(); }
 });
 $("prov-fetch-models")?.addEventListener("click", async () => {
   const id = $("prov-id").value.trim(); if (!id) return;
-  $("prov-status").textContent = "Fetching /models...";
+  $("prov-status").textContent = t("dyn_fetching_models");
   const res = await fetch("/api/providers/" + encodeURIComponent(id) + "/models");
   const d = await res.json().catch(() => ({}));
   if (res.ok && (d.models || []).length) {
     $("prov-model").value = d.models[0];
-    $("prov-status").textContent = `Found ${d.models.length} models`;
+    $("prov-status").textContent = t("dyn_found_models", d.models.length);
   } else {
-    $("prov-status").textContent = d.error || "No models returned";
+    $("prov-status").textContent = d.error || t("dyn_no_models");
   }
 });
 $("cust-save")?.addEventListener("click", async () => {
@@ -60,7 +61,7 @@ async function loadWorkspaceFiles() {
   const res = await fetch("/api/workspace/files"); if (!res.ok) return;
   const d = await res.json();
   setWorkspaceFiles(d.files || []);
-  if ($("git-status-box")) $("git-status-box").textContent = d.git_status ? ("git status:\n" + d.git_status) : "git status: clean";
+  if ($("git-status-box")) $("git-status-box").textContent = d.git_status ? t("dyn_git_status", d.git_status) : t("dyn_git_clean");
   renderWorkspaceFiles();
 }
 function renderWorkspaceFiles() {
@@ -83,7 +84,7 @@ function renderWorkspaceFiles() {
 $("files-filter")?.addEventListener("input", renderWorkspaceFiles);
 $("files-refresh")?.addEventListener("click", loadWorkspaceFiles);
 function renderColoredDiff(diffText) {
-  if (!diffText || !diffText.trim()) return '<span class="hint">(working tree clean — no unstaged diff)</span>';
+  if (!diffText || !diffText.trim()) return `<span class="hint">${t("dyn_diff_clean")}</span>`;
   return diffText.split("\n").map((line) => {
     const esc = escapeHtml(line);
     if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")) {
@@ -115,7 +116,7 @@ $("compact-btn")?.addEventListener("click", async () => {
   if (r.ok) {
     const d = await r.json();
     await openSession(currentId);
-    addMsg("system", `Compacted ${d.before_messages} -> ${d.after_messages} messages (saved ~${d.saved_tokens} tokens).`);
+    addMsg("system", t("dyn_compacted", d.before_messages, d.after_messages, d.saved_tokens));
   }
 });
 export { loadWorkspaceFiles, renderColoredDiff, renderWorkspaceFiles };

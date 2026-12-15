@@ -6,8 +6,9 @@ import { addMsg, renderMarkdown } from "./markdown.js";
 import { handleWebSlash } from "./mentions.js";
 import { attachLiveSessionStream, loadSessions, newSession } from "./sessions.js";
 import { notifyBrowserAgentState, setSplitAgentBanner } from "./split-browser-a.js";
-import { $, busy, currentApprovalMode, currentId, currentLang, openToolCards, pendingAttachments, picker, setBusy, setPendingAttachments, transcript } from "./state.js";
-import { CHEVRON_SVG, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
+import { t } from "./i18n.js";
+import { $, busy, currentApprovalMode, currentId, openToolCards, pendingAttachments, picker, setBusy, setPendingAttachments, transcript } from "./state.js";
+import { CHEVRON_SVG, addToolCard, finalizeOpenToolCards, resetWorkGroup, thinkingLabel } from "./workgroup.js";
 
 $("prompt").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("chat-form").requestSubmit(); }
@@ -26,7 +27,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
     const res = await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/steer", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }),
     });
-    if (res.ok) addSteerCard({ from: "you (live)", text });
+    if (res.ok) addSteerCard({ from: t("dyn_you_live"), text });
     return;
   }
   if (text.startsWith("/") && sentAttachments.length === 0 && handleWebSlash(text)) {
@@ -40,15 +41,15 @@ $("chat-form").addEventListener("submit", async (ev) => {
   setPendingAttachments([]);
   renderAttachmentPreviewBar();
   autoSizePrompt();
-  const userMsgEl = addMsg("user", text || "Angehängte Datei(en) analysieren");
+  const userMsgEl = addMsg("user", text || t("dyn_analyze_attachments"));
   if (sentAttachments.length > 0 && userMsgEl) {
     renderMessageAttachmentCards(userMsgEl, sentAttachments);
   }
   setBusy(true);
-  $("send").title = "Live steuern";
-  $("send").setAttribute("aria-label", "Steer running agent");
+  $("send").title = t("dyn_steer_live");
+  $("send").setAttribute("aria-label", t("dyn_steer_aria"));
   $("stop-turn").style.display = "inline-flex";
-  $("prompt").placeholder = "Nachricht senden, um den laufenden Agenten zu steuern...";
+  $("prompt").placeholder = t("dyn_steer_ph");
 
   let assistantNode = null;
   let assistantText = "";
@@ -62,7 +63,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
     thinkingFinalized = true;
     thinkingNode.classList.add("done");
     const sum = thinkingNode.querySelector(":scope > summary");
-    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}`;
+    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}`;
   };
   const ensureAssistant = () => {
     finishThinking();
@@ -74,7 +75,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
       thinkingStartMs = Date.now();
       thinkingNode = document.createElement("details");
       thinkingNode.className = "thinking-card";
-      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>Thinking</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
+      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
       transcript.appendChild(thinkingNode);
     }
     return thinkingNode.querySelector(".thinking-body");
@@ -135,7 +136,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
         } else if (event === "tool_result") {
           addToolCard(payload.tool, null, true, payload.is_error, payload.preview);
           if (String(payload.tool || "").startsWith("browser.") && String(payload.preview || "").includes('"captcha_detected":true')) {
-            setSplitAgentBanner("captcha", "⚠ Abfrage / Captcha erkannt — bitte kurz im Browser lösen");
+            setSplitAgentBanner("captcha", t("dyn_captcha"));
           }
         } else if (event === "approval_requested") {
           await askApproval(payload);
@@ -154,21 +155,14 @@ $("chat-form").addEventListener("submit", async (ev) => {
             notifyBrowserAgentState("done");
           }
           if (payload && payload.finished_cleanly === false && !payload.cancelled) {
-            const de = (typeof currentLang !== "undefined" && currentLang === "de");
             const sr = String(payload.stop_reason || "");
             let notice = "";
             if (sr === "max_steps") {
-              notice = de
-                ? `Hinweis: Maximale Schrittzahl erreicht (${payload.steps || 80} Schritte). Schreib einfach „weiter“, dann mache ich direkt weiter.`
-                : `Note: Reached max step limit (${payload.steps || 80} steps). Send "continue" to keep going.`;
+              notice = t("dyn_note_max_steps", payload.steps || 80);
             } else if (sr === "stall_aborted") {
-              notice = de
-                ? "Hinweis: Ich habe mehrere Schritte keinen Fortschritt mehr erkannt und pausiert. Sag mir kurz, wie ich weitermachen soll, oder schreib „weiter“."
-                : "Note: Paused after detecting no further progress. Give a quick hint or send \"continue\".";
+              notice = t("dyn_note_stall");
             } else if (!assistantText.trim()) {
-              notice = de
-                ? "Hinweis: Vorgang ohne Abschlussantwort beendet. Schreib „weiter“, falls ich fortfahren soll."
-                : "Note: Turn ended without a final reply. Send \"continue\" if you want me to proceed.";
+              notice = t("dyn_note_no_reply");
             }
             if (notice) addMsg("system", notice);
           }
@@ -200,14 +194,14 @@ $("chat-form").addEventListener("submit", async (ev) => {
       void attachLiveSessionStream(currentId);
       return;
     }
-    addMsg("system", "Verbindung kurz unterbrochen (" + e + ") — bitte Seite neu laden oder „weiter“ senden.");
+    addMsg("system", t("dyn_conn_lost", e));
   } finally {
     setBusy(false);
-    $("send").title = "Senden";
-    $("send").setAttribute("aria-label", "Send message");
+    $("send").title = t("senden");
+    $("send").setAttribute("aria-label", t("send_message"));
     $("send").classList.toggle("ready", ($("prompt")?.value || "").trim().length > 0);
     $("stop-turn").style.display = "none";
-    $("prompt").placeholder = "Frag etwas, @ für Dateien, / für Aktionen...";
+    $("prompt").placeholder = t("dyn_ask_pc");
     openToolCards.clear();
   }
 });

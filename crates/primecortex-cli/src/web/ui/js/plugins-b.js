@@ -2,6 +2,7 @@
 import { escapeHtml } from "./markdown.js";
 import { startPluginOAuth } from "./plugins-a.js";
 import { openSplitPane } from "./split-pane.js";
+import { t } from "./i18n.js";
 import { $, nativePluginFilterCat, nativePluginsCache, oauthFamiliesCache, setNativePluginFilterCat, setNativePluginsCache, setOauthFamiliesCache } from "./state.js";
 
 const PLUGIN_BRAND_STYLE = {
@@ -82,7 +83,7 @@ function openPluginConnectModal(pluginId) {
     if (p.connected) {
       statusRow.innerHTML = `<span style="color:#3fb950;font-weight:600;">● Verbunden</span> <span style="color:var(--muted);">· ${escapeHtml(p.status_label || "")}</span>`;
     } else if (fam?.dcr_zero_config) {
-      statusRow.innerHTML = `<span class="plugin-zcfg-pill">1-Klick OAuth 2.1 (keine App-ID nötig)</span>`;
+      statusRow.innerHTML = `<span class="plugin-zcfg-pill">${t("dyn_one_click_oauth")}</span>`;
     } else if (fam) {
       statusRow.innerHTML = `<span style="color:var(--muted);">OAuth 2.0 Login im Browser</span>`;
     } else {
@@ -97,15 +98,15 @@ function openPluginConnectModal(pluginId) {
     if (p.connected) {
       body.innerHTML = `
         <div class="plugin-info-list">
-          <div class="plugin-info-row"><span>Kategorie</span><span>${escapeHtml(p.category || "—")}</span></div>
-          <div class="plugin-info-row"><span>Anmeldung</span><span>${fam ? "OAuth 2.0 (Auto-Refresh)" : "Verbunden"}</span></div>
-          <div class="plugin-info-row"><span>Tools (${toolCount})</span><span style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(toolsPreview || "—")}</span></div>
+          <div class="plugin-info-row"><span>${t("dyn_category_word")}</span><span>${escapeHtml(p.category || "—")}</span></div>
+          <div class="plugin-info-row"><span>${t("dyn_signin_method")}</span><span>${fam ? t("dyn_oauth_auto_refresh") : t("dyn_connected_word")}</span></div>
+          <div class="plugin-info-row"><span>${t("dyn_tools_word", toolCount)}</span><span style="max-width:250px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(toolsPreview || "—")}</span></div>
         </div>`;
     } else {
       body.innerHTML = `
         <div style="font-size:12.5px;color:var(--muted);line-height:1.55;text-align:center;">
-          PrimeCortex verbindet sich direkt aus Rust mit <strong style="color:var(--text);">${escapeHtml(p.name)}</strong> und schaltet ${toolCount} native Agent-Tools frei.
-          ${fam?.dcr_zero_config ? "<br><span style='color:var(--accent);'>Registriert sich per OAuth 2.1 vollautomatisch — einfach im Browser anmelden.</span>" : ""}
+          ${t("dyn_plugin_connects", escapeHtml(p.name), toolCount)}
+          ${fam?.dcr_zero_config ? "<br><span style='color:var(--accent);'>" + t("dyn_plugin_dcr") + "</span>" : ""}
         </div>`;
     }
   }
@@ -114,18 +115,18 @@ function openPluginConnectModal(pluginId) {
     if (!manualBox) return;
     const fields = p.fields || [];
     if (fields.length === 0) {
-      manualBox.innerHTML = `<div class="hint">Dieses Plugin benötigt keine manuellen Zugangsdaten.</div>`;
+      manualBox.innerHTML = `<div class="hint">${t("dyn_plugin_no_manual")}</div>`;
     } else {
       manualBox.innerHTML = fields.map((f) => {
         const hasVal = (p.configured_keys || []).includes(f.key);
         const val = f.secret ? "" : (p.public_settings?.[f.key] || "");
-        const ph = f.secret && hasVal ? "•••••••• (gespeichert)" : (f.placeholder || "");
+        const ph = f.secret && hasVal ? t("dyn_saved_mask") : (f.placeholder || "");
         return `
           <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);margin-bottom:8px;">
             <span>${escapeHtml(f.label)}</span>
             <input class="input mono" data-pcm-field="${escapeHtml(f.key)}" type="${f.secret ? "password" : "text"}" value="${escapeHtml(val)}" placeholder="${escapeHtml(ph)}">
           </label>`;
-      }).join("") + `<button id="pcm-manual-save" class="plugin-pill-btn primary" style="height:38px;font-size:13px;margin-top:4px;" type="button">Speichern &amp; verbinden</button>`;
+      }).join("") + `<button id="pcm-manual-save" class="plugin-pill-btn primary" style="height:38px;font-size:13px;margin-top:4px;" type="button">${t("dyn_save_connect")}</button>`;
       $("pcm-manual-save")?.addEventListener("click", async () => {
         const settings = {};
         manualBox.querySelectorAll("[data-pcm-field]").forEach((inp) => {
@@ -140,7 +141,7 @@ function openPluginConnectModal(pluginId) {
           await loadNativePlugins();
           openPluginConnectModal(p.id);
         } else if ($("pcm-feedback")) {
-          $("pcm-feedback").textContent = "Speichern fehlgeschlagen.";
+          $("pcm-feedback").textContent = t("dyn_save_failed");
           $("pcm-feedback").style.color = "#f87171";
         }
       });
@@ -162,23 +163,23 @@ function openPluginConnectModal(pluginId) {
 
     if (!p.connected) {
       if (p.oauth_family) {
-        addBtn(`${p.name} verbinden`, "primary", async () => {
+        addBtn(t("dyn_connect_n", p.name), "primary", async () => {
           if ($("pcm-feedback")) {
             $("pcm-feedback").textContent = fam?.dcr_zero_config
-              ? "Registriere OAuth 2.1 Client automatisch…"
-              : "Öffne Browser-Login…";
+              ? t("dyn_registering_oauth")
+              : t("dyn_opening_login");
             $("pcm-feedback").style.color = "var(--accent)";
           }
           closePluginConnectModal();
           await startPluginOAuth(p.id, true);
         });
         if ((p.fields || []).length > 0) {
-          addBtn("Mit Token / API-Key verbinden", "secondary", buildManualForm);
+          addBtn(t("dyn_connect_token"), "secondary", buildManualForm);
         }
       } else if ((p.fields || []).length > 0) {
-        addBtn(`${p.name} verbinden`, "primary", buildManualForm);
+        addBtn(t("dyn_connect_n", p.name), "primary", buildManualForm);
       } else {
-        addBtn(p.enabled ? "Bereits aktiv" : `${p.name} aktivieren`, "primary", async () => {
+        addBtn(p.enabled ? t("dyn_already_active") : t("dyn_activate_n", p.name), "primary", async () => {
           await fetch("/api/plugins/native/" + encodeURIComponent(p.id), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -188,15 +189,15 @@ function openPluginConnectModal(pluginId) {
           closePluginConnectModal();
         });
       }
-      addBtn("Abbrechen", "secondary", closePluginConnectModal);
+      addBtn(t("abbrechen"), "secondary", closePluginConnectModal);
     } else {
-      addBtn("Verbindung testen", "primary", async () => {
-        if ($("pcm-feedback")) { $("pcm-feedback").textContent = "Teste Verbindung…"; $("pcm-feedback").style.color = "var(--muted)"; }
+      addBtn(t("dyn_test_connection"), "primary", async () => {
+        if ($("pcm-feedback")) { $("pcm-feedback").textContent = t("dyn_testing_connection"); $("pcm-feedback").style.color = "var(--muted)"; }
         const r = await fetch("/api/plugins/native/" + encodeURIComponent(p.id) + "/test", { method: "POST" });
         const d = await r.json().catch(() => ({}));
         if ($("pcm-feedback")) {
           if (r.ok && d.ok) {
-            $("pcm-feedback").textContent = `✓ Verbindung aktiv (HTTP ${d.status || 200})`;
+            $("pcm-feedback").textContent = "✓ " + t("dyn_connection_active", d.status || 200);
             $("pcm-feedback").style.color = "#3fb950";
           } else {
             $("pcm-feedback").textContent = d.error || `HTTP ${d.status || r.status}`;
@@ -205,14 +206,14 @@ function openPluginConnectModal(pluginId) {
         }
       });
       if (p.oauth_family) {
-        addBtn("Neu anmelden (OAuth)", "secondary", async () => {
+        addBtn(t("dyn_relogin_oauth"), "secondary", async () => {
           closePluginConnectModal();
           await startPluginOAuth(p.id, true);
         });
       } else if ((p.fields || []).length > 0) {
-        addBtn("Zugangsdaten bearbeiten", "secondary", buildManualForm);
+        addBtn(t("dyn_edit_credentials"), "secondary", buildManualForm);
       }
-      addBtn("Trennen", "danger", async () => {
+      addBtn(t("dyn_disconnect_word"), "danger", async () => {
         await fetch("/api/plugins/native/" + encodeURIComponent(p.id), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -244,7 +245,7 @@ async function loadNativePlugins() {
     setOauthFamiliesCache(d.oauth_families || []);
     const connectedCount = nativePluginsCache.filter((p) => p.connected).length;
     if ($("sidebar-plugins-badge")) $("sidebar-plugins-badge").textContent = String(connectedCount || d.enabled_count || nativePluginsCache.length);
-    if ($("native-plugins-count")) $("native-plugins-count").textContent = `${connectedCount} verbunden · ${nativePluginsCache.length} Apps`;
+    if ($("native-plugins-count")) $("native-plugins-count").textContent = t("dyn_connected_apps", connectedCount, nativePluginsCache.length);
 
     const catsBox = $("native-plugin-cats");
     if (catsBox && nativePluginsCache.length) {
@@ -252,11 +253,11 @@ async function loadNativePlugins() {
       for (const p of nativePluginsCache) {
         counts.set(p.category, (counts.get(p.category) || 0) + 1);
       }
-      const cats = ["All", ...(connectedCount > 0 ? ["Verbunden"] : []), ...Array.from(counts.keys()).sort()];
-      if (!cats.includes(nativePluginFilterCat)) setNativePluginFilterCat("All");
+      const cats = ["__all__", ...(connectedCount > 0 ? ["__connected__"] : []), ...Array.from(counts.keys()).sort()];
+      if (!cats.includes(nativePluginFilterCat)) setNativePluginFilterCat("__all__");
       catsBox.innerHTML = cats.map((c) => {
-        const label = c === "All" ? "Alle" : c;
-        const n = c === "All" ? nativePluginsCache.length : (c === "Verbunden" ? connectedCount : counts.get(c));
+        const label = c === "__all__" ? t("all") : (c === "__connected__" ? t("dyn_connected_word") : c);
+        const n = c === "__all__" ? nativePluginsCache.length : (c === "__connected__" ? connectedCount : counts.get(c));
         return `<button class="mcp-filter-tab ${nativePluginFilterCat === c ? "active" : ""}" data-pcat="${escapeHtml(c)}" type="button">${escapeHtml(label)} <span style="opacity:0.6;font-size:10.5px;">${n}</span></button>`;
       }).join("");
       catsBox.querySelectorAll("[data-pcat]").forEach((b) => {
@@ -275,8 +276,8 @@ function renderPluginRowHtml(p) {
   const [bg, mono] = pluginBrandFor(p);
   const fam = p.oauth_family ? oauthFamiliesCache.find((f) => f.family === p.oauth_family) : null;
   const badge = p.connected
-    ? `<span class="plugin-dot-live" title="Verbunden"></span>`
-    : (fam?.dcr_zero_config ? `<span class="plugin-zcfg-pill">1-Klick</span>` : "");
+    ? `<span class="plugin-dot-live" title="${t("dyn_connected_word")}"></span>`
+    : (fam?.dcr_zero_config ? `<span class="plugin-zcfg-pill">${t("dyn_one_click")}</span>` : "");
   return `
     <div class="plugin-row" data-popen="${escapeHtml(p.id)}" role="button" tabindex="0">
       <div class="plugin-icon-badge" style="background:${bg};">${escapeHtml(mono)}</div>
@@ -284,7 +285,7 @@ function renderPluginRowHtml(p) {
         <div class="plugin-row-name">${escapeHtml(p.name)} ${badge}</div>
         <div class="plugin-row-desc">${escapeHtml(p.description || "")}</div>
       </div>
-      <button class="plugin-row-action" data-popen="${escapeHtml(p.id)}" type="button" title="${p.connected ? "Verwalten" : "Verbinden"}">${p.connected ? "⋯" : "+"}</button>
+      <button class="plugin-row-action" data-popen="${escapeHtml(p.id)}" type="button" title="${p.connected ? t("dyn_manage_word") : t("dyn_connect_word2")}">${p.connected ? "⋯" : "+"}</button>
     </div>`;
 }
 
@@ -293,8 +294,8 @@ function renderNativePluginsGrid() {
   if (!grid) return;
   const q = ($("native-plugin-search")?.value || "").trim().toLowerCase();
   const filtered = nativePluginsCache.filter((p) => {
-    const catOk = nativePluginFilterCat === "All"
-      || (nativePluginFilterCat === "Verbunden" ? !!p.connected : p.category === nativePluginFilterCat);
+    const catOk = nativePluginFilterCat === "__all__"
+      || (nativePluginFilterCat === "__connected__" ? !!p.connected : p.category === nativePluginFilterCat);
     const qOk = !q
       || (p.name || "").toLowerCase().includes(q)
       || (p.id || "").toLowerCase().includes(q)
@@ -304,18 +305,18 @@ function renderNativePluginsGrid() {
   });
 
   if (filtered.length === 0) {
-    grid.innerHTML = `<div class="hint" style="padding:24px;text-align:center;">Keine Plugins für „${escapeHtml(q)}“ gefunden.</div>`;
+    grid.innerHTML = `<div class="hint" style="padding:24px;text-align:center;">${t("dyn_no_plugins_for", escapeHtml(q))}</div>`;
     return;
   }
 
   let html = "";
-  if (!q && nativePluginFilterCat === "All") {
+  if (!q && nativePluginFilterCat === "__all__") {
     const popularIds = ["google-gmail", "google-drive", "github", "notion", "linear", "slack", "atlassian-jira", "stripe", "microsoft-outlook", "microsoft-teams", "figma", "dropbox"];
     const popular = popularIds.map((id) => filtered.find((p) => p.id === id)).filter(Boolean);
     if (popular.length > 0) {
       html += `
         <div class="plugin-store-section">
-          <div class="plugin-store-section-head"><h2 class="plugin-store-section-title">Beliebt <span style="color:var(--muted);">›</span></h2></div>
+          <div class="plugin-store-section-head"><h2 class="plugin-store-section-title">${t("dyn_popular_word")} <span style="color:var(--muted);">›</span></h2></div>
           <div class="plugin-store-grid">${popular.map(renderPluginRowHtml).join("")}</div>
         </div>`;
     }

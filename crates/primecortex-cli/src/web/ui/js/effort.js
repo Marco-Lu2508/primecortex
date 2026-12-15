@@ -1,10 +1,12 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $, activeReasoningLevels, currentReasoningLevel, setCurrentReasoningLevel } from "./state.js";
 
 function formatEffortLabel(lvl) {
-  const m = { off: "Off", none: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "xHigh", max: "Max" };
-  return m[(lvl || "").toLowerCase()] || lvl;
+  const key = "dyn_effort_" + (lvl || "").toLowerCase();
+  const label = t(key);
+  return label === key ? lvl : label;
 }
 function closeEffortPopover() {
   const pop = $("effort-popover");
@@ -40,6 +42,9 @@ function syncEffortUi() {
   const wrap = $("effort-wrap");
   const btn = $("effort-cycle");
   if (!btn) return;
+  // The chip label follows the language even before a provider load
+  // fills activeReasoningLevels, so update it before the early return.
+  if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   if (!activeReasoningLevels || activeReasoningLevels.length === 0) {
     if (wrap) wrap.style.display = "none";
     btn.style.display = "none";
@@ -49,8 +54,8 @@ function syncEffortUi() {
   btn.style.display = "inline-flex";
   if (!activeReasoningLevels.includes(currentReasoningLevel)) {
     setCurrentReasoningLevel(activeReasoningLevels[Math.min(activeReasoningLevels.length - 1, Math.floor(activeReasoningLevels.length / 2))]);
+    if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   }
-  if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   renderEffortPopover();
 }
 $("effort-cycle")?.addEventListener("click", (ev) => {

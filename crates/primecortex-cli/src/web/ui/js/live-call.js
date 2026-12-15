@@ -2,6 +2,7 @@
 import { apiFetch, ticketedWsUrl } from "./api.js";
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $, currentId, transcript } from "./state.js";
 
 // ---- Gemini Live API Full-Duplex Audio/Video Call (AudioWorklet PCM16 16k In / 24k Out + Barge-In) ----
@@ -97,7 +98,7 @@ import { $, currentId, transcript } from "./state.js";
     if ($("live-cam-btn")) $("live-cam-btn").style.display = "none";
     if ($("live-screen-btn")) $("live-screen-btn").style.display = "none";
     if ($("live-hangup-btn")) $("live-hangup-btn").style.display = "none";
-    setStatus("Beendet", "var(--text-3)");
+    setStatus(t("dyn_live_ended"), "var(--text-3)");
   };
 
   const startVideoStream = async (useScreen) => {
@@ -125,7 +126,7 @@ import { $, currentId, transcript } from "./state.js";
         if (b64) liveWs.send(JSON.stringify({ type: "video", data: b64 }));
       }, intervalMs);
     } catch (e) {
-      appendLiveLine("System", "Video nicht verfügbar: " + e.message);
+      appendLiveLine("System", t("dyn_video_unavailable", e.message));
     }
   };
 
@@ -156,14 +157,14 @@ import { $, currentId, transcript } from "./state.js";
     };
     const [vadStart, vadEnd, sil, vadLabel] = vadMap[s.live_vad_profile || "fast"] || vadMap.fast;
     if ($("live-defaults-badge")) {
-      $("live-defaults-badge").textContent = `${backend === "vertex" ? "Vertex" : "Gemini"} · ${voice} · ${vadLabel}`;
+      $("live-defaults-badge").textContent = `${backend === "vertex" ? "Vertex" : "Gemini"}, ${voice}, ${vadLabel}`;
     }
     return { backend, model, voice, vadStart, vadEnd, sil };
   };
 
   const launchLiveCallNow = async () => {
     stopLiveCall();
-    setStatus("Verbinde…", "#eab308");
+    setStatus(t("dyn_live_connecting"), "#eab308");
     try {
       const params = await resolveEffectiveLiveParams();
       // Fresh single-use live ticket per connect (api.js helper,
@@ -207,7 +208,7 @@ import { $, currentId, transcript } from "./state.js";
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         if (msg.type === "ready") {
-          setStatus(`Aktiv (${msg.model} · ${msg.voice})`, "#22c55e");
+          setStatus(t("dyn_live_active", msg.model, msg.voice), "#22c55e");
           $("live-start-btn").style.display = "none";
           $("live-mute-btn").style.display = "";
           $("live-cam-btn").style.display = "";
@@ -218,21 +219,21 @@ import { $, currentId, transcript } from "./state.js";
         } else if (msg.type === "interrupted") {
           flushPlaybackBargeIn();
         } else if (msg.type === "input_transcript") {
-          appendLiveLine("Du", msg.text);
+          appendLiveLine(t("dyn_you"), msg.text);
         } else if (msg.type === "output_transcript") {
           appendLiveLine("PrimeCortex", msg.text);
         } else if (msg.type === "task_status") {
-          appendLiveLine(`Agent-Task ${msg.task_id} (${msg.status})`, msg.summary || msg.goal);
+          appendLiveLine(t("dyn_agent_task", msg.task_id, msg.status), msg.summary || msg.goal);
         } else if (msg.type === "error") {
-          setStatus("Fehler: " + msg.message, "#ef4444");
-          appendLiveLine("Fehler", msg.message);
+          setStatus(t("dyn_error", msg.message), "#ef4444");
+          appendLiveLine(t("dyn_error_word"), msg.message);
         }
       };
       liveWs.onclose = () => {
-        setStatus("Verbindung getrennt", "var(--text-3)");
+        setStatus(t("dyn_disconnected"), "var(--text-3)");
       };
     } catch (e) {
-      setStatus("Fehler: " + e.message, "#ef4444");
+      setStatus(t("dyn_error", e.message), "#ef4444");
       stopLiveCall();
     }
   };
@@ -264,7 +265,7 @@ import { $, currentId, transcript } from "./state.js";
   $("live-hangup-btn")?.addEventListener("click", stopLiveCall);
   $("live-mute-btn")?.addEventListener("click", () => {
     micMuted = !micMuted;
-    $("live-mute-btn").textContent = micMuted ? "Stumm (an)" : "Stumm";
+    $("live-mute-btn").textContent = micMuted ? t("dyn_muted_on") : t("stumm");
   });
   $("live-cam-btn")?.addEventListener("click", () => void startVideoStream(false));
   $("live-screen-btn")?.addEventListener("click", () => void startVideoStream(true));

@@ -2,6 +2,7 @@
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { openSession } from "./sessions.js";
+import { t } from "./i18n.js";
 import { $, inboxItemsCache, setInboxItemsCache } from "./state.js";
 
 // ---------------------------------------------------------------------------
@@ -17,12 +18,13 @@ function renderInbox() {
   }
   if (!list) return;
   if (!inboxItemsCache.length) {
-    list.innerHTML = `<div class="hint" style="padding:18px;text-align:center;">Noch keine proaktiven Nachrichten.</div>`;
+    list.innerHTML = `<div class="hint" style="padding:18px;text-align:center;">${t("noch_keine_proaktiven_nachrichten")}</div>`;
     return;
   }
   list.innerHTML = inboxItemsCache.map((m) => {
     const color = m.priority === "urgent" ? "#ef4444" : m.priority === "warn" ? "#f59e0b" : "#3fb950";
     const ts = m.created_at_unix ? new Date(m.created_at_unix * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    const hasMore = typeof m.preview === "string" && typeof m.body === "string" && m.preview.length < m.body.length;
     return `
       <div style="padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:${m.read ? "transparent" : "rgba(255,255,255,0.04)"};display:flex;flex-direction:column;gap:5px;">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
@@ -30,17 +32,29 @@ function renderInbox() {
             <span style="width:7px;height:7px;border-radius:999px;background:${color};flex:0 0 auto;"></span>
             <span>${escapeHtml(m.title)}</span>
           </div>
-          <span class="hint mono" style="font-size:10.5px;">${escapeHtml(m.source || "agent")} · ${escapeHtml(ts)}</span>
+          <span class="hint mono" style="font-size:10.5px;">${escapeHtml(m.source || "agent")}, ${escapeHtml(ts)}</span>
         </div>
-        <div style="font-size:12px;color:var(--muted);line-height:1.45;white-space:pre-wrap;">${escapeHtml(m.body)}</div>
+        <div style="font-size:12px;color:var(--muted);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;">${escapeHtml(m.preview ?? m.body ?? "")}</div>
+        ${hasMore ? `<div data-inbox-full="${escapeHtml(m.id)}" hidden style="font-size:12px;color:var(--muted);line-height:1.45;white-space:pre-wrap;overflow-wrap:anywhere;">${escapeHtml(m.body)}</div>
+        <div><button class="btn ghost" style="height:24px;font-size:11px;padding:0 6px;" data-inbox-more="${escapeHtml(m.id)}" type="button" aria-expanded="false">${t("dyn_show_more")}</button></div>` : ""}
         <div style="display:flex;gap:6px;margin-top:2px;flex-wrap:wrap;">
-          ${m.session_id ? `<button class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-open="${escapeHtml(m.session_id)}" data-inbox-id="${escapeHtml(m.id)}" type="button">Chat öffnen</button>` : ""}
-          ${m.action_prompt ? `<button class="btn accent" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-run="${escapeHtml(m.action_prompt)}" data-inbox-id="${escapeHtml(m.id)}" type="button">Ausführen</button>` : ""}
-          ${!m.read ? `<button class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-read="${escapeHtml(m.id)}" type="button">Gelesen</button>` : ""}
+          ${m.session_id ? `<button class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-open="${escapeHtml(m.session_id)}" data-inbox-id="${escapeHtml(m.id)}" type="button">${t("dyn_open_chat")}</button>` : ""}
+          ${m.action_prompt ? `<button class="btn accent" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-run="${escapeHtml(m.action_prompt)}" data-inbox-id="${escapeHtml(m.id)}" type="button">${t("run")}</button>` : ""}
+          ${!m.read ? `<button class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" data-inbox-read="${escapeHtml(m.id)}" type="button">${t("dyn_mark_read")}</button>` : ""}
           <button class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;margin-left:auto;color:var(--muted);" data-inbox-del="${escapeHtml(m.id)}" type="button">×</button>
         </div>
       </div>`;
   }).join("");
+  list.querySelectorAll("[data-inbox-more]").forEach((b) => {
+    b.onclick = () => {
+      const full = list.querySelector(`[data-inbox-full="${b.dataset.inboxMore}"]`);
+      if (!full) return;
+      const open = full.hidden;
+      full.hidden = !open;
+      b.setAttribute("aria-expanded", open ? "true" : "false");
+      b.textContent = open ? t("dyn_show_less") : t("dyn_show_more");
+    };
+  });
   list.querySelectorAll("[data-inbox-read]").forEach((b) => {
     b.onclick = async () => {
       await fetch("/api/inbox/" + encodeURIComponent(b.dataset.inboxRead) + "/read", { method: "POST" });
@@ -104,7 +118,7 @@ function startInboxStream() {
         setInboxItemsCache([msg, ...inboxItemsCache.filter((x) => x.id !== msg.id)].slice(0, 200));
         renderInbox();
         if (typeof Notification !== "undefined" && Notification.permission === "granted" && document.hidden) {
-          new Notification("PrimeCortex · " + msg.title, { body: msg.body });
+          new Notification("PrimeCortex: " + msg.title, { body: msg.preview ?? msg.body });
         }
       } catch {}
     });

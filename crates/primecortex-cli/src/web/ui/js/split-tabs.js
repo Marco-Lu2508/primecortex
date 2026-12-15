@@ -6,6 +6,7 @@ import { escapeHtml } from "./markdown.js";
 import { loadNativePlugins, renderNativePluginsGrid } from "./plugins-b.js";
 import { scheduleSplitBrowserResize } from "./split-browser-a.js";
 import { launchSplitBrowser, syncSplitBrowserSessions } from "./split-browser-b.js";
+import { t } from "./i18n.js";
 import { $, activeSplitTab, setSyncSplitBrowserHook, splitBrowserId } from "./state.js";
 
 // ---- Multi-Tab Chromium Strip inside Split-Pane Browser ----
@@ -26,12 +27,12 @@ async function refreshSplitBrowserTabs() {
     const tabs = d.tabs || [];
     strip.style.display = tabs.length ? "flex" : "none";
     strip.innerHTML = tabs.map((tb, idx) => {
-      const title = (tb.title || tb.url || `Tab ${idx + 1}`).slice(0, 22);
+      const title = (tb.title || tb.url || t("dyn_tab", idx + 1)).slice(0, 22);
       return `
         <div class="insp-tab ${tb.active ? "active" : ""}" style="height:26px;padding:0 6px 0 9px;gap:6px;font-size:11.5px;border:1px solid ${tb.active ? "var(--border)" : "transparent"};" data-btab-switch="${escapeHtml(tb.target_id)}" title="${escapeHtml(tb.url || title)}">
           <span class="tab-dot ${tb.active ? "live" : ""}"></span>
           <span>${escapeHtml(title)}</span>
-          <button type="button" data-btab-close="${escapeHtml(tb.target_id)}" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 2px;" title="Close tab">×</button>
+          <button type="button" data-btab-close="${escapeHtml(tb.target_id)}" style="border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px;line-height:1;padding:0 2px;" title="${t("dyn_close_tab")}">×</button>
         </div>
       `;
     }).join("") + `<button id="split-btab-plus" type="button" class="btn ghost icon-only" style="width:24px;height:24px;font-size:15px;flex-shrink:0;" title="New tab">+</button>`;

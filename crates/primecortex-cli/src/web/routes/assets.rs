@@ -41,6 +41,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/css/overrides.css"),
     ),
     (
+        "css/theme.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/theme.css"),
+    ),
+    (
         "css/views.css",
         "text/css; charset=utf-8",
         include_str!("../ui/css/views.css"),
@@ -109,6 +114,31 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         "js/effort.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/effort.js"),
+    ),
+    (
+        "js/i18n-strings-settings.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-settings.js"),
+    ),
+    (
+        "js/i18n-strings-views-a.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-views-a.js"),
+    ),
+    (
+        "js/i18n-strings-views-b.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-views-b.js"),
+    ),
+    (
+        "js/i18n-strings-dyn-a.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-dyn-a.js"),
+    ),
+    (
+        "js/i18n-strings-dyn-b.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/i18n-strings-dyn-b.js"),
     ),
     (
         "js/i18n.js",
@@ -316,9 +346,19 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/terminal-ws.js"),
     ),
     (
+        "js/theme-model.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/theme-model.js"),
+    ),
+    (
         "js/themes.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/themes.js"),
+    ),
+    (
+        "js/ui-helpers.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/ui-helpers.js"),
     ),
     (
         "js/vault.js",

@@ -1,7 +1,8 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { connectSplitBrowserWs } from "./split-browser-b.js";
 import { openSplitPane } from "./split-pane.js";
-import { $, activeSplitTab, currentLang, setSplitBannerHideTimer, setSplitBrowserId, setSplitCursorHideTimer, setSplitNaturalH, setSplitNaturalW, setSplitResizeDebounce, setSplitWsAutoRetryTimer, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
+import { t } from "./i18n.js";
+import { $, activeSplitTab, setSplitBannerHideTimer, setSplitBrowserId, setSplitCursorHideTimer, setSplitNaturalH, setSplitNaturalW, setSplitResizeDebounce, setSplitWsAutoRetryTimer, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
 
 // Animated Agent Mouse Cursor inside Shared Browser
 function activeSplitBrowserSurface() {
@@ -41,7 +42,6 @@ function ensureSplitBrowserStreamConnected(attempt = 0) {
 }
 
 function notifyBrowserAgentState(mode, toolName, args) {
-  const de = (typeof currentLang !== "undefined" && currentLang === "de");
   if (mode === "working") {
     if (typeof openSplitPane === "function") openSplitPane("browser");
     if (!splitBrowserWs || splitBrowserWs.readyState !== WebSocket.OPEN) {
@@ -50,8 +50,8 @@ function notifyBrowserAgentState(mode, toolName, args) {
       ensureSplitBrowserStreamConnected(0);
     }
     const act = (args && args.action) ? args.action : String(toolName || "").replace("browser.", "");
-    const tgt = (args && (args.target || args.url)) ? (" · " + String(args.target || args.url).slice(0, 28)) : "";
-    setSplitAgentBanner("working", (de ? "Agent steuert · " : "Agent controlling · ") + act + tgt);
+    const tgt = (args && (args.target || args.url)) ? (", " + String(args.target || args.url).slice(0, 28)) : "";
+    setSplitAgentBanner("working", t("dyn_agent_controlling") + ", " + act + tgt);
   } else if (mode === "done") {
     const b = $("split-agent-banner");
     if (b && !b.classList.contains("captcha")) {
@@ -70,11 +70,11 @@ function showAgentCursor(ev) {
   const surf = activeSplitBrowserSurface();
   if (!cur || !surf) return;
   if (ev.action === "captcha") {
-    setSplitAgentBanner("captcha", "⚠ Abfrage / Captcha erkannt — bitte kurz im Browser lösen");
+    setSplitAgentBanner("captcha", t("dyn_captcha"));
     return;
   }
   if (ev.action === "handoff") {
-    setSplitAgentBanner("captcha", "🤝 Bitte übernehmen: " + (ev.label || "Im Live-Browser fortfahren"));
+    setSplitAgentBanner("captcha", t("dyn_handoff", ev.label || t("dyn_handoff_default")));
     return;
   }
   const r = surf.getBoundingClientRect();
@@ -88,7 +88,7 @@ function showAgentCursor(ev) {
   const lbl = $("split-agent-cursor-label");
   if (lbl) {
     const short = (ev.label || ev.action || "Agent").slice(0, 24);
-    lbl.textContent = `Agent · ${short}`;
+    lbl.textContent = t("dyn_agent_cursor", short);
   }
   if (ev.action === "click" || ev.action === "type") {
     cur.classList.remove("clicking");

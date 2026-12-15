@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
 import { ticketedWsUrl } from "./api.js";
+import { t } from "./i18n.js";
 import { $, activeTermId, setActiveTermId, setTermHistoryIdx, setTermPollTimer, setTermWs, termHistory, termHistoryIdx, termPollTimer, termWs } from "./state.js";
 import { VT100Screen, appendTermChunk, renderTermOutput, termBuffers, termScreens } from "./terminal-core.js";
 
@@ -91,10 +92,10 @@ async function loadTerminalSessions() {
       $("term-status-dot").style.background = !cur ? "var(--text-faint)" : (cur.alive ? "#8cc265" : "#e06c75");
     }
     if ($("term-active-meta")) {
-      const streamMode = (termWs && termWs.readyState === 1) ? "live ws" : "ready";
+      const streamMode = (termWs && termWs.readyState === 1) ? t("dyn_live_ws") : t("dyn_ready_mode");
       $("term-active-meta").textContent = cur
-        ? `cwd: ${cur.cwd_full || cur.cwd || "."} · ${cur.alive ? "running" : "exited"} · ${streamMode}`
-        : 'No active session — click "+ New Shell" to start a persistent PTY.';
+        ? t("dyn_term_meta", cur.cwd_full || cur.cwd || ".", cur.alive ? t("dyn_running_word") : t("dyn_exited_word"), streamMode)
+        : t('dyn_no_term_session');
     }
     if (activeTermId && (prev !== activeTermId || !termWs || termWs.readyState > 1)) {
       connectTermWs(activeTermId);

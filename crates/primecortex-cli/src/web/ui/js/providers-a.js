@@ -3,18 +3,18 @@ import { apiFetch } from "./api.js";
 import { syncEffortUi } from "./effort.js";
 import { escapeHtml } from "./markdown.js";
 import { renderProvidersGrid } from "./providers-b.js";
-import { $, modelTierMode, picker, providersCache, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setCurrentReasoningLevel, setProvOnlyConfigured, userPickedTheme } from "./state.js";
-import { applyWebTheme } from "./themes.js";
+import { t } from "./i18n.js";
+import { $, modelTierMode, picker, providersCache, safeLocalGet, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setCurrentReasoningLevel, setProvOnlyConfigured } from "./state.js";
 
 async function loadProviders() {
   try {
     const res = await fetch("/api/providers");
     if (!res.ok) {
-      if ($("provider-pill-text")) $("provider-pill-text").textContent = res.status === 401 ? "Anmelden erforderlich" : `HTTP ${res.status}`;
+      if ($("provider-pill-text")) $("provider-pill-text").textContent = res.status === 401 ? t("dyn_signin_required") : `HTTP ${res.status}`;
       if ($("providers-grid")) {
         $("providers-grid").innerHTML = `<div class="card" style="padding:14px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
-          <span style="font-size:13px;color:var(--text-2);">${res.status === 401 ? "Bitte zuerst anmelden, um Provider zu laden." : `Provider konnten nicht geladen werden (HTTP ${res.status}).`}</span>
-          <button class="btn secondary" type="button" data-prov-retry="1">${res.status === 401 ? "Anmelden" : "Erneut versuchen"}</button>
+          <span style="font-size:13px;color:var(--text-2);">${res.status === 401 ? t("dyn_signin_first") : t("dyn_providers_load_failed", res.status)}</span>
+          <button class="btn secondary" type="button" data-prov-retry="1">${res.status === 401 ? t("dyn_signin") : t("dyn_retry")}</button>
         </div>`;
       $("providers-grid")?.querySelector("[data-prov-retry]")?.addEventListener("click", () => {
         if (res.status === 401) window.pcShowLoginModal?.();
@@ -29,10 +29,11 @@ async function loadProviders() {
     setActiveModelId(data.active_model || "");
     // Auto-enable "Nur konfigurierte" when at least one provider is configured and user has not explicitly turned it off
     const anyConfigured = providersCache.some((p) => p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth");
-    if (anyConfigured && localStorage.getItem("pc_prov_only_configured") === null) {
+    if (anyConfigured && safeLocalGet("pc_prov_only_configured") === null) {
       setProvOnlyConfigured(true);
     }
-    if (data.theme && !userPickedTheme) applyWebTheme(data.theme);
+    // Theme state is owned by /api/settings (js/themes.js); the legacy
+    // providers-config theme field no longer hydrates the UI.
     const mi = data.active_model_info || null;
     const prettyName = (mi && mi.name) ? mi.name : (data.active_model || "");
     const pillLabel = (prettyName && data.active_model !== "-")
@@ -45,7 +46,7 @@ async function loadProviders() {
     if ($("models-dev-meta")) {
       if (data.models_dev_provider_count > 0) {
         $("models-dev-meta").style.display = "block";
-        $("models-dev-meta").textContent = `Catalog synced: ${data.models_dev_provider_count} providers · ${data.models_dev_model_count} models from models.dev`;
+        $("models-dev-meta").textContent = t("dyn_catalog_synced", data.models_dev_provider_count, data.models_dev_model_count);
       } else {
         $("models-dev-meta").style.display = "none";
       }
@@ -60,15 +61,15 @@ async function loadProviders() {
         seen.add(key);
         const opt = document.createElement("option");
         opt.value = `${provId}||${mId}`;
-        const ctxTag = ctx ? ` · ${Math.round(ctx / 1000)}k` : "";
-        const rTag = hasReas ? " · reasoning" : "";
+        const ctxTag = ctx ? `, ${Math.round(ctx / 1000)}k` : "";
+        const rTag = hasReas ? t("dyn_reasoning_suffix") : "";
         opt.textContent = `${mName || mId}${ctxTag}${rTag}`;
         if (mId === data.active_model && provId === data.active_provider) opt.selected = true;
         parent.appendChild(opt);
       };
       // Active model first
       const activeGrp = document.createElement("optgroup");
-      activeGrp.label = `Active (${data.active_provider || "default"})`;
+      activeGrp.label = t("dyn_active_n", data.active_provider || "default");
       appendOpt(
         activeGrp,
         data.active_model,
@@ -124,12 +125,12 @@ $("prov-discover-live-btn")?.addEventListener("click", async () => {
   if (!pid) return;
   const btn = $("prov-discover-live-btn");
   if (btn) btn.disabled = true;
-  if ($("prov-status")) $("prov-status").textContent = "Rufe aktive Modelle live vom Account ab…";
+  if ($("prov-status")) $("prov-status").textContent = t("dyn_fetching_live");
   try {
     const res = await apiFetch(`/api/providers/${encodeURIComponent(pid)}/discover`, { method: "POST" });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    if ($("prov-status")) $("prov-status").textContent = `${data.count || 0} Modelle live vom Account geladen.`;
+    if ($("prov-status")) $("prov-status").textContent = t("dyn_live_loaded", data.count || 0);
     const mp = $("prov-model-picker");
     const infos = filterModelsForTier(data.models_info || []);
     if (mp && infos.length > 0) {
@@ -138,7 +139,7 @@ $("prov-discover-live-btn")?.addEventListener("click", async () => {
     }
     void loadProviders();
   } catch (e) {
-    if ($("prov-status")) $("prov-status").textContent = `Live-Discovery: ${e.message}`;
+    if ($("prov-status")) $("prov-status").textContent = t("dyn_live_discovery", e.message);
   } finally {
     if (btn) btn.disabled = false;
   }

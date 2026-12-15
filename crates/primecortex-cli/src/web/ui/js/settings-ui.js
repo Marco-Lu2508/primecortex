@@ -2,20 +2,14 @@
 import { apiFetch } from "./api.js";
 import { loadApprovalMode } from "./approval-mode.js";
 import { escapeHtml } from "./markdown.js";
-import { $, transcript } from "./state.js";
+import { t } from "./i18n.js";
+import { $, transcript, userPickedTheme } from "./state.js";
+import { applyThemeState } from "./themes.js";
 
 // ---------------------------------------------------------------------------
 // Central Comprehensive Settings Page (#view-general-settings) + Live Apply
 // ---------------------------------------------------------------------------
 (function initGeneralSettingsUi() {
-  const ACCENT_MAP = {
-    amber:   { accent: "#d97757", soft: "rgba(217,119,87,0.16)" },
-    emerald: { accent: "#10b981", soft: "rgba(16,185,129,0.16)" },
-    cobalt:  { accent: "#3b82f6", soft: "rgba(59,130,246,0.16)" },
-    violet:  { accent: "#8b5cf6", soft: "rgba(139,92,246,0.16)" },
-    rose:    { accent: "#f43f5e", soft: "rgba(244,63,94,0.16)" },
-  };
-
   function openSettingsTab(tabName) {
     document.querySelectorAll(".settings-tab-btn").forEach((b) => {
       const on = b.dataset.stab === tabName;
@@ -35,30 +29,16 @@ import { $, transcript } from "./state.js";
   function applySettingsLive(s) {
     window.pcAppSettings = s || {};
     const root = document.documentElement;
-    // Theme
-    const effTheme = s.theme === "system"
-      ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
-      : (s.theme || "dark");
-    root.dataset.theme = effTheme;
-    if (effTheme === "light") {
-      root.style.setProperty("--bg", "#f7f6f3");
-      root.style.setProperty("--bg-2", "#ffffff");
-      root.style.setProperty("--bg-rail", "#efede8");
-      root.style.setProperty("--text", "#1a1917");
-      root.style.setProperty("--text-2", "#57534e");
-      root.style.setProperty("--border", "rgba(26,25,23,0.12)");
-    } else {
-      root.style.removeProperty("--bg");
-      root.style.removeProperty("--bg-2");
-      root.style.removeProperty("--bg-rail");
-      root.style.removeProperty("--text");
-      root.style.removeProperty("--text-2");
-      root.style.removeProperty("--border");
+    // Theme (preset + mode + accent) is owned by js/themes.js and the
+    // per-scheme CSS accent pairs; settings only delegates so both
+    // controls always show the same persisted state (F1/F3). A theme
+    // the user just picked wins over this hydration.
+    if (!userPickedTheme) {
+      applyThemeState(
+        { mode: s.theme_mode || s.theme, preset: s.theme_preset, accent: s.accent_color },
+        { persist: false },
+      );
     }
-    // Accent color
-    const ac = ACCENT_MAP[s.accent_color] || ACCENT_MAP.amber;
-    root.style.setProperty("--accent", ac.accent);
-    root.style.setProperty("--accent-soft", ac.soft);
     // Font scale
     const scaleMap = { compact: "13px", normal: "14px", comfortable: "15.5px" };
     root.style.fontSize = scaleMap[s.font_scale] || "14px";
@@ -69,8 +49,8 @@ import { $, transcript } from "./state.js";
     // Live call badge preview
     if ($("live-defaults-badge")) {
       const bLabel = s.live_backend === "vertex" ? "Vertex" : (s.live_backend === "gemini_api" ? "Gemini" : "Auto");
-      const vLabel = s.live_vad_profile === "calm" ? "Ruhig" : (s.live_vad_profile === "balanced" ? "Ausgewogen" : "Schnell");
-      $("live-defaults-badge").textContent = `${bLabel} · ${s.live_voice || "Puck"} · ${vLabel}`;
+      const vLabel = s.live_vad_profile === "calm" ? t("dyn_vad_calm") : (s.live_vad_profile === "balanced" ? t("dyn_vad_balanced") : t("dyn_vad_fast"));
+      $("live-defaults-badge").textContent = `${bLabel}, ${s.live_voice || "Puck"}, ${vLabel}`;
     }
     // Sync approval mode pill in composer if function exists
     if (typeof loadApprovalMode === "function") void loadApprovalMode();
@@ -80,8 +60,9 @@ import { $, transcript } from "./state.js";
     const setVal = (id, v) => { if ($(id)) $(id).value = v ?? ""; };
     const setChk = (id, v) => { if ($(id)) $(id).checked = !!v; };
 
-    setVal("set-theme", s.theme || "dark");
-    setVal("set-accent", s.accent_color || "amber");
+    setVal("set-theme", s.theme_mode || s.theme || "dark");
+    setVal("set-theme-preset", s.theme_preset || "");
+    setVal("set-accent", s.accent_color || "");
     setVal("set-font-scale", s.font_scale || "normal");
     setChk("set-show-thinking-collapsed", s.show_thinking_collapsed !== false);
     setChk("set-compact-tools", s.compact_tool_groups !== false);
@@ -139,7 +120,9 @@ import { $, transcript } from "./state.js";
     const chk = (id, fb = false) => ($(id) ? !!$(id).checked : fb);
     return {
       theme: val("set-theme", "dark"),
-      accent_color: val("set-accent", "amber"),
+      theme_mode: val("set-theme", "dark"),
+      theme_preset: val("set-theme-preset", ""),
+      accent_color: val("set-accent", ""),
       font_scale: val("set-font-scale", "normal"),
       show_thinking_collapsed: chk("set-show-thinking-collapsed", true),
       compact_tool_groups: chk("set-compact-tools", true),
@@ -199,7 +182,7 @@ import { $, transcript } from "./state.js";
       if (!r.ok) return;
       const cfg = await r.json();
       const all = Array.from(new Set([...(cfg.vertex_models || []), ...(cfg.gemini_api_models || [])]));
-      picker.innerHTML = `<option value="">Automatisch (neuestes dynamisches Live-Modell)</option>` +
+      picker.innerHTML = `<option value="">${t("dyn_live_auto_model")}</option>` +
         all.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
       picker.onchange = () => {
         if ($("set-live-model")) $("set-live-model").value = picker.value;
@@ -221,7 +204,7 @@ import { $, transcript } from "./state.js";
 
   async function saveAllSettings(explicitObj) {
     const status = $("settings-save-status");
-    if (status) status.textContent = "Speichere…";
+    if (status) status.textContent = t("dyn_saving");
     try {
       const payload = explicitObj || collectSettingsForm();
       const r = await apiFetch("/api/settings", {
@@ -233,10 +216,10 @@ import { $, transcript } from "./state.js";
       if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
       populateSettingsForm(d.settings);
       applySettingsLive(d.settings);
-      if (status) status.textContent = "✓ Gespeichert";
-      setTimeout(() => { if (status && status.textContent === "✓ Gespeichert") status.textContent = ""; }, 2500);
+      if (status) status.textContent = "✓ " + t("dyn_saved");
+      setTimeout(() => { if (status && status.textContent === "✓ " + t("dyn_saved")) status.textContent = ""; }, 2500);
     } catch (e) {
-      if (status) status.textContent = `Fehler: ${e.message}`;
+      if (status) status.textContent = t("dyn_error", e.message);
     }
   }
 
@@ -247,20 +230,21 @@ import { $, transcript } from "./state.js";
   $("set-term-font")?.addEventListener("input", () => {
     if ($("set-term-font-val")) $("set-term-font-val").textContent = $("set-term-font").value;
   });
-  // Live preview of theme/accent/font immediately on dropdown change
-  ["set-theme", "set-accent", "set-font-scale", "set-term-font"].forEach((id) => {
+  // Live preview of font on dropdown change (theme controls apply and
+  // persist in js/themes.js so both pickers stay in sync).
+  ["set-font-scale", "set-term-font"].forEach((id) => {
     $(id)?.addEventListener("change", () => applySettingsLive(collectSettingsForm()));
   });
 
   $("set-sync-mdev-now")?.addEventListener("click", async () => {
     const st = $("settings-save-status");
-    if (st) st.textContent = "Synchronisiere models.dev…";
+    if (st) st.textContent = t("dyn_syncing");
     try {
       const r = await apiFetch("/api/providers/sync", { method: "POST" });
-      if (st) st.textContent = r.ok ? "✓ models.dev aktualisiert" : "Sync fehlgeschlagen";
+      if (st) st.textContent = r.ok ? "✓ " + t("dyn_sync_ok") : t("dyn_sync_fail");
       void refreshLiveModelPicker();
     } catch (e) {
-      if (st) st.textContent = `Fehler: ${e.message}`;
+      if (st) st.textContent = t("dyn_error", e.message);
     }
   });
   $("set-export-btn")?.addEventListener("click", () => {
@@ -279,18 +263,18 @@ import { $, transcript } from "./state.js";
       const parsed = JSON.parse(await f.text());
       await saveAllSettings(parsed);
     } catch (e) {
-      if ($("settings-save-status")) $("settings-save-status").textContent = `Ungültige JSON-Datei: ${e.message}`;
+      if ($("settings-save-status")) $("settings-save-status").textContent = t("dyn_invalid_json", e.message);
     }
     ev.target.value = "";
   });
   $("set-reset-btn")?.addEventListener("click", async () => {
-    if (!window.confirm("Alle Einstellungen wirklich auf Werkseinstellungen zurücksetzen?")) return;
+    if (!window.confirm(t("dyn_reset_confirm"))) return;
     const r = await apiFetch("/api/settings/reset", { method: "POST" });
     if (r.ok) {
       const d = await r.json();
       populateSettingsForm(d.settings);
       applySettingsLive(d.settings);
-      if ($("settings-save-status")) $("settings-save-status").textContent = "✓ Zurückgesetzt";
+      if ($("settings-save-status")) $("settings-save-status").textContent = "✓ " + t("dyn_reset_done");
     }
   });
 

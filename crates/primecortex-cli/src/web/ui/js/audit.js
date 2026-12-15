@@ -2,6 +2,7 @@
 import { activateView } from "./core-views.js";
 import { addMsg, escapeHtml } from "./markdown.js";
 import { loadMentions } from "./mentions.js";
+import { t } from "./i18n.js";
 import { $, currentId } from "./state.js";
 
 // --- Audit & OTel ---
@@ -13,7 +14,7 @@ async function loadAudit() {
     const rows = data.rows || data.entries || [];
     if (!rows.length) {
       const tr = document.createElement("tr");
-      tr.innerHTML = `<td colspan="4" class="hint">No audit actions recorded in the last 90 days.</td>`;
+      tr.innerHTML = `<td colspan="4" class="hint">${t("dyn_no_audit_rows")}</td>`;
       tbody.appendChild(tr);
       return;
     }
@@ -42,7 +43,7 @@ async function loadAssistants() {
     for (const a of data.assistants || []) {
       const li = document.createElement("li"); li.className = "session-row";
       li.textContent = "@assistant:" + a.name + " (" + a.agent_id + ")";
-      const del = document.createElement("button"); del.type = "button"; del.className = "btn secondary"; del.textContent = "delete";
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn secondary"; del.textContent = t("dyn_delete_word");
       del.onclick = async () => { await fetch("/api/assistants/" + encodeURIComponent(a.name), { method: "DELETE" }); await loadAssistants(); };
       li.appendChild(del); ul.appendChild(li);
     }
@@ -51,7 +52,7 @@ async function loadAssistants() {
 
 $("as-save").addEventListener("click", async () => {
   const name = $("as-name").value.trim(); const agent = $("as-agent").value.trim();
-  if (!name || !agent) { addMsg("system", "Assistant needs a name and an agent id."); return; }
+  if (!name || !agent) { addMsg("system", t("dyn_assistant_needs")); return; }
   const rawOptions = $("as-options").value.trim(); const options = {};
   if (rawOptions) {
     for (const pair of rawOptions.split(",")) {

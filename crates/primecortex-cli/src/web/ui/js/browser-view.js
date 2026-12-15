@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
 import { ticketedWsUrl } from "./api.js";
+import { t } from "./i18n.js";
 import { $, activeBrowserId, browserWs, setActiveBrowserId, setBrowserWs } from "./state.js";
 
 // ---- Shared Human + Agent Live Browser Controller ----
@@ -25,7 +26,7 @@ function applyBrowserFrame(frame) {
     urlInp.value = frame.url;
   }
   if ($("browser-status-badge")) {
-    $("browser-status-badge").textContent = `shared · ${activeBrowserId || "live"}`;
+    $("browser-status-badge").textContent = `shared, ${activeBrowserId || "live"}`;
   }
 }
 let browserBlobUrl = null;
@@ -68,7 +69,7 @@ async function loadBrowserSessions() {
     const d = await res.json();
     const list = d.sessions || [];
     if (!d.available && $("browser-empty-hint")) {
-      $("browser-empty-hint").innerHTML = "No Chromium binary detected on this host. Install <code>chromium</code> or set <code>PRIMECORTEX_CHROMIUM=/path/to/chromium</code> to enable the shared Human + Agent Live Browser.";
+      $("browser-empty-hint").innerHTML = t("dyn_no_chromium_binary");
     }
     if (!activeBrowserId && list.length) setActiveBrowserId(list[0].id);
     if (activeBrowserId && !list.some((s) => s.id === activeBrowserId)) setActiveBrowserId(list[0]?.id || null);
@@ -76,7 +77,7 @@ async function loadBrowserSessions() {
     if (bar) {
       bar.innerHTML = list.map((s) => `
         <button class="btn ${s.id === activeBrowserId ? "accent" : "secondary"}" style="height:28px;font-size:12px;" type="button" data-browser-id="${escapeHtml(s.id)}">
-          ${escapeHtml(s.id)} <span style="opacity:0.75;">(${escapeHtml(s.owner)}${s.persistent_profile ? " · saved profile" : ""})</span>
+          ${escapeHtml(s.id)} <span style="opacity:0.75;">(${escapeHtml(s.owner)}${s.persistent_profile ? t("dyn_saved_profile") : ""})</span>
         </button>
       `).join("");
       bar.querySelectorAll("[data-browser-id]").forEach((b) => {
@@ -105,7 +106,7 @@ async function loadBrowserSessions() {
       if ($("browser-empty")) $("browser-empty").style.display = "block";
       const badge = $("browser-status-badge");
       if (badge) {
-        badge.textContent = d.available ? "ready" : "no chromium";
+        badge.textContent = d.available ? t("ready") : t("dyn_no_chromium");
         badge.style.color = d.available ? "" : "#e5c07b";
         badge.style.borderColor = d.available ? "" : "rgba(229,192,123,0.4)";
       }
@@ -139,7 +140,7 @@ $("browser-launch-btn")?.addEventListener("click", async () => {
   const d = await res.json().catch(() => ({}));
   if (!res.ok) {
     if ($("browser-status-badge")) $("browser-status-badge").textContent = "error";
-    if ($("browser-empty-hint")) $("browser-empty-hint").textContent = d.error || "Failed to launch browser";
+    if ($("browser-empty-hint")) $("browser-empty-hint").textContent = d.error || t("dyn_browser_launch_fail");
     return;
   }
   setActiveBrowserId(d.session?.id || "shared");

@@ -1,21 +1,21 @@
     <section id="view-files" class="view">
       <div class="panel-scroll">
         <div class="card">
-          <h3>Workspace Explorer &amp; Git Status
+          <h3 data-i18n="workspace_explorer_amp_git_status">Workspace explorer &amp; Git status
             <span class="row">
-              <button id="files-diff-btn" class="btn secondary" type="button">Git Diff</button>
-              <button id="files-refresh" class="btn secondary" type="button">Reload</button>
+              <button id="files-diff-btn" class="btn secondary" type="button" data-i18n="git_diff">Git diff</button>
+              <button id="files-refresh" class="btn secondary" type="button" data-i18n="reload">Reload</button>
             </span>
           </h3>
           <div class="row">
-            <input id="files-filter" class="input" placeholder="Filter workspace files...">
-            <button id="file-insert-ref" class="btn accent" type="button">Insert @file in chat</button>
+            <input id="files-filter" class="input" placeholder="Filter workspace files..." data-i18n-ph="filter_workspace_files">
+            <button id="file-insert-ref" class="btn accent" type="button" data-i18n="insert_file_in_chat">Insert @file in chat</button>
           </div>
           <div class="files-split">
-            <div id="files-list" style="overflow:auto;border:1px solid var(--border);border-radius:7px;padding:6px;background:var(--bg-rail);max-height:480px;">Loading...</div>
+            <div id="files-list" style="overflow:auto;border:1px solid var(--border);border-radius:7px;padding:6px;background:var(--bg-rail);max-height:480px;" data-i18n="loading">Loading...</div>
             <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
               <pre id="git-status-box" class="mono" style="margin:0;padding:8px 10px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;max-height:110px;overflow:auto;"></pre>
-              <pre id="file-preview-box" class="mono" style="margin:0;padding:10px 12px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;flex:1;overflow:auto;max-height:360px;">Select a file to inspect.</pre>
+              <pre id="file-preview-box" class="mono" style="margin:0;padding:10px 12px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;flex:1;overflow:auto;max-height:360px;" data-i18n="select_a_file_to_inspect">Select a file to inspect.</pre>
             </div>
           </div>
         </div>
@@ -27,211 +27,222 @@
         <div class="panel-inner" style="max-width:920px;">
           <div class="page-head" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
             <div>
-              <h1>Einstellungen</h1>
-              <p>Alles an einem Ort konfigurieren — greift sofort live und wird sicher (`0600`) gespeichert.</p>
+              <h1 data-i18n="mode_settings_2">Settings</h1>
+              <p data-i18n="alles_an_einem_ort_konfigurieren_greift_sofort_live">Configure everything in one place — applies live and is stored securely (<code>0600</code><span data-i18n="gespeichert">).</span></p>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <span id="settings-save-status" class="hint" style="font-size:12px;"></span>
-              <button id="settings-save-btn" class="btn accent" type="button">Speichern</button>
+              <button id="settings-save-btn" class="btn accent" type="button" data-i18n="speichern">Save</button>
             </div>
           </div>
 
           <div id="settings-tabs-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
-            <button class="btn accent settings-tab-btn" data-stab="ui" type="button" style="height:30px;font-size:12px;">Oberfläche &amp; Chat</button>
-            <button class="btn secondary settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;">Live-Anruf (1-Klick)</button>
-            <button class="btn secondary settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;">Agent &amp; Sicherheit</button>
-            <button class="btn secondary settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;">Medien &amp; Sprache</button>
-            <button class="btn secondary settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;">Browser &amp; Terminal</button>
-            <button class="btn secondary settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;">Proaktiv &amp; Backup</button>
+            <button class="btn accent settings-tab-btn" data-stab="ui" type="button" style="height:30px;font-size:12px;" data-i18n="oberflache_amp_chat">Interface &amp; Chat</button>
+            <button class="btn secondary settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;" data-i18n="live_anruf_1_klick">Live call (1-click)</button>
+            <button class="btn secondary settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;" data-i18n="agent_amp_sicherheit">Agent &amp; Security</button>
+            <button class="btn secondary settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;" data-i18n="medien_amp_sprache">Media &amp; Voice</button>
+            <button class="btn secondary settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;" data-i18n="browser_amp_terminal">Browser &amp; Terminal</button>
+            <button class="btn secondary settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;" data-i18n="proaktiv_amp_backup">Proactive &amp; Backup</button>
           </div>
 
-          <!-- Tab 1: Oberfläche & Chat -->
+          <!-- Tab 1: Interface & Chat -->
           <div class="card settings-pane" data-spane="ui" style="display:flex;flex-direction:column;gap:14px;">
-            <h3>Oberfläche, Design &amp; Chat-Verhalten</h3>
+            <h3 data-i18n="oberflache_design_amp_chat_verhalten">Interface, design &amp; chat behaviour</h3>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-theme">Farbschema (Theme)</label>
+                <label for="set-theme" data-i18n="mode">Mode</label>
                 <select id="set-theme" class="input">
-                  <option value="dark">Dunkel (Dark)</option>
-                  <option value="light">Hell (Light)</option>
-                  <option value="system">System automatisch</option>
+                  <option value="dark" data-i18n="dark">Dark</option>
+                  <option value="light" data-i18n="light">Light</option>
+                  <option value="system" data-i18n="system">System</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-accent">Akzentfarbe</label>
+                <label for="set-theme-preset" data-i18n="theme_preset">Theme preset</label>
+                <select id="set-theme-preset" class="input">
+                  <option value="copper-graphite" data-i18n="obsidian_dark">Obsidian (dark)</option>
+                  <option value="paper-light" data-i18n="paper_light_light">Paper Light (light)</option>
+                  <option value="tokyo-night" data-i18n="tokyo_night_dark">Tokyo Night (dark)</option>
+                  <option value="catppuccin-mocha" data-i18n="catppuccin_mocha_dark">Catppuccin Mocha (dark)</option>
+                  <option value="gruvbox-dark" data-i18n="gruvbox_dark_dark">Gruvbox Dark (dark)</option>
+                  <option value="monochrome" data-i18n="monochrome_dark">Monochrome (dark)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-accent" data-i18n="accent_colour">Accent colour</label>
                 <select id="set-accent" class="input">
-                  <option value="amber">Warm Amber (Standard)</option>
-                  <option value="emerald">Emerald Grün</option>
-                  <option value="cobalt">Cobalt Blau</option>
-                  <option value="violet">Violett</option>
-                  <option value="rose">Rose / Rot</option>
+                  <option value="" data-i18n="theme_default">Theme default</option>
+                  <option value="emerald" data-i18n="emerald">Emerald</option>
+                  <option value="cobalt" data-i18n="cobalt">Cobalt</option>
+                  <option value="violet" data-i18n="violet">Violet</option>
+                  <option value="rose" data-i18n="rose">Rose</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-font-scale">Schriftgröße</label>
+                <label for="set-font-scale" data-i18n="schriftgro_e">Font size</label>
                 <select id="set-font-scale" class="input">
-                  <option value="compact">Kompakt (92 %)</option>
-                  <option value="normal">Normal (100 %)</option>
-                  <option value="comfortable">Groß &amp; entspannt (110 %)</option>
+                  <option value="compact" data-i18n="kompakt_92">Compact (92%)</option>
+                  <option value="normal" data-i18n="normal_100">Normal (100%)</option>
+                  <option value="comfortable" data-i18n="gro_amp_entspannt_110">Large &amp; relaxed (110%)</option>
                 </select>
               </div>
             </div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-show-thinking-collapsed" type="checkbox"> <span>Thinking standardmäßig zugeklappt (aufklappbar)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-compact-tools" type="checkbox"> <span>Tool-Calls kompakt („Arbeite…“ / aufklappbar)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-scroll" type="checkbox"> <span>Chat beim Streamen automatisch mitscrollen</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span>Enter sendet Nachricht (Shift+Enter = Zeilenumbruch)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span>Antworten automatisch vorlesen (Cloud-TTS)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span>Dezente Sound-Signale bei Inbox / Abschluss</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-show-thinking-collapsed" type="checkbox"> <span data-i18n="thinking_standardma_ig_zugeklappt_aufklappbar">Thinking collapsed by default (expandable)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-compact-tools" type="checkbox"> <span data-i18n="tool_calls_kompakt_arbeite_aufklappbar">Compact tool calls (“Working…” / expandable)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-scroll" type="checkbox"> <span data-i18n="chat_beim_streamen_automatisch_mitscrollen">Auto-scroll chat while streaming</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span data-i18n="enter_sendet_nachricht_shift_enter_zeilenumbruch">Enter sends the message (Shift+Enter = new line)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span data-i18n="antworten_automatisch_vorlesen_cloud_tts">Read replies aloud automatically (cloud TTS)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span data-i18n="dezente_sound_signale_bei_inbox_abschluss">Subtle sounds for inbox / completion</span></label>
             </div>
           </div>
 
           <!-- Tab 2: Live-Anruf (1-Klick) -->
           <div class="card settings-pane" data-spane="live" style="display:none;flex-direction:column;gap:14px;">
-            <h3>Gemini Live Anruf (Einmal einstellen → 1-Klick-Anruf!)</h3>
-            <p class="hint" style="margin-top:-6px;">Wenn „Sofort starten“ aktiv ist, startet ein Klick auf das Telefon-Symbol im Chat direkt den Anruf mit diesen Einstellungen — ohne jedes Mal neu wählen zu müssen.</p>
+            <h3 data-i18n="gemini_live_anruf_einmal_einstellen_1_klick_anruf">Gemini Live call (set up once → 1-click call!)</h3>
+            <p class="hint" style="margin-top:-6px;" data-i18n="wenn_sofort_starten_aktiv_ist_startet_ein_klick">When “Start immediately” is on, clicking the phone icon in chat starts the call with these settings right away — no need to choose every time.</p>
             <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
               <input id="set-live-one-click" type="checkbox">
-              <span>1-Klick-Anruf: Telefon-Button startet sofort ohne Auswahl-Menü</span>
+              <span data-i18n="1_klick_anruf_telefon_button_startet_sofort_ohne">1-click call: the phone button starts immediately, no picker menu</span>
             </label>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:190px;">
-                <label for="set-live-backend">Standard-Backend</label>
+                <label for="set-live-backend" data-i18n="standard_backend">Default backend</label>
                 <select id="set-live-backend" class="input">
-                  <option value="auto">Automatisch (Vertex bevorzugt)</option>
-                  <option value="vertex">Google Vertex AI (LlmBidiService)</option>
-                  <option value="gemini_api">Gemini API (AI Studio)</option>
+                  <option value="auto" data-i18n="automatisch_vertex_bevorzugt">Automatic (Vertex preferred)</option>
+                  <option value="vertex" data-i18n="google_vertex_ai_llmbidiservice">Google Vertex AI (LlmBidiService)</option>
+                  <option value="gemini_api" data-i18n="gemini_api_ai_studio">Gemini API (AI Studio)</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:190px;">
-                <label for="set-live-voice">Stimme</label>
+                <label for="set-live-voice" data-i18n="stimme">Voice</label>
                 <select id="set-live-voice" class="input">
-                  <option value="Puck">Puck (Lebendig)</option>
-                  <option value="Charon">Charon (Tief &amp; ruhig)</option>
-                  <option value="Kore">Kore (Klar &amp; neutral)</option>
-                  <option value="Fenrir">Fenrir (Markant)</option>
-                  <option value="Aoede">Aoede (Warm &amp; natürlich)</option>
-                  <option value="Zephyr">Zephyr (Hell &amp; locker)</option>
-                  <option value="Leda">Leda (Sanft)</option>
-                  <option value="Orus">Orus (Direkt)</option>
+                  <option value="Puck" data-i18n="puck_lebendig">Puck (Lively)</option>
+                  <option value="Charon" data-i18n="charon_tief_amp_ruhig">Charon (Deep &amp; calm)</option>
+                  <option value="Kore" data-i18n="kore_klar_amp_neutral">Kore (Clear &amp; neutral)</option>
+                  <option value="Fenrir" data-i18n="fenrir_markant">Fenrir (Distinctive)</option>
+                  <option value="Aoede" data-i18n="aoede_warm_amp_naturlich">Aoede (Warm &amp; natural)</option>
+                  <option value="Zephyr" data-i18n="zephyr_hell_amp_locker">Zephyr (Bright &amp; easygoing)</option>
+                  <option value="Leda" data-i18n="leda_sanft">Leda (Soft)</option>
+                  <option value="Orus" data-i18n="orus_direkt">Orus (Direct)</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:190px;">
-                <label for="set-live-vad">Spracherkennung (VAD)</label>
+                <label for="set-live-vad" data-i18n="spracherkennung_vad">Speech activity (VAD)</label>
                 <select id="set-live-vad" class="input">
-                  <option value="fast">Schnell (450 ms Pause)</option>
-                  <option value="balanced">Ausgewogen (650 ms Pause)</option>
-                  <option value="calm">Ruhig (800 ms Pause)</option>
+                  <option value="fast" data-i18n="schnell_450_ms_pause">Fast (450 ms pause)</option>
+                  <option value="balanced" data-i18n="ausgewogen_650_ms_pause">Balanced (650 ms pause)</option>
+                  <option value="calm" data-i18n="ruhig_800_ms_pause">Calm (800 ms pause)</option>
                 </select>
               </div>
             </div>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:2;min-width:240px;">
-                <label for="set-live-model">Live-Modell (leer = automatisch aus models.dev / Live-Discovery)</label>
+                <label for="set-live-model" data-i18n="live_modell_leer_automatisch_aus_models_dev_live">Live model (empty = automatic from models.dev / live discovery)</label>
                 <select id="set-live-model-picker" class="input" style="margin-bottom:4px;"></select>
-                <input id="set-live-model" class="input mono" placeholder="Leer lassen für Auto oder beliebige Modell-ID eingeben">
+                <input id="set-live-model" class="input mono" placeholder="Leave empty for auto, or enter any model ID" data-i18n-ph="leer_lassen_fur_auto_oder_beliebige_modell_id">
               </div>
               <div class="field" style="flex:1;min-width:160px;">
-                <label for="set-live-fps">Kamera / Screen-Share FPS</label>
+                <label for="set-live-fps" data-i18n="kamera_screen_share_fps">Camera / screen-share FPS</label>
                 <select id="set-live-fps" class="input">
-                  <option value="0.5">0,5 FPS (Sparsam)</option>
-                  <option value="1">1 FPS (Standard)</option>
-                  <option value="2">2 FPS (Flüssig)</option>
+                  <option value="0.5" data-i18n="0_5_fps_sparsam">0.5 FPS (Economical)</option>
+                  <option value="1" data-i18n="1_fps_standard">1 FPS (Default)</option>
+                  <option value="2" data-i18n="2_fps_flussig">2 FPS (Smooth)</option>
                 </select>
               </div>
             </div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-barge-in" type="checkbox"> <span>Echtes Barge-In (Agent verstummt sofort beim Dazwischensprechen)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-transcript" type="checkbox"> <span>Live-Transkription im Chat-Verlauf anzeigen</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-barge-in" type="checkbox"> <span data-i18n="echtes_barge_in_agent_verstummt_sofort_beim_dazwischensp">Real barge-in (agent stops the moment you speak over it)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-transcript" type="checkbox"> <span data-i18n="live_transkription_im_chat_verlauf_anzeigen">Show the live transcript in the chat</span></label>
             </div>
           </div>
 
           <!-- Tab 3: Agent & Sicherheit -->
           <div class="card settings-pane" data-spane="agent" style="display:none;flex-direction:column;gap:14px;">
-            <h3>Agent-Verhalten, Sicherheit &amp; System-Regeln</h3>
+            <h3 data-i18n="agent_verhalten_sicherheit_amp_system_regeln">Agent behaviour, security &amp; system rules</h3>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:200px;">
-                <label for="set-approval-mode">Genehmigungsmodus</label>
+                <label for="set-approval-mode" data-i18n="genehmigungsmodus">Approval mode</label>
                 <select id="set-approval-mode" class="input">
-                  <option value="ask">Genehmigung fragen (Sicher)</option>
-                  <option value="auto_edits">Datei-Edits automatisch</option>
-                  <option value="full_auto">Full Auto (Alles automatisch freigeben)</option>
+                  <option value="ask" data-i18n="genehmigung_fragen_sicher">Ask for approval (safe)</option>
+                  <option value="auto_edits" data-i18n="datei_edits_automatisch">File edits automatically</option>
+                  <option value="full_auto" data-i18n="full_auto_alles_automatisch_freigeben">Full auto (approve everything automatically)</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-effort">Standard-Reasoning-Stufe</label>
+                <label for="set-effort" data-i18n="standard_reasoning_stufe">Default reasoning level</label>
                 <select id="set-effort" class="input">
-                  <option value="minimal">Minimal</option>
-                  <option value="low">Low</option>
-                  <option value="medium">Medium</option>
-                  <option value="high">High</option>
-                  <option value="max">Max</option>
+                  <option value="minimal" data-i18n="minimal">Minimal</option>
+                  <option value="low" data-i18n="low">Low</option>
+                  <option value="medium" data-i18n="medium">Medium</option>
+                  <option value="high" data-i18n="high">High</option>
+                  <option value="max" data-i18n="max">Max</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:160px;">
-                <label for="set-max-steps">Max. Tool-Schritte pro Turn</label>
+                <label for="set-max-steps" data-i18n="max_tool_schritte_pro_turn">Max. tool steps per turn</label>
                 <input id="set-max-steps" class="input mono" type="number" min="10" max="5000" value="1000">
               </div>
             </div>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
               <input id="set-share-web-term" type="checkbox">
-              <span>Offene Live-PTY-Terminals automatisch mit dem Agenten teilen (Agent sieht Session-ID &amp; Output)</span>
+              <span data-i18n="offene_live_pty_terminals_automatisch_mit_dem_agenten">Share open live PTY terminals with the agent automatically (agent sees session ID &amp; output)</span>
             </label>
             <div class="field">
-              <label for="set-system-append">Persönliche Zusatz-Anweisungen an den Agenten (werden an jeden Turn angehängt)</label>
-              <textarea id="set-system-append" class="input" rows="4" placeholder="z. B. Antworte immer direkt auf Deutsch, erkläre kurz deine Befehle, verwende keine Floskeln..."></textarea>
+              <label for="set-system-append" data-i18n="personliche_zusatz_anweisungen_an_den_agenten_werden_an">Personal extra instructions for the agent (appended to every turn)</label>
+              <textarea id="set-system-append" class="input" rows="4" placeholder="e.g. Always answer directly in English, briefly explain your commands, avoid filler..." data-i18n-ph="z_b_antworte_immer_direkt_auf_deutsch_erklare"></textarea>
             </div>
           </div>
 
           <!-- Tab 4: Medien & Sprache -->
           <div class="card settings-pane" data-spane="media" style="display:none;flex-direction:column;gap:14px;">
-            <h3>Medien-, Video-, Bild-, Musik- &amp; Sprach-Modelle (Dynamische Overrides)</h3>
-            <p class="hint" style="margin-top:-6px;">Leer lassen = automatischer dynamischer Default / Env-Variable. Hier kannst du jede beliebige alte, neue oder zukünftige Modell-ID eintragen — ohne Neukompilieren.</p>
+            <h3 data-i18n="medien_video_bild_musik_amp_sprach_modelle_dynamische">Media, video, image, music &amp; voice models (dynamic overrides)</h3>
+            <p class="hint" style="margin-top:-6px;" data-i18n="leer_lassen_automatischer_dynamischer_default_env_variab">Leave empty = automatic dynamic default / env var. Enter any current, new, or future model ID here — no recompiling.</p>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-              <div class="field"><label for="set-m-video">Video / Omni Modell (Google)</label><input id="set-m-video" class="input mono" placeholder="Auto (z. B. gemini-omni-1.2-flash)"></div>
-              <div class="field"><label for="set-m-veo">Veo Modell (Google)</label><input id="set-m-veo" class="input mono" placeholder="Auto (z. B. veo-3.1-fast-generate-001)"></div>
-              <div class="field"><label for="set-m-image">Bild-Modell (Google)</label><input id="set-m-image" class="input mono" placeholder="Auto (z. B. gemini-nano-banana-3)"></div>
-              <div class="field"><label for="set-m-az-image">Bild-Deployment (Azure / OpenAI)</label><input id="set-m-az-image" class="input mono" placeholder="Auto (z. B. gpt-image-1)"></div>
-              <div class="field"><label for="set-m-music">Musik-Modell (Lyria)</label><input id="set-m-music" class="input mono" placeholder="Auto (z. B. lyria-3-pro-preview)"></div>
-              <div class="field"><label for="set-m-tts">TTS-Modell (Google)</label><input id="set-m-tts" class="input mono" placeholder="Auto (z. B. gemini-3.8-flash-tts)"></div>
-              <div class="field"><label for="set-m-az-tts">TTS-Deployment (Azure / OpenAI)</label><input id="set-m-az-tts" class="input mono" placeholder="Auto (z. B. gpt-4o-mini-tts)"></div>
-              <div class="field"><label for="set-m-tts-voice">Standard-Vorlesestimme (TTS)</label><input id="set-m-tts-voice" class="input mono" placeholder="Puck"></div>
-              <div class="field"><label for="set-m-stt">STT-Modell (Google)</label><input id="set-m-stt" class="input mono" placeholder="Auto (z. B. gemini-3.5-transcribe)"></div>
-              <div class="field"><label for="set-m-az-stt">STT-Deployment (Azure / Whisper)</label><input id="set-m-az-stt" class="input mono" placeholder="Auto (z. B. whisper-1)"></div>
-              <div class="field"><label for="set-m-live-v">Live-Anruf Override (Vertex AI)</label><input id="set-m-live-v" class="input mono" placeholder="Auto (dynamisch aus models.dev)"></div>
-              <div class="field"><label for="set-m-live-g">Live-Anruf Override (Gemini API)</label><input id="set-m-live-g" class="input mono" placeholder="Auto (dynamisch aus models.dev)"></div>
+              <div class="field"><label for="set-m-video" data-i18n="video_omni_modell_google">Video / omni model (Google)</label><input id="set-m-video" class="input mono" placeholder="Auto (e.g. gemini-omni-1.2-flash)" data-i18n-ph="auto_z_b_gemini_omni_1_2_flash"></div>
+              <div class="field"><label for="set-m-veo" data-i18n="veo_modell_google">Veo model (Google)</label><input id="set-m-veo" class="input mono" placeholder="Auto (e.g. veo-3.1-fast-generate-001)" data-i18n-ph="auto_z_b_veo_3_1_fast_generate"></div>
+              <div class="field"><label for="set-m-image" data-i18n="bild_modell_google">Image model (Google)</label><input id="set-m-image" class="input mono" placeholder="Auto (e.g. gemini-nano-banana-3)" data-i18n-ph="auto_z_b_gemini_nano_banana_3"></div>
+              <div class="field"><label for="set-m-az-image" data-i18n="bild_deployment_azure_openai">Image deployment (Azure / OpenAI)</label><input id="set-m-az-image" class="input mono" placeholder="Auto (e.g. gpt-image-1)" data-i18n-ph="auto_z_b_gpt_image_1"></div>
+              <div class="field"><label for="set-m-music" data-i18n="musik_modell_lyria">Music model (Lyria)</label><input id="set-m-music" class="input mono" placeholder="Auto (e.g. lyria-3-pro-preview)" data-i18n-ph="auto_z_b_lyria_3_pro_preview"></div>
+              <div class="field"><label for="set-m-tts" data-i18n="tts_modell_google">TTS model (Google)</label><input id="set-m-tts" class="input mono" placeholder="Auto (e.g. gemini-3.8-flash-tts)" data-i18n-ph="auto_z_b_gemini_3_8_flash_tts"></div>
+              <div class="field"><label for="set-m-az-tts" data-i18n="tts_deployment_azure_openai">TTS deployment (Azure / OpenAI)</label><input id="set-m-az-tts" class="input mono" placeholder="Auto (e.g. gpt-4o-mini-tts)" data-i18n-ph="auto_z_b_gpt_4o_mini_tts"></div>
+              <div class="field"><label for="set-m-tts-voice" data-i18n="standard_vorlesestimme_tts">Default reading voice (TTS)</label><input id="set-m-tts-voice" class="input mono" placeholder="Puck"></div>
+              <div class="field"><label for="set-m-stt" data-i18n="stt_modell_google">STT model (Google)</label><input id="set-m-stt" class="input mono" placeholder="Auto (e.g. gemini-3.5-transcribe)" data-i18n-ph="auto_z_b_gemini_3_5_transcribe"></div>
+              <div class="field"><label for="set-m-az-stt" data-i18n="stt_deployment_azure_whisper">STT deployment (Azure / Whisper)</label><input id="set-m-az-stt" class="input mono" placeholder="Auto (e.g. whisper-1)" data-i18n-ph="auto_z_b_whisper_1"></div>
+              <div class="field"><label for="set-m-live-v" data-i18n="live_anruf_override_vertex_ai">Live call override (Vertex AI)</label><input id="set-m-live-v" class="input mono" placeholder="Auto (dynamic from models.dev)" data-i18n-ph="auto_dynamisch_aus_models_dev"></div>
+              <div class="field"><label for="set-m-live-g" data-i18n="live_anruf_override_gemini_api">Live call override (Gemini API)</label><input id="set-m-live-g" class="input mono" placeholder="Auto (dynamic from models.dev)" data-i18n-ph="auto_dynamisch_aus_models_dev"></div>
             </div>
           </div>
 
           <!-- Tab 5: Browser & Terminal -->
           <div class="card settings-pane" data-spane="browser-term" style="display:none;flex-direction:column;gap:14px;">
-            <h3>Browser-Agent &amp; Live-Terminal (PTY)</h3>
+            <h3 data-i18n="browser_agent_amp_live_terminal_pty">Browser agent &amp; live terminal (PTY)</h3>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:200px;">
-                <label for="set-br-jpeg">Browser Screenshot JPEG-Qualität (<span id="set-br-jpeg-val">65</span>)</label>
+                <label for="set-br-jpeg" data-i18n="browser_screenshot_jpeg_qualitat">Browser screenshot JPEG quality (<span id="set-br-jpeg-val">65</span>)</label>
                 <input id="set-br-jpeg" type="range" min="35" max="95" value="65">
               </div>
               <div class="field" style="flex:1;min-width:200px;">
-                <label for="set-br-settle">Smart-Wait DOM-Settle (ms)</label>
+                <label for="set-br-settle" data-i18n="smart_wait_dom_settle_ms">Smart-wait DOM settle (ms)</label>
                 <input id="set-br-settle" class="input mono" type="number" min="50" max="2000" value="220">
               </div>
             </div>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
               <input id="set-br-diff" type="checkbox">
-              <span>Visuelle Change-Detection (pixel-identische Screenshots überspringen — spart Vision-Tokens)</span>
+              <span data-i18n="visuelle_change_detection_pixel_identische_screenshots_u">Visual change detection (skip pixel-identical screenshots — saves vision tokens)</span>
             </label>
             <hr style="border:none;border-top:1px solid var(--border);margin:4px 0;">
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-term-font">Terminal Schriftgröße (<span id="set-term-font-val">12.5</span> px)</label>
+                <label for="set-term-font" data-i18n="terminal_schriftgro_e">Terminal font size (<span id="set-term-font-val">12.5</span> <span data-i18n="px">px)</span></label>
                 <input id="set-term-font" type="range" min="10" max="20" step="0.5" value="12.5">
               </div>
               <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-term-sb">Scrollback-Puffer (KB)</label>
+                <label for="set-term-sb" data-i18n="scrollback_puffer_kb">Scrollback buffer (KB)</label>
                 <input id="set-term-sb" class="input mono" type="number" min="16" max="1024" value="64">
               </div>
               <div class="field" style="flex:1;min-width:200px;">
-                <label for="set-term-shell">Bevorzugte Shell (leer = Auto $SHELL / bash)</label>
+                <label for="set-term-shell" data-i18n="bevorzugte_shell_leer_auto_shell_bash">Preferred shell (empty = auto $SHELL / bash)</label>
                 <input id="set-term-shell" class="input mono" placeholder="/bin/bash">
               </div>
             </div>
@@ -239,31 +250,31 @@
 
           <!-- Tab 6: Proaktiv & Backup -->
           <div class="card settings-pane" data-spane="proactive-backup" style="display:none;flex-direction:column;gap:14px;">
-            <h3>Proaktiver Always-On Agent (Opt-In) &amp; Katalog / Backup</h3>
+            <h3 data-i18n="proaktiver_always_on_agent_opt_in_amp_katalog">Proactive always-on agent (opt-in) &amp; catalog / backup</h3>
             <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
               <input id="set-proactive-enabled" type="checkbox">
-              <span>Proaktiven Read-Only Research-Loop aktivieren (Standard: AUS = 0 Solo-Kosten)</span>
+              <span data-i18n="proaktiven_read_only_research_loop_aktivieren_standard_a">Enable the proactive read-only research loop (default OFF = no solo-agent cost)</span>
             </label>
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:200px;">
-                <label for="set-proactive-iv">Prüf-Intervall (Sekunden)</label>
+                <label for="set-proactive-iv" data-i18n="pruf_intervall_sekunden">Check interval (seconds)</label>
                 <input id="set-proactive-iv" class="input mono" type="number" min="60" max="86400" value="900">
               </div>
               <div class="field" style="flex:1;min-width:200px;">
-                <label for="set-proactive-budget">Tages-Token-Budget (Hard Cap)</label>
+                <label for="set-proactive-budget" data-i18n="tages_token_budget_hard_cap">Daily token budget (hard cap)</label>
                 <input id="set-proactive-budget" class="input mono" type="number" min="1000" max="5000000" value="50000">
               </div>
             </div>
             <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
               <input id="set-auto-sync-mdev" type="checkbox">
-              <span>models.dev Katalog alle 24 h automatisch aktualisieren</span>
+              <span data-i18n="models_dev_katalog_alle_24_h_automatisch_aktualisieren">Update the models.dev catalog automatically every 24 h</span>
             </label>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
-              <button id="set-sync-mdev-now" class="btn secondary" type="button">models.dev jetzt synchronisieren</button>
-              <button id="set-export-btn" class="btn secondary" type="button">Einstellungen als JSON exportieren</button>
-              <button id="set-import-btn" class="btn secondary" type="button">JSON importieren</button>
+              <button id="set-sync-mdev-now" class="btn secondary" type="button" data-i18n="models_dev_jetzt_synchronisieren">Sync models.dev now</button>
+              <button id="set-export-btn" class="btn secondary" type="button" data-i18n="einstellungen_als_json_exportieren">Export settings as JSON</button>
+              <button id="set-import-btn" class="btn secondary" type="button" data-i18n="json_importieren">Import JSON</button>
               <input id="set-import-file" type="file" accept="application/json" style="display:none;">
-              <button id="set-reset-btn" class="btn ghost" style="color:var(--red);margin-left:auto;" type="button">Werkseinstellungen zurücksetzen</button>
+              <button id="set-reset-btn" class="btn ghost" style="color:var(--red);margin-left:auto;" type="button" data-i18n="werkseinstellungen_zurucksetzen">Reset to factory defaults</button>
             </div>
           </div>
         </div>

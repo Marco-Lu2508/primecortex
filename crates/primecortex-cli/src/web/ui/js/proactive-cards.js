@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { apiFetch } from "./api.js";
 import { escapeHtml } from "./markdown.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 // ---------------------------------------------------------------------------
@@ -27,7 +28,7 @@ import { $ } from "./state.js";
       }
       if (countEl) {
         const n = (data.responsibilities || []).length;
-        countEl.textContent = `${n} Aufgabe${n === 1 ? "" : "n"}`;
+        countEl.textContent = t(n === 1 ? "dyn_task_one" : "dyn_task_many", n);
       }
       if (!cardsEl) return;
       const cards = data.cards || [];
@@ -43,12 +44,12 @@ import { $ } from "./state.js";
             <span style="font-size:10px;font-weight:600;text-transform:uppercase;color:${pColor};">${escapeHtml(c.priority)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--muted);line-height:1.45;">${escapeHtml(c.summary)}</div>
-          <div style="font-size:11px;color:var(--text);opacity:0.82;background:rgba(0,0,0,0.22);border-radius:6px;padding:5px 7px;">Entwurf: ${escapeHtml(c.draft_action)}</div>
+          <div style="font-size:11px;color:var(--text);opacity:0.82;background:rgba(0,0,0,0.22);border-radius:6px;padding:5px 7px;">${t("dyn_draft", escapeHtml(c.draft_action))}</div>
           <div style="display:flex;flex-wrap:wrap;gap:5px;margin-top:2px;">
-            <button type="button" class="btn primary pc-card-act" data-act="approve" style="height:24px;font-size:11px;padding:0 8px;">Freigeben &amp; Ausführen</button>
-            <button type="button" class="btn secondary pc-card-act" data-act="open" data-draft="${escapeHtml(c.draft_action)}" style="height:24px;font-size:11px;padding:0 8px;">Im Chat öffnen</button>
-            <button type="button" class="btn ghost pc-card-act" data-act="snooze" style="height:24px;font-size:11px;padding:0 7px;">Später erinnern</button>
-            <button type="button" class="btn ghost pc-card-act" data-act="ignore" style="height:24px;font-size:11px;padding:0 7px;">Künftig ignorieren</button>
+            <button type="button" class="btn primary pc-card-act" data-act="approve" style="height:24px;font-size:11px;padding:0 8px;">${t("dyn_approve_run")}</button>
+            <button type="button" class="btn secondary pc-card-act" data-act="open" data-draft="${escapeHtml(c.draft_action)}" style="height:24px;font-size:11px;padding:0 8px;">${t("dyn_open_chat")}</button>
+            <button type="button" class="btn ghost pc-card-act" data-act="snooze" style="height:24px;font-size:11px;padding:0 7px;">${t("dyn_remind_later")}</button>
+            <button type="button" class="btn ghost pc-card-act" data-act="ignore" style="height:24px;font-size:11px;padding:0 7px;">${t("dyn_ignore_future")}</button>
           </div>
         </div>`;
       }).join("");
@@ -91,9 +92,9 @@ import { $ } from "./state.js";
   });
 
   addBtn?.addEventListener("click", async () => {
-    const title = window.prompt("Titel der dauerhaften Aufgabe (z. B. CI-Status prüfen):");
+    const title = window.prompt(t("dyn_resp_title_prompt"));
     if (!title || !title.trim()) return;
-    const instructions = window.prompt("Was soll im Hintergrund (nur lesend!) überwacht werden?", title.trim());
+    const instructions = window.prompt(t("dyn_resp_instr_prompt"), title.trim());
     if (!instructions || !instructions.trim()) return;
     await apiFetch("/api/proactive/responsibilities", {
       method: "POST",

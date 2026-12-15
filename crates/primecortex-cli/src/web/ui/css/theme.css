@@ -1,0 +1,237 @@
+/* PrimeCortex design-system token layer (T23). Source of truth:
+   design-system/primecortex/MASTER.md — read it before changing a value.
+   Accent: oxidised copper, the worked-metal colour of a Rust engine;
+   deepened on warm paper, lightened on matte obsidian. Signal colours
+   (success/warning/danger) mean ok/warn/error only.
+   Loaded LAST in every stylesheet list; older sheets below keep working
+   through the aliases in the second half of this file. The JS palettes
+   (js/themes.js, js/settings-ui.js) set the same variables inline and
+   must stay in sync with these values. */
+:root {
+  color-scheme: dark;
+  --bg: #0f0f11;
+  --bg-rail: #131316;
+  --bg-drawer: #131316;
+  --bg-panel: #121215;
+  --bg-elev: #18181c;
+  --bg-menu: #1e1e23;
+  --bg-2: #18181c;
+  --bg-surface: #18181c;
+  --surface: #18181c;
+  --surface-2: #1e1e23;
+  --bg-seg-active: #25252b;
+  --bg-soft: rgba(255, 255, 255, 0.03);
+  --text-faint: #8b8b98;
+  --seg-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --bg-track: rgba(255, 255, 255, 0.05);
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.09);
+  --border: rgba(255, 255, 255, 0.075);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --text: #f2f2f5;
+  --text-dim: #aeaeb8;
+  --text-2: #aeaeb8;
+  --muted: #8b8b98;
+  --text-3: #8b8b98;
+  --primary: #d97a4a;
+  --accent: #d97a4a;
+  --primary-hover: #e58c5c;
+  --accent-hover: #e58c5c;
+  --primary-soft: color-mix(in oklab, var(--primary) 16%, transparent);
+  --accent-soft: color-mix(in oklab, var(--primary) 16%, transparent);
+  --on-primary: #200f06;
+  --on-accent: #200f06;
+  --success: #4ade80;
+  --green: #4ade80;
+  --green-soft: color-mix(in oklab, var(--success) 14%, transparent);
+  --warning: #e5c07b;
+  --danger: #f87171;
+  --red: #f87171;
+  --btn-neutral-bg: #1c1c21;
+  --btn-neutral-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --btn-neutral-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(255, 255, 255, 0.02) 100%);
+  --btn-accent-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+  --input-bg: #141418;
+  --input-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --shadow-composer: inset 0 0 0 1px rgba(255, 255, 255, 0.09), 0 14px 40px -16px rgba(0, 0, 0, 0.72);
+  --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 18px 48px -12px rgba(0, 0, 0, 0.8);
+  --focus-ring: 0 0 0 1px rgba(255, 255, 255, 0.24), 0 0 0 3px rgba(255, 255, 255, 0.07);
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --serif: "Newsreader", Georgia, "Times New Roman", serif;
+  --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sidebar-w: 244px;
+  --reading-width: 688px;
+  --control-h: 34px;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --space-6: 24px; --space-8: 32px; --space-10: 40px;
+  --radius-control: 8px; --radius-panel: 12px; --radius-composer: 18px; --radius-pill: 999px;
+  --motion-fast: 120ms ease-out;
+  --motion-med: 180ms ease-out;
+  --type-meta: 11px; --type-small: 12px; --type-control: 12.5px;
+  --type-body: 13px; --type-message: 14px; --type-title: 20px; --type-hero: 27px;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #faf9f5;
+  --bg-rail: #f0eee6;
+  --bg-drawer: #f0eee6;
+  --bg-panel: #f4f2eb;
+  --bg-elev: #ffffff;
+  --bg-menu: #ffffff;
+  --bg-2: #ffffff;
+  --bg-surface: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #ffffff;
+  --bg-seg-active: #ffffff;
+  --bg-soft: rgba(42, 37, 29, 0.04);
+  --text-faint: #6b675e;
+  --seg-active-shadow: 0 1px 2px rgba(42, 37, 29, 0.10), inset 0 0 0 1px rgba(42, 37, 29, 0.08);
+  --bg-track: rgba(42, 37, 29, 0.06);
+  --bg-hover: rgba(42, 37, 29, 0.055);
+  --bg-active: rgba(42, 37, 29, 0.095);
+  --border: rgba(42, 37, 29, 0.10);
+  --border-strong: rgba(42, 37, 29, 0.18);
+  --text: #22201c;
+  --text-dim: #524f48;
+  --text-2: #524f48;
+  --muted: #6b675e;
+  --text-3: #6b675e;
+  --primary: #a94f28;
+  --accent: #a94f28;
+  --primary-hover: #9a4a24;
+  --accent-hover: #9a4a24;
+  --primary-soft: color-mix(in oklab, var(--primary) 12%, transparent);
+  --accent-soft: color-mix(in oklab, var(--primary) 12%, transparent);
+  --on-primary: #ffffff;
+  --on-accent: #ffffff;
+  --success: #15803d;
+  --green: #15803d;
+  --green-soft: color-mix(in oklab, var(--success) 12%, transparent);
+  --warning: #92600a;
+  --danger: #dc2626;
+  --red: #dc2626;
+  --btn-neutral-bg: #ffffff;
+  --btn-neutral-shadow: 0 1px 2px rgba(42, 37, 29, 0.07), inset 0 0 0 1px rgba(42, 37, 29, 0.14);
+  --btn-neutral-hover: linear-gradient(180deg, rgba(42, 37, 29, 0.01) 0%, rgba(42, 37, 29, 0.04) 100%);
+  --btn-accent-shadow: 0 2px 8px rgba(42, 37, 29, 0.25);
+  --input-bg: #ffffff;
+  --input-shadow: inset 0 1px 2px rgba(42, 37, 29, 0.04), inset 0 0 0 1px rgba(42, 37, 29, 0.14);
+  --shadow-composer: inset 0 0 0 1px rgba(42, 37, 29, 0.11), 0 8px 24px -10px rgba(42, 37, 29, 0.11), 0 1px 3px rgba(42, 37, 29, 0.04);
+  --shadow-menu: 0 0 0 1px rgba(42, 37, 29, 0.10), 0 14px 36px -10px rgba(42, 37, 29, 0.16), 0 2px 6px rgba(42, 37, 29, 0.05);
+  --focus-ring: 0 0 0 1px rgba(42, 37, 29, 0.28), 0 0 0 3px rgba(42, 37, 29, 0.08);
+}
+/* Global focus, motion, and scrollbars (one switch each, not per component) */
+:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+*::-webkit-scrollbar-button { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+/* One control height for buttons and inputs in a row; ghost/icon-only
+   toolbar buttons keep their smaller 28px height by specificity. */
+.btn { height: var(--control-h); }
+.input, select.input { height: var(--control-h); }
+/* Native select chevron (Pitfall 31): text must not run under the arrow. */
+select {
+  appearance: none; -webkit-appearance: none; padding-right: 30px; cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239b968e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat; background-position: right 10px center;
+}
+/* Modals never clip header or footer on short viewports (Pitfall 41). */
+.modal-card, .plugin-modal-card { max-height: calc(100vh - 32px); overflow-y: auto; }
+/* Textareas resize vertically only, so grids cannot be torn horizontally. */
+textarea { resize: vertical; }
+/* Composer chips never wrap to two lines (Pitfall 38). */
+.composer-chip, .approval-chip { white-space: nowrap; flex-shrink: 0; }
+/* Reading column shared by transcript, composer, and empty state. */
+#transcript > *, .msg-row, .composer-box, .composer-anchor, .hero { max-width: var(--reading-width); }
+/* Popover rows hover on a quiet fill, never the accent (Pitfall 0b);
+   the active row carries a check, not colour alone. Stylesheet rules
+   only: rows must not carry inline background styles. */
+.theme-opt:hover, .approval-opt:hover, .mp-item:hover { background: var(--bg-hover); }
+.theme-opt:focus-visible, .approval-opt:focus-visible, .mp-item:focus-visible { background: var(--bg-active); }
+.theme-opt.active::after, .approval-opt.active .approval-opt-title::after {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--primary); flex-shrink: 0;
+}
+.theme-opt.active::after { margin-left: auto; }
+/* Media inside the transcript must never widen the page on mobile. */
+.msg img, .msg video, .msg canvas, .msg svg { max-width: 100%; }
+.msg table { display: block; overflow-x: auto; }
+/* Session rows: title takes the slack, relative time stays tabular. */
+.session-row { gap: 10px; }
+.session-row .stitle { flex: 1; min-width: 0; }
+/* The zero-value background counter is dead chrome; keep it hidden even
+   if a stale inline display sneaks back. */
+#background { display: none !important; }
+/* Agent cursor badge uses the on-accent pair so it stays readable in
+   both themes (replaces the hardcoded white on accent). */
+.agent-cursor-badge { background: var(--primary); color: var(--on-accent); border-color: var(--border-strong); }
+/* Primary buttons: flat copper fill, no gradient wash (SaaS-card tell). */
+.btn.accent { background-image: none; text-shadow: none; }
+.btn.accent:hover:not(:disabled) { background-image: none; }
+/* Tool cards: left rule is meaning (running/ok/error), not decoration. */
+.tool-card { border-left: 2px solid var(--primary); }
+.tool-card.ok { border-left-color: var(--success); }
+.tool-card.err { border-left-color: var(--danger); }
+@media (max-width: 640px) {
+  .hero h2 { font-size: 23px; }
+  #transcript { padding-inline: 16px; }
+  .composer-wrap { padding-inline: 12px; }
+}
+/* Subnav heads are labels, not eyebrows: sentence case, no tracking. */
+.subnav-head { text-transform: none; letter-spacing: 0; font-weight: 500; }
+/* Native checkboxes/radios take the accent instead of the OS blue. */
+input[type="checkbox"], input[type="radio"] { accent-color: var(--primary); }
+/* Mobile workspace/settings: the subnav becomes a horizontal strip on
+   top so content gets the full width (the 160-228px rail squeezed every
+   panel at 390px), grids stack, and rows wrap instead of clipping. */
+@media (max-width: 760px) {
+  .workspace-body { flex-direction: column; }
+  .subnav {
+    width: 100%; flex-direction: row; align-items: center; flex-shrink: 0;
+    overflow-x: auto; overflow-y: hidden; padding: 8px;
+    border-right: 0; border-bottom: 1px solid var(--border);
+  }
+  .subnav-head { display: none; }
+  .subnav-back { margin: 0 6px 0 0; flex-shrink: 0; white-space: nowrap; }
+  .subnav-btn { width: auto; flex-shrink: 0; white-space: nowrap; }
+  .views-stage { flex: 1; min-height: 0; }
+  .panel-scroll { padding: 16px 14px 48px; }
+  .panel-inner { gap: 16px; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .files-split { grid-template-columns: 1fr; min-height: 0; }
+  .native-plugin-grid { grid-template-columns: 1fr; }
+  .toolbar-row, .page-head, .row { flex-wrap: wrap; }
+  .prov-row { grid-template-columns: minmax(0, 1fr) 14px; }
+  .prov-row .prov-model, .prov-row > :nth-child(3) { display: none; }
+  .modal-card, .plugin-modal-card { max-width: calc(100vw - 24px); }
+  /* Composer: two compact rows instead of one overflowing row. The
+     effort chip and the live-call button give way first; send/stop
+     are always fully visible, never pushed off-screen (measured:
+     send used to sit at x=408 in a 390px viewport). */
+  .composer-bar { flex-wrap: wrap; row-gap: 6px; }
+  .composer-bar-right { flex-wrap: wrap; justify-content: flex-end; }
+  #effort-wrap, #live-call-btn { display: none; }
+  .approval-chip span { max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-chip .mtxt { max-width: 120px; }
+  /* Topbar: chat-only actions hide on phones; the mode segment and the
+     icon buttons keep the full width (the 3-column grid measured
+     60px short, pushing Trace and the bells off-edge). */
+  #chat-topbar-actions { display: none !important; }
+  .topbar { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .topbar-center { min-width: 0; overflow-x: auto; }
+}
+/* Accent overrides (F1/F3): JS only flips data-accent; the pairs live
+   here per scheme and mirror ACCENT_PRESETS in js/theme-model.js
+   (pinned by tests/theme-model.test.mjs). Dark pairs are lightened so
+   accent-as-text passes AA on dark canvases; light pairs deepened so
+   white text on the accent passes AA. No data-accent = the theme
+   preset's own accent (theme.css :root / js/themes.js table). */
+:root[data-accent="emerald"] { --primary: #34d399; --accent: #34d399; --primary-hover: #6ee7b7; --accent-hover: #6ee7b7; --on-primary: #052e22; --on-accent: #052e22; }
+:root[data-theme="light"][data-accent="emerald"] { --primary: #047857; --accent: #047857; --primary-hover: #065f46; --accent-hover: #065f46; --on-primary: #ffffff; --on-accent: #ffffff; }
+:root[data-accent="cobalt"] { --primary: #8ab4ff; --accent: #8ab4ff; --primary-hover: #a8c8ff; --accent-hover: #a8c8ff; --on-primary: #0b1226; --on-accent: #0b1226; }
+:root[data-theme="light"][data-accent="cobalt"] { --primary: #2563eb; --accent: #2563eb; --primary-hover: #1d4ed8; --accent-hover: #1d4ed8; --on-primary: #ffffff; --on-accent: #ffffff; }
+:root[data-accent="violet"] { --primary: #c4b5fd; --accent: #c4b5fd; --primary-hover: #ddd0fe; --accent-hover: #ddd0fe; --on-primary: #241145; --on-accent: #241145; }
+:root[data-theme="light"][data-accent="violet"] { --primary: #6d28d9; --accent: #6d28d9; --primary-hover: #5b21b6; --accent-hover: #5b21b6; --on-primary: #ffffff; --on-accent: #ffffff; }
+:root[data-accent="rose"] { --primary: #fb7185; --accent: #fb7185; --primary-hover: #fda4af; --accent-hover: #fda4af; --on-primary: #2a0a12; --on-accent: #2a0a12; }
+:root[data-theme="light"][data-accent="rose"] { --primary: #be123c; --accent: #be123c; --primary-hover: #9f1239; --accent-hover: #9f1239; --on-primary: #ffffff; --on-accent: #ffffff; }
+

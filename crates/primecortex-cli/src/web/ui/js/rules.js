@@ -1,4 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 // --- Policy Rules ---
@@ -16,7 +17,7 @@ $("rules-save").addEventListener("click", async () => {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ raw_toml }),
   });
-  st.textContent = res.ok ? "Saved rules.toml." : "Error saving rules.toml.";
+  st.textContent = res.ok ? t("dyn_rules_saved") : t("dyn_rules_save_failed");
 });
 
 export { loadRules };

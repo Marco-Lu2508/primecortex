@@ -3,9 +3,9 @@ import { $, currentApprovalMode, setCurrentApprovalMode } from "./state.js";
 
 // ---- Approval Mode Selector (Composer Footer) ----
 const APPROVAL_LABELS = {
-  ask: "Genehmigung fragen",
+  ask: "Ask approval",
   workspace: "Workspace Auto",
-  full_auto: "Uneingeschränkter Zugriff",
+  full_auto: "Unrestricted access",
 };
 function renderApprovalMode(mode) {
   setCurrentApprovalMode(APPROVAL_LABELS[mode] ? mode : "ask");

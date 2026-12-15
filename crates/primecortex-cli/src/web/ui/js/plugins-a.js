@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { safeUrl } from "./sanitize.js";
+import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
 // ---- Native Pure-Rust Plugins UI (OAuth 2.0 + PKCE + 64 Native Plugins) ----
@@ -8,16 +9,16 @@ let pendingOAuthModalCtx = null;
 
 function openOAuthSetupModal(info, targetId, connectFamily) {
   pendingOAuthModalCtx = { info, targetId, connectFamily };
-  if ($("oauth-modal-title")) $("oauth-modal-title").textContent = `${info.display_name} — OAuth einmalig verbinden`;
+  if ($("oauth-modal-title")) $("oauth-modal-title").textContent = t("dyn_oauth_once_title", info.display_name);
   if ($("oauth-modal-desc")) {
     const appsCnt = (info.plugin_ids || []).length;
     $("oauth-modal-desc").textContent = appsCnt > 1
-      ? `Einmalige Einrichtung für ${info.display_name}: Deckt automatisch alle ${appsCnt} Apps dieser Familie ab (${info.plugin_ids.join(", ")}). Danach reicht immer 1 Klick auf „${info.button_label}“.`
-      : `Einmalige OAuth-App-Verbindung für ${info.display_name}. Danach meldest du dich direkt mit 1 Klick per Browser-Login an.`;
+      ? t("dyn_oauth_once_family", info.display_name, appsCnt, info.plugin_ids.join(", "), info.button_label)
+      : t("dyn_oauth_once_app", info.display_name);
   }
   if ($("oauth-modal-redirect")) $("oauth-modal-redirect").value = info.redirect_uri || (window.location.origin + "/api/plugins/oauth/callback");
   if ($("oauth-modal-console")) $("oauth-modal-console").href = safeUrl(info.console_url);
-  if ($("oauth-modal-env-hint")) $("oauth-modal-env-hint").textContent = info.env_prefix ? `Oder als Docker-Env setzen: ${info.env_prefix}_CLIENT_ID & ${info.env_prefix}_CLIENT_SECRET` : "";
+  if ($("oauth-modal-env-hint")) $("oauth-modal-env-hint").textContent = info.env_prefix ? t("dyn_oauth_env_hint", info.env_prefix) : "";
   if ($("oauth-modal-cid")) $("oauth-modal-cid").value = "";
   if ($("oauth-modal-csec")) $("oauth-modal-csec").value = "";
   if ($("oauth-modal-err")) $("oauth-modal-err").textContent = "";
@@ -32,7 +33,7 @@ $("oauth-modal-close")?.addEventListener("click", closeOAuthSetupModal);
 $("oauth-modal-cancel")?.addEventListener("click", closeOAuthSetupModal);
 $("oauth-copy-redirect")?.addEventListener("click", async () => {
   const val = $("oauth-modal-redirect")?.value || "";
-  try { await navigator.clipboard.writeText(val); $("oauth-copy-redirect").textContent = "Kopiert ✓"; setTimeout(() => { if ($("oauth-copy-redirect")) $("oauth-copy-redirect").textContent = "Kopieren"; }, 1400); } catch {}
+  try { await navigator.clipboard.writeText(val); $("oauth-copy-redirect").textContent = t("dyn_copied"); setTimeout(() => { if ($("oauth-copy-redirect")) $("oauth-copy-redirect").textContent = t("kopieren"); }, 1400); } catch {}
 });
 $("oauth-modal-save-go")?.addEventListener("click", async () => {
   if (!pendingOAuthModalCtx) return;
@@ -40,7 +41,7 @@ $("oauth-modal-save-go")?.addEventListener("click", async () => {
   const cid = ($("oauth-modal-cid")?.value || "").trim();
   const csec = ($("oauth-modal-csec")?.value || "").trim();
   if (!cid) {
-    if ($("oauth-modal-err")) $("oauth-modal-err").textContent = "Bitte Client ID eintragen.";
+    if ($("oauth-modal-err")) $("oauth-modal-err").textContent = t("dyn_enter_client_id");
     return;
   }
   const r = await fetch("/api/plugins/oauth/app/" + encodeURIComponent(info.family), {
@@ -50,7 +51,7 @@ $("oauth-modal-save-go")?.addEventListener("click", async () => {
   });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
-    if ($("oauth-modal-err")) $("oauth-modal-err").textContent = d.error || "Speichern fehlgeschlagen.";
+    if ($("oauth-modal-err")) $("oauth-modal-err").textContent = d.error || t("dyn_save_failed");
     return;
   }
   closeOAuthSetupModal();
@@ -59,7 +60,7 @@ $("oauth-modal-save-go")?.addEventListener("click", async () => {
 
 async function startPluginOAuth(idOrFamily, connectFamily = true) {
   const toast = $("oauth-toast");
-  if (toast) { toast.textContent = "Starte OAuth-Login..."; toast.style.color = "var(--muted)"; }
+  if (toast) { toast.textContent = t("dyn_oauth_starting"); toast.style.color = "var(--muted)"; }
   try {
     const r = await fetch("/api/plugins/oauth/" + encodeURIComponent(idOrFamily) + "/start", {
       method: "POST",
@@ -73,7 +74,7 @@ async function startPluginOAuth(idOrFamily, connectFamily = true) {
       return;
     }
     if (!r.ok || !d.auth_url) {
-      if (toast) { toast.textContent = d.error || "OAuth Start fehlgeschlagen"; toast.style.color = "#f87171"; }
+      if (toast) { toast.textContent = d.error || t("dyn_oauth_start_failed"); toast.style.color = "#f87171"; }
       return;
     }
     const w = 560, h = 700;
@@ -83,9 +84,9 @@ async function startPluginOAuth(idOrFamily, connectFamily = true) {
     if (!pop) {
       window.open(d.auth_url, "_blank", "noopener");
     }
-    if (toast) { toast.textContent = `Warte auf ${d.display_name} Login...`; toast.style.color = "var(--accent)"; }
+    if (toast) { toast.textContent = t("dyn_oauth_waiting", d.display_name); toast.style.color = "var(--accent)"; }
   } catch (e) {
-    if (toast) { toast.textContent = "Netzwerkfehler beim OAuth-Start"; toast.style.color = "#f87171"; }
+    if (toast) { toast.textContent = t("dyn_oauth_network"); toast.style.color = "#f87171"; }
   }
 }
 

@@ -1,16 +1,17 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { t } from "./i18n.js";
 import { currentId, transcript } from "./state.js";
 
 async function askApproval(payload) {
   const box = document.createElement("div"); box.className = "approval";
   const label = document.createElement("div");
-  label.textContent = "Approval needed: " + payload.tool + " " + JSON.stringify(payload.arguments || {});
-  const yes = document.createElement("button"); yes.type = "button"; yes.className = "btn accent"; yes.textContent = "Approve (y)";
-  const no = document.createElement("button"); no.type = "button"; no.className = "btn secondary"; no.textContent = "Deny (n)";
+  label.textContent = t("dyn_approval_needed", payload.tool, JSON.stringify(payload.arguments || {}));
+  const yes = document.createElement("button"); yes.type = "button"; yes.className = "btn accent"; yes.textContent = t("dyn_approve_btn");
+  const no = document.createElement("button"); no.type = "button"; no.className = "btn secondary"; no.textContent = t("dyn_deny_btn");
   const answer = async (approved) => {
     yes.remove(); no.remove();
     box.style.opacity = "0.75";
-    label.textContent = (approved ? "✓ Freigegeben: " : "✕ Abgelehnt: ") + payload.tool;
+    label.textContent = (approved ? t("dyn_approved_prefix", payload.tool) : t("dyn_denied_prefix", payload.tool));
     await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/approve", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approval_id: payload.approval_id, approved }),
@@ -34,13 +35,13 @@ function addTaskCard(payload) {
 
 function addRefineCard(payload) {
   const d = document.createElement("div"); d.className = "refine";
-  d.textContent = "self-refine round " + payload.round + (payload.continue ? " (continue)" : " (final)") + ": " + (payload.feedback || "");
+  d.textContent = t("dyn_refine_round", payload.round, payload.continue ? t("dyn_continue_word") : t("dyn_final_word"), payload.feedback || "");
   transcript.appendChild(d); transcript.scrollTop = transcript.scrollHeight;
 }
 
 function addSteerCard(payload) {
   const d = document.createElement("div"); d.className = "steer-card";
-  d.textContent = "steer from " + (payload.from || "browser") + ": " + (payload.text || "");
+  d.textContent = t("dyn_steer_from", payload.from || t("dyn_from_browser"), payload.text || "");
   transcript.appendChild(d); transcript.scrollTop = transcript.scrollHeight;
 }
 
