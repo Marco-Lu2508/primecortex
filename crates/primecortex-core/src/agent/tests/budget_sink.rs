@@ -183,6 +183,106 @@ impl SessionSink for OkSink {
     }
 }
 
+/// Provider capturing the joined request messages of every call.
+struct CaptureMessages {
+    captured: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl Provider for CaptureMessages {
+    fn slug(&self) -> &str {
+        "capture-messages"
+    }
+    fn default_model(&self) -> &str {
+        "capture-messages-model"
+    }
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>> {
+        let joined: String = req
+            .messages
+            .iter()
+            .map(|m| m.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(mut g) = self.captured.lock() {
+            g.push(joined);
+        }
+        Ok(Box::pin(futures::stream::iter(vec![
+            Ok(ProviderEvent::TextDelta("done".to_owned())),
+            Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn paging_runs_after_compaction_on_the_same_history() {
+    // Item 6 regression: paging used to render a stale
+    // pre-compaction clone, so the first request carried the folded
+    // middle verbatim and no summary. Now compaction folds first
+    // and paging renders that same history.
+    let filler = "wort ".repeat(30);
+    let mut history = vec![Message::system("Du bist PrimeCortex.")];
+    for i in 0..10 {
+        let user_text = if i == 2 {
+            format!("turn {i} MIDDLE-MARKER-OLD {filler}")
+        } else {
+            format!("turn {i} {filler}")
+        };
+        history.push(Message::user(user_text));
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Text {
+                text: format!("antwort {i} {filler}"),
+            }],
+        });
+    }
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let compaction_cfg = crate::CompactionConfig::with_budget(200, 4);
+    let compactor = Arc::new(crate::Compactor::with_providers(
+        vec![Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+            "folded summary text",
+        ))],
+        compaction_cfg.clone(),
+    ));
+    let cfg = AgentConfig {
+        compaction: compaction_cfg,
+        paging_budget: Some(1_000_000),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        Arc::new(CaptureMessages {
+            captured: Arc::clone(&captured),
+        }),
+        registry(),
+        cfg,
+    )
+    .with_compactor(compactor);
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
+    assert!(out.finished_cleanly, "{out:?}");
+    let seen = captured.lock().expect("captured").clone();
+    assert_eq!(seen.len(), 1, "one model call: {seen:?}");
+    assert!(
+        seen[0].contains("folded summary text"),
+        "request must carry the compaction summary: {}",
+        seen[0]
+    );
+    assert!(
+        !seen[0].contains("MIDDLE-MARKER-OLD"),
+        "folded middle must not ride along stale: {}",
+        seen[0]
+    );
+    assert!(seen[0].contains("turn 9"), "newest turn verbatim");
+}
+
 #[tokio::test]
 async fn sink_error_flags_persist_error_without_discarding_the_turn() {
     let provider: Arc<dyn Provider> =

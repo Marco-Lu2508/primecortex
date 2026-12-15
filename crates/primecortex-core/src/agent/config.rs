@@ -77,8 +77,8 @@ pub struct AgentConfig {
     /// history is paged (oldest non-head pages swapped out as stubs,
     /// reversible via `memory.page_in`) to fit `budget` estimated
     /// tokens. `None` (default) = paging off; compaction behaviour
-    /// is unchanged (paging composes *before* compaction folding —
-    /// see `run_turn_cancellable`).
+    /// is unchanged (paging composes *after* compaction folding on
+    /// the same history — see `run_turn_cancellable`).
     pub paging_budget: Option<usize>,
     /// Page size in messages for paging (`0` = default 4).
     pub page_size: usize,

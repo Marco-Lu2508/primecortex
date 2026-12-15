@@ -179,38 +179,6 @@ impl Agent {
                     }
                 }
             }
-            // MemGPT paging first (explicit, reversible): swap oldest
-            // non-head pages out as stubs to fit the budget, BEFORE
-            // the irreversible compaction fold below. `history` itself
-            // stays verbatim (the durable copy); only the request
-            // rendering is paged (see `req` construction).
-            let mut paged_request_history: Option<Vec<Message>> = None;
-            if let Some(budget) = paging_budget {
-                let size = if self.cfg.page_size == 0 {
-                    crate::paging::DEFAULT_PAGE_SIZE
-                } else {
-                    self.cfg.page_size
-                };
-                let mut paged = crate::paging::PagedHistory::pageify(history, size);
-                // Preserve prior page_out decisions across steps when
-                // the page ids still line up (same history prefix).
-                if let Ok(guard) = self.paged_state.lock()
-                    && let Some(prev) = guard.as_ref()
-                {
-                    for prev_page in prev.pages() {
-                        if prev_page.status == crate::paging::PageStatus::Out
-                            && paged.get(&prev_page.id).is_some()
-                        {
-                            let _ = paged.page_out(&prev_page.id);
-                        }
-                    }
-                }
-                paged.page_out_to_fit(budget);
-                paged_request_history = Some(paged.render());
-                if let Ok(mut guard) = self.paged_state.lock() {
-                    *guard = Some(paged);
-                }
-            }
             // Service compaction first (real summary over the token
             // budget, fail-safe truncation inside the Compactor), then
             // the hook-driven legacy path for message-count pressure.
@@ -238,6 +206,47 @@ impl Agent {
                 let compacted = crate::compaction::compact(std::mem::take(history), target);
                 *history = compacted;
                 self.hooks.post_compact(before, history.len());
+            }
+            // MemGPT paging AFTER compaction (spec T7B item 6), on the
+            // same (possibly just-compacted) history the request will
+            // carry: swap oldest non-head pages out as stubs to fit
+            // the budget. Compaction ran first and may have shrunk
+            // the history, so paging never pages a stale pre-compaction
+            // clone. `history` itself stays the durable copy; only the
+            // request rendering is paged (see `build_request_messages`).
+            let mut paged_request_history: Option<Vec<Message>> = None;
+            if let Some(budget) = paging_budget {
+                let size = if self.cfg.page_size == 0 {
+                    crate::paging::DEFAULT_PAGE_SIZE
+                } else {
+                    self.cfg.page_size
+                };
+                let mut paged = crate::paging::PagedHistory::pageify(history, size);
+                // Preserve prior page_out decisions across steps:
+                // match by content-hash id first; when compaction
+                // re-chunked the history (ids shifted), fall back to
+                // the same page index so an explicit page_out is not
+                // silently lost.
+                if let Ok(guard) = self.paged_state.lock()
+                    && let Some(prev) = guard.as_ref()
+                {
+                    for (idx, prev_page) in prev.pages().iter().enumerate() {
+                        if prev_page.status != crate::paging::PageStatus::Out {
+                            continue;
+                        }
+                        if paged.get(&prev_page.id).is_some() {
+                            let _ = paged.page_out(&prev_page.id);
+                        } else if let Some(current) = paged.pages().get(idx) {
+                            let current_id = current.id.clone();
+                            let _ = paged.page_out(&current_id);
+                        }
+                    }
+                }
+                paged.page_out_to_fit(budget);
+                paged_request_history = Some(paged.render());
+                if let Ok(mut guard) = self.paged_state.lock() {
+                    *guard = Some(paged);
+                }
             }
             if let HookVerdict::Block { reason } = self.hooks.pre_model_call(step, history.len()) {
                 let err = PrimeCortexError::PermissionDenied(format!(
