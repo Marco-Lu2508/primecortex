@@ -1,5 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { APPROVAL_LABELS, renderApprovalMode } from "./approval-mode.js";
+import { syncEffortUi } from "./effort.js";
+import { renderSessionsList } from "./sessions.js";
 import { $, currentApprovalMode, currentLang, lastHarnessRev, setCurrentLang, setLastHarnessRev, splitBrowserId } from "./state.js";
 import { applyWebTheme } from "./themes.js";
 
@@ -242,6 +244,10 @@ function applyLanguage(lang) {
   setText("#mp-manage-providers-btn span:first-child", t.mp_manage);
   const mpUseBtn = document.querySelector("#mp-custom-form button[type=\"submit\"]");
   if (mpUseBtn) mpUseBtn.textContent = t.mp_use;
+  // Rows and chips rendered earlier keep the old language until
+  // re-rendered; refresh them now so a switch leaves nothing behind.
+  renderSessionsList();
+  syncEffortUi();
 }
 
 async function syncHarnessConfig(initial = false) {

@@ -3,7 +3,7 @@ import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { filterModelsForTier, loadProviders } from "./providers-a.js";
 import { openProviderConfigModal } from "./providers-b.js";
-import { $, activeModelId, activeProviderId, editingAllowedModels, mpSelectedIdx, picker, promptEl, providersCache, setEditingAllowedModels, setMpSelectedIdx } from "./state.js";
+import { $, activeModelId, activeProviderId, currentLang, editingAllowedModels, mpSelectedIdx, picker, promptEl, providersCache, setEditingAllowedModels, setMpSelectedIdx } from "./state.js";
 
 
 function isNonChatModelJs(id) {
