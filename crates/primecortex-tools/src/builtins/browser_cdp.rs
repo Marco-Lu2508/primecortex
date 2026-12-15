@@ -25,13 +25,11 @@ use super::scrubbed_env;
 use super::web_http::{guard_url, parse_http_url};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
-use futures::{SinkExt, StreamExt};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
 /// Env var naming the local Chromium/Chrome binary to drive.
 pub(crate) const CHROMIUM_ENV: &str = "PRIMECORTEX_CHROMIUM";
@@ -398,30 +396,39 @@ pub(crate) async fn discover_page(port: u16, budget: Duration) -> Result<String>
     }
 }
 
-/// Drain events until `Page.loadEventFired` or the budget expires
-/// (whichever comes first). Never hangs the fetch: timeout is fine,
-/// the subsequent evaluate still runs on whatever rendered.
-pub(crate) async fn wait_for_load<S>(socket: &mut S, budget: Duration)
-where
-    S: StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
-{
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return;
+/// Strict base64 decode (length must be a multiple of 4; moved here
+/// from the deleted `browser_dom` stateless tools — `media.rs` is the
+/// remaining caller).
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(PrimeCortexError::Tool("invalid base64 length".into()));
+    }
+    let val = |b: u8| -> Result<u8> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(PrimeCortexError::Tool(format!("invalid base64 byte {b}"))),
         }
-        match tokio::time::timeout(remaining, socket.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                if text.as_str().contains("Page.loadEventFired") {
-                    return;
-                }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
             }
-            Ok(Some(Ok(_))) => continue,
-            _ => return,
         }
     }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -24,7 +24,6 @@
 pub mod attachments;
 pub(crate) mod browser_cdp;
 pub(crate) mod browser_cua;
-pub mod browser_dom;
 pub(crate) mod browser_guard;
 pub mod browser_session;
 pub mod code_exec;
@@ -752,10 +751,9 @@ pub use shell::{is_secret_key, scrubbed_env};
 
 pub use browser_cdp::BrowserFetchTool;
 pub use browser_cua::BrowserCuaTool;
-pub use browser_dom::{BrowserClickTool, BrowserScreenshotTool, BrowserTypeTool};
 pub use browser_session::{
-    BrowserActTool, BrowserCloseTabTool, BrowserCloseTool, BrowserEvalTool, BrowserGotoTool,
-    BrowserNewTabTool, BrowserOpenTool, BrowserSnapshotTool, BrowserSwitchTabTool, BrowserTabsTool,
+    BrowserCloseTool, BrowserEvalTool, BrowserOpenTool, BrowserScreenshotTool,
+    BrowserSnapshotTool,
 };
 pub use code_exec::CodeExecTool;
 pub use codemode::{

@@ -214,7 +214,7 @@ impl Tool for ImageGenerateTool {
                 .ok_or_else(|| {
                     PrimeCortexError::Tool("image.generate: missing data[0].b64_json".into())
                 })?;
-            let bytes = super::browser_dom::decode_base64(b64)?;
+            let bytes = super::browser_cdp::decode_base64(b64)?;
             let info = detect_image(&bytes).ok_or_else(|| {
                 PrimeCortexError::Tool("image.generate: endpoint returned non-image bytes".into())
             })?;

@@ -56,10 +56,9 @@ pub use builtins::pty_shell::{
     web_resize_session, web_subscribe_session, web_write_session,
 };
 pub use builtins::{
-    BridgedProgrammaticTool, BrowserActTool, BrowserClickTool, BrowserCloseTabTool,
-    BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool, BrowserGotoTool,
-    BrowserNewTabTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
-    BrowserSwitchTabTool, BrowserTabsTool, BrowserTypeTool, CodeExecTool, CodeModeExecuteTool,
+    BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool,
+    BrowserFetchTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
+    CodeExecTool, CodeModeExecuteTool,
     CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
     EditFileTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
     ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
@@ -142,20 +141,16 @@ pub fn builtin_registry() -> ToolRegistry {
     // Chromium binary (CDP rendering); without it the tool returns an
     // honest Unsupported naming the env var — never a fake fetch.
     registry.register(std::sync::Arc::new(BrowserFetchTool));
-    registry.register(std::sync::Arc::new(BrowserClickTool));
-    registry.register(std::sync::Arc::new(BrowserTypeTool));
-    registry.register(std::sync::Arc::new(BrowserScreenshotTool));
-    // Persistent stealth Rust-CDP browser sessions (zero Playwright / zero Node).
+    // Consolidated browser surface (W3 T12): exactly browser.open,
+    // browser.snapshot, browser.cua, browser.screenshot, browser.eval,
+    // browser.close, browser.fetch. Navigation/tab/interaction actions
+    // live inside browser.cua; internal web_browser_* fns stay for the
+    // web route.
     registry.register(std::sync::Arc::new(BrowserCuaTool));
     registry.register(std::sync::Arc::new(BrowserOpenTool));
-    registry.register(std::sync::Arc::new(BrowserGotoTool));
     registry.register(std::sync::Arc::new(BrowserSnapshotTool));
-    registry.register(std::sync::Arc::new(BrowserActTool));
+    registry.register(std::sync::Arc::new(BrowserScreenshotTool));
     registry.register(std::sync::Arc::new(BrowserEvalTool));
-    registry.register(std::sync::Arc::new(BrowserTabsTool));
-    registry.register(std::sync::Arc::new(BrowserNewTabTool));
-    registry.register(std::sync::Arc::new(BrowserSwitchTabTool));
-    registry.register(std::sync::Arc::new(BrowserCloseTabTool));
     registry.register(std::sync::Arc::new(BrowserCloseTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
@@ -437,7 +432,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            56,
+            48,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -452,6 +447,59 @@ mod tests {
                 def.parameters.to_string().chars().count(),
             );
         }
+    }
+
+    #[test]
+    fn browser_surface_is_the_consolidated_seven() {
+        let reg = builtin_registry();
+        let mut browser_names: Vec<String> = reg
+            .definitions()
+            .iter()
+            .map(|d| d.name.clone())
+            .filter(|n| n.starts_with("browser."))
+            .collect();
+        browser_names.sort();
+        assert_eq!(
+            browser_names,
+            [
+                "browser.close",
+                "browser.cua",
+                "browser.eval",
+                "browser.fetch",
+                "browser.open",
+                "browser.screenshot",
+                "browser.snapshot",
+            ]
+        );
+        // Dropped names are unknown tools now (folded into browser.cua /
+        // internal web_browser_* fns).
+        for dropped in [
+            "browser.click",
+            "browser.type",
+            "browser.goto",
+            "browser.act",
+            "browser.tabs",
+            "browser.new_tab",
+            "browser.switch_tab",
+            "browser.close_tab",
+        ] {
+            assert!(!reg.contains(dropped), "{dropped} must stay unregistered");
+            assert!(reg.get(dropped).is_none(), "{dropped} must refuse as unknown");
+        }
+        let def = |name: &str| {
+            reg.definitions()
+                .into_iter()
+                .find(|d| d.name == name)
+                .expect("browser tool registered")
+        };
+        let open = def("browser.open");
+        assert!(!open.requires_approval && open.mutates, "open: {open:?}");
+        let shot = def("browser.screenshot");
+        assert!(!shot.requires_approval && !shot.mutates, "screenshot: {shot:?}");
+        let eval = def("browser.eval");
+        assert!(eval.requires_approval && eval.mutates, "eval: {eval:?}");
+        let cua = def("browser.cua");
+        assert!(cua.requires_approval && cua.mutates, "cua: {cua:?}");
     }
 
     #[test]

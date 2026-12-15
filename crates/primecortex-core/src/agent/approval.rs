@@ -491,7 +491,7 @@ impl Agent {
         turn_index: i64,
         call_index: &mut i64,
     ) -> (primecortex_types::ToolOutput, bool, std::time::Duration) {
-        // Interactive live-browser tools (`browser.open`, `browser.cua`, `browser.goto`, ...)
+        // Interactive live-browser tools (`browser.open`, `browser.cua`, `browser.cua`, ...)
         // operate on live observable UI state and must remain re-executable after server restarts
         // or session compaction without being permanently refused by a prior completed ledger key.
         let Some(store) = (mutates && !call.name.starts_with("browser."))

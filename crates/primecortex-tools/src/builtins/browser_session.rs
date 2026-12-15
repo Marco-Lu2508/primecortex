@@ -1,5 +1,7 @@
-//! Persistent, ultra-fast pure-Rust CDP browser sessions (`browser.open`,
-//! `browser.goto`, `browser.snapshot`, `browser.act`, `browser.eval`, `browser.close`).
+//! Persistent, ultra-fast pure-Rust CDP browser sessions: model-facing
+//! `browser.open`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
+//! `browser.close` here (interaction goes through `browser.cua`); the internal
+//! `web_browser_*` functions serve the web UI route unchanged.
 //!
 //! Zero Playwright, zero Node.js: speaks Chrome DevTools Protocol directly over
 //! `tokio-tungstenite` WebSockets to a locally configured Chromium binary
@@ -12,8 +14,8 @@
 //!   masks `navigator.webdriver`, sets realistic `navigator.languages`/`plugins`,
 //!   and normalizes headless automation fingerprints.
 //! - **Compact Accessibility-Tree snapshot with `@e1`, `@e2` refs**:
-//!   `browser.snapshot` returns a clean list of interactive elements with refs
-//!   that `browser.act` can click or type directly without brittle CSS selectors.
+//!   `browser.snapshot` returns interactive elements with refs and CSS-pixel
+//!   boxes (the `@eN` scheme of the session snapshot).
 
 use super::browser_cdp::{
     chromium_argv, chromium_env, discover_page, ephemeral_profile_dir, extract_rendered_text,
@@ -1804,7 +1806,9 @@ impl Tool for BrowserOpenTool {
             name: "browser.open".to_owned(),
             description: "Launch a persistent pure-Rust CDP Chromium session (cookies, logins & \
                 tabs stay alive across calls; stealth webdriver masking enabled by default). \
-                Optionally navigate to an initial URL or attach a persistent profile directory."
+                Optionally navigate to an initial URL. Ephemeral sessions need no approval; \
+                attaching a persistent `profile_dir` requires approval and is refused \
+                without it (fail-closed: definitions cannot express per-argument approval)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -1816,14 +1820,24 @@ impl Tool for BrowserOpenTool {
                 },
                 "additionalProperties": false
             }),
-            requires_approval: true,
+            // Ephemeral default is approval-free; the run() gate below
+            // refuses persistent-profile attaches fail-closed (see the
+            // description): static definitions cannot key approval on
+            // arguments.
+            requires_approval: false,
             mutates: true,
         }
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let explicit_session = optional_string(&arguments, "session")?.filter(|s| !s.is_empty());
-        let explicit_profile = optional_string(&arguments, "profile_dir")?;
+        let explicit_profile =
+            optional_string(&arguments, "profile_dir")?.filter(|s| !s.trim().is_empty());
+        if let Some(ref rel) = explicit_profile {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "browser.open: attaching persistent profile_dir {rel:?} requires approval;                  retry without profile_dir for an approval-free ephemeral session, or ask                  the user to approve/open the persistent profile in the Live Browser"
+            )));
+        }
         let initial_url = optional_string(&arguments, "url")?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
@@ -1994,65 +2008,6 @@ impl Tool for BrowserOpenTool {
     }
 }
 
-/// `browser.goto` — navigate an existing persistent browser session to a URL.
-pub struct BrowserGotoTool;
-
-#[async_trait]
-impl Tool for BrowserGotoTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.goto".to_owned(),
-            description: "Navigate a persistent browser session (from browser.open) to an http(s) \
-                URL while preserving cookies, logins, and storage."
-                .to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "session": {"type": "string"},
-                    "url": {"type": "string"},
-                    "wait_ms": {"type": "integer", "description": "Post-navigation settle time in ms (default 800, max 10000)."}
-                },
-                "required": ["url"],
-                "additionalProperties": false
-            }),
-            requires_approval: false,
-            mutates: false,
-        }
-    }
-
-    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
-        let url = required_string(&arguments, "url")?;
-        let parsed = parse_http_url(&url)?;
-        guard_url(&parsed, false)?;
-        let wait_ms = optional_usize(&arguments, "wait_ms")?
-            .unwrap_or(800)
-            .min(10_000);
-
-        let arc = get_owned_session(ctx, &key)?;
-        let mut sess = arc.lock().await;
-        if sess.owner != ctx.session_id && sess.owner != "shared" {
-            return Err(PrimeCortexError::Tool(
-                "browser session owned by another session".into(),
-            ));
-        }
-        sess.cdp("Page.navigate", serde_json::json!({ "url": url }))
-            .await?;
-        tokio::time::sleep(Duration::from_millis(wait_ms as u64)).await;
-        let dismissed = try_dismiss_consent_banner(&mut sess).await;
-        let title = eval_string(&mut sess, "document.title")
-            .await
-            .unwrap_or_default();
-        let current = eval_string(&mut sess, "location.href").await.unwrap_or(url);
-        Ok(ToolOutput::ok(serde_json::json!({
-            "session": key,
-            "url": current,
-            "title": title,
-            "dismissed_consent": dismissed,
-        })))
-    }
-}
-
 /// `browser.snapshot` — extract compact interactive Accessibility-Tree `@e1/@e2` refs + visible text.
 pub struct BrowserSnapshotTool;
 
@@ -2146,136 +2101,6 @@ impl Tool for BrowserSnapshotTool {
     }
 }
 
-/// `browser.act` — click, type, scroll, or screenshot inside an open persistent browser session.
-pub struct BrowserActTool;
-
-#[async_trait]
-impl Tool for BrowserActTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.act".to_owned(),
-            description: "Interact with the active page of a persistent browser session: \
-                `click` or `type` using either an Accessibility ref (`@e1` from browser.snapshot), \
-                a CSS selector (searches Shadow DOMs too), or visible button text; `scroll` by \
-                delta_y; `dismiss_cookies` to click Cookie/GDPR consent buttons (Zustimmen/Accept) \
-                even inside Shadow DOMs or cross-origin iframes; or `screenshot` to a workspace PNG."
-                .to_owned(),
-            parameters: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "session": {"type": "string"},
-                    "action": {"type": "string", "enum": ["click", "type", "scroll", "dismiss_cookies", "screenshot"]},
-                    "target": {"type": "string", "description": "`@e1` ref from browser.snapshot, CSS selector, or visible button text."},
-                    "text": {"type": "string", "description": "Text to type (for action=type)."},
-                    "submit": {"type": "boolean", "description": "Press Enter after typing."},
-                    "delta_y": {"type": "integer", "description": "Scroll delta in pixels (default 600)."},
-                    "path": {"type": "string", "description": "Workspace-relative PNG output path for action=screenshot."}
-                },
-                "required": ["action"],
-                "additionalProperties": false
-            }),
-            requires_approval: true,
-            mutates: true,
-        }
-    }
-
-    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
-        let action = required_string(&arguments, "action")?;
-        let arc = get_owned_session(ctx, &key)?;
-        let mut sess = arc.lock().await;
-
-        match action.as_str() {
-            "click" => {
-                let target = required_string(&arguments, "target")?;
-                click_target(&mut sess, &target).await?;
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                let url = eval_string(&mut sess, "location.href")
-                    .await
-                    .unwrap_or_default();
-                let title = eval_string(&mut sess, "document.title")
-                    .await
-                    .unwrap_or_default();
-                Ok(ToolOutput::ok(serde_json::json!({
-                    "session": key, "action": "click", "target": target, "url": url, "title": title
-                })))
-            }
-            "type" => {
-                let target = required_string(&arguments, "target")?;
-                let text = required_string(&arguments, "text")?;
-                let submit = optional_bool(&arguments, "submit", false)?;
-                click_target(&mut sess, &target).await?;
-                human_type(&mut sess, &text, &target).await?;
-                if submit {
-                    tokio::time::sleep(Duration::from_millis(90)).await;
-                    let _ = sess
-                        .cdp(
-                            "Input.dispatchKeyEvent",
-                            serde_json::json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13}),
-                        )
-                        .await;
-                    tokio::time::sleep(Duration::from_millis(45)).await;
-                    let _ = sess
-                        .cdp(
-                            "Input.dispatchKeyEvent",
-                            serde_json::json!({"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13}),
-                        )
-                        .await;
-                }
-                Ok(ToolOutput::ok(serde_json::json!({
-                    "session": key, "action": "type", "target": target, "submitted": submit
-                })))
-            }
-            "scroll" => {
-                let dy = arguments
-                    .get("delta_y")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(600);
-                human_scroll(&mut sess, dy).await;
-                Ok(ToolOutput::ok(serde_json::json!({
-                    "session": key, "action": "scroll", "delta_y": dy
-                })))
-            }
-            "dismiss_cookies" => {
-                let clicked = try_dismiss_consent_banner(&mut sess).await;
-                Ok(ToolOutput::ok(serde_json::json!({
-                    "session": key,
-                    "action": "dismiss_cookies",
-                    "dismissed": clicked.is_some(),
-                    "clicked_label": clicked,
-                })))
-            }
-            "screenshot" => {
-                let rel = optional_string(&arguments, "path")?
-                    .unwrap_or_else(|| "browser-shot.png".to_owned());
-                let out_path = resolve_confined(&ctx.cwd, &rel)?;
-                let shot = sess
-                    .cdp(
-                        "Page.captureScreenshot",
-                        serde_json::json!({ "format": "png" }),
-                    )
-                    .await?;
-                let b64 = shot
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| PrimeCortexError::Tool("screenshot returned no data".into()))?;
-                let bytes = decode_base64_std(b64)?;
-                if let Some(parent) = out_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                std::fs::write(&out_path, bytes)
-                    .map_err(|e| PrimeCortexError::Tool(format!("write screenshot: {e}")))?;
-                Ok(ToolOutput::ok(serde_json::json!({
-                    "session": key, "action": "screenshot", "path": rel
-                })))
-            }
-            other => Err(PrimeCortexError::InvalidInput(format!(
-                "browser.act: unknown action {other:?}"
-            ))),
-        }
-    }
-}
-
 /// `browser.eval` — evaluate a JavaScript expression in the open persistent browser session.
 pub struct BrowserEvalTool;
 
@@ -2329,80 +2154,27 @@ impl Tool for BrowserEvalTool {
     }
 }
 
-/// `browser.tabs` — list all open tabs in the shared Chromium session.
-pub struct BrowserTabsTool;
+/// `browser.screenshot` — PNG of the current page in an open persistent
+/// session (replaces the stateless dom tool: no new browser launch).
+pub struct BrowserScreenshotTool;
 
 #[async_trait]
-impl Tool for BrowserTabsTool {
+impl Tool for BrowserScreenshotTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
-            name: "browser.tabs".into(),
-            description: "List all open Chromium tabs (target_id, title, url, active) in the shared browser session.".into(),
-            parameters: serde_json::json!({"type":"object","properties":{"session":{"type":"string"}},"additionalProperties":false}),
-            requires_approval: false,
-            mutates: false,
-        }
-    }
-
-    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
-        let id = resolve_active_session_id(&key)?;
-        let tabs = web_browser_tabs(&id).await?;
-        Ok(ToolOutput::ok(
-            serde_json::json!({ "session": id, "tabs": tabs }),
-        ))
-    }
-}
-
-/// `browser.new_tab` — open an additional tab inside the same shared Chromium session.
-pub struct BrowserNewTabTool;
-
-#[async_trait]
-impl Tool for BrowserNewTabTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.new_tab".into(),
-            description: "Open a new browser tab inside the shared persistent Chromium session (keeps cookies/logins) and make it active.".into(),
+            name: "browser.screenshot".to_owned(),
+            description: "Capture a PNG screenshot of the current page in an open browser \
+                session (from browser.open) via CDP and save it to a workspace path. \
+                Read-only with respect to the page itself."
+                .to_owned(),
             parameters: serde_json::json!({
-                "type":"object",
-                "properties":{"session":{"type":"string"},"url":{"type":"string"}},
-                "additionalProperties":false
-            }),
-            requires_approval: true,
-            mutates: true,
-        }
-    }
-
-    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
-        let url = optional_string(&arguments, "url")?;
-        if let Some(ref u) = url {
-            let parsed = parse_http_url(u)?;
-            guard_url(&parsed, false)?;
-        }
-        let id = resolve_active_session_id(&key)?;
-        let tabs = web_browser_new_tab(&id, url.as_deref()).await?;
-        Ok(ToolOutput::ok(
-            serde_json::json!({ "session": id, "tabs": tabs }),
-        ))
-    }
-}
-
-/// `browser.switch_tab` — switch the active tab in the shared Chromium session.
-pub struct BrowserSwitchTabTool;
-
-#[async_trait]
-impl Tool for BrowserSwitchTabTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.switch_tab".into(),
-            description: "Switch the active Chromium tab by `target_id` (from browser.tabs)."
-                .into(),
-            parameters: serde_json::json!({
-                "type":"object",
-                "properties":{"session":{"type":"string"},"target_id":{"type":"string"}},
-                "required":["target_id"],
-                "additionalProperties":false
+                "type": "object",
+                "properties": {
+                    "session": {"type": "string"},
+                    "output_path": {"type": "string", "description": "Workspace-relative PNG output path (default: browser-screenshot.png)."},
+                    "full_page": {"type": "boolean", "description": "Capture beyond the viewport (default false)."}
+                },
+                "additionalProperties": false
             }),
             requires_approval: false,
             mutates: false,
@@ -2411,62 +2183,46 @@ impl Tool for BrowserSwitchTabTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let key = session_key(ctx, &arguments);
-        let tid = required_string(&arguments, "target_id")?;
-        let id = resolve_active_session_id(&key)?;
-        let tabs = web_browser_switch_tab(&id, &tid).await?;
-        Ok(ToolOutput::ok(
-            serde_json::json!({ "session": id, "tabs": tabs }),
-        ))
-    }
-}
-
-/// `browser.close_tab` — close one tab inside the shared Chromium session.
-pub struct BrowserCloseTabTool;
-
-#[async_trait]
-impl Tool for BrowserCloseTabTool {
-    fn definition(&self) -> ToolDefinition {
-        ToolDefinition {
-            name: "browser.close_tab".into(),
-            description: "Close one tab by `target_id` inside the shared Chromium session.".into(),
-            parameters: serde_json::json!({
-                "type":"object",
-                "properties":{"session":{"type":"string"},"target_id":{"type":"string"}},
-                "required":["target_id"],
-                "additionalProperties":false
-            }),
-            requires_approval: true,
-            mutates: true,
+        let out_rel = optional_string(&arguments, "output_path")?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "browser-screenshot.png".to_owned());
+        let full_page = optional_bool(&arguments, "full_page", false)?;
+        let arc = get_owned_session(ctx, &key)?;
+        let mut sess = arc.lock().await;
+        let shot = sess
+            .cdp(
+                "Page.captureScreenshot",
+                serde_json::json!({
+                    "format": "png",
+                    "fromSurface": true,
+                    "captureBeyondViewport": full_page
+                }),
+            )
+            .await?;
+        let b64 = shot
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                PrimeCortexError::Tool("browser.screenshot: CDP returned no image data".into())
+            })?;
+        let bytes = decode_base64_std(b64)?;
+        let url = eval_string(&mut sess, "location.href")
+            .await
+            .unwrap_or_default();
+        let out_path = resolve_confined(&ctx.cwd, &out_rel)?;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| PrimeCortexError::Tool(format!("browser.screenshot mkdir: {e}")))?;
         }
+        std::fs::write(&out_path, &bytes)
+            .map_err(|e| PrimeCortexError::Tool(format!("browser.screenshot write: {e}")))?;
+        Ok(ToolOutput::ok(serde_json::json!({
+            "session": key,
+            "url": url,
+            "path": out_rel,
+            "bytes": bytes.len(),
+        })))
     }
-
-    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
-        let tid = required_string(&arguments, "target_id")?;
-        let id = resolve_active_session_id(&key)?;
-        let tabs = web_browser_close_tab(&id, &tid).await?;
-        Ok(ToolOutput::ok(
-            serde_json::json!({ "session": id, "tabs": tabs }),
-        ))
-    }
-}
-
-fn resolve_active_session_id(key: &str) -> Result<String> {
-    let table = sessions_table()
-        .lock()
-        .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
-    if table.contains_key(key) {
-        return Ok(key.to_owned());
-    }
-    if table.contains_key("shared") {
-        return Ok("shared".to_owned());
-    }
-    if let Some(only) = table.keys().next() {
-        return Ok(only.clone());
-    }
-    Err(PrimeCortexError::NotFound(
-        "No live browser session open. Call browser.open or click Start in Live Browser.".into(),
-    ))
 }
 
 /// `browser.close` — terminate a persistent browser session.
@@ -2845,13 +2601,6 @@ pub(crate) async fn human_scroll_at(
     }
 }
 
-/// Smooth multi-step mouseWheel scrolling instead of abrupt `window.scrollBy` jumps.
-async fn human_scroll(sess: &mut BrowserSession, total_dy: i64) {
-    let cx = f64::from(sess.width) / 2.0;
-    let cy = f64::from(sess.height) / 2.0;
-    human_scroll_at(sess, cx, cy, 0.0, total_dy as f64).await;
-}
-
 /// Normalize a button label for cookie/GDPR consent matching.
 fn is_consent_accept_label(raw: &str) -> bool {
     let norm: String = raw
@@ -3200,103 +2949,6 @@ pub(crate) async fn try_dismiss_consent_banner(sess: &mut BrowserSession) -> Opt
     None
 }
 
-async fn click_target(sess: &mut BrowserSession, target: &str) -> Result<()> {
-    if target.starts_with("@e") {
-        let Some(ax) = sess.refs.get(target).cloned() else {
-            return Err(PrimeCortexError::NotFound(format!(
-                "unknown ref {target}; call browser.snapshot first"
-            )));
-        };
-        let _ = sess
-            .cdp(
-                "DOM.scrollIntoViewIfNeeded",
-                serde_json::json!({ "backendNodeId": ax.backend_node_id }),
-            )
-            .await;
-        let box_res = sess
-            .cdp(
-                "DOM.getBoxModel",
-                serde_json::json!({ "backendNodeId": ax.backend_node_id }),
-            )
-            .await?;
-        let content = box_res
-            .pointer("/model/content")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| PrimeCortexError::Tool(format!("ref {target} has no visible box")))?;
-        if content.len() < 8 {
-            return Err(PrimeCortexError::Tool(format!("ref {target} invalid box")));
-        }
-        let x = (content[0].as_f64().unwrap_or(0.0) + content[4].as_f64().unwrap_or(0.0)) / 2.0;
-        let y = (content[1].as_f64().unwrap_or(0.0) + content[5].as_f64().unwrap_or(0.0)) / 2.0;
-        let label = if ax.name.is_empty() {
-            ax.role.as_str()
-        } else {
-            ax.name.as_str()
-        };
-        human_click(sess, x, y, label).await?;
-        return Ok(());
-    }
-    let selector_json = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into());
-    let expr = format!(
-        r#"(() => {{
-          const q = {selector_json};
-          const roots = [document];
-          const seen = new Set();
-          let el = null;
-          while (roots.length && !el) {{
-            const root = roots.shift();
-            if (!root || seen.has(root)) continue;
-            seen.add(root);
-            try {{ el = root.querySelector(q); }} catch (_) {{}}
-            if (el) break;
-            for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
-              if (n.shadowRoot) roots.push(n.shadowRoot);
-            }}
-          }}
-          if (!el) {{
-            const want = q.replace(/^text:/i, '').trim().toLowerCase();
-            const roots2 = [document];
-            const seen2 = new Set();
-            while (roots2.length && !el) {{
-              const root = roots2.shift();
-              if (!root || seen2.has(root)) continue;
-              seen2.add(root);
-              for (const n of (root.querySelectorAll ? root.querySelectorAll('*') : [])) {{
-                if (n.shadowRoot) roots2.push(n.shadowRoot);
-                const tag = (n.tagName || '').toUpperCase();
-                if (tag !== 'BUTTON' && tag !== 'A' && n.getAttribute?.('role') !== 'button') continue;
-                const t = ((n.innerText || n.textContent || n.getAttribute?.('aria-label') || '') + '').trim().toLowerCase();
-                if (t === want) {{
-                  const rr = n.getBoundingClientRect();
-                  if (rr.width > 4 && rr.height > 4) {{ el = n; break; }}
-                }}
-              }}
-            }}
-          }}
-          if (!el) return 'NOT_FOUND';
-          el.scrollIntoView({{block:'center',behavior:'instant'}});
-          const r = el.getBoundingClientRect();
-          return JSON.stringify({{ok:true,x:r.left+r.width/2,y:r.top+r.height/2,label:(el.innerText||el.getAttribute('aria-label')||el.getAttribute('placeholder')||'').trim().slice(0,24)}});
-        }})()"#
-    );
-    let outcome = eval_string(sess, &expr).await.unwrap_or_default();
-    if outcome == "NOT_FOUND" || outcome.is_empty() {
-        return Err(PrimeCortexError::NotFound(format!(
-            "selector {target:?} did not match any element"
-        )));
-    }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&outcome)
-        && let (Some(x), Some(y)) = (v["x"].as_f64(), v["y"].as_f64())
-    {
-        let lbl = v["label"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(target);
-        human_click(sess, x, y, lbl).await?;
-    }
-    Ok(())
-}
-
 /// Filter Chrome `Accessibility.getFullAXTree` nodes down to clickable/typable interactive refs.
 #[must_use]
 pub fn extract_interactive_ax_refs(nodes: &[serde_json::Value], max_refs: usize) -> Vec<AxRef> {
@@ -3412,5 +3064,41 @@ mod tests {
     fn base64_decoder_roundtrips_known_bytes() {
         assert_eq!(decode_base64_std("SGVsbG8=").expect("b64"), b"Hello");
         assert_eq!(decode_base64_std("YWJj").expect("b64"), b"abc");
+    }
+
+    #[test]
+    fn browser_open_definition_is_ephemeral_approval_free_but_mutating() {
+        let def = BrowserOpenTool.definition();
+        assert_eq!(def.name, "browser.open");
+        assert!(!def.requires_approval, "ephemeral opens need no approval");
+        assert!(def.mutates);
+    }
+
+    #[tokio::test]
+    async fn browser_open_persistent_profile_dir_refuses_fail_closed() {
+        let ctx = ToolContext {
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            session_id: "browser-test".into(),
+        };
+        let err = BrowserOpenTool
+            .run(
+                &ctx,
+                serde_json::json!({"profile_dir": "some-profile"}),
+            )
+            .await
+            .expect_err("persistent profile attach must refuse before any launch");
+        assert!(
+            matches!(err, PrimeCortexError::PermissionDenied(_)),
+            "got: {err:?}"
+        );
+        assert!(format!("{err}").contains("requires approval"), "got: {err}");
+    }
+
+    #[test]
+    fn browser_screenshot_definition_is_read_only_session_tool() {
+        let def = BrowserScreenshotTool.definition();
+        assert_eq!(def.name, "browser.screenshot");
+        assert!(!def.requires_approval);
+        assert!(!def.mutates);
     }
 }

@@ -2213,7 +2213,7 @@ mod tests {
         assert_eq!(def.name, "browser.cua");
         assert!(
             def.requires_approval,
-            "browser.cua types/clicks in a persistent logged-in profile and must be approval-gated like browser.click/type/act/eval"
+            "browser.cua types/clicks in a persistent logged-in profile and must be approval-gated like browser.eval"
         );
         assert!(def.mutates);
     }
