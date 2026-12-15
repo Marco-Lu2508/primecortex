@@ -403,6 +403,11 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+/// Largest accepted Bedrock event-stream frame (PROV-6): a
+/// server-claimed `total_len` beyond this is rejected before any
+/// buffering/CRC work instead of waiting for up to 4 GiB of bytes.
+pub const MAX_EVENT_STREAM_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 /// Decode one AWS event-stream frame from the front of `bytes`.
 /// Returns `(message, consumed)` or `None` when more bytes are needed.
 /// CRCs are validated (prelude + message); a mismatch is an error.
@@ -420,7 +425,18 @@ pub fn decode_event_stream_frame(
         Some(v) => v as usize,
         None => return Ok(None),
     };
-    if total_len < 16 || bytes.len() < total_len {
+    if total_len < 16 {
+        return Err("bedrock event-stream: frame too short".to_owned());
+    }
+    if total_len > MAX_EVENT_STREAM_FRAME_BYTES {
+        return Err(format!(
+            "bedrock event-stream: frame length {total_len} exceeds cap {MAX_EVENT_STREAM_FRAME_BYTES}"
+        ));
+    }
+    if headers_len > total_len.saturating_sub(16) {
+        return Err("bedrock event-stream: headers exceed frame".to_owned());
+    }
+    if bytes.len() < total_len {
         return Ok(None);
     }
     let frame = &bytes[..total_len];
@@ -626,6 +642,33 @@ struct ConverseState {
     cache_read_input_tokens: Option<u32>,
     cache_creation_input_tokens: Option<u32>,
     pending_stop: Option<String>,
+    /// A `messageStop` frame was seen; `Done` is deferred until the
+    /// trailing `metadata` usage frame (or EOF) so usage is not lost.
+    stop_seen: bool,
+    done_emitted: bool,
+}
+
+/// Emit `CacheUsage` (when reported) + the deferred `Done` for a
+/// stream whose `messageStop` was seen. An absent `stopReason`
+/// stays `""` (unknown) — never upgraded to a fabricated `"stop"`.
+fn flush_pending_done(state: &mut ConverseState) -> Vec<Result<ProviderEvent>> {
+    if !state.stop_seen || state.done_emitted {
+        return Vec::new();
+    }
+    state.done_emitted = true;
+    let mut evs = Vec::new();
+    if state.cache_read_input_tokens.is_some() || state.cache_creation_input_tokens.is_some() {
+        evs.push(Ok(ProviderEvent::CacheUsage {
+            cache_read_input_tokens: state.cache_read_input_tokens,
+            cache_creation_input_tokens: state.cache_creation_input_tokens,
+        }));
+    }
+    evs.push(Ok(ProviderEvent::Done {
+        finish_reason: canonical_finish_reason(state.pending_stop.as_deref().unwrap_or("")),
+        prompt_tokens: state.input_tokens,
+        completion_tokens: state.output_tokens,
+    }));
+    evs
 }
 
 /// Map one Converse stream event payload (JSON) into provider events.
@@ -746,10 +789,12 @@ fn parse_converse_event(payload: &[u8], state: &mut ConverseState) -> Vec<Result
             } else {
                 None
             };
+            let mut usage_in_this_frame = false;
             if let Some(usage) = value
                 .pointer("/metadata/usage")
                 .or_else(|| value.pointer("/messageStop/metadata/usage"))
             {
+                usage_in_this_frame = true;
                 if let Some(n) = usage_u32(usage, "inputTokens") {
                     state.input_tokens = Some(n);
                 }
@@ -764,39 +809,21 @@ fn parse_converse_event(payload: &[u8], state: &mut ConverseState) -> Vec<Result
                 }
             }
             if ty == "messageStop" {
-                let mut evs = Vec::new();
-                if state.cache_read_input_tokens.is_some()
-                    || state.cache_creation_input_tokens.is_some()
-                {
-                    evs.push(Ok(ProviderEvent::CacheUsage {
-                        cache_read_input_tokens: state.cache_read_input_tokens,
-                        cache_creation_input_tokens: state.cache_creation_input_tokens,
-                    }));
+                state.stop_seen = true;
+                state.pending_stop = stop.map(ToOwned::to_owned);
+                // Real Converse order is messageStop THEN a trailing
+                // metadata usage frame: defer Done until that frame
+                // (or EOF flush) so the billed usage is carried.
+                // Usage embedded in this very frame settles it now.
+                if usage_in_this_frame {
+                    flush_pending_done(state)
+                } else {
+                    Vec::new()
                 }
-                evs.push(Ok(ProviderEvent::Done {
-                    finish_reason: canonical_finish_reason(stop.unwrap_or("stop")),
-                    prompt_tokens: state.input_tokens,
-                    completion_tokens: state.output_tokens,
-                }));
-                evs
-            } else if let Some(pending) = state.pending_stop.take() {
-                let mut evs = Vec::new();
-                if state.cache_read_input_tokens.is_some()
-                    || state.cache_creation_input_tokens.is_some()
-                {
-                    evs.push(Ok(ProviderEvent::CacheUsage {
-                        cache_read_input_tokens: state.cache_read_input_tokens,
-                        cache_creation_input_tokens: state.cache_creation_input_tokens,
-                    }));
-                }
-                evs.push(Ok(ProviderEvent::Done {
-                    finish_reason: canonical_finish_reason(&pending),
-                    prompt_tokens: state.input_tokens,
-                    completion_tokens: state.output_tokens,
-                }));
-                evs
             } else {
-                Vec::new()
+                // Trailing metadata frame: now that usage is folded
+                // in, settle the deferred Done (no-op pre-stop).
+                flush_pending_done(state)
             }
         }
         _ => Vec::new(),
@@ -867,7 +894,14 @@ where
                     }
                     None => {
                         if pending.is_empty() {
-                            return None;
+                            // EOF after messageStop but before/without
+                            // the trailing metadata frame: settle the
+                            // deferred Done with whatever usage exists.
+                            pending.extend(flush_pending_done(&mut state));
+                            if pending.is_empty() {
+                                return None;
+                            }
+                            continue;
                         }
                     }
                 }
@@ -1477,11 +1511,8 @@ mod tests {
         assert_eq!(tool.id, "t1");
         assert_eq!(tool.name, "fs.read");
         assert_eq!(tool.arguments["path"], serde_json::json!("a.txt"));
-        // Done carries usage from metadata (parsed after messageStop
-        // in fixture order: messageStop arrives before metadata, so
-        // usage is attached when metadata is parsed — assert the
-        // final Done after full sequence carries it by re-parsing in
-        // wire order with metadata folded into the Done event).
+        // Done carries usage from the trailing metadata frame
+        // (PROV-1): messageStop defers, metadata settles Done.
         let done = out.iter().find_map(|e| match e {
             Ok(ProviderEvent::Done {
                 finish_reason,
@@ -1490,7 +1521,10 @@ mod tests {
             }) => Some((finish_reason.clone(), *prompt_tokens, *completion_tokens)),
             _ => None,
         });
-        assert_eq!(done, Some(("tool_calls".to_owned(), None, None)));
+        assert_eq!(
+            done,
+            Some(("tool_calls".to_owned(), Some(21), Some(9)))
+        );
         // Stream tokens folded after the fact from the metadata event:
         assert_eq!(state.input_tokens, Some(21));
         assert_eq!(state.output_tokens, Some(9));
@@ -1498,22 +1532,77 @@ mod tests {
 
     #[test]
     fn done_carries_metadata_usage_when_metadata_precedes_stop() {
-        // Real Converse order puts usage in the messageStop metadata
-        // (or a trailing metadata event). Parser folds usage seen
-        // before messageStop into Done; trailing metadata after
-        // messageStop updates state for completeness.
+        // Usage folded before messageStop is still carried: the
+        // deferred Done settles at EOF flush with that usage.
         let mut state = ConverseState::default();
         let _ = parse_converse_event(
             br#"{"metadata":{"usage":{"inputTokens":5,"outputTokens":2}}}"#,
             &mut state,
         );
-        let out = parse_converse_event(br#"{"messageStop":{"stopReason":"end_turn"}}"#, &mut state);
+        let stop_out =
+            parse_converse_event(br#"{"messageStop":{"stopReason":"end_turn"}}"#, &mut state);
+        assert!(stop_out.is_empty(), "Done deferred until metadata/EOF");
+        let out = flush_pending_done(&mut state);
         assert_eq!(out.len(), 1);
         assert!(matches!(
             &out[0],
             Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(5), completion_tokens: Some(2) })
             if finish_reason == "stop"
         ));
+    }
+
+    #[test]
+    fn message_stop_then_metadata_done_carries_usage_and_cache() {
+        // PROV-1 regression: real Converse order.
+        let mut state = ConverseState::default();
+        let stop_out =
+            parse_converse_event(br#"{"messageStop":{"stopReason":"tool_use"}}"#, &mut state);
+        assert!(stop_out.is_empty(), "no premature Done at messageStop");
+        let out = parse_converse_event(
+            br#"{"metadata":{"usage":{"inputTokens":21,"outputTokens":9,"cacheReadInputTokens":800,"cacheWriteInputTokens":50}}}"#,
+            &mut state,
+        );
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::CacheUsage {
+                cache_read_input_tokens: Some(800),
+                cache_creation_input_tokens: Some(50)
+            })
+        )));
+        assert!(out.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(21), completion_tokens: Some(9) })
+            if finish_reason == "tool_calls"
+        )));
+        // Exactly one Done: a second metadata frame settles nothing.
+        let again = parse_converse_event(
+            br#"{"metadata":{"usage":{"inputTokens":99,"outputTokens":99}}}"#,
+            &mut state,
+        );
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn absent_stop_reason_is_not_fabricated_as_stop() {
+        let mut state = ConverseState::default();
+        let _ = parse_converse_event(br#"{"messageStop":{}}"#, &mut state);
+        let out = flush_pending_done(&mut state);
+        assert!(out.iter().all(|e| !matches!(
+            e,
+            Ok(ProviderEvent::Done { finish_reason, .. }) if finish_reason == "stop"
+        )));
+    }
+
+    #[test]
+    fn oversize_frame_claim_is_rejected_before_buffering() {
+        // PROV-6: only the 12-byte prelude is present; the claimed
+        // total_len alone must already be rejected.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((MAX_EVENT_STREAM_FRAME_BYTES as u32) + 1).to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        let err = decode_event_stream_frame(&bytes).expect_err("oversize rejected");
+        assert!(err.contains("exceeds cap"), "got: {err}");
     }
 
     #[test]

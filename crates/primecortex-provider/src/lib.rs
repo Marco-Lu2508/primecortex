@@ -275,9 +275,13 @@ pub(crate) fn base64url_encode(input: &[u8]) -> String {
 /// "no data", never as a measured 0%.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
-    /// Sum of reported prompt (input) tokens. On the Anthropic wire this
-    /// is the *uncached* input subset (`input_tokens` excludes the cache
-    /// read/creation counts, which travel separately below).
+    /// Sum of reported prompt (input) tokens. This is the *uncached*
+    /// subset on every wire (PROV-10): Anthropic/Bedrock report it
+    /// disjoint from cache counts, and Gemini-shaped wires
+    /// (promptTokenCount/cached subset, OpenAI-partner prompt_tokens
+    /// with cached_tokens details) subtract the cached subset at
+    /// parse time so `prompt + cache_read + cache_creation` is the
+    /// total input processed, never double-counted.
     pub prompt_tokens: u64,
     /// Sum of reported completion (output) tokens.
     pub completion_tokens: u64,
