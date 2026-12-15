@@ -162,9 +162,11 @@ async fn run_one(
         let page = first_html_rel(&task.seed_path).unwrap_or_else(|| "index.html".to_owned());
         prompt = prompt.replace("__BENCH_URL__", &srv.url_for(&page));
     }
-    let mut cfg = AgentConfig::default();
-    cfg.checkpoints = false;
-    cfg.profile = ToolsProfile::Rich;
+    let cfg = AgentConfig {
+        checkpoints: false,
+        profile: ToolsProfile::Rich,
+        ..Default::default()
+    };
     let recorder = Arc::new(TraceRecorder::new(
         format!("harness-bench-{}", task.id),
         0,
@@ -183,8 +185,8 @@ async fn run_one(
     )
     .await;
     let records = recorder.finish();
-    row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens), true);
-    row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens), false);
+    row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens));
+    row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens));
     let mut note_parts: Vec<String> = Vec::new();
     let (tools_run, loop_guard_stopped, turn_ok) = match &outcome {
         Ok(Ok(out)) => {
@@ -242,14 +244,12 @@ async fn run_one(
     row
 }
 
-fn sum_tokens(it: impl Iterator<Item = Option<u64>>, _input: bool) -> Option<u64> {
+fn sum_tokens(it: impl Iterator<Item = Option<u64>>) -> Option<u64> {
     let mut any = false;
     let mut sum: u64 = 0;
-    for v in it {
-        if let Some(n) = v {
-            any = true;
-            sum += n;
-        }
+    for n in it.flatten() {
+        any = true;
+        sum += n;
     }
     any.then_some(sum)
 }

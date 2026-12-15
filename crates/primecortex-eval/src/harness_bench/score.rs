@@ -61,6 +61,11 @@ fn render_table(groups: &[(&(String, String), &Vec<&BenchRow>)], fake: bool) -> 
          | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
     for ((harness, arm), members) in groups {
+        let status = if fake {
+            "offline contract (fake provider) — not model quality"
+        } else {
+            "gemessen"
+        };
         out.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             harness,
@@ -71,11 +76,7 @@ fn render_table(groups: &[(&(String, String), &Vec<&BenchRow>)], fake: bool) -> 
             tokens_cell(members),
             format!("{} ms", mean_wall_ms(members)),
             cost_cell(members),
-            if fake {
-                "offline contract (fake provider) — not model quality".to_owned()
-            } else {
-                "gemessen".to_owned()
-            },
+            status,
         ));
     }
     out
