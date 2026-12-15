@@ -3,6 +3,7 @@
 mod approval_hooks;
 mod basic;
 mod budget_sink;
+mod checkpoint_gate;
 mod common;
 mod config;
 mod context_injection;

@@ -74,28 +74,53 @@ pub(super) async fn dispatch_tool_speculative(
 }
 
 impl Agent {
-    /// Snapshot affected paths before a mutating dispatch (best
-    /// effort: a disk failure is logged on stderr and never blocks
-    /// the tool — checkpoints are a safety net, not a gate).
-    pub(super) fn snapshot_before_dispatch(
+    /// Snapshot affected paths before a mutating dispatch.
+    ///
+    /// Spec T7B item 3 — fail-closed: the snapshot runs in
+    /// `spawn_blocking` (never on the async loop) and its outcome
+    /// gates the tool. `Ok(true)` = snapshotted (or nothing to
+    /// snapshot / checkpoints off — the operator opt-out);
+    /// `Ok(false)` = the turn was cancelled while snapshotting;
+    /// `Err(message)` = the snapshot failed and the mutating call
+    /// must NOT run (callers turn it into an honest tool error).
+    /// Honest scope: only `fs.write`/`fs.edit`/`git.commit` paths
+    /// are snapshotted (see [`crate::checkpoint::affected_paths`]);
+    /// shell/code/MCP mutations are NOT covered by checkpoints.
+    pub(super) async fn snapshot_before_dispatch(
         &self,
         ctx: &ToolContext,
         call: &ToolCall,
         mutates: bool,
-    ) {
+        cancel: &CancellationToken,
+    ) -> std::result::Result<bool, String> {
         if !self.cfg.checkpoints || !mutates {
-            return;
+            return Ok(true);
         }
         let paths = crate::checkpoint::affected_paths(&call.name, &call.arguments);
         if paths.is_empty() {
-            return;
+            return Ok(true);
         }
-        let store = crate::checkpoint::CheckpointStore::new(&ctx.cwd);
-        if let Err(e) = store.snapshot(&ctx.session_id, &call.name, &paths) {
-            eprintln!(
-                "primecortex: checkpoint before {} failed (continuing): {e}",
-                call.name
-            );
+        let cwd = ctx.cwd.clone();
+        let session_id = ctx.session_id.clone();
+        let tool_name = call.name.clone();
+        let snapshot = tokio::task::spawn_blocking(move || {
+            let store = crate::checkpoint::CheckpointStore::new(&cwd);
+            store.snapshot(&session_id, &tool_name, &paths)
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Ok(false),
+            joined = snapshot => match joined {
+                Ok(Ok(_manifest)) => Ok(true),
+                Ok(Err(e)) => Err(format!(
+                    "checkpoint snapshot before {} failed: {e}",
+                    call.name
+                )),
+                Err(e) => Err(format!(
+                    "checkpoint snapshot before {} failed: {e}",
+                    call.name
+                )),
+            },
         }
     }
 

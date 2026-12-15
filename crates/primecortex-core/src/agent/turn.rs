@@ -1608,9 +1608,29 @@ impl Agent {
                         let mut dispatched = false;
                         let mut executed = false;
                         let mut tool_latency = std::time::Duration::ZERO;
-                        let output = match decision {
+                        // Fail-closed checkpoint gate (item 3): the
+                        // snapshot outcome is resolved ONCE, before any
+                        // approval ask or dispatch. `Err` blocks the
+                        // mutating call outright (its error becomes the
+                        // tool result; nothing is dispatched). `Ok(false)`
+                        // means the turn was cancelled mid-snapshot and
+                        // flows into the cancel close below. The snapshot
+                        // runs before approval by design: it is read-only
+                        // w.r.t. the workspace and pre-approval is the
+                        // only point where a blocked call has not yet
+                        // asked the user anything.
+                        let snapshot_outcome = self
+                            .snapshot_before_dispatch(ctx, call, *mutates, &cancel)
+                            .await;
+                        let snapshot_error = match &snapshot_outcome {
+                            Err(message) => Some(message.clone()),
+                            _ => None,
+                        };
+                        let output = if let Some(message) = &snapshot_error {
+                            primecortex_types::ToolOutput::error(message.clone())
+                        } else {
+                            match decision {
                             GuardrailDecision::Allow => {
-                                self.snapshot_before_dispatch(ctx, call, *mutates);
                                 let (out, ran, latency) = self
                                     .dispatch_with_ledger(
                                         ctx,
@@ -1659,7 +1679,6 @@ impl Agent {
                                     });
                                 }
                                 if approved {
-                                    self.snapshot_before_dispatch(ctx, call, *mutates);
                                     let (out, ran, latency) = self
                                         .dispatch_with_ledger(
                                             ctx,
@@ -1689,6 +1708,7 @@ impl Agent {
                                     "tool {} denied by guardrails (step budget or repeat limit)",
                                     call.name
                                 ))
+                            }
                             }
                         };
                         if cancel.is_cancelled() {
