@@ -1,7 +1,7 @@
 # Threat model
 
-Stand: 2026-12-10, checked against the tree (plus the wave-6 sandbox
-work). This document states security properties as they are
+Stand: 2026-12-15, checked against the tree (plus the wave-3 browser and
+proactive work). This document states security properties as they are
 implemented, with honest residual risks. It is not a marketing claim:
 where isolation is policy-only, it says so.
 
@@ -33,7 +33,11 @@ where isolation is policy-only, it says so.
   this: an autonomous run without `--approve-all` still denies gated
   tools.
 - ACP: permission round-trips (`allow_once`/`reject_once`) through
-  the host (Dirigent); an absent/timeout answer is a rejection.
+  the host (Dirigent). Each wait is bounded by
+  `DEFAULT_PERMISSION_TIMEOUT` (600 s, `primecortex-acp` `server.rs`
+  `BridgeState`): an absent answer, a session cancel/close, or a
+  timeout drops the waiter as a rejection (deny-by-default) — a host
+  that never answers cannot hang the turn or the ACP process forever.
 
 ### Env scrubbing + secret redaction
 
@@ -68,9 +72,19 @@ where isolation is policy-only, it says so.
 - Ports 80/443 only unless `allow_private_localhost` (tests only).
   Redirects (default 5, max 20), body size (default 1 MiB, max
   16 MiB) and timeout (default 20 s, max 120 s) are capped.
-- Residual risk (documented, unchanged): `browser.fetch` applies the
-  guard to the start URL only; redirects **inside** the browser
-  renderer are the renderer's, not re-guarded.
+- Residual risk (documented, unchanged in kind): `browser.*` guards
+  at the URL level only. The CDP Fetch interception
+  (`browser_guard::fetch_verdict`) re-decides **every** HTTP(S)
+  request inside Chromium — page navigations, redirects and
+  subresources — before it proceeds, and blocks non-http(s) schemes;
+  the start URL is guarded before launch as before. Two residuals
+  remain uncovered: WebSocket connections opened by page JavaScript,
+  and DNS rebinding — a public hostname resolving to a private IP is
+  not pinned (Chromium resolves DNS itself; unlike `web.fetch` there
+  is no DNS pinning in the renderer). Persistent browser profiles
+  need approval via `browser.open_profile` and are confined to named
+  profiles (`1–64` chars of `[A-Za-z0-9_-]`) under the data dir's
+  `browser-profiles/` folder; `browser.open` stays ephemeral-only.
 
 ### Sandbox (`code.exec`) — real isolation, honest limits
 

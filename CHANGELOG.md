@@ -2,6 +2,101 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
+## Unreleased (v0.11.0)
+
+Wave 3: the session, memory and schedule stores move onto CortexDB; the browser
+surface is consolidated behind one CDP engine with per-request SSRF interception;
+the proactive agent runs a real read-only research loop; multi-agent spawning is
+consolidated on one substrate; CortexDB is benchmarked against SQLite in an
+excluded bench crate. Measured CortexDB-vs-SQLite numbers live in
+`docs/BENCHMARKS.md`, section "CortexDB vs SQLite (T1D)" (2026-12-15, shared host):
+CortexDB was slower than SQLite on 6 of the 8 target rows and met only the
+absolute snapshot-open target (107.1 ms for 1M keys, target < 300 ms) — no
+performance claim over SQLite is made anywhere in this release.
+
+### Upgrade notes (behaviour changes)
+
+- **Stores now live in CortexDB dirs.** Sessions, memory and schedule data move
+  from the legacy single files to `<legacy-path>.cdb/` directories (schedule:
+  `schedule.cdb` in the data dir). On first open the legacy file is copied to
+  `<path>.pre-cortexdb.bak` (mode `0600` on Unix; `.cdb` dirs are `0700`), rows
+  are copied in verified, resumable batches, and only after verification is the
+  legacy file renamed onto the backup path. Rollback = restore the `.bak` file
+  and run the previous binary. Empty or whitespace-only legacy files are backed
+  up and start a fresh db; other unparseable legacy files still fail closed,
+  naming the backup path. **No SQLite importer**: a legacy SQLite file is
+  preserved byte-identical as the `.bak` backup and the db starts empty.
+- **Session search is token-based now.** Substring-only queries that matched
+  under the old whole-file scan can miss; token-query ranking and snippets are
+  unchanged (pinned by a fixture parity test). Deleting a session keeps its
+  tool-effect ledger rows for audit; session-scoped ledger reads still report
+  the session as gone.
+- **Memory recall scores can shift slightly** (full-index BM25 statistics,
+  diacritic/CJK folding in the CortexDB FTS tokenizer: schön = schon,
+  Straße = strasse; CJK bigrams). Playbook outcome bumps are per-bullet
+  transactions and embedding backfill is all-or-nothing. Schedule jobs keep
+  their `created_at` across restarts (legacy jobs are stamped once at
+  migration); recording a run for an unknown job at the store level is a no-op
+  (the registry still rejects it).
+- **Browser tools consolidated (8 model-facing).** `browser.click`,
+  `browser.type`, `browser.goto`, `browser.act`, `browser.tabs`,
+  `browser.new_tab`, `browser.switch_tab`, `browser.close_tab` and the
+  stateless `browser.screenshot` were removed; their actions live in
+  `browser.cua` (approval required, batched, irreversible labels such as
+  submit/pay/delete/send/publish/grant return `needs_confirmation` without
+  executing). The model-facing set is now `browser.open`, `browser.open_profile`,
+  `browser.snapshot`, `browser.cua`, `browser.screenshot`, `browser.eval`,
+  `browser.close`, `browser.fetch`. `browser.open` is ephemeral-only;
+  `browser.open_profile` (approval required) opens a persistent logged-in
+  profile by name, confined to `<data-dir>/browser-profiles/<name>`. Every
+  HTTP(S) request inside Chromium (redirects and subresources included) now
+  passes the SSRF guard via CDP Fetch interception, and non-http(s) requests
+  are blocked. Residuals: WebSocket connections opened by page JavaScript and
+  DNS rebinding (a public name resolving to a private IP) are not covered —
+  hostnames are not pinned in the renderer. Snapshot and cua results carry
+  `untrusted_page_content: true` with control characters stripped.
+- **Proactive v2.** Responsibilities gain `cron` + IANA `zone`, per-responsibility
+  `interval_secs`, `tier` (`scan`/`deep`), `daily_token_cap`, `tags`,
+  `quiet_hours`, `paused_reason` and a no-accept counter; cards gain sourced
+  excerpts (≤500 chars), `run_id`, expiry and execution-session tracking; every
+  run writes a `ProactiveRunRecord` (capped at 500). The loop runs real
+  read-only research turns from the web process: one 60 s ticker starts with the
+  server when a persistent store is attached and enabled, tokens are reserved
+  before each run (4,000 scan / 16,000 deep) against the daily budget and the
+  per-responsibility cap, usage is reconciled after the turn, and a
+  responsibility auto-pauses after 30 consecutive runs without an accepted
+  card. `run-now` without a manual title/summary runs the real loop.
+  `PRIMECORTEX_PROACTIVE_CHECK_TIMEOUT_SECS` (default 600) bounds one check.
+  v1 `proactive.json` loads losslessly into v2.
+- **Multi-agent consolidation (no user-visible change intended).** Wave, team,
+  autonomous and RLM child turns now go through one delegation substrate;
+  assistants/teams/handoff stores share one atomic JSON helper (temp +
+  `sync_all` + rename, `0600`, fail-closed on corrupt files). Store IO error
+  texts are unified (`serialize/write {path}`).
+
+### Added
+
+- **CortexDB-backed stores**: `SessionStore` (one tx per `save`, ledger
+  single-key tx ops, `Durability::Full`), `MemoryStore` (FTS + tag/entity/
+  relation index candidates, `rank.rs` scoring unchanged), and `FileJobStore`
+  (`schedule.cdb`, `previous_tick` persisted on every tick). Migration is
+  batch-copied, verified (counts, spot keys, counters, ledger chain) and
+  resumable; a failed copy leaves the legacy file and a `copying` marker for
+  the next open.
+- **Browser**: `browser.open_profile`, session `browser.screenshot` (read-only),
+  snapshot refs with `box:[x,y,w,h]`, cua batch-halt on irreversible labels and
+  preserved prior results on hard errors.
+- **Proactive**: run-now loop closure, approve tracking
+  (`Executing`/`Done`/`Failed`, interrupted executions reaped), run records and
+  `next_due_unix` in `GET /api/proactive`, cron/zone triggers with deterministic
+  jitter, quiet hours and single-run catch-up.
+- **Benchmark harness**: `bench/cortexdb-bench` (own workspace, excluded from the
+  product workspace and release; the product `Cargo.lock` gains no
+  rusqlite/libsqlite3-sys entry) — CortexDB-vs-SQLite matrix plus a torture
+  suite (kill-9 50/50 rounds, power-cut 36/36, multi-process contention pass,
+  fuzzed recovery 200/200 no-silent-corruption cases; 48/100 middle-segment
+  cases detected only lazily at read — follow-up bug in BENCHMARKS.md).
+
 ## v0.10.0 — 2026-12-15
 
 Security and correctness release from a full internal review (waves W1 and W2), plus the first version of CortexDB,
