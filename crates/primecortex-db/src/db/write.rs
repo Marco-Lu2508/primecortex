@@ -243,8 +243,18 @@ impl Db {
         super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
         let ordinal = DbShared::maintainer_ordinal(&inner, table);
         // Snapshot hooks: a blob from the loaded snapshot restores
-        // the maintainer when it accepts it; otherwise rebuild.
-        if !DbShared::try_restore_maintainer(&mut inner, table, ordinal, maintainer.as_ref()) {
+        // the maintainer (exact only while the state head is still
+        // the load-time head, with post-snapshot tail ops delivered
+        // after it); otherwise rebuild from current values.
+        let at_restore_head = inner.maintainer_restore_head == Some(inner.state.last_txid);
+        let restored = at_restore_head
+            && DbShared::try_restore_maintainer(&mut inner, table, ordinal, maintainer.as_ref());
+        if restored {
+            DbShared::deliver_tail_ops(&inner, table, maintainer.as_ref());
+        } else {
+            if !at_restore_head {
+                DbShared::discard_pending(&mut inner, table, ordinal);
+            }
             let entries = match inner.state.table_id(table) {
                 Some(tid) => shared.table_entries(&inner.state, tid)?,
                 None => Vec::new(),

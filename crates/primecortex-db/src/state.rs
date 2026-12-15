@@ -72,6 +72,40 @@ impl ValueRef {
     }
 }
 
+/// One applied op captured during replay for maintainer delivery
+/// after snapshot restore (old value materialized pre-apply).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedOp {
+    /// Numeric table id.
+    pub table_id: u64,
+    /// Operation kind.
+    pub kind: OpKind,
+    /// Key bytes (or prefix for delete-prefix).
+    pub key: Vec<u8>,
+    /// Value before this op, if any.
+    pub old: Option<Vec<u8>>,
+    /// New value for puts, if any.
+    pub new_value: Option<Vec<u8>>,
+    /// `(key, old value)` pairs removed by a delete-prefix.
+    pub removed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn read_segment_at(
+    dir: &std::path::Path,
+    name: &str,
+    offset: u64,
+    len: u64,
+) -> crate::error::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = usize::try_from(len)
+        .map_err(|_| crate::error::Error::Codec("value length overflow".into()))?;
+    let mut file = std::fs::File::open(dir.join(name))?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 /// Full in-memory view of the database at `applied_*`.
 #[derive(Debug)]
 pub struct State {
@@ -252,6 +286,69 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Materialize one current value from a ref (for replay capture).
+    pub(crate) fn value_at(
+        &self,
+        dir: &std::path::Path,
+        table_id: u64,
+        key: &[u8],
+    ) -> crate::error::Result<Option<Vec<u8>>> {
+        match self.get_ref(table_id, key) {
+            None => Ok(None),
+            Some(ValueRef::Inline { bytes, .. }) => Ok(Some(bytes.clone())),
+            Some(ValueRef::File {
+                segment,
+                offset,
+                len,
+                ..
+            }) => {
+                let name = self
+                    .segments
+                    .get(*segment)
+                    .map(|m| m.name.clone())
+                    .ok_or_else(|| crate::error::Error::Corruption {
+                        segment: format!("<segment {segment}>"),
+                        offset: *offset,
+                    })?;
+                Ok(Some(read_segment_at(dir, &name, *offset, *len)?))
+            }
+        }
+    }
+
+    /// Capture the op about to be applied (pre-images for maintainer
+    /// delivery after snapshot restore). `new_value` is the put value.
+    pub(crate) fn capture_op(
+        &self,
+        dir: &std::path::Path,
+        table_id: u64,
+        kind: OpKind,
+        key: &[u8],
+        new_value: Option<Vec<u8>>,
+    ) -> crate::error::Result<AppliedOp> {
+        let (old, removed) = match kind {
+            OpKind::DeletePrefix => {
+                let mut removed = Vec::new();
+                if let Some(map) = self.data.get(&table_id) {
+                    for existing in map.keys().filter(|k| k.starts_with(key)) {
+                        if let Some(value) = self.value_at(dir, table_id, existing)? {
+                            removed.push((existing.clone(), value));
+                        }
+                    }
+                }
+                (None, removed)
+            }
+            _ => (self.value_at(dir, table_id, key)?, Vec::new()),
+        };
+        Ok(AppliedOp {
+            table_id,
+            kind,
+            key: key.to_vec(),
+            old,
+            new_value,
+            removed,
+        })
     }
 
     /// Apply one hint-file entry (recovered without decoding frames).

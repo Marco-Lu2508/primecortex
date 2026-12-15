@@ -133,6 +133,13 @@ pub struct DbInner {
     /// Maintainer blobs from the loaded snapshot awaiting delivery
     /// to maintainers as they register: `(table, ordinal, blob)`.
     pub pending_maintainer_snapshots: Vec<(String, u64, Vec<u8>)>,
+    /// Ops replayed after that snapshot, for delivery to restored
+    /// maintainers (see [`crate::state::AppliedOp`]).
+    pub pending_tail_ops: Vec<crate::state::AppliedOp>,
+    /// `last_txid` at the moment the pending blobs/tail were
+    /// captured; snapshot restore is only exact while the state
+    /// head still equals it (otherwise maintainers rebuild).
+    pub maintainer_restore_head: Option<u64>,
 }
 
 /// All shared database state. `Db` clones are cheap `Arc` handles.
@@ -306,6 +313,39 @@ impl DbShared {
         maintainer.restore(table, &blob)
     }
 
+    /// Drop a pending blob without delivering it (stale head).
+    pub(crate) fn discard_pending(inner: &mut DbInner, table: &str, ordinal: u64) {
+        inner
+            .pending_maintainer_snapshots
+            .retain(|(t, o, _)| !(t == table && *o == ordinal));
+    }
+
+    /// Deliver captured post-snapshot ops for `table` to a maintainer
+    /// that just restored its snapshot blob, in replay order.
+    pub(crate) fn deliver_tail_ops(inner: &DbInner, table: &str, maintainer: &dyn Maintainer) {
+        use crate::codec::frame::OpKind;
+        for op in &inner.pending_tail_ops {
+            if inner.state.table_name(op.table_id) != Some(table) {
+                continue;
+            }
+            match op.kind {
+                OpKind::Put => {
+                    if let Some(new) = &op.new_value {
+                        maintainer.on_put(table, &op.key, op.old.as_deref(), new);
+                    }
+                }
+                OpKind::Delete => {
+                    if let Some(old) = &op.old {
+                        maintainer.on_delete(table, &op.key, old);
+                    }
+                }
+                OpKind::DeletePrefix => {
+                    maintainer.on_delete_prefix(table, &op.key, &op.removed);
+                }
+            }
+        }
+    }
+
     /// Total valid log bytes and live bytes across segments.
     pub(crate) fn totals(state: &State) -> (u64, u64) {
         let total: u64 = state.segments.iter().map(|m| m.len).sum();
@@ -333,6 +373,11 @@ impl Db {
             crate::recovery::load(&dir, &options, true)?
         };
         let stamp = manifest_stamp_of(&dir);
+        let restore_head = if outcome.snapshot_size > 0 {
+            Some(outcome.state.last_txid)
+        } else {
+            None
+        };
         let shared = Arc::new(DbShared {
             group: Mutex::new(GroupInner {
                 overlay: BTreeMap::new(),
@@ -358,6 +403,8 @@ impl Db {
                 last_snapshot_size: outcome.snapshot_size,
                 snapshot_ignored: outcome.snapshot_ignored,
                 pending_maintainer_snapshots: outcome.maintainer_snapshots,
+                pending_tail_ops: outcome.tail_ops,
+                maintainer_restore_head: restore_head,
             }),
             commit_serial: Mutex::new(()),
             admin: Mutex::new(()),

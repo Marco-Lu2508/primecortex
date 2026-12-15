@@ -47,6 +47,10 @@ pub struct LoadOutcome {
     /// `(table, ordinal, blob)` maintainer snapshots from the loaded
     /// snapshot, pending delivery to maintainers at registration.
     pub maintainer_snapshots: Vec<(String, u64, Vec<u8>)>,
+    /// Ops replayed after the loaded snapshot, in order, for
+    /// delivery to maintainers that restore from a blob (empty when
+    /// no snapshot was loaded).
+    pub tail_ops: Vec<crate::state::AppliedOp>,
 }
 
 fn create_segment_file(dir: &Path, name: &str) -> Result<()> {
@@ -143,6 +147,7 @@ fn replay_scanned(
     is_last: bool,
     from: u64,
     options: &Options,
+    tail: Option<&mut Vec<crate::state::AppliedOp>>,
 ) -> Result<Option<usize>> {
     let outcome = scan_frames(&dir.join(name), from)?;
     let mut drop_from: Option<usize> = None;
@@ -210,8 +215,18 @@ fn replay_scanned(
         }
     }
     let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
+    let mut tail = tail;
     for frame in &outcome.frames[..apply_count] {
         for (op, loc) in frame.ops.iter().zip(frame.locs.iter()) {
+            if let Some(tail) = tail.as_deref_mut() {
+                tail.push(state.capture_op(
+                    dir,
+                    op.table_id,
+                    op.kind,
+                    &op.key,
+                    op.value.clone(),
+                )?);
+            }
             state.apply_op(
                 op,
                 loc,
@@ -322,10 +337,12 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
             None => snapshot_ignored = true,
         }
     }
+    let snapshot_loaded = loaded.is_some();
     let (mut state, start_idx, start_offset) = match loaded {
         Some((state, applied, offset)) => (state, applied, offset),
         None => (State::new(&manifest.segments), 0, 0),
     };
+    let mut tail_ops: Vec<crate::state::AppliedOp> = Vec::new();
 
     let total = manifest.segments.len();
     let mut drop_from: Option<usize> = None;
@@ -336,18 +353,32 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
         // Closed segments wholly inside the replay range may replay
         // from their hint file; any hint problem falls back to a scan.
         let mut hint_applied = false;
+        let mut seg_tail: Vec<crate::state::AppliedOp> = Vec::new();
         if from == 0 && !is_last {
             let file_len = std::fs::metadata(dir.join(&name))?.len();
-            if let Some(hint) = load_hint(dir, &name, file_len)
-                && apply_hint(&mut state, dir, &name, idx, &hint).is_ok()
-            {
-                state.segments[idx].len = file_len;
-                hint_applied = true;
+            if let Some(hint) = load_hint(dir, &name, file_len) {
+                let tail_arg = if snapshot_loaded {
+                    Some(&mut seg_tail)
+                } else {
+                    None
+                };
+                if apply_hint(&mut state, dir, &name, idx, &hint, tail_arg).is_ok() {
+                    state.segments[idx].len = file_len;
+                    hint_applied = true;
+                } else {
+                    seg_tail.clear();
+                }
             }
         }
         if hint_applied {
+            tail_ops.append(&mut seg_tail);
             continue;
         }
+        let tail_arg = if snapshot_loaded {
+            Some(&mut seg_tail)
+        } else {
+            None
+        };
         drop_from = replay_scanned(
             &mut state,
             &mut repaired_bytes,
@@ -357,7 +388,9 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
             is_last,
             from,
             options,
+            tail_arg,
         )?;
+        tail_ops.append(&mut seg_tail);
         if drop_from.is_some() {
             break;
         }
@@ -398,5 +431,6 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
         snapshot_size,
         bytes_since_snapshot,
         maintainer_snapshots,
+        tail_ops,
     })
 }

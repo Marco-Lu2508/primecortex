@@ -241,6 +241,7 @@ pub fn apply_hint(
     segment: &str,
     seg_idx: usize,
     hint: &HintFile,
+    tail: Option<&mut Vec<crate::state::AppliedOp>>,
 ) -> Result<()> {
     // Pre-validate txid order so a rejected hint leaves state untouched
     // and the caller can fall back to scanning the segment.
@@ -254,6 +255,7 @@ pub fn apply_hint(
         }
         prev = entry.txid;
     }
+    let mut tail = tail;
     for entry in &hint.entries {
         let (new_ref, system_value) = if entry.kind == OpKind::Put {
             let file_ref = ValueRef::File {
@@ -273,6 +275,17 @@ pub fn apply_hint(
         } else {
             (None, None)
         };
+        if let Some(tail) = tail.as_deref_mut() {
+            let new_value = if entry.kind == OpKind::Put {
+                match &system_value {
+                    Some(value) => Some(value.clone()),
+                    None => Some(read_at(dir, segment, entry.value_offset, entry.value_len)?),
+                }
+            } else {
+                None
+            };
+            tail.push(state.capture_op(dir, entry.table_id, entry.kind, &entry.key, new_value)?);
+        }
         state.apply_hint_op(
             entry.table_id,
             entry.kind,
