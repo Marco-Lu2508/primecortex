@@ -147,3 +147,13 @@ pub mod delegations;
 pub(crate) use attachments::*;
 pub(crate) use chat::*;
 pub(crate) use delegations::*;
+
+pub mod admin;
+pub mod inbox;
+pub mod openai;
+pub mod teams;
+
+pub(crate) use admin::*;
+pub(crate) use inbox::*;
+pub(crate) use openai::*;
+pub(crate) use teams::*;
