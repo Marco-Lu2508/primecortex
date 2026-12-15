@@ -1230,7 +1230,6 @@ impl Tool for BrowserCuaTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
                 .to_owned();
-            gate_halt = false;
             // One action per step future: a hard error stops the batch
             // but keeps earlier results (handled after the await).
             let step: Result<()> = async {
@@ -2078,6 +2077,7 @@ impl Tool for BrowserCuaTool {
                 action_log.extend(not_executed_entries(&actions[idx + 1..]));
                 break;
             }
+            gate_halt = false;
         }
 
         // Capture fresh Accessibility Tree + compact diff automatically after the batch!

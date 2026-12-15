@@ -2030,7 +2030,7 @@ impl Tool for BrowserOpenTool {
             optional_string(&arguments, "profile_dir")?.filter(|s| !s.trim().is_empty());
         if let Some(ref rel) = explicit_profile {
             return Err(PrimeCortexError::PermissionDenied(format!(
-                "browser.open is ephemeral-only: profile_dir argument rejected; use \
+                "browser.open is ephemeral-only: profile_dir {rel:?} rejected; use \
                  browser.open_profile with a profile name for a persistent logged-in session"
             )));
         }
