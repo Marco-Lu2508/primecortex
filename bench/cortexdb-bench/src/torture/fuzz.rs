@@ -11,6 +11,7 @@
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 
+use crate::torture::{check_prefix, sweep};
 use primecortex_db::{Db, Error, Options};
 use serde_json::json;
 
@@ -101,55 +102,6 @@ fn open_catch(dir: &Path, repair: bool) -> Result<primecortex_db::Result<Db>, St
         Ok(result) => Ok(result),
         Err(_) => Err("Db::open panicked".to_string()),
     }
-}
-
-fn check_prefix(db: &Db, model: &[Vec<u8>]) -> Result<(), String> {
-    for (i, expected) in model.iter().enumerate() {
-        let got = db
-            .get("rows", format!("k{i:03}").as_bytes())
-            .map_err(|e| e.to_string())?;
-        match got {
-            Some(value) if value == *expected => {}
-            Some(_) => return Err(format!("key k{i:03} value mismatch")),
-            None => {
-                let later_got = if i + 1 < model.len() {
-                    db.get("rows", format!("k{:03}", i + 1).as_bytes())
-                        .map_err(|e| e.to_string())?
-                } else {
-                    None
-                };
-                if later_got.is_some() {
-                    return Err(format!("non-prefix survival after k{i:03}"));
-                }
-                return Ok(());
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Full key sweep outcome: correct count, CRC errors, wrong/missing.
-struct Sweep {
-    correct: usize,
-    crc_errors: usize,
-    wrong: Vec<u64>,
-}
-
-fn sweep(db: &Db, model: &[Vec<u8>]) -> Result<Sweep, String> {
-    let mut out = Sweep {
-        correct: 0,
-        crc_errors: 0,
-        wrong: Vec::new(),
-    };
-    for (i, expected) in model.iter().enumerate() {
-        match db.get("rows", format!("k{i:03}").as_bytes()) {
-            Ok(Some(value)) if value == *expected => out.correct += 1,
-            Ok(_) => out.wrong.push(i as u64),
-            Err(Error::Corruption { .. }) => out.crc_errors += 1,
-            Err(e) => return Err(format!("sweep key k{i:03}: unexpected error {e}")),
-        }
-    }
-    Ok(out)
 }
 
 fn one_case(

@@ -188,3 +188,52 @@ fn put_reader_child() -> BenchResult<()> {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+pub(crate) fn check_prefix(db: &primecortex_db::Db, model: &[Vec<u8>]) -> Result<(), String> {
+    for (i, expected) in model.iter().enumerate() {
+        let got = db
+            .get("rows", format!("k{i:03}").as_bytes())
+            .map_err(|e| e.to_string())?;
+        match got {
+            Some(value) if value == *expected => {}
+            Some(_) => return Err(format!("key k{i:03} value mismatch")),
+            None => {
+                let later_got = if i + 1 < model.len() {
+                    db.get("rows", format!("k{:03}", i + 1).as_bytes())
+                        .map_err(|e| e.to_string())?
+                } else {
+                    None
+                };
+                if later_got.is_some() {
+                    return Err(format!("non-prefix survival after k{i:03}"));
+                }
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Full key sweep outcome: correct count, CRC errors, wrong/missing.
+pub(crate) struct Sweep {
+    pub(crate) correct: usize,
+    pub(crate) crc_errors: usize,
+    pub(crate) wrong: Vec<u64>,
+}
+
+pub(crate) fn sweep(db: &primecortex_db::Db, model: &[Vec<u8>]) -> Result<Sweep, String> {
+    let mut out = Sweep {
+        correct: 0,
+        crc_errors: 0,
+        wrong: Vec::new(),
+    };
+    for (i, expected) in model.iter().enumerate() {
+        match db.get("rows", format!("k{i:03}").as_bytes()) {
+            Ok(Some(value)) if value == *expected => out.correct += 1,
+            Ok(_) => out.wrong.push(i as u64),
+            Err(primecortex_db::Error::Corruption { .. }) => out.crc_errors += 1,
+            Err(e) => return Err(format!("sweep key k{i:03}: unexpected error {e}")),
+        }
+    }
+    Ok(out)
+}
