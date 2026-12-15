@@ -1,0 +1,1 @@
+Extract the error lines from `app.log` into `errors.txt` (the line containing ERROR). Leave `app.log` unchanged.

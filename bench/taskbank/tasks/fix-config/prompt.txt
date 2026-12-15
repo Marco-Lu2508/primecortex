@@ -1,0 +1,1 @@
+In `config.txt`: change the line `mode=old` to `mode=new` and add a line `retries=3`. Leave other lines unchanged.

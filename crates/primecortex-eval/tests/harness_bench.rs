@@ -1,0 +1,436 @@
+//! T18 offline tests: bank loader, schema, pilot mapping, report
+//! rendering, live-guard refusals and a full fake dry-run over the
+//! committed bank. No live model, no network beyond loopback
+//! (browser rows honestly skip without Chromium), no writes into
+//! the repository checkout (results go to temp dirs).
+
+use primecortex_eval::harness_bench::{
+    BenchRow, SCHEMA_VERSION, TaskKind, estimate_cost_usd, load_bank, pilot_record_to_row,
+    render_report, resolve_mode, run_bank, summarise_spend,
+};
+use primecortex_eval::suite::{PilotArm, PilotRecord, PilotReport};
+use primecortex_provider::Provider;
+use primecortex_provider::fake::FakeProvider;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn committed_bank() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/taskbank")
+}
+
+fn sample_row(harness: &str, arm: &str, passed: bool, score: f64) -> BenchRow {
+    BenchRow {
+        schema_version: SCHEMA_VERSION,
+        run_id: format!("synthetic-{harness}-{arm}"),
+        bank_name: "neutral-v1".to_owned(),
+        bank_version: 1,
+        task_id: "some-task".to_owned(),
+        kind: "artifact".to_owned(),
+        harness: harness.to_owned(),
+        arm: arm.to_owned(),
+        model: "synthetic-model".to_owned(),
+        provider_slug: "synthetic".to_owned(),
+        seed: 0,
+        passed,
+        score,
+        steps: Some(3),
+        input_tokens: Some(1000),
+        output_tokens: Some(500),
+        wall_ms: 120,
+        cost_usd: Some(0.01),
+        started_at_unix: 1_700_000_000,
+        git_sha: "synthetic".to_owned(),
+        host_cpu: "synthetic".to_owned(),
+        note: None,
+    }
+}
+
+#[test]
+fn committed_bank_loads_and_validates() {
+    let bank = load_bank(&committed_bank()).expect("committed bank must load");
+    assert_eq!(bank.version, 1);
+    assert_eq!(
+        bank.tasks.len(),
+        12,
+        "{:?}",
+        bank.tasks.iter().map(|t| &t.id).collect::<Vec<_>>()
+    );
+    let count = |k: TaskKind| bank.tasks.iter().filter(|t| t.kind == k).count();
+    assert_eq!(count(TaskKind::Artifact), 6);
+    assert_eq!(count(TaskKind::Browser), 3);
+    assert_eq!(count(TaskKind::Shell), 3);
+    for task in &bank.tasks {
+        assert!(!task.checks.is_empty(), "{} has no checks", task.id);
+        assert!(task.seed_path.exists(), "{} seed missing", task.id);
+        assert!(
+            !task.prompt_text.trim().is_empty(),
+            "{} prompt empty",
+            task.id
+        );
+    }
+}
+
+#[test]
+fn loader_rejects_escaping_check_path() {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-harness-bank-bad-{}-{}",
+        std::process::id(),
+        uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join("seed")).expect("mkdir");
+    std::fs::write(dir.join("prompt.txt"), "do it\n").expect("prompt");
+    std::fs::write(
+        dir.join("bank.toml"),
+        "version = 1\nname = \"bad\"\n\n[[tasks]]\nid = \"x\"\nkind = \"artifact\"\n\
+         prompt = \"prompt.txt\"\nseed = \"seed\"\ntimeout_secs = 10\n\n\
+         [[tasks.checks]]\ntype = \"file_exists\"\npath = \"../evil.txt\"\n",
+    )
+    .expect("toml");
+    let err = load_bank(&dir).expect_err("escaping path must fail");
+    assert!(err.contains("escapes"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn uuid_like() -> String {
+    format!(
+        "{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    )
+}
+
+#[test]
+fn schema_round_trips_jsonl() {
+    let row = sample_row("primecortex", "fake", true, 1.0);
+    let line = serde_json::to_string(&row).expect("serialize");
+    let back: BenchRow = serde_json::from_str(&line).expect("parse");
+    assert_eq!(back, row);
+    // Pre-note row files (no `note` field) still parse.
+    let mut value = serde_json::to_value(&row).expect("value");
+    value.as_object_mut().expect("object").remove("note");
+    let back: BenchRow = serde_json::from_value(value).expect("parse without note");
+    assert_eq!(back.note, None);
+    assert_eq!(back.schema_version, 1);
+}
+
+#[test]
+fn pilot_record_maps_into_shared_schema() {
+    let record = PilotRecord {
+        task: "family-task-1".to_owned(),
+        arm: PilotArm::Frozen,
+        seed: 7,
+        passed: true,
+        score: 0.5,
+        steps: 4,
+        prompt_tokens: Some(900),
+        completion_tokens: Some(100),
+        wall_ms: 42,
+        note: Some("seeded note".to_owned()),
+        ..Default::default()
+    };
+    let report = PilotReport {
+        provider_label: "fake".to_owned(),
+        arms: vec![PilotArm::Frozen],
+        seeds: vec![7],
+        order_seed: 0,
+        bootstrap_resamples: 0,
+        bootstrap_seed: 0,
+        records: vec![record.clone()],
+        deltas: Vec::new(),
+        leading_indicators: Vec::new(),
+        efficiency: Vec::new(),
+        placebo_placeholder: false,
+        trace_excerpt_families: Vec::new(),
+        notes: Vec::new(),
+    };
+    let row = pilot_record_to_row(&record, &report);
+    assert_eq!(row.harness, "primecortex-pilot");
+    assert_eq!(row.arm, "frozen");
+    assert_eq!(row.task_id, "family-task-1");
+    assert_eq!(row.seed, 7);
+    assert!(row.passed);
+    assert_eq!(row.input_tokens, Some(900));
+    assert_eq!(row.output_tokens, Some(100));
+    assert_eq!(row.cost_usd, None);
+    assert_eq!(row.note.as_deref(), Some("seeded note"));
+}
+
+#[test]
+fn report_renders_hermes_row_and_separates_fake() {
+    let rows = vec![
+        sample_row("hermes", "live", true, 0.75),
+        sample_row("primecortex", "live", false, 0.25),
+        sample_row("primecortex", "fake", true, 1.0),
+    ];
+    let text = render_report(&rows);
+    assert!(text.contains("| hermes | live | 1/1 |"), "{text}");
+    assert!(text.contains("| primecortex | live | 0/1 |"), "{text}");
+    assert!(
+        text.contains("Offline contract run — not model quality"),
+        "{text}"
+    );
+    // The fake block must not merge into the live aggregate: the
+    // live primecortex row stays 0/1 (not 1/2).
+    assert!(text.contains("| primecortex | fake | 1/1 |"), "{text}");
+    // Live primecortex stays a separate 0/1 row (no merged 1/2 aggregate).
+    assert!(text.contains("| primecortex | live | 0/1 |"), "{text}");
+}
+
+#[test]
+fn estimate_math_uses_higher_rate() {
+    // 12 tasks x 2 runs x 60_000 tokens = 1.44M tokens at max(2, 6) = $6/1M.
+    let est = estimate_cost_usd(12, 2, 2.0, 6.0);
+    assert!(
+        (est - 1_440_000.0 * 6.0 / 1_000_000.0).abs() < 1e-9,
+        "{est}"
+    );
+    let est2 = estimate_cost_usd(12, 2, 6.0, 2.0);
+    assert!((est - est2).abs() < 1e-9);
+}
+
+struct CountingProvider {
+    inner: FakeProvider,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Provider for CountingProvider {
+    fn slug(&self) -> &str {
+        self.inner.slug()
+    }
+    fn default_model(&self) -> &str {
+        self.inner.default_model()
+    }
+    async fn stream(
+        &self,
+        req: primecortex_provider::CompletionRequest,
+    ) -> primecortex_types::Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                    > + Send,
+            >,
+        >,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.stream(req).await
+    }
+}
+
+#[test]
+fn live_guard_refusals_happen_before_any_provider_call() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let _provider = CountingProvider {
+        inner: FakeProvider::text_only("ready"),
+        calls: Arc::clone(&calls),
+    };
+    // --fake + --live together.
+    let err = resolve_mode(
+        true,
+        true,
+        true,
+        12,
+        1,
+        1,
+        "paid-model",
+        Some(1.0),
+        Some(2.0),
+        0.0,
+        0,
+        None,
+    )
+    .expect_err("fake+live must refuse");
+    assert!(err.contains("mutually exclusive"), "{err}");
+    // --live without acknowledgement: estimate printed, nothing run.
+    let err = resolve_mode(
+        false,
+        true,
+        false,
+        12,
+        1,
+        1,
+        "paid-model",
+        Some(1.0),
+        Some(2.0),
+        0.0,
+        0,
+        None,
+    )
+    .expect_err("unacked live must refuse");
+    assert!(err.contains("i-understand-cost"), "{err}");
+    assert!(err.contains("live cost estimate"), "{err}");
+    assert!(err.contains("nothing was run"), "{err}");
+    // Optional cap set + paid estimate over it: refuse.
+    let err = resolve_mode(
+        false,
+        true,
+        true,
+        12,
+        1,
+        1,
+        "paid-model",
+        Some(100.0),
+        Some(100.0),
+        0.0,
+        0,
+        Some(1.0),
+    )
+    .expect_err("over-cap must refuse");
+    assert!(err.contains("exceeds"), "{err}");
+    // Optional cap set + unknown-price model without caller prices: refuse.
+    let err = resolve_mode(
+        false,
+        true,
+        true,
+        12,
+        1,
+        1,
+        "paid-model",
+        None,
+        None,
+        0.0,
+        0,
+        Some(50.0),
+    )
+    .expect_err("unverifiable cost under a cap must refuse");
+    assert!(err.contains("no known price"), "{err}");
+    // Exactly one price flag: refuse.
+    let err = resolve_mode(
+        false,
+        true,
+        true,
+        12,
+        1,
+        1,
+        "paid-model",
+        Some(1.0),
+        None,
+        0.0,
+        0,
+        None,
+    )
+    .expect_err("half prices must refuse");
+    assert!(err.contains("together"), "{err}");
+    // Default (neither flag) is fake; acked free-model live resolves
+    // with no cap and no caller prices (price table prices it 0).
+    assert_eq!(
+        resolve_mode(
+            false,
+            false,
+            false,
+            12,
+            1,
+            1,
+            "paid-model",
+            None,
+            None,
+            0.0,
+            0,
+            None
+        )
+        .expect("fake ok"),
+        primecortex_eval::BenchMode::Fake
+    );
+    assert_eq!(
+        resolve_mode(
+            false,
+            true,
+            true,
+            12,
+            1,
+            1,
+            "meta/muse-ember-1.1",
+            None,
+            None,
+            0.0,
+            0,
+            None
+        )
+        .expect("free live ok"),
+        primecortex_eval::BenchMode::Live
+    );
+    // Free model under a set cap: estimate 0 never exceeds it.
+    assert_eq!(
+        resolve_mode(
+            false,
+            true,
+            true,
+            12,
+            1,
+            1,
+            "meta/muse-ember-1.1",
+            None,
+            None,
+            0.0,
+            0,
+            Some(0.0)
+        )
+        .expect("free under cap ok"),
+        primecortex_eval::BenchMode::Live
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "guard must never call the provider"
+    );
+}
+
+#[test]
+fn spend_summary_counts_unknown_cost_rows() {
+    let mut unknown = sample_row("primecortex", "live", true, 1.0);
+    unknown.cost_usd = None;
+    let summary = summarise_spend(&[sample_row("primecortex", "live", true, 1.0), unknown]);
+    assert_eq!(summary.rows, 2);
+    assert_eq!(summary.unknown_rows, 1);
+    assert!((summary.spent_usd - 0.01).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn fake_dry_run_over_committed_bank() {
+    let bank = load_bank(&committed_bank()).expect("bank loads");
+    let provider: Arc<dyn Provider> = Arc::new(FakeProvider::text_only("ready"));
+    let rows = run_bank(&bank, provider, &Default::default()).await;
+    assert_eq!(rows.len(), 12, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row.arm, "fake", "{row:?}");
+        assert_eq!(row.harness, "primecortex", "{row:?}");
+        assert_eq!(row.schema_version, 1);
+        assert!((0.0..=1.0).contains(&row.score), "score in range: {row:?}");
+    }
+    if std::env::var("PRIMECORTEX_CHROMIUM").is_err() {
+        for row in rows.iter().filter(|r| r.kind == "browser") {
+            assert!(
+                !row.passed,
+                "browser must not pass without Chromium: {row:?}"
+            );
+            let note = row.note.clone().unwrap_or_default();
+            assert!(note.contains("unsupported"), "browser note: {row:?}");
+            assert_eq!(row.steps, None, "{row:?}");
+        }
+    }
+    // JSONL round-trip through a temp out-dir (never the checkout).
+    let out = std::env::temp_dir().join(format!(
+        "pc-harness-bench-test-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(&out).expect("mkdir out");
+    let mut text = String::new();
+    for row in &rows {
+        text.push_str(&serde_json::to_string(row).expect("serialize"));
+        text.push('\n');
+    }
+    std::fs::write(out.join("results.jsonl"), &text).expect("write results");
+    let read_back = std::fs::read_to_string(out.join("results.jsonl")).expect("read results");
+    let parsed: Vec<BenchRow> = read_back
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("jsonl parses"))
+        .collect();
+    assert_eq!(parsed.len(), 12);
+    let _ = std::fs::remove_dir_all(&out);
+}

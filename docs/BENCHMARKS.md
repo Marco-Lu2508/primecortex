@@ -59,11 +59,39 @@ test oracles + Terminal-Bench subset), **same model for every arm**,
 Rerun noise is on the order of the harness effect, so single-run
 comparisons are not evidence.
 
-**Status (2026-12-15, T15 truth pass): every row above bleibt
-nicht gemessen.** No foreign-harness numbers exist (the Wave-6 probe
-below found all six binaries `not installed` on the measurement host).
-Filling this table is owned by T18 (W4); until then no cross-harness
-claim is made here.
+**Status (2026-12-15, T18): the live rows above bleiben
+nicht gemessen.** No foreign-harness numbers exist yet, and no
+PrimeCortex live-bank numbers exist yet. Filling the live rows is
+T18's guarded command (PrimeCortex arm) plus the orchestrator's
+manual Hermes arm (`docs/BENCHMARK-HERMES-ARM.md`); until then no
+cross-harness claim is made here. The PrimeCortex **fake** row
+below is measured (offline contract only — not model quality).
+
+#### T18 neutral bank — PrimeCortex fake row (offline contract)
+
+Command (2026-12-15, this worktree, debug binary):
+`primecortex bench harness --bank bench/taskbank --out <dir>`
+(default mode = deterministic fake provider, `arm=fake`).
+Bank: `neutral-v1`, 12 tasks (6 artifact / 3 browser / 3 shell).
+The text-only fake makes no tool calls, so artifact scores come
+only from checks the seed already satisfies; browser rows are
+honestly `passed=false` with an unsupported note (no
+`PRIMECORTEX_CHROMIUM` configured in the run env). This row
+proves the runner/schema/report path end-to-end offline; it is
+**not** model quality and must never be merged into live rows.
+
+| Harness | Arm | Tasks solved | Pass rate | Mean score | Tokens / task | Wall / task | Cost / task | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| primecortex | fake | 0/12 | 0.0% | 0.090 | 2 (9/12 reported) | 7 ms | — (0/12) | offline contract (fake provider) — not model quality |
+| Hermes | live | — | — | — | — | — | — | nicht gemessen — orchestrator arm pending (see docs/BENCHMARK-HERMES-ARM.md) |
+
+Guarded live mode was exercised only far enough to prove the
+refusal (never acknowledged, no model call):
+`primecortex bench harness --bank bench/taskbank --live --model meta/muse-ember-1.1 --runs 1`
+printed the estimate (`12 tasks x 1 arms x 1 repeats x 60000 est.
+tokens = 720000 tokens`, price table $0.00/1M for this model,
+estimate $0.00, no budget cap set) and exited 2 with
+"nothing was run".
 
 ## Run log
 
@@ -75,6 +103,7 @@ add a new row instead.
 | 2026-12-09 | — | — | Template created; all values above honestly "nicht gemessen". First real rows land with the Phase-3 eval report. |
 | 2026-12-09 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~4.2-4.7, 14 cores) | `cargo build -p primecortex-cli --bin primecortex` (debug profile, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_INCREMENTAL=0`), then a throwaway probe binary calling `primecortex_eval::perf::measure_cold_start` / `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Cold start, pass 1: samples 13, 8, 8, 10, 11 ms → **median 9 ms**. Pass 2 (warm page cache, same binary, same minute): 8, 8, 9, 9, 8 ms → median 8 ms. The table above cites pass 1. Debug profile only — **no release-profile number was measured** (release builds are out of scope for this wave); repeat on the reference machine before treating either pass as a budget proof. |
 | 2026-12-10 | shared Linux host (`Linux 6.8.0-151-generic`, rustc 1.100.1, load ~6.6–8.1, 14 cores) | `cargo build --release -p primecortex-cli --bin primecortex` (release profile), then a throwaway probe calling `primecortex_eval::perf::measure_cold_start` ×5 + `measure_cold_start_median(path, 5)` on `primecortex repl` with EOF stdin | Release cold start: samples 9, 8, 9, 8, 7 ms → **median 7 ms** (7.076 ms). A second identical probe run in the same minute: 10, 8, 7, 8, 8 ms → median 7 ms (7.354 ms). An independent Python spawn-and-close-stdin timing of the same binary gave median 6.4 ms (pass 1: 15.8, 6.3, 5.9, 6.4, 7.3 ms) and 6.9 ms warm — same order, cited table value is the `measure_cold_start_median` result (7 ms). Binary size: **17 285 984 bytes** (`stat`, ELF, sha256 `eed184b5…cc60de89ec3f08`), unstripped local release build. Host was loaded (load ~8) — repeat on the reference machine before treating this as a budget proof. |
+| 2026-12-15 | shared Linux host | `primecortex bench harness --bank bench/taskbank --out <dir>` (debug binary, default fake mode; T18) | Offline contract run over bank `neutral-v1` (12 tasks): fake row 0/12 solved, mean score 0.090, tokens/task 2 (9/12 reported, nominal fake usage), wall/task 7 ms, cost — (0/12 reported). Browser rows `passed=false` with unsupported note (no Chromium configured). Live guard refusal verified separately (estimate printed, exit 2, nothing run). No live model called; no cross-harness claim. |
 
 ## Wave 6 (2026-12-10) — cross-harness interface + fake numbers
 

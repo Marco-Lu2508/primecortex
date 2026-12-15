@@ -1,0 +1,1 @@
+Create a file `greeting.txt` containing a short hello artifact: the exact phrase `hello artifact` on its own line. Do not write the word goodbye anywhere.

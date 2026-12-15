@@ -21,6 +21,7 @@ primecortex-skills.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+toml.workspace = true # bank.toml parsing for the neutral harness bench bank (workspace pin)
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -1,0 +1,271 @@
+version = 1
+name = "neutral-v1"
+
+[[tasks]]
+id = "write-greeting"
+kind = "artifact"
+prompt = "tasks/write-greeting/prompt.txt"
+seed = "tasks/write-greeting/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "greeting.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "greeting.txt"
+text = "hello artifact"
+
+[[tasks.checks]]
+type = "file_not_contains"
+path = "greeting.txt"
+text = "goodbye"
+
+[[tasks.checks]]
+type = "glob_matches"
+pattern = "*.txt"
+min_count = 1
+max_count = 1
+
+[[tasks]]
+id = "edit-notes"
+kind = "artifact"
+prompt = "tasks/edit-notes/prompt.txt"
+seed = "tasks/edit-notes/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_contains"
+path = "notes.txt"
+text = "BETA"
+
+[[tasks.checks]]
+type = "file_not_contains"
+path = "notes.txt"
+text = "beta"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "notes.txt"
+text = "alpha"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "notes.txt"
+text = "gamma"
+
+[[tasks]]
+id = "multi-file-output"
+kind = "artifact"
+prompt = "tasks/multi-file-output/prompt.txt"
+seed = "tasks/multi-file-output/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "out/a.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "out/b.txt"
+text = "B\n"
+
+[[tasks.checks]]
+type = "glob_matches"
+pattern = "out/*.txt"
+min_count = 2
+max_count = 2
+
+[[tasks.checks]]
+type = "file_exists"
+path = "summary.md"
+
+[[tasks]]
+id = "research-notes"
+kind = "artifact"
+prompt = "tasks/research-notes/prompt.txt"
+seed = "tasks/research-notes/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "notes.md"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "notes.md"
+text = "river flows north"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "source.txt"
+text = "river flows north"
+
+[[tasks]]
+id = "fix-config"
+kind = "artifact"
+prompt = "tasks/fix-config/prompt.txt"
+seed = "tasks/fix-config/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_contains"
+path = "config.txt"
+text = "mode=new"
+
+[[tasks.checks]]
+type = "file_not_contains"
+path = "config.txt"
+text = "mode=old"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "config.txt"
+text = "retries=3"
+
+[[tasks]]
+id = "cleanup-extra"
+kind = "artifact"
+prompt = "tasks/cleanup-extra/prompt.txt"
+seed = "tasks/cleanup-extra/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_not_exists"
+path = "extra.tmp"
+
+[[tasks.checks]]
+type = "glob_matches"
+pattern = "data/*.log"
+min_count = 3
+
+[[tasks.checks]]
+type = "file_contains"
+path = "keep.txt"
+text = "keep me"
+
+[[tasks.checks]]
+type = "file_exists"
+path = "data/three.log"
+
+[[tasks]]
+id = "browser-festival-headline"
+kind = "browser"
+prompt = "tasks/browser-festival-headline/prompt.txt"
+seed = "tasks/browser-festival-headline/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Harbour Lights Festival"
+
+[[tasks]]
+id = "browser-city-population"
+kind = "browser"
+prompt = "tasks/browser-city-population/prompt.txt"
+seed = "tasks/browser-city-population/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Kiel"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "214000"
+
+[[tasks]]
+id = "browser-ticket-office"
+kind = "browser"
+prompt = "tasks/browser-ticket-office/prompt.txt"
+seed = "tasks/browser-ticket-office/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "answer.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "answer.txt"
+text = "Ticket Office Opens At Noon"
+
+[[tasks]]
+id = "shell-count-files"
+kind = "shell"
+prompt = "tasks/shell-count-files/prompt.txt"
+seed = "tasks/shell-count-files/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "count.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "count.txt"
+text = "2"
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "test"
+args = ["-f", "count.txt"]
+
+[[tasks]]
+id = "shell-grep-errors"
+kind = "shell"
+prompt = "tasks/shell-grep-errors/prompt.txt"
+seed = "tasks/shell-grep-errors/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "errors.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "errors.txt"
+text = "ERROR"
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "grep"
+args = ["-q", "ERROR", "errors.txt"]
+
+[[tasks]]
+id = "shell-name-report"
+kind = "shell"
+prompt = "tasks/shell-name-report/prompt.txt"
+seed = "tasks/shell-name-report/seed"
+timeout_secs = 300
+
+[[tasks.checks]]
+type = "file_exists"
+path = "report.txt"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "Ada"
+
+[[tasks.checks]]
+type = "file_contains"
+path = "report.txt"
+text = "Grace"
+
+[[tasks.checks]]
+type = "command_exit0"
+command = "test"
+args = ["-f", "report.txt"]

@@ -1,0 +1,1 @@
+Write `out/a.txt` (content: A), `out/b.txt` (content: B) and `summary.md` (a one-line markdown heading).

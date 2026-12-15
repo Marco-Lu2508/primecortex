@@ -94,6 +94,25 @@ pub(crate) struct Flags {
     /// Cross-harness probe for `bench` (`--external`): report foreign
     /// binaries as installed/not-installed (never spawns them here).
     pub(crate) external: bool,
+    /// Neutral bench bank directory (`bench harness --bank DIR`).
+    pub(crate) bank: Option<String>,
+    /// Guarded live bench mode (`bench harness --live`); refused
+    /// without the explicit acknowledgement flag (see
+    /// `primecortex_eval::harness_bench::resolve_mode`).
+    pub(crate) live: bool,
+    /// Live-mode acknowledgement (`--i-understand-cost`).
+    pub(crate) i_understand_cost: bool,
+    /// Repetitions per task (`bench harness --runs N`).
+    pub(crate) runs: Option<usize>,
+    /// Optional live budget cap in USD (`--budget-usd`); unset =
+    /// no cap (env `PRIMECORTEX_BENCH_BUDGET_USD` overrides).
+    pub(crate) budget_usd: Option<f64>,
+    /// Caller live prices (`--price-input-per-1m` /
+    /// `--price-output-per-1m`); override the per-model price table.
+    pub(crate) price_input_per_1m: Option<f64>,
+    pub(crate) price_output_per_1m: Option<f64>,
+    /// Spend ledger path (`bench harness --spend-file PATH`).
+    pub(crate) spend_file: Option<String>,
     /// Probe-only `bench` (`--probe-only`): report foreign harnesses
     /// as installed/not-installed and exit 0 — no fake scenarios run.
     pub(crate) probe_only: bool,
@@ -310,6 +329,32 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             "--learning" => flags.learning = true,
             "--force" => flags.force = true,
             "--external" => flags.external = true,
+            "--live" => flags.live = true,
+            "--i-understand-cost" => flags.i_understand_cost = true,
+            "--bank" => {
+                i += 1;
+                flags.bank = args.get(i).cloned();
+            }
+            "--runs" => {
+                i += 1;
+                flags.runs = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--budget-usd" => {
+                i += 1;
+                flags.budget_usd = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--price-input-per-1m" => {
+                i += 1;
+                flags.price_input_per_1m = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--price-output-per-1m" => {
+                i += 1;
+                flags.price_output_per_1m = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--spend-file" => {
+                i += 1;
+                flags.spend_file = args.get(i).cloned();
+            }
             "--probe-only" => flags.probe_only = true,
             "--approve-all" => flags.approve_all = true,
             "--auto-review" => flags.auto_review = true,
@@ -436,6 +481,18 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.file = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--daemon-heartbeat=") {
                     flags.daemon_heartbeats.push(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--bank=") {
+                    flags.bank = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--runs=") {
+                    flags.runs = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--budget-usd=") {
+                    flags.budget_usd = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--price-input-per-1m=") {
+                    flags.price_input_per_1m = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--price-output-per-1m=") {
+                    flags.price_output_per_1m = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--spend-file=") {
+                    flags.spend_file = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--heartbeat=") {
                     match v.parse::<u64>() {
                         Ok(n) => flags.heartbeat = Some(n),
