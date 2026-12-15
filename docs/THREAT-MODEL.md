@@ -85,6 +85,12 @@ where isolation is policy-only, it says so.
   need approval via `browser.open_profile` and are confined to named
   profiles (`1–64` chars of `[A-Za-z0-9_-]`) under the data dir's
   `browser-profiles/` folder; `browser.open` stays ephemeral-only.
+  Chromium's own sandbox is never disabled automatically:
+  `--no-sandbox` is passed only as root or on the explicit
+  `PRIMECORTEX_CHROMIUM_NO_SANDBOX=1` opt-in (containers whose
+  user-namespace setup blocks the sandbox, where the container
+  itself is the boundary); launch and `doctor` diagnostics explain
+  this when Chromium dies with `No usable sandbox`.
 
 ### Browser consent banners — reported, never auto-accepted
 
