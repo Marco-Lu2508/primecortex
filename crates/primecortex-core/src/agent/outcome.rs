@@ -1,0 +1,454 @@
+//! [`TurnOutcome`]: the result record of one agent turn.
+
+use std::sync::Arc;
+
+use super::*;
+
+/// Shared observer handle.
+pub type SharedTurnObserver = Arc<dyn TurnObserver>;
+
+/// Result of one user turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnOutcome {
+    /// Full assistant text produced this turn.
+    pub text: String,
+    /// Tool calls executed this turn (names, in order).
+    pub tools_run: Vec<String>,
+    /// Model/tool rounds consumed.
+    pub steps: usize,
+    /// Whether the turn ended because the model stopped cleanly.
+    pub finished_cleanly: bool,
+    /// Token usage reported by the provider during this turn (summed
+    /// across model rounds; zero when the provider reports none).
+    pub usage: Usage,
+    /// Whether the turn ended early because the caller's cancellation
+    /// token fired. `finished_cleanly` is `false` in that case; hosts
+    /// map this to ACP `stopReason: "cancelled"`.
+    pub cancelled: bool,
+    /// Self-Refine rounds actually run after the initial answer
+    /// (`0` when disabled or when the first feedback was final).
+    pub self_refine_rounds: usize,
+    /// Whether the turn ended as a quiet stop: normal end without
+    /// error/cancellation, but empty/whitespace-only text and no
+    /// executed tool calls (see [`is_quiet_stop`]).
+    /// `finished_cleanly` is `false` whenever this is `true`, so
+    /// reflect/ExpeL pool the turn as failure, never success.
+    pub quiet_stop: bool,
+    /// Whether the loop guard aborted the turn after
+    /// [`LOOP_GUARD_ABORT_AT`] identical (tool, arguments) calls.
+    /// `finished_cleanly` is `false` in that case.
+    pub loop_guard_stopped: bool,
+    /// Whether progress-based stall detection aborted the turn
+    /// (Masterplan 2.6) after a replan nudge produced no further
+    /// progress. `finished_cleanly` is `false` in that case and
+    /// `stop_reason()` returns `"stall_aborted"`.
+    pub stall_aborted: bool,
+    /// Shadow mode only (Opus Runde 3): stall detection WOULD have
+    /// sent its single replan nudge at some step of this turn.
+    /// Always `false` in active mode, where the real nudge is
+    /// visible in the transcript / `on_stall_detected`.
+    pub stall_would_nudge: bool,
+    /// Shadow mode only (Opus Runde 3): stall detection WOULD have
+    /// aborted this turn. A turn with `stall_would_abort == true`
+    /// that still finishes (verified-)successfully is a measured
+    /// false abort — the denominator/numerator pair for the
+    /// ≤2%-false-abort proof gate. Always `false` in active mode
+    /// (see `stall_aborted`).
+    pub stall_would_abort: bool,
+}
+
+impl TurnOutcome {
+    /// ACP-style stop reason label for this outcome.
+    #[must_use]
+    pub fn stop_reason(&self) -> &'static str {
+        if self.cancelled {
+            "cancelled"
+        } else if self.loop_guard_stopped {
+            "loop_guard"
+        } else if self.stall_aborted {
+            "stall_aborted"
+        } else if self.quiet_stop {
+            "quiet_stop"
+        } else if self.finished_cleanly {
+            "end_turn"
+        } else {
+            "max_turn_requests"
+        }
+    }
+}
+
+/// The whole post-turn learning pass over owned/cloned handles (runs
+/// inline by default, or in the `reflect_async` spawn). Best effort
+/// throughout: every step swallows its errors — learning is never
+/// control flow and must never fail or delay the returned outcome
+/// beyond this pass itself. Cancelled turns never reach here (the
+/// caller early-returns), and this fn re-checks defensively.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_learning_after_turn(
+    reflections_store: Option<Arc<crate::session_store::SessionStore>>,
+    reflector_provider: Option<Arc<dyn Provider>>,
+    reflector_effort: String,
+    profile_store: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    profile_counter: Arc<std::sync::Mutex<usize>>,
+    profile_interval: usize,
+    session_id: String,
+    cwd: String,
+    signal: crate::reflect::TurnSignal,
+    history: Vec<Message>,
+    injected_ids: Vec<String>,
+    active_playbook_ids: Vec<String>,
+    rendered_lessons: Vec<RenderedLesson>,
+    lesson_call_log: Vec<String>,
+    lesson_store_mode: LessonStoreMode,
+    costly_success_p50_override: Option<usize>,
+    tool_defs_mutates: std::collections::HashMap<String, bool>,
+) {
+    if signal.cancelled {
+        return;
+    }
+    let mut signal = signal;
+    // Costly-success gate (pc12): only a verified success can be
+    // costly, and only then is the (bounded) store-history scan for
+    // the task-class p50 worth doing. The effective label keeps
+    // costly successes success-classified — marked via the
+    // `costly_success` reflection trigger, NEVER pooled as failure.
+    // Frozen p50 (Opus Runde 3): a configured override replaces the
+    // history-derived median outright — the history scan is not
+    // even run when the override is set.
+    if signal.verified_success() {
+        if costly_success_p50_override.is_none() && signal.task_p50_steps.is_none() {
+            signal.task_p50_steps = historical_task_p50_steps(
+                reflections_store.as_deref(),
+                &session_id,
+                &history,
+                &cwd,
+            );
+        }
+        signal.task_p50_steps =
+            resolve_costly_p50(costly_success_p50_override, signal.task_p50_steps);
+    }
+    let costly_reasons = crate::reflect::costly_success_reasons(&signal);
+    let label = if costly_reasons.is_empty() {
+        signal.label()
+    } else {
+        "success"
+    };
+    // Reflection ONLY on real signal — a normal clean turn (even a
+    // verified success) makes no Reviewer call. A user correction
+    // opening a NON-costly success turn still downgrades the label
+    // for the reflection text (the user just told us the previous
+    // approach was wrong); a costly success keeps its honest
+    // success classification and is marked by its trigger instead.
+    if crate::reflect::reflection_needed(&signal)
+        && let Some(store) = &reflections_store
+    {
+        let provider = match &reflector_provider {
+            Some(p) => Arc::clone(p),
+            None => Arc::new(primecortex_provider::fake::FakeProvider::text_only(
+                "review the turn; repeat what worked.",
+            )),
+        };
+        let reflector = crate::reflect::Reflector::new(provider)
+            .with_reasoning_effort(reflector_effort.clone());
+        // pc16 write path: a costly-success reflection distils into a
+        // scoped lesson (verified episodes only — costly reasons
+        // imply `verified_success`; the write helper re-checks, and
+        // test/verifier-touching episodes are refused there).
+        let mut distilled_lesson_text: Option<String> = None;
+        if !costly_reasons.is_empty() {
+            if let Ok(reflection) = reflector
+                .reflect_costly_success_on_turn(
+                    store,
+                    &session_id,
+                    &costly_reasons,
+                    &history,
+                    Vec::new(),
+                )
+                .await
+            {
+                distilled_lesson_text = Some(reflection.text);
+            }
+        } else {
+            let outcome = if signal.user_correction && label == "success" {
+                "failure"
+            } else {
+                label
+            };
+            let _ = reflector
+                .reflect_on_turn(store, &session_id, outcome, &history, Vec::new())
+                .await;
+        }
+        if let Some(text) = &distilled_lesson_text {
+            write_distilled_lesson(
+                profile_store.as_ref(),
+                lesson_store_mode,
+                &session_id,
+                &cwd,
+                &history,
+                &signal,
+                text,
+            );
+        }
+    }
+    // MemRL second half: reward/penalise the recall ids injected at
+    // turn start (1.0 for a clean turn without tool errors, else 0).
+    if !injected_ids.is_empty()
+        && let Some(store) = &profile_store
+        && let Ok(guard) = store.lock()
+    {
+        let reward = if signal.finished_cleanly && !signal.tool_errors {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        for id in &injected_ids {
+            let _ = guard.record_memory_outcome(id, reward);
+        }
+    }
+    // Playbook attribution for the bullets rendered this turn.
+    attribute_playbook_outcome(profile_store.as_ref(), &active_playbook_ids, label);
+    // pc16 lesson attribution: exactly the lessons rendered this
+    // turn, strict action-predicate followed proxy, verified-success
+    // as task_passed (see `attribute_rendered_lessons`).
+    attribute_rendered_lessons(
+        profile_store.as_ref(),
+        lesson_store_mode,
+        &rendered_lessons,
+        &lesson_call_log,
+        &signal,
+    );
+    extract_profile_after_turn(
+        profile_store.as_ref(),
+        reflector_provider.as_ref(),
+        &reflector_effort,
+        &profile_counter,
+        profile_interval,
+        &history,
+        signal.finished_cleanly,
+    )
+    .await;
+    expel_and_curate_after_turn(profile_store.as_ref(), &history, &cwd, label, &signal).await;
+    // pc27 sub-trajectory mining: runs on EVERY label (a failed or
+    // neutral episode may still hold a verified fail→fix→pass
+    // segment). It never relabels the turn: `label` above (and the
+    // pool write inside `expel_and_curate_after_turn`) stay
+    // untouched — no success pooling from a sub-pass. Cancelled
+    // turns never reach here (`signal.cancelled` returned early).
+    let segments = mine_sub_trajectories(&history, &cwd, &tool_defs_mutates);
+    let written_sub = write_sub_trajectory_lessons(
+        profile_store.as_ref(),
+        lesson_store_mode,
+        &session_id,
+        &cwd,
+        &history,
+        &segments,
+    );
+    if written_sub > 0 {
+        eprintln!(
+            "primecortex: sub-trajectory lessons mined: {written_sub} \
+             (session {session_id}, episode label remains {label})"
+        );
+    }
+    // pc27 coverage floor: ≥5 failed checks in this turn's family
+    // (the expel task slug), nothing mined, and no sub-lesson
+    // stored for the slug — warn once per qualifying turn.
+    let failed_checks = subtraj_failed_check_count(&history);
+    if failed_checks >= SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS && written_sub == 0 {
+        let slug = expel_task_slug(&history, &cwd);
+        let stored_sub = profile_store
+            .as_ref()
+            .and_then(|store| store.lock().ok())
+            .map(|guard| {
+                guard
+                    .lessons_for_scope("lesson-probe.rs")
+                    .map(|hits| {
+                        hits.iter()
+                            .filter(|l| {
+                                l.provenance.sub_trajectory
+                                    && l.provenance.source_session == session_id
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        if subtraj_coverage_note(failed_checks, written_sub, stored_sub) {
+            eprintln!(
+                "primecortex: WARN sub-trajectory coverage floor: task family \
+                 {slug} had {failed_checks} failed check(s) this turn and mined \
+                 0 verified sub-lessons (floor {SUB_TRAJECTORY_COVERAGE_MIN_ATTEMPTS} attempts)"
+            );
+        }
+    }
+}
+
+/// Playbook counter attribution: verified-success turns bump
+/// `helpful`, failure turns bump `harmful`, neutral turns touch
+/// nothing — for exactly the bullet ids rendered this turn. Uses
+/// the existing store upsert (`save_playbook_entry` re-renders the
+/// counters into the entry text) because the memory crate exposes
+/// no dedicated outcome API yet; best effort, errors swallowed.
+pub(super) fn attribute_playbook_outcome(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    active_ids: &[String],
+    label: &str,
+) {
+    let bump_helpful = label == "success";
+    if active_ids.is_empty() || !(bump_helpful || label == "failure") {
+        return;
+    }
+    let Some(store) = profile_store else {
+        return;
+    };
+    let Ok(guard) = store.lock() else {
+        return;
+    };
+    let Ok(entries) = primecortex_memory::load_playbook(&guard) else {
+        return;
+    };
+    let now = chrono::Utc::now().timestamp();
+    for id in active_ids {
+        if let Some(mut entry) = entries.iter().find(|e| &e.id == id).cloned() {
+            if bump_helpful {
+                entry.helpful += 1;
+            } else {
+                entry.harmful += 1;
+            }
+            entry.updated_at = now;
+            let _ = primecortex_memory::save_playbook_entry(&guard, &entry);
+        }
+    }
+}
+
+/// Post-turn profile extraction (best effort, never fails the turn):
+/// Hermes-style nudge — every Nth completed turn
+/// (`profile_nudge_interval`, default 10; `0` = every turn),
+/// failure turns ALWAYS extract. Loads the top related existing
+/// facts for dedup, extracts via the Reviewer provider,
+/// persists ADD-only (see [`crate::profile`]).
+async fn extract_profile_after_turn(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    provider: Option<&Arc<dyn Provider>>,
+    reasoning_effort: &str,
+    counter: &std::sync::Mutex<usize>,
+    interval_cfg: usize,
+    history: &[Message],
+    finished_cleanly: bool,
+) {
+    let (Some(store), Some(provider)) = (profile_store, provider) else {
+        return;
+    };
+    // `Mutex<MemoryStore>`: the store holds its state behind a
+    // lock, so the raw store cannot sit in an `Arc` on the shared
+    // Agent. Lock briefly per call below; a poisoned lock skips
+    // extraction (best effort, never fails the turn).
+    // NOTE: no FakeProvider fallback here (unlike reflection):
+    // without a configured Reviewer there is no model call at all —
+    // in fake mode the CLI still wires the deterministic fake as
+    // Reviewer, whose non-JSON reply parses to nothing.
+    let interval = interval_cfg.min(1_000);
+    let should_run = if !finished_cleanly || interval == 0 {
+        true
+    } else if let Ok(mut count) = counter.lock() {
+        *count += 1;
+        if *count >= interval {
+            *count = 0;
+            true
+        } else {
+            false
+        }
+    } else {
+        true // poisoned counter: extract rather than silently skip
+    };
+    if !should_run {
+        return;
+    }
+    // Transcript tail first: keys the FTS dedup context. The store
+    // lock is NOT held across the provider await (the guard is not
+    // `Send`): recall → drop → extract → lock again only to persist.
+    // A concurrent turn may interleave; ADD-only + dedup-at-persist
+    // keeps that safe.
+    let tail = crate::profile::transcript_tail(history);
+    let existing = {
+        let Ok(guard) = store.lock() else {
+            return; // poisoned store lock: skip, never fail the turn
+        };
+        crate::profile::related_profile_context(&guard, &tail)
+    };
+    let extractor = crate::profile::ProfileExtractor::new(Arc::clone(provider))
+        .with_reasoning_effort(reasoning_effort.to_owned());
+    let facts = extractor.extract(&tail, &existing).await;
+    if !facts.is_empty()
+        && let Ok(guard) = store.lock()
+    {
+        let _ = crate::profile::persist_profile_facts(&guard, &facts);
+    }
+}
+
+/// ExpeL pool + ACE curator after a non-cancelled turn (best effort,
+/// deterministic, never fails the turn):
+///
+/// - **ExpeL pool**: only `success`/`failure` labels pool (via
+///   `primecortex_memory::expel::pool_add_with_signature`, slug tag
+///   plus state-signature tags) with a compact lesson summary
+///   derived from the turn itself — no provider call, so a
+///   fake/scripted provider can never inject junk pool material.
+///   Neutral turns (the normal clean chat case) are NOT pooled as
+///   success or failure. When the pool for this task then holds
+///   both sides, ONE deterministic insight is persisted (deduped).
+/// - **ACE curator**: runs regardless of label when the stored
+///   playbook reports `needs_refine`, with candidates from the
+///   deterministic `distill_lessons` fallback (`provider = None`).
+///
+/// Requires `profile_store`; without it this is a no-op — also what
+/// `PRIMECORTEX_LEARNING=0` produces at attach time. The store lock
+/// is never held across an await.
+async fn expel_and_curate_after_turn(
+    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    history: &[Message],
+    cwd: &str,
+    label: &str,
+    signal: &crate::reflect::TurnSignal,
+) {
+    let Some(store) = profile_store else {
+        return;
+    };
+    let pool_success: Option<bool> = match label {
+        "success" => Some(true),
+        "failure" => Some(false),
+        _ => None, // neutral: never pooled
+    };
+    if let Some(success) = pool_success {
+        // Slug stays the pair-comparison key (fallback); the state
+        // signature (repo / touched paths / error class) rides along
+        // as `sig-…` tags so future turns retrieve this episode by
+        // situation — at turn start and on tool error — not by slug.
+        let task = expel_task_slug(history, cwd);
+        let summary = expel_turn_summary(history, label);
+        let signature = state_signature_for_turn(history, cwd, signal);
+        if let Ok(guard) = store.lock()
+            && primecortex_memory::expel::pool_add_with_signature(
+                &guard, &task, summary, success, &signature,
+            )
+            .is_ok()
+        {
+            maybe_add_expel_insight(&guard, &task);
+        }
+    }
+    let needs = {
+        let Ok(guard) = store.lock() else {
+            return;
+        };
+        primecortex_memory::load_playbook(&guard)
+            .map(|entries| primecortex_memory::needs_refine(&entries))
+            .unwrap_or(false)
+    };
+    if !needs {
+        return;
+    }
+    let tail = crate::profile::transcript_tail(history);
+    let candidates = primecortex_memory::distill_lessons(&tail, label, None).await;
+    if let Ok(guard) = store.lock() {
+        let _ = primecortex_memory::curator_cycle(&guard, &candidates);
+    }
+}
