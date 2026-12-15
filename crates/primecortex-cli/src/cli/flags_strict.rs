@@ -73,6 +73,7 @@ const BOOL_FLAGS: &[&str] = &[
     "context",
     "allow-any-sender",
     "i-understand-remote-exec",
+    "insecure-no-auth",
     "learning",
     "help",
 ];
