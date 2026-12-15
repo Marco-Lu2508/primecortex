@@ -168,7 +168,7 @@ pub(crate) async fn token_gate(
     // 1. Single-use scoped WebSocket ticket (minted from an already
     //    authenticated session via POST /api/ws-ticket or /api/live/ticket).
     //    The legacy global `?token=` query credential is gone.
-    if super::ratelimit::consume_ws_ticket(&state, req.uri()) {
+    if super::ratelimit::consume_ws_ticket(&state, req.uri()).await {
         return next.run(req).await;
     }
     // 2. Bearer / X-PrimeCortex-Token header (if PRIMECORTEX_WEB_TOKEN is configured)

@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { activeSplitBrowserSurface, scheduleSplitBrowserResize, sendSplitBrowserWs, showAgentCursor } from "./split-browser-a.js";
+import { ticketedWsUrl } from "./api.js";
 import { $, activeSplitTab, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserLaunching, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserLaunching, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
 
 // GPU-accelerated 60-FPS Binary JPEG Screencast renderer (drops stale frames during decode -> zero backlog!)
@@ -72,11 +73,15 @@ function applySplitBrowserFrame(frame) {
   }
 }
 
-function connectSplitBrowserWs(id) {
+async function connectSplitBrowserWs(id) {
   if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} setSplitBrowserWs(null); }
   if (!id) return;
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/api/browser/ws/${encodeURIComponent(id)}`);
+  // Fresh single-use ticket per (re)connect (api.js helper).
+  let url;
+  try {
+    url = await ticketedWsUrl("browser", `/api/browser/ws/${encodeURIComponent(id)}`);
+  } catch (e) { return; }
+  const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
   setSplitBrowserWs(ws);
   ws.onopen = () => scheduleSplitBrowserResize();

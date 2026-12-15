@@ -10,6 +10,7 @@ pub mod security_limits;
 pub mod security_privileged;
 pub mod turn_watchdog;
 pub mod ui_assets;
+pub mod ws_tickets;
 
 /// Serializes tests that mutate process env vars (async mutex:
 /// held across awaits in the watchdog scenarios).

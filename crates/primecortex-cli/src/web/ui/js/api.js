@@ -11,3 +11,32 @@ export async function apiFetch(input, init) {
     : init;
   return window.fetch(input, opts);
 }
+
+// Mint a single-use scoped WebSocket ticket right before connecting
+// (T8A removed the global `?token=` credential; `ticket=` tickets
+// are bound to one surface and expire after 60s). `live` tickets
+// come from their own endpoint with the same ticket shape.
+// Returns the ticket string; throws when the mint fails so callers
+// skip the connect instead of opening an unauthenticated socket.
+export async function wsTicket(scope) {
+  const res = scope === "live"
+    ? await apiFetch("/api/live/ticket", { method: "POST" })
+    : await apiFetch("/api/ws-ticket", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope }),
+      });
+  if (!res.ok) throw new Error(`ws ticket mint failed (${res.status})`);
+  const d = await res.json();
+  if (!d.ticket) throw new Error("ws ticket mint returned no ticket");
+  return d.ticket;
+}
+
+// Full ws(s) URL for an API path with a freshly minted ticket
+// attached. Every (re)connect must call this again — tickets are
+// single-use.
+export async function ticketedWsUrl(scope, path) {
+  const ticket = await wsTicket(scope);
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${location.host}${path}?ticket=${encodeURIComponent(ticket)}`;
+}

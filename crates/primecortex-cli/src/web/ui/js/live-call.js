@@ -1,5 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
-import { apiFetch } from "./api.js";
+import { apiFetch, ticketedWsUrl } from "./api.js";
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { $, currentId, transcript } from "./state.js";
@@ -166,13 +166,12 @@ import { $, currentId, transcript } from "./state.js";
     setStatus("Verbinde…", "#eab308");
     try {
       const params = await resolveEffectiveLiveParams();
-      const tr = await apiFetch("/api/live/ticket", { method: "POST" });
-      const td = tr.ok ? await tr.json() : {};
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const qs = new URLSearchParams();
-      if (td.ticket) qs.set("ticket", td.ticket);
-      if (currentId) qs.set("session_id", currentId);
-      liveWs = new WebSocket(`${proto}//${location.host}/api/live/ws?${qs.toString()}`);
+      // Fresh single-use live ticket per connect (api.js helper,
+      // via POST /api/live/ticket).
+      const wsUrl = await ticketedWsUrl("live", "/api/live/ws");
+      liveWs = new WebSocket(
+        currentId ? `${wsUrl}&session_id=${encodeURIComponent(currentId)}` : wsUrl,
+      );
 
       audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
       micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
