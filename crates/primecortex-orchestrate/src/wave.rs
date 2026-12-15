@@ -558,7 +558,7 @@ mod tests {
         );
         let summary = &outcomes[0].summary;
         assert!(
-            summary.contains("requires approval but none was granted"),
+            summary.contains("denied: no interactive approver in this run (headless)"),
             "gate denial must decide the inner call: {summary}"
         );
         assert!(

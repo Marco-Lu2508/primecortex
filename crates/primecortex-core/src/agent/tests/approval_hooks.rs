@@ -210,7 +210,14 @@ async fn no_approver_denies_gated_tool() {
             is_error, content, ..
         } => {
             assert!(is_error);
-            assert!(content.to_string().contains("not approved"), "{content}");
+            // No approver wired: the headless denial text (T25
+            // item 2), not a generic not-approved error.
+            assert!(
+                content
+                    .to_string()
+                    .contains("denied: no interactive approver in this run (headless)"),
+                "{content}"
+            );
         }
         other => panic!("expected tool result, got {other:?}"),
     }
@@ -512,7 +519,10 @@ async fn hook_require_approval_forces_human_gate() {
         .iter()
         .map(|m| serde_json::to_string(m).unwrap_or_default())
         .collect::<String>();
-    assert!(joined.contains("was not approved"), "{joined}");
+    assert!(
+        joined.contains("denied: no interactive approver in this run (headless)"),
+        "{joined}"
+    );
 }
 
 #[tokio::test]
