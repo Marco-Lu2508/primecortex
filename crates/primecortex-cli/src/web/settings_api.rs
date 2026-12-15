@@ -191,7 +191,10 @@ const THEME_PRESETS: &[(&str, &str)] = &[
 const ACCENT_COLORS: &[&str] = &["emerald", "cobalt", "violet", "rose"];
 
 fn preset_scheme(slug: &str) -> Option<&'static str> {
-    THEME_PRESETS.iter().find(|(s, _)| *s == slug).map(|(_, sc)| *sc)
+    THEME_PRESETS
+        .iter()
+        .find(|(s, _)| *s == slug)
+        .map(|(_, sc)| *sc)
 }
 
 fn default_preset_for_mode(mode: &str) -> &'static str {
@@ -518,7 +521,8 @@ mod tests {
     fn legacy_theme_fields_migrate_on_load() {
         // Pre-unification file: mode under `theme`, no preset field,
         // and the old single-valued "amber" accent (= no override).
-        let tmp = std::env::temp_dir().join(format!("pc-app-settings-legacy-{}", uuid::Uuid::new_v4()));
+        let tmp =
+            std::env::temp_dir().join(format!("pc-app-settings-legacy-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).expect("mkdir");
         std::fs::write(
             tmp.join(APP_SETTINGS_FILE),
