@@ -3,3 +3,7 @@ target/
 *.sqlite*
 *.log
 /data/
+workspaces/
+workspace-ops/
+workspace-dev/
+dist/
