@@ -857,3 +857,67 @@ async fn no_skill_registry_no_skills_section() {
         "no registry -> no skill text: {system} | {messages}"
     );
 }
+
+#[tokio::test]
+async fn context_files_are_frozen_per_session_until_reload_or_new_session() {
+    // Item 7: context files load once per (session, cwd); a
+    // mid-session edit does not bust the prompt. A new session id
+    // or an explicit reload picks the edit up.
+    let ws = temp_dir("ctx-frozen");
+    std::fs::write(ws.join("AGENTS.md"), "AGENTS-V1-MARKER").expect("agents v1");
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Arc::new(CapSys(captured.clone())),
+        registry(),
+        AgentConfig::default(),
+    );
+    let cwd = ws.to_string_lossy().into_owned();
+    let make_ctx = |session: &str| ToolContext {
+        cwd: cwd.clone(),
+        session_id: session.to_owned(),
+    };
+    let mut history = Vec::new();
+    agent
+        .run_turn(&mut history, "go", &make_ctx("sess-1"))
+        .await
+        .expect("turn 1");
+    std::fs::write(ws.join("AGENTS.md"), "AGENTS-V2-MARKER").expect("agents v2");
+    agent
+        .run_turn(&mut history, "go", &make_ctx("sess-1"))
+        .await
+        .expect("turn 2");
+    let seen: Vec<String> = captured
+        .lock()
+        .expect("captured")
+        .iter()
+        .map(|(system, _)| system.clone())
+        .collect();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen[0].contains("AGENTS-V1-MARKER"), "turn 1 loads v1: {}", seen[0]);
+    assert!(
+        seen[1].contains("AGENTS-V1-MARKER") && !seen[1].contains("AGENTS-V2-MARKER"),
+        "mid-session edit must not bust the frozen prompt: {}",
+        seen[1]
+    );
+
+    // New session id -> fresh load picks up v2.
+    agent
+        .run_turn(&mut history, "go", &make_ctx("sess-2"))
+        .await
+        .expect("turn 3");
+    // Explicit reload drops the cache -> sess-1 also sees v2 next.
+    agent.reload_context_files();
+    agent
+        .run_turn(&mut history, "go", &make_ctx("sess-1"))
+        .await
+        .expect("turn 4");
+    let seen: Vec<String> = captured
+        .lock()
+        .expect("captured")
+        .iter()
+        .map(|(system, _)| system.clone())
+        .collect();
+    assert!(seen[2].contains("AGENTS-V2-MARKER"), "new session loads v2: {}", seen[2]);
+    assert!(seen[3].contains("AGENTS-V2-MARKER"), "after reload sess-1 loads v2: {}", seen[3]);
+    let _ = std::fs::remove_dir_all(&ws);
+}

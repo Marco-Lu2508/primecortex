@@ -90,6 +90,66 @@ impl SessionContext {
     }
 }
 
+/// Cached session context with the (path, mtime) fingerprint of
+/// every file it was loaded from (spec T7B item 7).
+///
+/// The agent loop loads context files ONCE per session (first turn
+/// of a `(session_id, cwd)` pair, via `spawn_blocking`) and serves
+/// the cached copy afterwards: editing `AGENTS.md` mid-session no
+/// longer busts the stable system prompt on the next turn. The
+/// cache is dropped only by an explicit session-level reload
+/// (`Agent::reload_context_files`, the `/reload` seam) or by a new
+/// session id. The fingerprints let a reload/report path show
+/// whether the on-disk files moved since the load
+/// ([`CachedSessionContext::stale`]) without re-reading them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedSessionContext {
+    /// The loaded context (served verbatim from cache).
+    pub context: SessionContext,
+    /// `(path, mtime at load)` per loaded file, in injection order.
+    /// `None` when the metadata read failed at load time.
+    pub fingerprints: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+}
+
+impl CachedSessionContext {
+    /// Load the context for `cwd` (sync file I/O — async callers use
+    /// `spawn_blocking`) and fingerprint every loaded file.
+    #[must_use]
+    pub fn load(cwd: &str) -> Self {
+        let context = collect_context_files(cwd);
+        let fingerprints = context
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.path.clone(),
+                    std::fs::metadata(&f.path)
+                        .and_then(|m| m.modified())
+                        .ok(),
+                )
+            })
+            .collect();
+        Self {
+            context,
+            fingerprints,
+        }
+    }
+
+    /// Whether any loaded file's mtime differs from load time (or
+    /// the file vanished). Diagnostic only — the loop deliberately
+    /// does not auto-reload on staleness (see type docs).
+    #[must_use]
+    pub fn stale(&self) -> bool {
+        self.fingerprints.iter().any(|(path, loaded_at)| {
+            std::fs::metadata(path)
+                .and_then(|m| m.modified())
+                .ok()
+                .as_ref()
+                != loaded_at.as_ref()
+        })
+    }
+}
+
 /// Collect context files from `cwd` upward (cwd first, then parents
 /// to the filesystem root). Per file name the nearest occurrence
 /// wins. Unreadable files are skipped. Total budget
@@ -553,6 +613,29 @@ mod tests {
             "missing custom file must fall back to default"
         );
         assert!(note2.contains("missing/unreadable"), "{note2}");
+    }
+
+    #[test]
+    fn cached_context_fingerprints_detect_mtime_changes() {
+        let ws = temp_workspace("ctx-cache");
+        std::fs::write(ws.join("AGENTS.md"), "v1").expect("agents");
+        let cached = CachedSessionContext::load(&ws.to_string_lossy());
+        assert_eq!(cached.context.files.len(), 1);
+        assert_eq!(cached.fingerprints.len(), 1);
+        assert!(cached.fingerprints[0].1.is_some(), "mtime recorded");
+        assert!(!cached.stale(), "fresh load is not stale");
+        std::fs::write(ws.join("AGENTS.md"), "v2 changed").expect("agents v2");
+        // Explicit future mtime (std-only touch): a same-tick rewrite
+        // can share the load mtime at coarse fs granularity.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(ws.join("AGENTS.md"))
+            .expect("open");
+        file.set_times(std::fs::FileTimes::new().set_modified(future))
+            .expect("set mtime");
+        assert!(cached.stale(), "mtime move must be detectable");
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[test]

@@ -46,9 +46,10 @@ pub use compaction::{
 };
 pub use config_hooks::{CompositeHooks, ConfigHooks, HookSpec, HooksConfig};
 pub use context::{
-    CONTEXT_FILE_NAMES, ContextFile, PERSONALITY_DEFAULT, PERSONALITY_FILE_ENV, SessionContext,
-    UrlFetcher, collect_context_files, count_at_references, effective_system_prompt,
-    expand_at_references, personality_file_path, resolve_personality,
+    CONTEXT_FILE_NAMES, CachedSessionContext, ContextFile, PERSONALITY_DEFAULT,
+    PERSONALITY_FILE_ENV, SessionContext, UrlFetcher, collect_context_files,
+    count_at_references, effective_system_prompt, expand_at_references, personality_file_path,
+    resolve_personality,
 };
 pub use guardrails::{GuardrailDecision, Guardrails};
 pub use harness::{

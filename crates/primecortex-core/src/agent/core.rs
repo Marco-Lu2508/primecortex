@@ -45,6 +45,14 @@ pub struct Agent {
     /// [`Agent::record_turn_usage`]; poisoned lock recovers the
     /// inner value (counts are monotonic, state stays consistent).
     pub(super) session_usage: std::sync::Mutex<Usage>,
+    /// Per-session context-file cache (spec T7B item 7): keyed by
+    /// `(session_id, cwd)`, loaded once via `spawn_blocking` and
+    /// served frozen until [`Agent::reload_context_files`] or a new
+    /// session id. Poisoned lock recovers the inner map (a cache
+    /// miss only costs a reload, state stays consistent).
+    pub(super) context_cache: std::sync::Mutex<
+        std::collections::HashMap<(String, String), crate::context::CachedSessionContext>,
+    >,
 }
 
 impl Agent {
@@ -80,6 +88,7 @@ impl Agent {
             steer_queue: None,
             cfg,
             session_usage: std::sync::Mutex::new(Usage::default()),
+            context_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -182,6 +191,63 @@ impl Agent {
         self.cfg
             .budget
             .exceeded(turn.total(), self.session_usage().total())
+    }
+
+    /// Session context files for `(session_id, cwd)`, loaded once
+    /// per session and served frozen afterwards (spec T7B item 7):
+    /// the first turn of a session reads the files via
+    /// `spawn_blocking`; later turns return the cached copy without
+    /// touching disk, so a mid-session edit cannot bust the stable
+    /// system prompt. A new session id (or `cwd`) misses and loads
+    /// fresh. A `spawn_blocking` failure degrades to an empty
+    /// context (files are conventions, not requirements) and is
+    /// logged — never cached, so the next turn retries the load.
+    pub(super) async fn session_context(
+        &self,
+        session_id: &str,
+        cwd: &str,
+    ) -> crate::context::SessionContext {
+        let key = (session_id.to_owned(), cwd.to_owned());
+        {
+            let guard = match self.context_cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.get(&key) {
+                return cached.context.clone();
+            }
+        }
+        let cwd_owned = cwd.to_owned();
+        let loaded =
+            tokio::task::spawn_blocking(move || crate::context::CachedSessionContext::load(&cwd_owned))
+                .await;
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!(
+                    "primecortex: context file load failed for {cwd} (continuing without): {e}"
+                );
+                return crate::context::SessionContext::default();
+            }
+        };
+        let context = loaded.context.clone();
+        let mut guard = match self.context_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(key, loaded);
+        context
+    }
+
+    /// Drop every cached session context (the session-level
+    /// `/reload` seam, spec T7B item 7): the next turn of each
+    /// session re-reads its context files from disk.
+    pub fn reload_context_files(&self) {
+        let mut guard = match self.context_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.clear();
     }
 
     /// Attach a persistence sink, called after every turn.

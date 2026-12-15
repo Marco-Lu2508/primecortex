@@ -62,7 +62,11 @@ impl Agent {
         extra_parts: Vec<ContentPart>,
         ctx: &ToolContext,
     ) -> TurnSetup {
-        let context = crate::context::collect_context_files(&ctx.cwd);
+        // Session context files (item 7): loaded once per
+        // `(session_id, cwd)` via `spawn_blocking` and served frozen
+        // afterwards — mid-session edits apply only after a new
+        // session or `Agent::reload_context_files`.
+        let context = self.session_context(&ctx.session_id, &ctx.cwd).await;
         let system = crate::context::effective_system_prompt(
             &self.cfg.personality,
             &self.cfg.system,
