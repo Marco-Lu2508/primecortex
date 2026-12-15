@@ -7,6 +7,45 @@ pub(crate) fn parse_session_id(text: &str) -> anyhow::Result<SessionId> {
         .map_err(|_| anyhow::anyhow!("invalid session id: {text}"))
 }
 
+/// Optional positional session id (CLI-11): `None` when absent, an
+/// error naming the bad id when present-but-unparseable — never a
+/// silent fall-through to a fresh/most-recent session.
+pub(crate) fn parse_optional_session_id(text: Option<&str>) -> anyhow::Result<Option<SessionId>> {
+    match text {
+        None => Ok(None),
+        Some(t) => Ok(Some(parse_session_id(t)?)),
+    }
+}
+
+/// First positional as a session id for `repl`/`tui`/`goal`
+/// (CLI-11): absent → `None`; present-but-unparseable → usage error
+/// exit 2 naming the bad id.
+pub(crate) fn positional_session_id_or_usage(
+    flags: &Flags,
+    command: &str,
+) -> Option<SessionId> {
+    let text = flags.positional.first()?;
+    match parse_session_id(text) {
+        Ok(id) => Some(id),
+        Err(e) => exit_usage(&format!(
+            "{command}: {e} (pass a session id from `sessions list`, or no positional argument)"
+        )),
+    }
+}
+
+/// Required session-id positional for `sessions <sub> <id>` (CLI-24):
+/// missing or unparseable → usage error exit 2 (one convention for
+/// every argument error).
+pub(crate) fn required_session_id(flags: &Flags, usage: &str) -> SessionId {
+    let Some(text) = flags.positional.first() else {
+        exit_usage(usage);
+    };
+    match parse_session_id(text) {
+        Ok(id) => id,
+        Err(e) => exit_usage(&e.to_string()),
+    }
+}
+
 pub(crate) fn fmt_ts(ts: i64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp(ts, 0).map_or_else(
         || ts.to_string(),
@@ -48,31 +87,27 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
     let mut rest_iter = rest.iter().peekable();
     while let Some(arg) = rest_iter.next() {
         if arg == "--max-depth" {
-            let value = rest_iter
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions tree [--max-depth N]"))?;
+            let Some(value) = rest_iter.next() else {
+                exit_usage("usage: sessions tree [--max-depth N]");
+            };
             max_depth = Some(
                 value
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("--max-depth expects a number, got {value:?}"))?,
+                    .unwrap_or_else(|_| exit_usage(&format!("--max-depth expects a number, got {value:?}"))),
             );
         } else if let Some(value) = arg.strip_prefix("--max-depth=") {
             max_depth = Some(
                 value
                     .parse()
-                    .map_err(|_| anyhow::anyhow!("--max-depth expects a number, got {value:?}"))?,
+                    .unwrap_or_else(|_| exit_usage(&format!("--max-depth expects a number, got {value:?}"))),
             );
         } else if sub == "grep" && arg == "--role" {
-            grep_role = Some(
-                rest_iter
-                    .next()
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "usage: sessions grep \"<query>\" [--role user|assistant|system|tool]"
-                        )
-                    })?
-                    .clone(),
-            );
+            let Some(role_value) = rest_iter.next() else {
+                exit_usage(
+                    "usage: sessions grep \"<query>\" [--role user|assistant|system|tool]",
+                );
+            };
+            grep_role = Some(role_value.clone());
         } else if sub == "grep"
             && let Some(value) = arg.strip_prefix("--role=")
         {
@@ -105,12 +140,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let id_text = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions show <id>"))?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(&flags, "usage: sessions show <id>");
             let (session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("id:       {}", session.id);
             println!(
@@ -134,23 +164,13 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "delete" => {
-            let id_text = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions delete <id>"))?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(&flags, "usage: sessions delete <id>");
             store.delete(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("deleted {id}");
             Ok(())
         }
         "fork" => {
-            let id_text = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions fork <id> [--at N]"))?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(&flags, "usage: sessions fork <id> [--at N]");
             let (child, copied) = store
                 .fork(id, flags.at)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -158,10 +178,10 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "export" => {
-            let id_text = flags.positional.first().cloned().ok_or_else(|| {
-                anyhow::anyhow!("usage: sessions export <id> [--format md|jsonl|transcript-json]")
-            })?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(
+                &flags,
+                "usage: sessions export <id> [--format md|jsonl|transcript-json]",
+            );
             let fmt = flags.format.as_deref().unwrap_or("md");
             let (session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             let text = match fmt {
@@ -198,9 +218,9 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
                         "user" => primecortex_types::Role::User,
                         "assistant" => primecortex_types::Role::Assistant,
                         "tool" => primecortex_types::Role::Tool,
-                        other => anyhow::bail!(
+                        other => exit_usage(&format!(
                             "unknown --role {other:?} (expected user|assistant|system|tool)"
-                        ),
+                        )),
                     };
                     Some(vec![role])
                 }
@@ -300,12 +320,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "ledger" => {
-            let id_text = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions ledger <id> [--limit N]"))?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(&flags, "usage: sessions ledger <id> [--limit N]");
             // Load first so an unknown session is a loud NotFound,
             // not an empty-looking ledger.
             store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -323,12 +338,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "verify" => {
-            let id_text = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions verify <id>"))?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(&flags, "usage: sessions verify <id>");
             let report = store
                 .ledger_verify(id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -363,12 +373,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "replay" => {
-            let id_text = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: sessions replay <id> [--limit N]"))?;
-            let id = parse_session_id(&id_text)?;
+            let id = required_session_id(&flags, "usage: sessions replay <id> [--limit N]");
             let (_session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             let limit = flags.limit.unwrap_or(1000);
             let entries = store
@@ -410,5 +415,26 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             );
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod session_id_parse_tests {
+    use super::parse_optional_session_id;
+    use primecortex_types::SessionId;
+
+    /// CLI-11: a present-but-unparseable positional is an error
+    /// naming the bad id (callers turn it into exit 2), never a
+    /// silent fall-through to a fresh/most-recent session.
+    #[test]
+    fn optional_positional_session_id_rejects_bogus() {
+        assert_eq!(parse_optional_session_id(None).expect("absent"), None);
+        let err = parse_optional_session_id(Some("bogus-id")).expect_err("bogus must err");
+        assert!(err.to_string().contains("bogus-id"), "{err}");
+        let good = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            parse_optional_session_id(Some(&good)).expect("good"),
+            good.parse::<SessionId>().ok()
+        );
     }
 }

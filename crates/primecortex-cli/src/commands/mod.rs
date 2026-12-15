@@ -34,6 +34,14 @@ use primecortex_types::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Print a usage error to stderr and exit 2 — the single exit code
+/// for every argument/usage error (CLI-24), so scripts can rely on
+/// the documented convention instead of per-command 0/1/2 mixes.
+pub(crate) fn exit_usage(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
+}
+
 /// Drop guard closing every registered browser session
 /// (Chromium process trees killed, ephemeral profile dirs
 /// removed) when the owning CLI command ends — panic unwinds

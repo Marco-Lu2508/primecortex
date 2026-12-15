@@ -87,6 +87,25 @@ fn browser_doctor_line(browser: &ChromiumDoctorReport) -> String {
     }
 }
 
+/// Accumulated `doctor` failure verdicts (CLI-7): any printed
+/// ERROR/problem/failed line sets its flag, and `cmd_doctor` exits 1
+/// when any is set — health gates must be able to trust the code.
+#[derive(Debug, Default)]
+pub(crate) struct DoctorProblems {
+    pub(crate) config: bool,
+    pub(crate) route: bool,
+    pub(crate) data_dir: bool,
+    pub(crate) browser: bool,
+    pub(crate) probe: bool,
+}
+
+impl DoctorProblems {
+    #[must_use]
+    pub(crate) const fn has_problems(&self) -> bool {
+        self.config || self.route || self.data_dir || self.browser || self.probe
+    }
+}
+
 pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
@@ -104,6 +123,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
         .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
         .unwrap_or_else(|| AgentConfig::default().reasoning_effort);
     let key_set = env_nonempty("PRIMECORTEX_API_KEY").is_some();
+    let mut problems = DoctorProblems::default();
     let role = flags_role(&flags);
     let routing_path = routing_source(&flags);
     let routed = load_routing_config(&flags);
@@ -122,6 +142,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
             println!("  config:    {} (named but not loaded)", path.display());
         }
         (Some(path), Err(e)) => {
+            problems.config = true;
             println!("  config:    {} (ERROR: {e})", path.display());
         }
         (None, _) => println!("  config:    (none — env-live/fake path)"),
@@ -138,7 +159,10 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
                     res.wire.as_str(),
                     res.reasoning_effort.as_deref().unwrap_or("-")
                 ),
-                Err(e) => println!("  route[{:<9}] ERROR: {e}", r.as_str()),
+                Err(e) => {
+                    problems.route = true;
+                    println!("  route[{:<9}] ERROR: {e}", r.as_str());
+                }
             }
         }
     }
@@ -198,7 +222,10 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
     // Local store writability probe (creates the data dir when missing).
     match ensure_dir(&dir) {
         Ok(()) => println!("  data_dir:  writable/creatable: yes"),
-        Err(e) => println!("  data_dir:  problem: {e}"),
+        Err(e) => {
+            problems.data_dir = true;
+            println!("  data_dir:  problem: {e}");
+        }
     }
     let session_db = dir.join(SESSION_DB_NAME);
     println!(
@@ -234,12 +261,15 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
     // only, no network), reporting the classified hint when the
     // browser cannot start in this environment.
     let browser = chromium_doctor_report().await;
+    if browser.problem.is_some() {
+        problems.browser = true;
+    }
     println!("{}", browser_doctor_line(&browser));
 
     if key_set && online {
         // Explicit --online: endpoint probe only (GET /models or the
         // Ollama tags API) — never a model/completion call. A failed
-        // probe is a diagnostic line; doctor still exits 0.
+        // probe is a diagnostic line and a doctor problem (CLI-7).
         let api_key = env_nonempty("PRIMECORTEX_API_KEY").unwrap_or_default();
         if slug == "ollama" {
             let trimmed = base.trim_end_matches('/');
@@ -253,6 +283,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
                     println!("  verdict:   config complete; endpoint reachable");
                 }
                 Err(e) => {
+                    problems.probe = true;
                     println!("  online:    probe failed — endpoint unreachable ({e})");
                     println!("  verdict:   config set, but endpoint probe failed");
                 }
@@ -267,6 +298,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
                     println!("  verdict:   config complete; endpoint reachable");
                 }
                 Err(e) => {
+                    problems.probe = true;
                     println!("  online:    probe failed — endpoint unreachable ({e})");
                     println!("  verdict:   config set, but endpoint probe failed");
                 }
@@ -278,6 +310,12 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
     } else {
         println!("  online:    skipped (no API key)");
         println!("  verdict:   offline/fake mode ready; set PRIMECORTEX_API_KEY for live turns");
+    }
+    // CLI-7: the full report above is printed either way, but any
+    // ERROR/problem/failed verdict makes the exit code honest.
+    if problems.has_problems() {
+        eprintln!("doctor: problems found (see report above)");
+        std::process::exit(1);
     }
     Ok(())
 }

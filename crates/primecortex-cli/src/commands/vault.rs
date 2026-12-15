@@ -56,7 +56,7 @@ pub(crate) fn cmd_vault(args: &[String]) -> anyhow::Result<()> {
                 report.pulled, report.pushed, report.branch, report.detail
             );
         }
-        other => anyhow::bail!("unknown vault subcommand {other:?} (status|search|log|sync)"),
+        other => exit_usage(&format!("unknown vault subcommand {other:?} (status|search|log|sync)")),
     }
     Ok(())
 }
@@ -74,14 +74,14 @@ pub(crate) async fn cmd_a2a(args: &[String]) -> anyhow::Result<()> {
         }
         "discover" => {
             let Some(url) = args.get(1) else {
-                anyhow::bail!("usage: primecortex a2a discover <base-url>");
+                exit_usage("usage: primecortex a2a discover <base-url>");
             };
             let card = primecortex_a2a::discover_agent(url)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("{}", serde_json::to_string_pretty(&card)?);
         }
-        other => anyhow::bail!("unknown a2a subcommand {other:?} (card|discover)"),
+        other => exit_usage(&format!("unknown a2a subcommand {other:?} (card|discover)")),
     }
     Ok(())
 }

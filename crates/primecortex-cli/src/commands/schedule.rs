@@ -67,7 +67,7 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                 );
                 std::process::exit(2);
             }
-            let job = registry
+            let job = match registry
                 .create(primecortex_orchestrate::NewJob::new(
                     p[0].clone(),
                     p[1].clone(),
@@ -75,7 +75,11 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                     p[3..].join(" "),
                 ))
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            {
+                Ok(job) => job,
+                // Invalid cron/zone is a usage error (exit 2, CLI-24).
+                Err(e) => exit_usage(&format!("schedule add: {e}")),
+            };
             println!("created {} ({})", job.id, job.expression);
             Ok(())
         }
@@ -95,8 +99,10 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                 std::process::exit(2);
             }
             let catch_up = match flags.catch_up.as_deref() {
-                Some(text) => primecortex_orchestrate::CatchUpPolicy::parse(text)
-                    .map_err(|e| anyhow::anyhow!("--catch-up: {e}"))?,
+                Some(text) => match primecortex_orchestrate::CatchUpPolicy::parse(text) {
+                    Ok(policy) => policy,
+                    Err(e) => exit_usage(&format!("--catch-up: {e}")),
+                },
                 None => primecortex_orchestrate::CatchUpPolicy::FireOnce,
             };
             let (ticker_tools, _ticker_mcp) = registry_with_mcp(&dir).await?;
@@ -169,6 +175,21 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
         _ => ("start", args.to_vec()),
     };
     let flags = parse_flags(&text_args)?;
+    // CLI-11: a present-but-unparseable session id (`--session` or
+    // the show/clear positional) is a usage error (exit 2) — never a
+    // fall-through to the most-recent session (`goal clear bogus`
+    // must not clear the wrong session's goal).
+    if let Some(id_text) = &flags.session
+        && id_text.parse::<SessionId>().is_err()
+    {
+        exit_usage(&format!("goal: invalid session id: {id_text}"));
+    }
+    if action != "start"
+        && let Some(id_text) = flags.positional.first()
+        && id_text.parse::<SessionId>().is_err()
+    {
+        exit_usage(&format!("goal: invalid session id: {id_text}"));
+    }
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let cwd = cwd(&flags);
