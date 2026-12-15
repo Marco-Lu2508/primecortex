@@ -163,7 +163,8 @@ fn main() {
         let bytes = std::fs::read(&snap_path).expect("read snapshot");
         let read_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
-        let _ = crc32c(&bytes);
+        let crc_value = crc32c(&bytes);
+        std::hint::black_box(crc_value);
         let crc_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         let parsed = primecortex_db::snapshot::parse_snapshot(&bytes).expect("parse snapshot");

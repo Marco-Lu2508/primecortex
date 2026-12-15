@@ -1,9 +1,11 @@
 //! Snapshot parsing (see the parent module for the format layout).
 
+use std::collections::BTreeMap;
+
 use crate::codec::crc::crc32c;
 use crate::codec::varint::decode_u64;
 use crate::error::{Error, Result};
-use crate::state::ValueRef;
+use crate::state::{State, ValueRef};
 
 use super::{SNAPSHOT_VERSION, SegmentSnap, SnapshotData};
 
@@ -41,6 +43,9 @@ fn get_ref(data: &[u8], pos: &mut usize) -> Option<ValueRef> {
                 bytes,
                 segment,
                 record_len,
+                offset: 0,
+                frame_offset: 0,
+                frame_len: 0,
             })
         }
         1 => Some(ValueRef::File {
@@ -136,6 +141,154 @@ pub fn parse_snapshot(data: &[u8]) -> Result<SnapshotData> {
     })
 }
 
+/// One-pass parse-and-build used by recovery: validates CRC/version,
+/// then builds the [`State`] directly (entries are stored sorted by
+/// `(table_id, key)`, so per-table maps bulk-build with
+/// `from_iter`) without an intermediate entry list or any cloning
+/// of keys/refs. Returns `(state, applied_segment_idx, generation,
+/// maintainer_blobs)`; `None` on any mismatch (caller falls back to
+/// full replay).
+pub(crate) fn parse_and_build(
+    data: &[u8],
+    manifest_segments: &[String],
+) -> Option<(State, usize, u64, Vec<(String, u64, Vec<u8>)>, u64)> {
+    if data.len() < 4 + 4 + 24 + 4 {
+        return None;
+    }
+    let (body, crc_bytes) = data.split_at(data.len() - 4);
+    let stored = u32::from_le_bytes(crc_bytes.try_into().ok()?);
+    if crc32c(body) != stored || body[..4] != MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(body.get(4..8)?.try_into().ok()?);
+    if version != SNAPSHOT_VERSION {
+        return None;
+    }
+    let fixed = |at: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?))
+    };
+    let generation = fixed(8)?;
+    let last_txid = fixed(16)?;
+    let next_table_id = fixed(24)?;
+    let mut pos = 32usize;
+    let applied_segment = usize::try_from(get_var(body, &mut pos)?).ok()?;
+    let applied_offset = get_var(body, &mut pos)?;
+    let seg_count = get_var(body, &mut pos)?;
+    let mut segments = Vec::new();
+    let mut remap: Vec<usize> = Vec::new();
+    for _ in 0..seg_count {
+        let name = get_name(body, &mut pos)?;
+        let len = get_var(body, &mut pos)?;
+        let live_bytes = get_var(body, &mut pos)?;
+        remap.push(manifest_segments.iter().position(|n| n == &name)?);
+        segments.push(SegmentSnap {
+            name,
+            len,
+            live_bytes,
+        });
+    }
+    if applied_segment >= segments.len() && !segments.is_empty() {
+        return None;
+    }
+    let applied = *remap.get(applied_segment)?;
+    let mut state = State::new(manifest_segments);
+    for (snap_seg, &idx) in segments.iter().zip(&remap) {
+        if let Some(meta) = state.segments.get_mut(idx) {
+            meta.len = snap_seg.len;
+            meta.live_bytes = snap_seg.live_bytes;
+        }
+    }
+    let table_count = get_var(body, &mut pos)?;
+    for _ in 0..table_count {
+        let id = get_var(body, &mut pos)?;
+        let name = get_name(body, &mut pos)?;
+        state.tables_by_name.insert(name.clone(), id);
+        state.tables_by_id.insert(id, name);
+    }
+    state.next_table_id = next_table_id;
+    state.last_txid = last_txid;
+    state.applied_segment = applied;
+    state.applied_offset = applied_offset;
+    let entry_count = get_var(body, &mut pos)?;
+    let mut current_tid: Option<u64> = None;
+    let mut buffer: Vec<(Vec<u8>, ValueRef)> = Vec::new();
+    for _ in 0..entry_count {
+        let tid = get_var(body, &mut pos)?;
+        let key = get_bytes(body, &mut pos)?;
+        let raw = get_ref(body, &mut pos)?;
+        let remapped = match raw {
+            ValueRef::Inline {
+                bytes,
+                segment,
+                record_len,
+                offset,
+                frame_offset,
+                frame_len,
+            } => ValueRef::Inline {
+                bytes,
+                segment: *remap.get(segment)?,
+                record_len,
+                offset,
+                frame_offset,
+                frame_len,
+            },
+            ValueRef::File {
+                segment,
+                offset,
+                len,
+                record_len,
+                frame_offset,
+                frame_len,
+            } => ValueRef::File {
+                segment: *remap.get(segment)?,
+                offset,
+                len,
+                record_len,
+                frame_offset,
+                frame_len,
+            },
+        };
+        if current_tid != Some(tid) {
+            if let Some(finished) = current_tid.take() {
+                let map: BTreeMap<Vec<u8>, ValueRef> =
+                    std::mem::take(&mut buffer).into_iter().collect();
+                state.data.insert(finished, map);
+            }
+            current_tid = Some(tid);
+        }
+        buffer.push((key, remapped));
+    }
+    if let Some(finished) = current_tid.take() {
+        let map: BTreeMap<Vec<u8>, ValueRef> = buffer.into_iter().collect();
+        state.data.insert(finished, map);
+    }
+    let blob_count = get_var(body, &mut pos)?;
+    let mut maintainer_blobs = Vec::new();
+    for _ in 0..blob_count {
+        let table = get_name(body, &mut pos)?;
+        let ordinal = get_var(body, &mut pos)?;
+        let blob = get_bytes(body, &mut pos)?;
+        maintainer_blobs.push((table, ordinal, blob));
+    }
+    if pos != body.len() {
+        return None;
+    }
+    let covered: u64 = segments
+        .iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            if i < applied_segment {
+                seg.len
+            } else if i == applied_segment {
+                applied_offset
+            } else {
+                0
+            }
+        })
+        .sum();
+    Some((state, applied, generation, maintainer_blobs, covered))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{SNAPSHOT_VERSION, SnapshotData, encode_snapshot};
@@ -167,6 +320,6 @@ mod tests {
         let n = bad.len();
         bad[n - 4..].copy_from_slice(&crc.to_le_bytes());
         assert!(parse_snapshot(&bad).is_err());
-        assert_eq!(SNAPSHOT_VERSION, 1);
+        assert_eq!(SNAPSHOT_VERSION, 2);
     }
 }

@@ -228,6 +228,9 @@ fn write_new_segments(
                     bytes: value.clone(),
                     segment: cur_idx,
                     record_len: loc.record_len,
+                    offset: frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default(),
+                    frame_offset,
+                    frame_len,
                 }
             } else {
                 ValueRef::File {
