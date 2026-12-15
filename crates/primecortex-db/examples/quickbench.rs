@@ -93,22 +93,27 @@ fn main() {
         }
         db.snapshot().expect("snapshot 100k");
     }
-    let start = Instant::now();
-    let db = Db::open(&open_dir, Options::default().auto_compact(false)).expect("snapshot open");
-    let snapshot_open = start.elapsed();
-    assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
-    drop(db);
+    let snapshot_open = {
+        let start = Instant::now();
+        let db =
+            Db::open(&open_dir, Options::default().auto_compact(false)).expect("snapshot open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
     for entry in std::fs::read_dir(&open_dir).expect("read open dir") {
         let path = entry.expect("entry").path();
         if path.to_string_lossy().ends_with(".idx") {
             std::fs::remove_file(&path).expect("remove snapshot");
         }
     }
-    let start = Instant::now();
-    let db = Db::open(&open_dir, Options::default().auto_compact(false)).expect("replay open");
-    let replay_open = start.elapsed();
-    assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
-    drop(db);
+    let replay_open = {
+        let start = Instant::now();
+        let db = Db::open(&open_dir, Options::default().auto_compact(false)).expect("replay open");
+        let elapsed = start.elapsed();
+        assert_eq!(db.stats().expect("stats").keys, keys as usize + 1);
+        elapsed
+    };
     println!(
         "open_snapshot(100k): {:.1} ms",
         snapshot_open.as_secs_f64() * 1000.0

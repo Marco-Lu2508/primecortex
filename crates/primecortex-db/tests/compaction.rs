@@ -355,7 +355,7 @@ fn trash_list_retried_on_reopen() {
     opts.io_hook = Some(hook.clone());
     let db = Db::open(&dir, opts.clone()).unwrap();
     for i in 0..120u64 {
-        db.put("t", format!("k{i:03}").as_bytes(), &vec![b'v'; 120])
+        db.put("t", format!("k{i:03}").as_bytes(), &[b'v'; 120])
             .unwrap();
     }
     hook.fail.store(true, Ordering::SeqCst);

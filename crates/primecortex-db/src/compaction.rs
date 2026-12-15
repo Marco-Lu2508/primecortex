@@ -11,8 +11,8 @@
 //! removed and the old generation untouched.
 //!
 //! Policy (evaluated at commit time): soft watermark — worst
-//! segment at least 25% dead with total above
-//! `Options::compact_soft_bytes`, or total dead above 50% — compacts
+//! segment at least 25% dead, or total dead above 50%, with the
+//! total above `Options::compact_soft_bytes` either way — compacts
 //! without blocking readers (it runs after the triggering commit
 //! lands, under the admin+gate locks readers never take). Hard
 //! watermark — dead bytes above 75% of total with total above
@@ -36,18 +36,18 @@ use crate::options::{FORMAT_VERSION, Options};
 use crate::snapshot::{build_snapshot, encode_snapshot, snapshot_name};
 use crate::state::{State, ValueRef};
 
-/// True when the soft watermark fires for `state`.
+/// True when the soft watermark fires for `state`: worst segment at
+/// least 25% dead, or total dead above 50% — either way the total
+/// log must exceed `compact_soft_bytes` (16 MiB by default), so
+/// small databases never compact at commit time.
 pub(crate) fn soft_needed(state: &State, options: &Options) -> bool {
     let (total, live) = DbShared::totals(state);
-    if total == 0 {
+    if total <= options.compact_soft_bytes {
         return false;
     }
     let dead = total.saturating_sub(live);
-    if dead.saturating_mul(100) > total.saturating_mul(50) {
-        return true;
-    }
-    total > options.compact_soft_bytes
-        && state
+    dead.saturating_mul(100) > total.saturating_mul(50)
+        || state
             .segments
             .iter()
             .any(|m| m.len > 0 && m.dead_bytes().saturating_mul(100) >= m.len.saturating_mul(25))

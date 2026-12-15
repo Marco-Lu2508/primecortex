@@ -42,12 +42,8 @@ fn files_with_suffix(dir: &Path, suffix: &str) -> Vec<PathBuf> {
 
 fn seed(db: &Db, n: u64) {
     for i in 0..n {
-        db.put(
-            "t",
-            format!("k{i:04}").as_bytes(),
-            &vec![(i % 251) as u8; 160],
-        )
-        .unwrap();
+        db.put("t", format!("k{i:04}").as_bytes(), &[(i % 251) as u8; 160])
+            .unwrap();
     }
     for i in (0..n).filter(|i| i % 7 == 0) {
         db.put("t", format!("k{i:04}").as_bytes(), b"updated")
@@ -327,7 +323,7 @@ fn periodic_snapshot_taken_by_appended_bytes() {
     let db = Db::open(&dir, opts).unwrap();
     let mut taken = false;
     for i in 0..200u64 {
-        db.put("t", format!("k{i:04}").as_bytes(), &vec![b'x'; 200])
+        db.put("t", format!("k{i:04}").as_bytes(), &[b'x'; 200])
             .unwrap();
         if db.stats().unwrap().snapshots_taken >= 1 {
             taken = true;

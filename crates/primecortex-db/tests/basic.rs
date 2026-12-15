@@ -350,9 +350,11 @@ fn invalid_names_and_no_catchup() {
     // read_catch_up=false still sees own writes.
     db.put("t", b"k", b"v").unwrap();
     assert_eq!(db.get("t", b"k").unwrap(), Some(b"v".to_vec()));
-    // Unsupported operations are honest errors.
-    assert!(matches!(db.snapshot(), Err(Error::Unsupported(_))));
-    assert!(matches!(db.compact(), Err(Error::Unsupported(_))));
+    // Snapshot and compaction are implemented (T1B): both succeed
+    // and keep the written value readable.
+    db.snapshot().unwrap();
+    db.compact().unwrap();
+    assert_eq!(db.get("t", b"k").unwrap(), Some(b"v".to_vec()));
     cleanup(&dir);
 }
 
