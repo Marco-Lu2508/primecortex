@@ -8,7 +8,7 @@ use primecortex_eval::harness_bench::{
     BenchRow, SCHEMA_VERSION, TaskKind, estimate_cost_usd, load_bank, pilot_record_to_row,
     render_report, resolve_mode, run_bank, summarise_spend,
 };
-use primecortex_eval::suite::{PilotArm, PilotRecord, PilotReport};
+use primecortex_eval::suite::{PilotArm, PilotRecord, PilotReport, PilotValidity};
 use primecortex_provider::Provider;
 use primecortex_provider::fake::FakeProvider;
 use std::path::PathBuf;
@@ -145,6 +145,13 @@ fn pilot_record_maps_into_shared_schema() {
         placebo_placeholder: false,
         trace_excerpt_families: Vec::new(),
         notes: Vec::new(),
+        validity: PilotValidity {
+            placebo_inclusion_rate: None,
+            placebo_gate_passed: false,
+            leading_indicator_passed: false,
+            token_coverage: 1.0,
+            batch_valid: false,
+        },
     };
     let row = pilot_record_to_row(&record, &report);
     assert_eq!(row.harness, "primecortex-pilot");
