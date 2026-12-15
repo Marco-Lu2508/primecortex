@@ -361,4 +361,69 @@ mod tests {
         assert!(store.list().expect("list").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Member turns run on the shared child-turn substrate, which
+    /// attaches the Code Mode gate and no approver: an inner gated
+    /// `shell.run` is refused by the gate's own denial (fail-closed,
+    /// nothing inherited silently), not by the tools-crate refusal.
+    #[tokio::test]
+    async fn team_member_turns_carry_the_shared_gate() {
+        use primecortex_provider::fake::ScriptedToolProvider;
+
+        let dir = std::env::temp_dir().join(format!("pc-t14-teamgate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let cwd = dir.canonicalize().expect("canonical");
+        let mut cfg = AgentConfig::default();
+        cfg.guardrails.trifecta = primecortex_core::guardrails::TrifectaMode::Off;
+        cfg.guardrails.rules = Some(
+            primecortex_core::PolicyRuleSet::from_toml(
+                "[[rule]]\ntool = \"codemode.execute\"\naction = \"allow\"\n",
+            )
+            .expect("rules"),
+        );
+        let team = BotTeam {
+            name: "gate-team".to_owned(),
+            description: "gate proof".to_owned(),
+            members: vec![TeamMember {
+                name: "sec".to_owned(),
+                role: "Security reviewer".to_owned(),
+                system_prompt: String::new(),
+            }],
+            coordinator_prompt: String::new(),
+            created_at: 0,
+        };
+        let provider: Arc<dyn primecortex_provider::Provider> =
+            Arc::new(ScriptedToolProvider::one_call(
+                "codemode.execute",
+                serde_json::json!({
+                    "code": r#"invoke("shell.run", #{ command: "printf via-gate > inner.txt" })"#
+                }),
+            ));
+        let out = run_team(
+            &team,
+            "write a file",
+            provider,
+            Arc::new(primecortex_tools::builtin_registry()),
+            cfg,
+            cwd.to_string_lossy().into_owned(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("run_team");
+        assert_eq!(out.member_outcomes.len(), 1);
+        assert!(
+            !cwd.join("inner.txt").exists(),
+            "denied inner write must not land"
+        );
+        let summary = &out.member_outcomes[0].summary;
+        assert!(
+            summary.contains("requires approval but none was granted"),
+            "gate denial must decide the inner call (no approver on child turns): {summary}"
+        );
+        assert!(
+            !summary.contains("CodeModeExecuteTool::with_gate"),
+            "tools-crate refusal must not be what decided it: {summary}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

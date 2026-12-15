@@ -710,6 +710,182 @@ mod tests {
         }
     }
 
+    /// Provider that records the last user text of every request —
+    /// proves child turns actually reach the provider through the
+    /// shared helper, and that a cancelled token stops them before
+    /// any provider call.
+    struct RecordingProvider {
+        seen: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Provider for RecordingProvider {
+        fn slug(&self) -> &str {
+            "recording"
+        }
+
+        fn default_model(&self) -> &str {
+            "recording-model"
+        }
+
+        async fn stream(
+            &self,
+            req: CompletionRequest,
+        ) -> PcResult<Pin<Box<dyn Stream<Item = PcResult<ProviderEvent>> + Send>>> {
+            let last_user = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == primecortex_types::Role::User)
+                .map_or_else(String::new, |m| m.plain_text());
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(last_user);
+            let events = vec![
+                Ok(ProviderEvent::TextDelta("recorded".to_owned())),
+                Ok(ProviderEvent::Done {
+                    finish_reason: "stop".to_owned(),
+                    prompt_tokens: Some(1),
+                    completion_tokens: Some(1),
+                }),
+            ];
+            Ok(Box::pin(stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn wave_child_turns_pass_through_shared_helper() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider: Arc<dyn Provider> = Arc::new(RecordingProvider {
+            seen: Arc::clone(&seen),
+        });
+        let out = run_wave(
+            provider.clone(),
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("a"), task("b")],
+        )
+        .await;
+        assert!(out.iter().all(ChildOutcome::ok), "got: {out:?}");
+        let recorded = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "both child goals must reach the provider"
+        );
+        assert!(recorded.iter().any(|g| g.contains("do a")), "{recorded:?}");
+        assert!(recorded.iter().any(|g| g.contains("do b")), "{recorded:?}");
+
+        // The cancel token rides the same helper: a pre-cancelled
+        // wave reports Cancelled without ever calling the provider.
+        seen.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let out = run_wave_with(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            AgentConfig::default(),
+            "/tmp",
+            vec![task("a")],
+            cancel,
+            WaveConfig::unbounded(),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].status, ChildStatus::Cancelled);
+        assert!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "cancelled child must not reach the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn team_of_two_and_wave_of_three_lose_no_children_on_cancel() {
+        use crate::teams::{BotTeam, TeamMember, run_team};
+
+        // Wave of 3 against a hanging provider, cancelled mid-flight:
+        // every child reports back, none vanishes.
+        let cancel = CancellationToken::new();
+        let wave_cancel = cancel.clone();
+        let wave_handle = tokio::spawn(async move {
+            run_wave_with(
+                Arc::new(HangingProvider),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                "/tmp",
+                vec![task("w1"), task("w2"), task("w3")],
+                wave_cancel,
+                WaveConfig::unbounded(),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        let wave_out = tokio::time::timeout(Duration::from_secs(5), wave_handle)
+            .await
+            .expect("wave must return after cancel")
+            .expect("wave handle");
+        assert_eq!(wave_out.len(), 3, "no wave child may be lost: {wave_out:?}");
+        assert!(wave_out.iter().all(|o| o.status == ChildStatus::Cancelled));
+
+        // Team of 2 on the same hanging provider: both members
+        // report Cancelled and the run still returns a full outcome.
+        let team = BotTeam {
+            name: "hang-team".to_owned(),
+            description: "cancel integration".to_owned(),
+            members: vec![
+                TeamMember {
+                    name: "m1".to_owned(),
+                    role: "Reviewer".to_owned(),
+                    system_prompt: String::new(),
+                },
+                TeamMember {
+                    name: "m2".to_owned(),
+                    role: "Coder".to_owned(),
+                    system_prompt: String::new(),
+                },
+            ],
+            coordinator_prompt: String::new(),
+            created_at: 0,
+        };
+        let team_cancel = CancellationToken::new();
+        let team_token = team_cancel.clone();
+        let team_handle = tokio::spawn(async move {
+            run_team(
+                &team,
+                "goal",
+                Arc::new(HangingProvider),
+                Arc::new(ToolRegistry::new()),
+                AgentConfig::default(),
+                "/tmp",
+                team_token,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        team_cancel.cancel();
+        let team_out = tokio::time::timeout(Duration::from_secs(5), team_handle)
+            .await
+            .expect("team must return after cancel")
+            .expect("team handle")
+            .expect("cancelled team still returns an outcome");
+        assert_eq!(team_out.team, "hang-team");
+        assert_eq!(
+            team_out.member_outcomes.len(),
+            2,
+            "no team member may be lost: {:?}",
+            team_out.member_outcomes
+        );
+        assert!(
+            team_out
+                .member_outcomes
+                .iter()
+                .all(|o| o.status == ChildStatus::Cancelled)
+        );
+    }
+
     #[tokio::test]
     async fn spawned_wave_handle_cancel_reports_cancelled() {
         let handle = run_wave_spawned(
