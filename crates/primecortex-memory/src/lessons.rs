@@ -98,6 +98,7 @@
 use crate::expel::normalize_error_string;
 use crate::rank::recency_score;
 use crate::store::MemoryStore;
+use crate::store::api::{T_LESSONS, db_err, entry_key, write_tx};
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -558,9 +559,18 @@ fn generate_lesson_id(text: &str) -> String {
 
 /// All stored lessons (id order), after the freshness check.
 fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
-    store.ensure_fresh()?;
-    let guard = store.read_inner()?;
-    Ok(guard.state.lessons.values().cloned().collect())
+    let rows = store
+        .db_handle()
+        .scan_prefix(T_LESSONS, b"")
+        .map_err(db_err)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for (_, bytes) in rows {
+        out.push(
+            serde_json::from_slice::<Lesson>(&bytes)
+                .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?,
+        );
+    }
+    Ok(out)
 }
 
 /// Normalize a candidate path for glob matching: forward slashes, no
@@ -711,41 +721,31 @@ impl MemoryStore {
         } else {
             lesson.id.clone()
         };
-        self.with_tx(|| {
-            let mut guard = self.write_inner()?;
-            let state = &mut guard.state;
-            match state.lessons.get(&id) {
+        write_tx(self.db_handle(), |tx| {
+            let existing: Option<Lesson> =
+                tx.get_json(T_LESSONS, &entry_key(&id)).map_err(db_err)?;
+            let row = match &existing {
                 Some(existing) => {
-                    // Replace: content fields (text/timestamps rules as
-                    // before) move; counters/probation/created_at are
-                    // store-owned and preserved.
                     let new_last_used = if lesson.last_used_at != 0 {
                         lesson.last_used_at
                     } else {
                         existing.last_used_at
                     };
-                    let created_at = existing.created_at;
-                    let probation = existing.probation;
-                    let (helpful, harmful, injections) =
-                        (existing.helpful, existing.harmful, existing.injections);
-                    state.lessons.insert(
-                        id.clone(),
-                        Lesson {
-                            id: id.clone(),
-                            text: lesson.text.clone(),
-                            scope_glob: scope_glob.clone(),
-                            trigger: lesson.trigger,
-                            error_signature: error_signature.clone(),
-                            provenance: lesson.provenance.clone(),
-                            helpful,
-                            harmful,
-                            injections,
-                            probation,
-                            force: lesson.force,
-                            created_at,
-                            last_used_at: new_last_used,
-                        },
-                    );
+                    Lesson {
+                        id: id.clone(),
+                        text: lesson.text.clone(),
+                        scope_glob: scope_glob.clone(),
+                        trigger: lesson.trigger,
+                        error_signature: error_signature.clone(),
+                        provenance: lesson.provenance.clone(),
+                        helpful: existing.helpful,
+                        harmful: existing.harmful,
+                        injections: existing.injections,
+                        probation: existing.probation,
+                        force: lesson.force,
+                        created_at: existing.created_at,
+                        last_used_at: new_last_used,
+                    }
                 }
                 None => {
                     let created_eff = if lesson.created_at != 0 {
@@ -767,35 +767,43 @@ impl MemoryStore {
                     };
                     let mut provenance = lesson.provenance.clone();
                     provenance.created_at = provenance_created;
-                    state.lessons.insert(
-                        id.clone(),
-                        Lesson {
-                            id: id.clone(),
-                            text: lesson.text.clone(),
-                            scope_glob: scope_glob.clone(),
-                            trigger: lesson.trigger,
-                            error_signature: error_signature.clone(),
-                            provenance,
-                            helpful: 0,
-                            harmful: 0,
-                            injections: 0,
-                            probation: true,
-                            force: lesson.force,
-                            created_at: created_eff,
-                            last_used_at: last_used,
-                        },
-                    );
+                    Lesson {
+                        id: id.clone(),
+                        text: lesson.text.clone(),
+                        scope_glob: scope_glob.clone(),
+                        trigger: lesson.trigger,
+                        error_signature: error_signature.clone(),
+                        provenance,
+                        helpful: 0,
+                        harmful: 0,
+                        injections: 0,
+                        probation: true,
+                        force: lesson.force,
+                        created_at: created_eff,
+                        last_used_at: last_used,
+                    }
                 }
-            }
+            };
+            tx.put_json(T_LESSONS, &entry_key(&id), &row)
+                .map_err(db_err)?;
             Ok(id.clone())
         })
     }
 
     /// Fetch one lesson by id.
     pub fn get_lesson(&self, id: &str) -> Result<Option<Lesson>> {
-        self.ensure_fresh()?;
-        let guard = self.read_inner()?;
-        Ok(guard.state.lessons.get(id).cloned())
+        match self
+            .db_handle()
+            .get(T_LESSONS, &entry_key(id))
+            .map_err(db_err)?
+        {
+            Some(bytes) => {
+                Ok(Some(serde_json::from_slice(&bytes).map_err(|e| {
+                    PrimeCortexError::Storage(format!("lesson decode: {e}"))
+                })?))
+            }
+            None => Ok(None),
+        }
     }
 
     /// All lessons whose `scope_glob` matches `path` (empty/global
@@ -919,13 +927,14 @@ impl MemoryStore {
         task_passed: bool,
     ) -> Result<Lesson> {
         let now = chrono::Utc::now().timestamp();
-        self.with_tx(|| {
-            let mut guard = self.write_inner()?;
-            let Some(current) = guard.state.lessons.get_mut(lesson_id) else {
+        write_tx(self.db_handle(), |tx| {
+            let Some(bytes) = tx.get(T_LESSONS, &entry_key(lesson_id)).map_err(db_err)? else {
                 return Err(PrimeCortexError::NotFound(format!(
                     "lesson not found: {lesson_id}"
                 )));
             };
+            let mut current: Lesson = serde_json::from_slice(&bytes)
+                .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
             current.helpful += i64::from(followed && task_passed);
             current.harmful += i64::from(followed && !task_passed);
             current.injections += 1;
@@ -936,7 +945,9 @@ impl MemoryStore {
                 current.probation = false;
             }
             current.last_used_at = now;
-            Ok(current.clone())
+            tx.put_json(T_LESSONS, &entry_key(lesson_id), &current)
+                .map_err(db_err)?;
+            Ok(current)
         })
     }
 
@@ -971,6 +982,14 @@ impl MemoryStore {
         self.prune_lessons_at(chrono::Utc::now().timestamp())
     }
 
+    /// Prune lessons at the current instant (wraps
+    /// [`MemoryStore::prune_lessons_at`] with `now`): negative-
+    /// attribution lessons with enough evidence and never-injected
+    /// lessons past `LESSON_TTL_SECS`, in one transaction.
+    pub fn prune_lessons_now(&self) -> Result<usize> {
+        self.prune_lessons()
+    }
+
     /// Delete, in one transaction, every lesson that either
     /// - has negative attribution after enough evidence
     ///   (`injections >= LESSON_PRUNE_MIN_INJECTIONS` (10) and
@@ -984,14 +1003,20 @@ impl MemoryStore {
     /// injection count. Returns how many lessons were deleted.
     pub fn prune_lessons_at(&self, now: i64) -> Result<usize> {
         let cutoff = now - LESSON_TTL_SECS;
-        self.with_tx(|| {
-            let mut guard = self.write_inner()?;
-            let before = guard.state.lessons.len();
-            guard.state.lessons.retain(|_, l| {
-                !((l.injections >= LESSON_PRUNE_MIN_INJECTIONS && l.harmful > l.helpful)
-                    || (l.injections == 0 && l.last_used_at < cutoff))
-            });
-            Ok(before - guard.state.lessons.len())
+        write_tx(self.db_handle(), |tx| {
+            let rows = tx.scan_prefix(T_LESSONS, b"").map_err(db_err)?;
+            let mut removed = 0usize;
+            for (key, bytes) in rows {
+                let l: Lesson = serde_json::from_slice(&bytes)
+                    .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
+                if (l.injections >= LESSON_PRUNE_MIN_INJECTIONS && l.harmful > l.helpful)
+                    || (l.injections == 0 && l.last_used_at < cutoff)
+                {
+                    tx.delete(T_LESSONS, &key).map_err(db_err)?;
+                    removed += 1;
+                }
+            }
+            Ok(removed)
         })
     }
 }
@@ -1740,9 +1765,13 @@ mod tests {
             .expect("object")
             .remove("force")
             .expect("force key present before removal");
-        let legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
+        let mut legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
         assert!(!legacy.force, "missing force key -> false");
-        let state = crate::store::MemoryDbState {
+        // Keep the fixture inside the TTL window: open-time pruning
+        // must not eat a just-migrated lesson (this test pins the
+        // serde default, not retention).
+        legacy.last_used_at = chrono::Utc::now().timestamp();
+        let state = crate::store::state::MemoryDbState {
             lessons: [("lesson-old".to_owned(), legacy)].into_iter().collect(),
             ..Default::default()
         };
@@ -1822,9 +1851,10 @@ mod tests {
             .expect("provenance object")
             .remove("sub_trajectory")
             .expect("sub_trajectory key present before removal");
-        let legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
+        let mut legacy: Lesson = serde_json::from_value(value).expect("old JSON parses");
         assert!(!legacy.provenance.sub_trajectory);
-        let state = crate::store::MemoryDbState {
+        legacy.last_used_at = chrono::Utc::now().timestamp();
+        let state = crate::store::state::MemoryDbState {
             lessons: [("lesson-old27".to_owned(), legacy)].into_iter().collect(),
             ..Default::default()
         };

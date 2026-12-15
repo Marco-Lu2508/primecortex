@@ -2,10 +2,12 @@
 //! generations, then applied state.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::{DbShared, FrameOp, OverlayMap, validate_table_name};
 use crate::codec::frame::Op;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::maintainer::IndexMaintainer;
 use crate::state::State;
 
 /// Transaction handle passed to `Db::write` closures. Reads see this
@@ -20,6 +22,7 @@ pub struct Tx<'a> {
     pub(crate) own_overlay: BTreeMap<(u64, Vec<u8>), Option<Vec<u8>>>,
     pub(crate) ops: Vec<FrameOp>,
     pub(crate) new_tables: Vec<(u64, String)>,
+    pub(crate) index_maintainer: Arc<IndexMaintainer>,
 }
 
 impl<'a> Tx<'a> {
@@ -167,5 +170,112 @@ impl<'a> Tx<'a> {
             });
         }
         Ok(count)
+    }
+
+    /// Visible keys of `table` starting with `prefix`, merging applied
+    /// state, queued generations, and this transaction's own writes.
+    fn visible_keys(&self, tid: u64, prefix: &[u8]) -> BTreeSet<Vec<u8>> {
+        let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if let Some(map) = self.state.data.get(&tid) {
+            for (key, _) in map
+                .range(prefix.to_vec()..)
+                .take_while(|(k, _)| k.starts_with(prefix))
+            {
+                keys.insert(key.clone());
+            }
+        }
+        for ((owner, key), (_, value)) in self.group_overlay.iter() {
+            if *owner == tid && key.starts_with(prefix) {
+                if value.is_some() {
+                    keys.insert(key.clone());
+                } else {
+                    keys.remove(key);
+                }
+            }
+        }
+        for ((owner, key), value) in self.own_overlay.iter() {
+            if *owner == tid && key.starts_with(prefix) {
+                if value.is_some() {
+                    keys.insert(key.clone());
+                } else {
+                    keys.remove(key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// Prefix scan over the visible state (applied, queued, own).
+    pub fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Some(tid) = self.resolve(table) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for key in self.visible_keys(tid, prefix) {
+            if let Some(value) = self.visible(tid, &key)? {
+                out.push((key, value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Number of visible keys with `prefix` (values are not read).
+    pub fn count_prefix(&self, table: &str, prefix: &[u8]) -> Result<usize> {
+        let Some(tid) = self.resolve(table) else {
+            return Ok(0);
+        };
+        Ok(self.visible_keys(tid, prefix).len())
+    }
+
+    /// Secondary-index lookup over the visible state: candidate
+    /// primaries come from the applied index plus queued/own overlay
+    /// keys, then each candidate's visible value is re-extracted so
+    /// own writes and deletes are honoured. Ordered by
+    /// `(index_key, primary_key)`, like [`super::view::ReadView`].
+    pub fn index_scan(
+        &self,
+        table: &str,
+        index: &str,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let Some(tid) = self.resolve(table) else {
+            return Err(Error::TableNotFound(table.to_string()));
+        };
+        let Some(extract) = self.index_maintainer.extractor(table, index) else {
+            return Err(Error::IndexNotFound(format!("{table}/{index}")));
+        };
+        let mut candidates: BTreeSet<Vec<u8>> = BTreeSet::new();
+        if let Some(pairs) = self.index_maintainer.scan(table, index, prefix) {
+            for (_, primary) in pairs {
+                candidates.insert(primary);
+            }
+        }
+        for ((owner, key), (_, value)) in self.group_overlay.iter() {
+            if *owner == tid && value.is_some() {
+                let visible_now = self.visible(tid, key)?;
+                if let Some(bytes) = visible_now
+                    && extract(&bytes).iter().any(|k| k.starts_with(prefix))
+                {
+                    candidates.insert(key.clone());
+                }
+            }
+        }
+        for ((owner, key), value) in self.own_overlay.iter() {
+            if *owner == tid && value.is_some() {
+                candidates.insert(key.clone());
+            }
+        }
+        let mut hits: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+        for primary in candidates {
+            if let Some(bytes) = self.visible(tid, &primary)? {
+                for ikey in extract(&bytes) {
+                    if ikey.starts_with(prefix) {
+                        hits.push((ikey, primary.clone(), bytes.clone()));
+                    }
+                }
+            }
+        }
+        hits.sort();
+        Ok(hits.into_iter().map(|(_, k, v)| (k, v)).collect())
     }
 }

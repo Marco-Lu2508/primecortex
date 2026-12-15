@@ -16,6 +16,7 @@ name = "primecortex"
 path = "src/main.rs"
 
 [dependencies]
+primecortex-db.workspace = true # CortexDB-backed stores (T11)
 primecortex-types.workspace = true
 primecortex-provider.workspace = true
 primecortex-tools.workspace = true

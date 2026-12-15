@@ -7,8 +7,10 @@
 //! provider only.
 
 use primecortex_core::SessionStore;
+use primecortex_db::db::Tx;
+use primecortex_db::{Db, Durability, Options, TableDef};
 use primecortex_orchestrate::schedule::registry::{Job, JobPayload, JobState};
-use primecortex_orchestrate::{InMemoryJobStore, JobRegistry, JobStore, NewJob};
+use primecortex_orchestrate::{JobRegistry, JobStore, NewJob};
 use primecortex_types::{ContentPart, Message, Role, Session};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,8 @@ pub const MEMORY_DB_NAME: &str = "primecortex.memory.db";
 pub const SKILLS_DIR_NAME: &str = "skills";
 /// Durable schedule snapshot inside the data dir.
 pub const SCHEDULE_FILE_NAME: &str = "schedule.json";
+/// CortexDB directory holding the schedule store in the data dir.
+pub const SCHEDULE_DB_NAME: &str = "schedule.cdb";
 
 /// Resolve the data dir: explicit `--data-dir` wins, then
 /// `$PRIMECORTEX_DATA_DIR`, then `$XDG_DATA_HOME/primecortex`, then
@@ -417,16 +421,6 @@ impl PersistedJob {
         self.runs = runs;
         self
     }
-
-    fn from_job_with_runs(job: &Job, runs: &[primecortex_orchestrate::RunRecord]) -> Self {
-        let mut row = Self::from_job(job);
-        row.runs = runs.iter().map(PersistedRun::from_record).collect();
-        if let Some(last) = runs.last() {
-            row.last_run = Some(last.started_at.to_rfc3339());
-            row.status = Some(outcome_label(last.outcome).to_owned());
-        }
-        row
-    }
 }
 
 fn outcome_label(outcome: primecortex_orchestrate::RunOutcomeKind) -> &'static str {
@@ -488,93 +482,333 @@ impl PersistedJob {
     }
 }
 
-/// File-backed [`JobStore`] that delegates to an in-memory store and
-/// rewrites `schedule.json` after every mutation.
+/// Run a write closure that reports `ScheduleError`s: the closure
+/// error aborts the transaction via a sentinel CortexDB error and
+/// is handed back unchanged.
+fn write_schedule<T>(
+    db: &Db,
+    f: impl FnOnce(&mut Tx<'_>) -> primecortex_orchestrate::ScheduleResult<T>,
+) -> primecortex_orchestrate::ScheduleResult<T> {
+    use primecortex_orchestrate::ScheduleError;
+    let aborted: std::cell::RefCell<Option<ScheduleError>> = std::cell::RefCell::new(None);
+    let result = db.write(|tx| match f(tx) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            *aborted.borrow_mut() = Some(e);
+            Err(primecortex_db::Error::Codec(
+                "schedule transaction aborted".to_owned(),
+            ))
+        }
+    });
+    match result {
+        Ok(value) => Ok(value),
+        Err(e) => match aborted.into_inner() {
+            Some(user_err) => Err(user_err),
+            None => Err(ScheduleError::Job(format!(
+                "schedule store (cortexdb): {e}"
+            ))),
+        },
+    }
+}
+
+fn schedule_db_err(e: primecortex_db::Error) -> primecortex_orchestrate::ScheduleError {
+    primecortex_orchestrate::ScheduleError::Job(format!("schedule store (cortexdb): {e}"))
+}
+
+/// CortexDB dir for a schedule legacy path (`schedule.json` ->
+/// `schedule.cdb`; other paths get `.cdb` appended).
+fn schedule_cdb_dir(path: &Path) -> PathBuf {
+    let text = path.display().to_string();
+    match text.strip_suffix(".json") {
+        Some(stripped) => PathBuf::from(format!("{stripped}.cdb")),
+        None => PathBuf::from(format!("{text}.cdb")),
+    }
+}
+
+/// `chmod 0700` the db dir where supported (best-effort).
+fn chmod_schedule_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+}
+
+/// First free `<path>.pre-cortexdb.bak` (`.1`, `.2`, …) path.
+fn free_schedule_backup_path(path: &Path) -> PathBuf {
+    let first = PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+    if !first.exists() {
+        return first;
+    }
+    for n in 1.. {
+        let candidate = PathBuf::from(format!("{}.pre-cortexdb.bak.{n}", path.display()));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Copy `src` to `dst` and `sync_all` the backup file.
+fn copy_and_sync_schedule(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    std::fs::copy(src, dst)
+        .map_err(|e| anyhow::anyhow!("back up {} to {}: {e}", src.display(), dst.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dst)
+        .map_err(|e| anyhow::anyhow!("open backup {}: {e}", dst.display()))?;
+    file.sync_all()
+        .map_err(|e| anyhow::anyhow!("sync backup {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+/// Migration marker row (`__migration` table of the schedule db).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScheduleMarker {
+    source_header: String,
+    phase: String,
+    counts: std::collections::BTreeMap<String, usize>,
+}
+
+fn read_schedule_marker(db: &Db) -> anyhow::Result<Option<ScheduleMarker>> {
+    match db.get("__migration", b"migration") {
+        Ok(Some(bytes)) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("{e}")),
+    }
+}
+
+fn write_schedule_marker(db: &Db, marker: &ScheduleMarker) -> anyhow::Result<()> {
+    db.write(|tx| tx.put_json("__migration", b"migration", marker))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// Open (or create) the schedule db for legacy `path`, migrating a
+/// `schedule.json` snapshot when required (same backup / marker /
+/// batched-copy / verify / rename algorithm as the session and
+/// memory stores; rollback = restore the `.pre-cortexdb.bak` plus
+/// the previous binary).
+fn open_schedule_db(path: &Path) -> anyhow::Result<Db> {
+    let cdb_dir = schedule_cdb_dir(path);
+    let cdb_existed = cdb_dir.exists();
+    let db = Db::open(&cdb_dir, Options::default().durability(Durability::Normal))
+        .map_err(|e| anyhow::anyhow!("open schedule db {}: {e}", cdb_dir.display()))?;
+    db.define(TableDef::new("jobs"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    db.define(TableDef::new("meta"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    chmod_schedule_dir(&cdb_dir);
+    let marker = read_schedule_marker(&db)?;
+    let legacy_exists = path.is_file();
+    let copying = marker.as_ref().is_some_and(|m| m.phase == "copying");
+    if legacy_exists && (copying || marker.is_none()) {
+        migrate_schedule_json(&db, path)?;
+        return Ok(db);
+    }
+    if legacy_exists {
+        eprintln!(
+            "schedule: leftover legacy file {} left untouched (cortexdb at {} is authoritative)",
+            path.display(),
+            cdb_dir.display()
+        );
+    }
+    if !cdb_existed && marker.is_none() {
+        write_schedule_marker(
+            &db,
+            &ScheduleMarker {
+                source_header: "none".to_owned(),
+                phase: "done".to_owned(),
+                counts: std::collections::BTreeMap::new(),
+            },
+        )?;
+    }
+    Ok(db)
+}
+
+/// Migrate one `schedule.json` (JSON array of `PersistedJob`) into db.
+fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
+    let backup = free_schedule_backup_path(path);
+    copy_and_sync_schedule(path, &backup)?;
+    let bytes = std::fs::read(path).map_err(|e| {
+        anyhow::anyhow!(
+            "read schedule {} (backup preserved at {}): {e}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    if bytes.starts_with(b"SQLite format 3\0") {
+        eprintln!(
+            "schedule: legacy SQLite file {} not imported; bytes preserved at {} and a fresh cortexdb store started",
+            path.display(),
+            backup.display()
+        );
+        write_schedule_marker(
+            db,
+            &ScheduleMarker {
+                source_header: "sqlite".to_owned(),
+                phase: "done".to_owned(),
+                counts: std::collections::BTreeMap::new(),
+            },
+        )?;
+        let _ = std::fs::rename(path, &backup);
+        return Ok(());
+    }
+    let text = String::from_utf8(bytes.clone()).map_err(|e| {
+        anyhow::anyhow!(
+            "parse schedule {} (backup preserved at {}): {e}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    let persisted: Vec<PersistedJob> = serde_json::from_str(&text).map_err(|e| {
+        anyhow::anyhow!(
+            "parse schedule {} (backup preserved at {}): {e}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    let mut counts = std::collections::BTreeMap::new();
+    counts.insert("jobs".to_owned(), persisted.len());
+    write_schedule_marker(
+        db,
+        &ScheduleMarker {
+            source_header: "json".to_owned(),
+            phase: "copying".to_owned(),
+            counts: counts.clone(),
+        },
+    )?;
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = persisted
+        .iter()
+        .map(|row| {
+            let runs = rotate_runs(
+                row.runs.clone(),
+                primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
+            );
+            let migrated = PersistedJob {
+                runs: Vec::new(),
+                ..row.clone()
+            }
+            .with_runs(runs);
+            Ok((row.id.as_bytes().to_vec(), serde_json::to_vec(&migrated)?))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    for batch in rows.chunks(5_000) {
+        let batch: Vec<(Vec<u8>, Vec<u8>)> = batch.to_vec();
+        db.write(|tx| {
+            for (key, value) in &batch {
+                tx.put("jobs", key, value)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| anyhow::anyhow!("schedule migration copy: {e}"))?;
+    }
+    let actual = db
+        .count_prefix("jobs", b"")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if actual != persisted.len() {
+        return Err(anyhow::anyhow!(
+            "schedule migration verification failed: jobs count {actual} != legacy {}; legacy file {} left in place, backup preserved at {}",
+            persisted.len(),
+            path.display(),
+            backup.display()
+        ));
+    }
+    if let (Some(first), Some(last)) = (persisted.first(), persisted.last()) {
+        for row in [first, last] {
+            let found = db
+                .get("jobs", row.id.as_bytes())
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .ok_or_else(|| anyhow::anyhow!("missing migrated job {}", row.id))?;
+            let decoded: PersistedJob = serde_json::from_slice(&found)?;
+            if decoded.id != row.id {
+                return Err(anyhow::anyhow!(
+                    "schedule migration verification failed: job {} spot mismatch",
+                    row.id
+                ));
+            }
+        }
+    }
+    write_schedule_marker(
+        db,
+        &ScheduleMarker {
+            source_header: "json".to_owned(),
+            phase: "done".to_owned(),
+            counts,
+        },
+    )?;
+    if let Err(e) = std::fs::rename(path, &backup) {
+        eprintln!(
+            "schedule: migration done but renaming {} onto {} failed: {e}",
+            path.display(),
+            backup.display()
+        );
+    }
+    Ok(())
+}
+
+/// CortexDB-backed [`JobStore`]: jobs at `<data_dir>/schedule.cdb`
+/// (`jobs` + `meta` tables). Each mutation is one transaction under
+/// the db file lock, so two processes updating jobs concurrently
+/// lose nothing. A legacy `schedule.json` migrates on first load.
 pub struct FileJobStore {
-    inner: InMemoryJobStore,
+    db: Db,
+    /// Legacy `schedule.json` path (migration source / diagnostics).
     path: PathBuf,
 }
 
 impl FileJobStore {
-    /// Load the snapshot at `path` (missing file = empty store).
+    /// Load the store for legacy `path` (missing file = empty store;
+    /// the db lives next to it as `schedule.cdb`).
     pub fn load(path: &Path) -> anyhow::Result<Arc<Self>> {
-        let inner = InMemoryJobStore::new();
-        let store = Arc::new(Self {
-            inner,
-            path: path.to_path_buf(),
-        });
-        if path.is_file() {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
-            let persisted: Vec<PersistedJob> = serde_json::from_str(&text)
-                .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
-            for row in persisted {
-                let job = row_to_job(&row)?;
-                // Capture history before the row moves into the store;
-                // rotate oversized histories down to the bound on load.
-                let runs: Vec<primecortex_orchestrate::RunRecord> = rotate_runs(
-                    row.runs.clone(),
-                    primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
-                )
-                .iter()
-                .map(|r| r.to_record(&job.id))
-                .collect();
-                store
-                    .inner
-                    .insert(job)
-                    .map_err(|e| anyhow::anyhow!("load schedule: {e}"))?;
-                for run in runs {
-                    store
-                        .inner
-                        .record_run(run)
-                        .map_err(|e| anyhow::anyhow!("load schedule runs: {e}"))?;
-                }
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("create {}: {e}", parent.display()))?;
         }
-        Ok(store)
+        let db = open_schedule_db(path)?;
+        Ok(Arc::new(Self {
+            db,
+            path: path.to_path_buf(),
+        }))
     }
 
-    fn persist(&self) -> Result<(), primecortex_orchestrate::ScheduleError> {
-        let listed = self
-            .inner
-            .list()
-            .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
-        let mut jobs: Vec<PersistedJob> = Vec::with_capacity(listed.len());
-        for job in &listed {
-            let runs = self.inner.runs_for(&job.id).unwrap_or_default();
-            // Rotation on persist as well: the file never carries more
-            // than the newest N runs per job, even if the inner store
-            // was loaded from an already-oversized schedule.json.
-            let runs = rotate_runs(
-                runs.iter().map(PersistedRun::from_record).collect(),
-                primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
-            );
-            jobs.push(PersistedJob::from_job_with_runs(job, &[]).with_runs(runs));
+    /// Legacy `schedule.json` path this store migrated from.
+    pub fn legacy_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Persisted ticker cursor (`meta/previous_tick`, RFC3339), if any.
+    pub fn previous_tick(&self) -> anyhow::Result<Option<chrono::DateTime<chrono::Utc>>> {
+        match self.db.get("meta", b"previous_tick") {
+            Ok(Some(bytes)) => {
+                let text: String = serde_json::from_slice(&bytes)?;
+                let parsed = chrono::DateTime::parse_from_rfc3339(&text)
+                    .map_err(|e| anyhow::anyhow!("previous_tick parse: {e}"))?;
+                Ok(Some(parsed.with_timezone(&chrono::Utc)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
         }
-        let text = serde_json::to_string_pretty(&jobs)
-            .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                primecortex_orchestrate::ScheduleError::Job(format!(
-                    "create {}: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-        std::fs::write(&self.path, text).map_err(|e| {
-            primecortex_orchestrate::ScheduleError::Job(format!(
-                "write {}: {e}",
-                self.path.display()
-            ))
-        })?;
+    }
+
+    /// Persist the ticker cursor in one transaction.
+    pub fn set_previous_tick(&self, tick: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+        self.db
+            .write(|tx| tx.put_json("meta", b"previous_tick", &tick.to_rfc3339()))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(())
     }
 }
 
 /// Persisted slice window: keep only the newest `limit` runs of a job
-/// (oldest dropped). Applied on load and on every persist, so an
-/// already-oversized `schedule.json` shrinks back to the bound even
-/// without new runs.
+/// (oldest dropped). Applied on migration and on every run-history
+/// mutation, so a stored history never exceeds the bound.
 fn rotate_runs(mut runs: Vec<PersistedRun>, limit: usize) -> Vec<PersistedRun> {
     let excess = runs.len().saturating_sub(limit);
     if excess > 0 {
@@ -612,46 +846,123 @@ fn row_to_job(row: &PersistedJob) -> anyhow::Result<Job> {
 
 impl JobStore for FileJobStore {
     fn insert(&self, job: Job) -> primecortex_orchestrate::ScheduleResult<()> {
-        self.inner.insert(job)?;
-        self.persist()
+        let id = job.id.clone();
+        write_schedule(&self.db, |tx| {
+            if tx
+                .get("jobs", id.as_bytes())
+                .map_err(schedule_db_err)?
+                .is_some()
+            {
+                return Err(primecortex_orchestrate::ScheduleError::Job(format!(
+                    "job {id} already exists"
+                )));
+            }
+            tx.put_json("jobs", id.as_bytes(), &PersistedJob::from_job(&job))
+                .map_err(schedule_db_err)
+        })
     }
 
     fn get(&self, id: &str) -> primecortex_orchestrate::ScheduleResult<Option<Job>> {
-        self.inner.get(id)
+        match self
+            .db
+            .get("jobs", id.as_bytes())
+            .map_err(schedule_db_err)?
+        {
+            Some(bytes) => {
+                let row: PersistedJob = serde_json::from_slice(&bytes)
+                    .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
+                row_to_job(&row)
+                    .map(Some)
+                    .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))
+            }
+            None => Ok(None),
+        }
     }
 
     fn replace(&self, job: Job) -> primecortex_orchestrate::ScheduleResult<()> {
-        self.inner.replace(job)?;
-        self.persist()
+        let id = job.id.clone();
+        write_schedule(&self.db, |tx| {
+            let Some(bytes) = tx.get("jobs", id.as_bytes()).map_err(schedule_db_err)? else {
+                return Err(primecortex_orchestrate::ScheduleError::Job(format!(
+                    "job {id} not found"
+                )));
+            };
+            let existing: PersistedJob = serde_json::from_slice(&bytes)
+                .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
+            let runs = rotate_runs(
+                existing.runs.clone(),
+                primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB,
+            );
+            let row = PersistedJob::from_job(&job).with_runs(runs);
+            tx.put_json("jobs", id.as_bytes(), &row)
+                .map_err(schedule_db_err)
+        })
     }
 
     fn remove(&self, id: &str) -> primecortex_orchestrate::ScheduleResult<bool> {
-        let removed = self.inner.remove(id)?;
-        self.persist()?;
-        Ok(removed)
+        write_schedule(&self.db, |tx| {
+            tx.delete("jobs", id.as_bytes()).map_err(schedule_db_err)
+        })
     }
 
     fn list(&self) -> primecortex_orchestrate::ScheduleResult<Vec<Job>> {
-        self.inner.list()
+        let rows = self.db.scan_prefix("jobs", b"").map_err(schedule_db_err)?;
+        let mut jobs = Vec::with_capacity(rows.len());
+        for (_, bytes) in rows {
+            let row: PersistedJob = serde_json::from_slice(&bytes)
+                .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
+            jobs.push(
+                row_to_job(&row)
+                    .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?,
+            );
+        }
+        jobs.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(jobs)
     }
 
     fn record_run(
         &self,
         run: primecortex_orchestrate::RunRecord,
     ) -> primecortex_orchestrate::ScheduleResult<()> {
-        self.inner.record_run(run)?;
-        self.persist()
+        let job_id = run.job_id.clone();
+        write_schedule(&self.db, |tx| {
+            let Some(bytes) = tx.get("jobs", job_id.as_bytes()).map_err(schedule_db_err)? else {
+                // No such job row: nothing to append to (the registry
+                // rejects runs for unknown jobs before calling here).
+                return Ok(());
+            };
+            let mut existing: PersistedJob = serde_json::from_slice(&bytes)
+                .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
+            let mut runs = existing.runs.clone();
+            runs.push(PersistedRun::from_record(&run));
+            let runs = rotate_runs(runs, primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB);
+            existing = existing.with_runs(runs);
+            tx.put_json("jobs", job_id.as_bytes(), &existing)
+                .map_err(schedule_db_err)
+        })
     }
 
     fn runs_for(
         &self,
         id: &str,
     ) -> primecortex_orchestrate::ScheduleResult<Vec<primecortex_orchestrate::RunRecord>> {
-        self.inner.runs_for(id)
+        match self
+            .db
+            .get("jobs", id.as_bytes())
+            .map_err(schedule_db_err)?
+        {
+            Some(bytes) => {
+                let row: PersistedJob = serde_json::from_slice(&bytes)
+                    .map_err(|e| primecortex_orchestrate::ScheduleError::Job(e.to_string()))?;
+                Ok(row.runs.iter().map(|r| r.to_record(id)).collect())
+            }
+            None => Ok(Vec::new()),
+        }
     }
 }
 
-/// Open the job registry backed by `<data_dir>/schedule.json`.
+/// Open the job registry backed by `<data_dir>/schedule.cdb`
+/// (migrating a legacy `<data_dir>/schedule.json` on first use).
 pub fn open_job_registry(data_dir: &Path) -> anyhow::Result<JobRegistry> {
     ensure_dir(data_dir)?;
     let store = FileJobStore::load(&data_dir.join(SCHEDULE_FILE_NAME))?;
@@ -720,6 +1031,11 @@ pub struct TickerConfig {
     /// behaves like "one tick ago". The ticker updates this every
     /// tick; tests set it explicitly.
     pub previous_tick: Option<chrono::DateTime<chrono::Utc>>,
+    /// Optional durable store for the ticker cursor: when set, the
+    /// ticker loads `previous_tick` from it at start (when the
+    /// in-memory field is `None`) and persists every tick update,
+    /// so missed slots catch up across restarts (F5).
+    pub previous_tick_store: Option<Arc<FileJobStore>>,
     /// Optional heartbeat: when set, the ticker fires this heartbeat's
     /// prompt as an agent turn whenever it is due (see
     /// [`primecortex_orchestrate::Heartbeat::is_due`], first tick
@@ -754,6 +1070,7 @@ impl TickerConfig {
             max_concurrent: DEFAULT_MAX_CONCURRENT_JOBS,
             catch_up: primecortex_orchestrate::CatchUpPolicy::FireOnce,
             previous_tick: None,
+            previous_tick_store: None,
             heartbeat: None,
             heartbeat_last: None,
         }
@@ -787,6 +1104,14 @@ impl TickerConfig {
     #[must_use]
     pub fn with_heartbeat(mut self, heartbeat: Option<primecortex_orchestrate::Heartbeat>) -> Self {
         self.heartbeat = heartbeat;
+        self
+    }
+
+    /// Attach the durable `previous_tick` store (see the field docs):
+    /// the ticker loads the cursor at start and persists each tick.
+    #[must_use]
+    pub fn with_previous_tick_store(mut self, store: Arc<FileJobStore>) -> Self {
+        self.previous_tick_store = Some(store);
         self
     }
 }
@@ -1066,6 +1391,17 @@ where
     if cfg.interval.is_zero() {
         cfg.interval = Duration::from_secs(1);
     }
+    // Durable cursor: resume the catch-up window where the last
+    // ticker process left it (F5), unless the caller set it.
+    if cfg.previous_tick.is_none()
+        && let Some(store) = &cfg.previous_tick_store
+    {
+        match store.previous_tick() {
+            Ok(Some(t)) => cfg.previous_tick = Some(t),
+            Ok(None) => {}
+            Err(e) => eprintln!("schedule ticker: previous_tick load failed: {e}"),
+        }
+    }
     let interval = cfg.interval;
     let mut ticker = tokio::time::interval(interval);
     // Fire immediately on start (first tick), then every interval.
@@ -1113,6 +1449,11 @@ where
                 // the configured policy on the next tick, but this
                 // tick's own window must not collapse to empty.
                 cfg.previous_tick = Some(now);
+                if let Some(store) = &cfg.previous_tick_store
+                    && let Err(e) = store.set_previous_tick(now)
+                {
+                    eprintln!("schedule ticker: previous_tick persist failed: {e}");
+                }
             }
         }
     }
@@ -1258,11 +1599,19 @@ mod tests {
         })
         .await
         .expect("record");
-        // schedule.json carries last_run/status/runs on disk.
-        let text = std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read");
-        assert!(text.contains("\"last_run\""), "got: {text}");
-        assert!(text.contains("\"status\": \"success\""), "got: {text}");
-        assert!(text.contains("\"runs\""), "got: {text}");
+        // The schedule.cdb jobs row carries last_run/status/runs.
+        {
+            let db =
+                Db::open(dir.join(SCHEDULE_DB_NAME), Options::default()).expect("open schedule db");
+            let bytes = db
+                .get("jobs", job.id.as_bytes())
+                .expect("get")
+                .expect("row");
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert!(!doc["last_run"].is_null(), "last_run persisted: {doc}");
+            assert_eq!(doc["status"], serde_json::json!("success"));
+            assert_eq!(doc["runs"].as_array().expect("runs").len(), 1);
+        }
         // Fresh registry over the same dir sees the history.
         let reg2 = open_job_registry(&dir).expect("reopen");
         let runs = reg2.runs_for(&job.id).await.expect("runs");
@@ -1313,13 +1662,21 @@ mod tests {
         assert_eq!(fired[0].job_id, job.id);
         assert_eq!(fired[0].status, "success");
         assert_eq!(fired[0].text, "ready");
-        // History persisted to schedule.json and visible after reopen.
+        // History persisted to schedule.cdb and visible after reopen.
         let reg2 = open_job_registry(&dir).expect("reopen");
         let runs = reg2.runs_for(&job.id).await.expect("runs");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].outcome, RunOutcomeKind::Success);
-        let text = std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read");
-        assert!(text.contains("\"status\": \"success\""), "got: {text}");
+        {
+            let db =
+                Db::open(dir.join(SCHEDULE_DB_NAME), Options::default()).expect("open schedule db");
+            let bytes = db
+                .get("jobs", job.id.as_bytes())
+                .expect("get")
+                .expect("row");
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(doc["status"], serde_json::json!("success"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1532,7 +1889,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schedule_json_rotates_run_history() {
+    async fn schedule_db_rotates_run_history() {
         use primecortex_orchestrate::DEFAULT_MAX_RUNS_PER_JOB;
 
         let dir = std::env::temp_dir().join(format!(
@@ -1566,14 +1923,18 @@ mod tests {
             runs[0].summary,
             format!("run-{}", total - DEFAULT_MAX_RUNS_PER_JOB)
         );
-        // ... and schedule.json on disk carries at most N entries.
-        let doc: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.join(SCHEDULE_FILE_NAME)).expect("read"),
-        )
-        .expect("json");
-        let jobs = doc.as_array().expect("jobs array");
-        let persisted_runs = jobs[0]["runs"].as_array().expect("runs array");
-        assert_eq!(persisted_runs.len(), DEFAULT_MAX_RUNS_PER_JOB);
+        // ... and the schedule.cdb row carries at most N entries.
+        let persisted_runs = {
+            let db =
+                Db::open(dir.join(SCHEDULE_DB_NAME), Options::default()).expect("open schedule db");
+            let bytes = db
+                .get("jobs", job.id.as_bytes())
+                .expect("get")
+                .expect("row");
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            doc["runs"].as_array().expect("runs array").len()
+        };
+        assert_eq!(persisted_runs, DEFAULT_MAX_RUNS_PER_JOB);
         // Reopen: still bounded.
         let reg2 = open_job_registry(&dir).expect("reopen");
         assert_eq!(
@@ -1659,5 +2020,137 @@ mod heartbeat_tests {
                 .expect("call")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod schedule_store_tests {
+    use super::*;
+    use primecortex_orchestrate::schedule::registry::{JobPayload, JobState};
+    fn test_job(id: &str) -> Job {
+        let schedule = primecortex_orchestrate::CronSchedule::parse("0 9 * * *").expect("cron");
+        let tz = primecortex_orchestrate::schedule::cron::parse_zone("UTC").expect("zone");
+        Job {
+            id: id.to_owned(),
+            label: format!("label-{id}"),
+            expression: "0 9 * * *".into(),
+            zone: "UTC".into(),
+            schedule,
+            tz,
+            payload: JobPayload {
+                prompt: "say hi".into(),
+                cwd: None,
+                context_from: None,
+            },
+            state: JobState::Active,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "pc-sched-{tag}-{}-{n}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn schedule_json_fixture_migrates() {
+        let dir = temp_dir("migrate");
+        let path = dir.join(SCHEDULE_FILE_NAME);
+        let fixture = serde_json::json!([{
+            "id": "job-1",
+            "label": "morning",
+            "expression": "0 9 * * *",
+            "zone": "Europe/Berlin",
+            "prompt": "say hi",
+            "cwd": null,
+            "context_from": null,
+            "paused": false,
+            "last_run": "2026-01-01T09:00:00+00:00",
+            "status": "success",
+            "runs": [{
+                "started_at": "2026-01-01T09:00:00+00:00",
+                "finished_at": "2026-01-01T09:00:05+00:00",
+                "outcome": "success",
+                "summary": "ready",
+                "duration_ms": 5000
+            }]
+        }])
+        .to_string();
+        std::fs::write(&path, &fixture).expect("write fixture");
+        let store = FileJobStore::load(&path).expect("migrating load");
+        let jobs = store.list().expect("list");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "job-1");
+        assert_eq!(jobs[0].label, "morning");
+        let runs = store.runs_for("job-1").expect("runs");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].summary, "ready");
+        assert!(!path.exists(), "legacy schedule.json renamed onto backup");
+        let bak = PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read_to_string(&bak).expect("bak"), fixture);
+        assert!(dir.join(SCHEDULE_DB_NAME).is_dir());
+        // Idempotent second load.
+        let store2 = FileJobStore::load(&path).expect("second load");
+        assert_eq!(store2.list().expect("list").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previous_tick_survives_reopen() {
+        let dir = temp_dir("tick");
+        let path = dir.join(SCHEDULE_FILE_NAME);
+        let tick = chrono::DateTime::parse_from_rfc3339("2026-12-15T10:30:00+00:00")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        {
+            let store = FileJobStore::load(&path).expect("load");
+            assert!(store.previous_tick().expect("tick").is_none());
+            store.set_previous_tick(tick).expect("set tick");
+        }
+        let store = FileJobStore::load(&path).expect("reload");
+        assert_eq!(store.previous_tick().expect("tick"), Some(tick));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_handles_concurrent_add_update_lose_nothing() {
+        let dir = temp_dir("concurrent");
+        let path = dir.join(SCHEDULE_FILE_NAME);
+        let h1 = FileJobStore::load(&path).expect("h1");
+        let h2 = FileJobStore::load(&path).expect("h2");
+        let (s1, s2) = (h1.clone(), h2.clone());
+        std::thread::scope(|scope| {
+            let t1 = scope.spawn(move || {
+                for i in 0..15 {
+                    s1.insert(test_job(&format!("one-{i}"))).expect("insert1");
+                }
+            });
+            let t2 = scope.spawn(move || {
+                for i in 0..15 {
+                    s2.insert(test_job(&format!("two-{i}"))).expect("insert2");
+                }
+            });
+            t1.join().expect("t1");
+            t2.join().expect("t2");
+        });
+        // Cross-handle updates: h1 replaces a job h2 inserted.
+        let mut job = h2.get("two-3").expect("get").expect("job");
+        job.label = "renamed".to_owned();
+        h1.replace(job).expect("cross-handle replace");
+        let fresh = FileJobStore::load(&path).expect("reopen");
+        let listed = fresh.list().expect("list");
+        assert_eq!(listed.len(), 30);
+        assert_eq!(
+            fresh.get("two-3").expect("get").expect("job").label,
+            "renamed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -156,8 +156,9 @@ pub fn save_playbook_entry(
 /// [`PlaybookEntry::render_line`]) and persist it.
 ///
 /// Unknown (or empty) bullet ids are ignored; a duplicated id in
-/// `bullet_ids` counts once. All bumps of one call run in a single
-/// transaction — either every known bullet is updated or none is.
+/// `bullet_ids` counts once. Bumps run as documented sequential
+/// operations (one store transaction per bullet via `upsert`), so
+/// a failure mid-call leaves earlier bullets bumped.
 /// Only the text suffix and `last_used_at` change; confidence,
 /// embedding, utility and validity fields of the stored entry are
 /// preserved (the loaded entry is re-upserted, not rebuilt).
@@ -173,28 +174,25 @@ pub fn record_playbook_outcome(
 ) -> Result<usize> {
     let now = chrono::Utc::now().timestamp();
     let mut updated = 0usize;
-    store.with_tx(|| {
-        let mut seen: HashSet<&str> = HashSet::new();
-        for id in bullet_ids {
-            if id.is_empty() || !seen.insert(id.as_str()) {
-                continue;
-            }
-            let Some(mut existing) = store.get(id)? else {
-                continue; // unknown bullet ids are ignored by design
-            };
-            let mut bullet = PlaybookEntry::parse(id, &existing.text, existing.last_used_at);
-            if helpful {
-                bullet.helpful += 1;
-            } else {
-                bullet.harmful += 1;
-            }
-            existing.text = bullet.render_line();
-            existing.last_used_at = now;
-            store.upsert(&existing)?;
-            updated += 1;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for id in bullet_ids {
+        if id.is_empty() || !seen.insert(id.as_str()) {
+            continue;
         }
-        Ok(())
-    })?;
+        let Some(mut existing) = store.get(id)? else {
+            continue; // unknown bullet ids are ignored by design
+        };
+        let mut bullet = PlaybookEntry::parse(id, &existing.text, existing.last_used_at);
+        if helpful {
+            bullet.helpful += 1;
+        } else {
+            bullet.harmful += 1;
+        }
+        existing.text = bullet.render_line();
+        existing.last_used_at = now;
+        store.upsert(&existing)?;
+        updated += 1;
+    }
     Ok(updated)
 }
 

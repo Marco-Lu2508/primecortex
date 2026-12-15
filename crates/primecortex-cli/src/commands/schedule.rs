@@ -110,6 +110,10 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                 )
             });
             let sched_sessions = open_session_store(&dir)?;
+            // Durable ticker cursor handle (second db handle on the
+            // same schedule.cdb; the registry's own handle writes
+            // jobs/runs, this one only reads/writes previous_tick).
+            let tick_store = FileJobStore::load(&dir.join(SCHEDULE_FILE_NAME))?;
             let mut sched_cfg = flags_agent_config(&flags);
             attach_learning(
                 &mut sched_cfg,
@@ -130,7 +134,8 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                 )
                 .with_concurrency(flags.max_concurrent)
                 .with_catch_up(catch_up)
-                .with_heartbeat(heartbeat),
+                .with_heartbeat(heartbeat)
+                .with_previous_tick_store(tick_store),
             )
             .await?;
             Ok(())

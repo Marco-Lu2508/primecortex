@@ -8,6 +8,7 @@
 
 use primecortex_core::SessionStore;
 use primecortex_memory::MemoryStore;
+use primecortex_orchestrate::JobStore as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -772,7 +773,10 @@ fn schedule_persists_across_processes() {
     assert!(out.status.success());
     assert!(stdout(&out).contains("morning-1 at"));
 
-    assert!(data.join("schedule.json").exists());
+    assert!(
+        data.join("schedule.cdb").is_dir(),
+        "schedule jobs persist in schedule.cdb"
+    );
 
     let _ = std::fs::remove_dir_all(&data);
 }
@@ -909,26 +913,18 @@ fn schedule_run_ticker_fires_and_persists_history() {
         let _ = guard.wait_timeout(Duration::from_secs(10));
     }
 
-    // History persisted: schedule.json carries last_run/status/runs.
-    let text = std::fs::read_to_string(data.join("schedule.json")).expect("schedule.json");
-    assert!(text.contains(&job_id), "job in schedule.json: {text}");
-    assert!(text.contains("\"last_run\""), "last_run persisted: {text}");
+    // History persisted in schedule.cdb: reopening through the
+    // public store API sees the recorded run(s).
+    assert!(data.join("schedule.cdb").is_dir(), "schedule.cdb exists");
+    let store =
+        primecortex_cli::FileJobStore::load(&data.join(primecortex_cli::SCHEDULE_FILE_NAME))
+            .expect("open schedule store");
+    let runs = store.runs_for(&job_id).expect("runs");
+    assert!(!runs.is_empty(), "at least one recorded run: {runs:?}");
     assert!(
-        text.contains("\"status\": \"success\""),
-        "status persisted: {text}"
-    );
-    assert!(text.contains("\"runs\""), "runs persisted: {text}");
-
-    let doc: serde_json::Value = serde_json::from_str(&text).expect("schedule.json is valid json");
-    let rows = doc.as_array().expect("jobs array");
-    let row = rows
-        .iter()
-        .find(|r| r["id"].as_str() == Some(job_id.as_str()))
-        .expect("job row");
-    assert_eq!(row["status"], serde_json::json!("success"));
-    assert!(
-        !row["runs"].as_array().expect("runs").is_empty(),
-        "at least one recorded run: {row}"
+        runs.iter()
+            .any(|r| r.outcome == primecortex_orchestrate::RunOutcomeKind::Success),
+        "a successful run was recorded: {runs:?}"
     );
 
     // `schedule list` still works after the ticker stopped.

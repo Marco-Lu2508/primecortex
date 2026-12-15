@@ -183,6 +183,17 @@ impl IndexMaintainer {
             .collect()
     }
 
+    /// Extractor registered for one `(table, index)`, if any. Used by
+    /// the write-transaction view so queued own writes can be matched
+    /// against an index that the applied maintainer does not see yet.
+    pub(crate) fn extractor(&self, table: &str, index: &str) -> Option<ExtractFn> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .extractors
+            .get(&(table.to_string(), index.to_string()))
+            .cloned()
+    }
+
     /// Primary keys whose index key starts with `prefix`, ordered by
     /// `(index_key, primary_key)`.
     #[must_use]
