@@ -1,0 +1,1508 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PrimeCortex</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="alternate icon" href="/favicon.ico">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600&family=JetBrains+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/ui/app.css">
+<link rel="stylesheet" href="/ui/css/components.css">
+<link rel="stylesheet" href="/ui/css/views.css">
+<link rel="stylesheet" href="/ui/css/overrides.css">
+</head>
+<body>
+<body>
+<div class="shell" id="app-shell">
+  <aside class="drawer" id="drawer" aria-label="Workspace navigation">
+    <div class="drawer-head">
+      <div class="brand-row">
+        <div class="brand-mark">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12 12 2"/></svg>
+        </div>
+        <span class="brand-name">PrimeCortex</span>
+      </div>
+      <button id="sidebar-collapse" class="btn ghost icon-only" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">
+        <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+      </button>
+    </div>
+
+    <nav class="nav-group" aria-label="Primary actions">
+      <button id="new-session" class="rail-btn" type="button">
+        <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+        <span>New chat</span>
+      </button>
+      <button id="open-split-browser-rail" class="rail-btn" type="button">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <span>Browser</span>
+      </button>
+      <button class="rail-btn" data-view="plugins" type="button">
+        <svg viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+        <span>Plugins</span>
+        <span id="sidebar-plugins-badge" class="meta-pill" style="margin-left:auto;font-size:10px;padding:1px 6px;">14</span>
+      </button>
+      <button id="focus-search" class="rail-btn" type="button">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span>Search</span>
+      </button>
+      <button class="rail-btn" data-view="routines" type="button">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <span>Routines</span>
+      </button>
+      <button class="rail-btn" data-view="teams" type="button">
+        <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>Subagents</span>
+      </button>
+    </nav>
+
+    <div class="nav-section-label">
+      <span>Threads</span>
+      <span id="background" style="font-family:var(--mono);font-size:10.5px;display:none;">bg: 0</span>
+    </div>
+    <div class="drawer-search">
+      <div class="search-wrap">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="session-filter" class="input" type="search" placeholder="Filter threads...">
+      </div>
+    </div>
+    <ul id="sessions" class="sessions-list">
+      <li class="sessions-empty">No threads yet.</li>
+    </ul>
+
+    <div class="drawer-foot">
+      <span class="status-dot" id="health-pill">Ready</span>
+      <div style="display:inline-flex;align-items:center;gap:4px;">
+        <select id="lang-select" class="btn ghost" title="Language" aria-label="Language" style="height:26px;font-size:11.5px;padding:0 6px;border-radius:6px;background:transparent;color:var(--text-dim);border:1px solid var(--border);cursor:pointer;">
+          <option value="en">EN</option>
+          <option value="de">DE</option>
+          <option value="fr">FR</option>
+          <option value="es">ES</option>
+          <option value="ja">JA</option>
+          <option value="zh">ZH</option>
+        </select>
+        <button id="theme-trigger" class="btn ghost" type="button" style="height:26px;font-size:12px;">
+          <span id="theme-icon" style="display:inline-flex;align-items:center;"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
+          <span id="theme-label">Dark</span>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <div id="theme-popover" class="theme-popover">
+    <button class="theme-opt active" data-theme="copper-graphite" type="button"><span class="theme-swatch" style="background:#0f0f11;box-shadow:inset 0 0 0 2px #f2f2f5;"></span>Obsidian</button>
+    <button class="theme-opt" data-theme="paper-light" type="button"><span class="theme-swatch" style="background:#faf9f5;"></span>Paper Light</button>
+    <button class="theme-opt" data-theme="tokyo-night" type="button"><span class="theme-swatch" style="background:#7aa2f7;"></span>Tokyo Night</button>
+    <button class="theme-opt" data-theme="catppuccin-mocha" type="button"><span class="theme-swatch" style="background:#cba6f7;"></span>Catppuccin Mocha</button>
+    <button class="theme-opt" data-theme="gruvbox-dark" type="button"><span class="theme-swatch" style="background:#d65d0e;"></span>Gruvbox Dark</button>
+    <button class="theme-opt" data-theme="monochrome" type="button"><span class="theme-swatch" style="background:#d4d4d4;"></span>Monochrome</button>
+    <select id="theme-select" style="display:none;">
+      <option value="copper-graphite">Obsidian</option>
+      <option value="paper-light">Paper Light</option>
+      <option value="tokyo-night">Tokyo Night</option>
+      <option value="catppuccin-mocha">Catppuccin Mocha</option>
+      <option value="gruvbox-dark">Gruvbox Dark</option>
+      <option value="monochrome">Monochrome</option>
+    </select>
+  </div>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="drawer-toggle" class="btn ghost icon-only" type="button" title="Toggle sidebar" aria-label="Toggle sidebar">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+        </button>
+        <span id="topbar-view-title" class="topbar-title"></span>
+        <select id="model-select" style="display:none;" title="Active model"></select>
+        <span class="meta-pill" id="model-pill" style="display:none;">model: default</span>
+        <span class="meta-pill" id="session-pill" style="display:none;">draft</span>
+      </div>
+
+      <div class="topbar-center">
+        <div class="mode-segment" role="tablist" aria-label="Workspace mode">
+          <button class="mode-tab active" data-mode="chat" type="button" role="tab">Chat</button>
+          <button class="mode-tab" data-mode="workspace" type="button" role="tab">Workspace</button>
+          <button class="mode-tab" data-mode="settings" type="button" role="tab">Settings</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="chat-topbar-actions" class="chat-only-actions" style="display:none;">
+          <button id="compact-btn" class="btn ghost" type="button" title="Compact context">Compact</button>
+          <button id="fork-btn" class="btn ghost" type="button" title="Fork thread">Fork</button>
+          <button id="otel-btn" class="btn ghost" type="button" title="OpenTelemetry trace">Trace</button>
+          <span class="topbar-div"></span>
+        </div>
+        <button id="inbox-toggle" class="btn ghost icon-only" type="button" title="Proaktive Inbox (Agent-Benachrichtigungen)" aria-label="Proactive Inbox" style="position:relative;">
+          <svg viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span id="inbox-badge" style="display:none;position:absolute;top:2px;right:2px;min-width:15px;height:15px;padding:0 4px;border-radius:999px;background:#ef4444;color:#fff;font-size:10px;font-weight:600;line-height:15px;text-align:center;">0</span>
+        </button>
+        <div id="auth-user-pill" style="display:none;align-items:center;gap:6px;padding:0 8px;height:28px;border:1px solid var(--border);border-radius:999px;font-size:11.5px;color:var(--text-2);background:var(--bg-2);">
+          <span id="auth-user-name" style="max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+          <button id="auth-logout-btn" class="btn ghost" type="button" style="height:22px;padding:0 6px;font-size:11px;color:var(--red);" title="Abmelden">Abmelden</button>
+        </div>
+        <button id="inspector-toggle" class="btn ghost icon-only" type="button" title="Toggle workspace inspector" aria-label="Toggle inspector">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        </button>
+        <button id="refresh-all" class="btn ghost icon-only" type="button" style="display:none;" title="Sync" aria-label="Sync">
+          <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="workspace-body">
+      <aside id="subnav-workspace" class="subnav" aria-label="Workspace sections">
+        <button class="subnav-back" data-view="chat" type="button"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>Back to Chat</button>
+        <div class="subnav-head">Workspace</div>
+        <button class="subnav-btn active" data-view="files" type="button">Files &amp; Git Diff</button>
+        <button class="subnav-btn" data-view="terminal" type="button">Terminal (PTY)</button>
+        <button class="subnav-btn" data-view="browser" type="button">Browser</button>
+        <button class="subnav-btn" data-view="teams" type="button">Subagents &amp; Teams</button>
+        <button class="subnav-btn" data-view="memory" type="button">Memory &amp; Vault</button>
+        <button class="subnav-btn" data-view="skills" type="button">Skills</button>
+        <button class="subnav-btn" data-view="routines" type="button">Routines &amp; Cron</button>
+      </aside>
+
+      <aside id="subnav-settings" class="subnav" aria-label="Settings sections">
+        <button class="subnav-back" data-view="chat" type="button"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>Back to Chat</button>
+        <div class="subnav-head">Settings</div>
+        <button class="subnav-btn active" data-view="general-settings" type="button">Einstellungen</button>
+        <button class="subnav-btn" data-view="providers" type="button">Models &amp; Providers</button>
+        <button class="subnav-btn" data-view="plugins" type="button">Native Plugins</button>
+        <button class="subnav-btn" data-view="mcp" type="button">MCP Servers (Optional)</button>
+        <button class="subnav-btn" data-view="audit" type="button">Audit &amp; Policy</button>
+        <button class="subnav-btn" data-view="assistants" type="button">Remote &amp; Devices</button>
+      </aside>
+
+      <div class="views-stage">
+    <section id="view-chat" class="view active is-empty">
+      <div id="transcript">
+        <div class="hero" id="empty-hero">
+          <div class="hero-emblem" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 4L30 11v14l-12 7L6 25V11l12-7z"/>
+              <path d="M13 15l4 3-4 3M19 21h4"/>
+            </svg>
+          </div>
+          <h2>Woran arbeiten wir?</h2>
+          <div class="hero-meta" id="hero-meta"></div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div id="mention-picker">
+          <div id="mention-tabs"></div>
+          <ul id="mention-items"></ul>
+        </div>
+        <form id="chat-form" class="composer-box" style="position:relative;">
+          <div id="attach-preview-bar" aria-label="Angehängte Dateien"></div>
+          <input id="file-upload-input" type="file" multiple hidden accept="image/*,application/pdf,audio/*,video/*,.docx,.xlsx,.pptx,.txt,.md,.csv,.json,.xml,.yaml,.yml,.rs,.py,.js,.ts,.html,.css" />
+          <textarea id="prompt" rows="1" placeholder="Describe a task, drop/paste images or PDF/Office files, @ for mentions, or / for commands..."></textarea>
+          <div id="approval-popover" class="approval-popover" role="menu" aria-label="Approval mode">
+            <button class="approval-opt" data-approval-mode="ask" type="button">
+              <span class="approval-opt-title">Genehmigung fragen</span>
+              <span class="approval-opt-desc">Fragt vor Datei-Änderungen, Shell, Browser &amp; externen Aktionen.</span>
+            </button>
+            <button class="approval-opt" data-approval-mode="workspace" type="button">
+              <span class="approval-opt-title" style="color:#e5c07b;">Workspace Auto</span>
+              <span class="approval-opt-desc">Dateien, lokales Git, Vault &amp; Canvas automatisch — Shell/Browser fragen.</span>
+            </button>
+            <button class="approval-opt" data-approval-mode="full_auto" type="button">
+              <span class="approval-opt-title" style="color:#e87a4c;">Uneingeschränkter Zugriff</span>
+              <span class="approval-opt-desc">Alle Tools, Browser &amp; Shell laufen sofort ohne Pause durch.</span>
+            </button>
+          </div>
+          <div class="composer-bar">
+            <div class="composer-bar-left" style="gap:4px;">
+              <button id="attach-mention" class="btn ghost icon-only" type="button" title="Mention @file, @skill or @session">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              </button>
+              <button id="attach-file-btn" class="btn ghost icon-only" type="button" title="Datei anhängen (Bild, PDF, DOCX, XLSX, PPTX, Audio/Video — auch Drag-&-Drop & Strg+V)">
+                <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+              </button>
+              <button id="approval-mode-btn" class="approval-chip mode-ask" type="button" title="Genehmigungsmodus umschalten">
+                <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+                <span id="approval-mode-label">Genehmigung fragen</span>
+              </button>
+            </div>
+            <div class="composer-bar-right" style="gap:4px;">
+              <div id="model-picker-wrap" style="position:relative;display:inline-flex;">
+                <button id="provider-pill" class="composer-chip" type="button" title="Modell wechseln" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="provider-pill-text" class="mtxt">fake-model</span>
+                  <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div id="model-picker-popover" class="model-picker-popover" role="listbox" aria-label="Modell wählen">
+                  <input id="mp-search-input" class="mp-search" type="search" placeholder="Modell oder Provider suchen…" autocomplete="off">
+                  <div id="mp-list" class="mp-list"></div>
+                  <div class="mp-footer">
+                    <form id="mp-custom-form" class="mp-custom-row">
+                      <input id="mp-custom-input" class="mono" placeholder="Custom Modell-ID eingeben…">
+                      <button class="btn secondary" type="submit" style="height:29px;padding:0 9px;font-size:11.5px;">Nutzen</button>
+                    </form>
+                    <button id="mp-manage-providers-btn" class="btn ghost" type="button" style="width:100%;justify-content:space-between;height:28px;font-size:11.5px;padding:0 8px;">
+                      <span>Provider &amp; API-Keys verwalten</span>
+                      <span>→</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div id="effort-wrap" style="position:relative;display:inline-flex;">
+                <button id="effort-cycle" class="composer-chip" type="button" title="Reasoning-Stufe wählen" aria-haspopup="listbox" aria-expanded="false">
+                  <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span id="effort-label">High</span>
+                  <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <div id="effort-popover" class="effort-popover" role="listbox" aria-label="Reasoning-Stufe"></div>
+              </div>
+              <button id="mic" class="btn ghost icon-only" type="button" title="Push-to-Talk / Diktieren">
+                <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
+              </button>
+              <button id="live-call-btn" class="btn ghost icon-only" type="button" title="Gemini Live Echtzeit-Sprach- &amp; Video-Anruf (Voll-Duplex + Barge-In)">
+                <svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.362 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.338 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+              </button>
+              <button id="stop-turn" class="stop-circle" type="button" style="display:none;" title="Stop" aria-label="Stop running turn">
+                <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+              </button>
+              <button id="send" class="send-circle" type="submit" title="Senden" aria-label="Send message">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+              </button>
+            </div>
+          </div>
+        </form>
+        <div id="live-call-panel" style="display:none;margin-top:8px;padding:12px 14px;border:1px solid var(--border);border-radius:12px;background:var(--bg-2);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span id="live-status-dot" style="width:9px;height:9px;border-radius:50%;background:var(--text-3);display:inline-block;"></span>
+              <strong style="font-size:13px;">Gemini Live Anruf</strong>
+              <span id="live-status-text" style="font-size:12px;color:var(--text-2);">Bereit</span>
+              <span id="live-defaults-badge" class="meta-pill" style="font-size:11px;">Auto · Puck · Schnell</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button id="live-open-settings-btn" class="btn ghost" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Anruf-Defaults in den Einstellungen ändern">⚙ Anruf-Einstellungen</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <button id="live-start-btn" class="btn accent" style="height:30px;font-size:12px;" type="button">Anruf starten</button>
+            <button id="live-mute-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;" type="button">Stumm</button>
+            <button id="live-cam-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;" type="button">Kamera</button>
+            <button id="live-screen-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;" type="button">Bildschirm</button>
+            <button id="live-hangup-btn" class="btn secondary" style="height:30px;font-size:12px;display:none;color:#ef4444;" type="button">Auflegen</button>
+            <button id="live-close-panel-btn" class="btn ghost" style="height:30px;font-size:12px;margin-left:auto;" type="button">Schließen</button>
+          </div>
+          <div id="live-video-preview-wrap" style="display:none;margin-top:8px;">
+            <video id="live-video-preview" autoplay muted playsinline style="max-height:140px;border-radius:8px;border:1px solid var(--border);"></video>
+          </div>
+          <div id="live-transcript-box" style="margin-top:8px;max-height:130px;overflow-y:auto;font-size:12px;color:var(--text-2);display:flex;flex-direction:column;gap:4px;"></div>
+        </div>
+        <div class="composer-anchor">
+          <div class="anchor-left">
+            <span class="anchor-item"><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span id="anchor-cwd">workspace</span></span>
+            <span class="anchor-sep">·</span>
+            <span class="anchor-item"><svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg><span id="anchor-branch">main</span></span>
+          </div>
+          <span class="kbd-hints"><span><kbd>Enter</kbd> send</span><span><kbd>Shift+Enter</kbd> newline</span></span>
+        </div>
+        <div class="quick-rows">
+          <button class="quick-row chip" type="button" data-prompt="Summarize this repository and check git status.">
+            <span class="quick-row-left">
+              <span class="quick-row-icon"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span>
+              <span class="quick-row-text">
+                <span class="quick-row-title">Inspect workspace</span>
+                <span class="quick-row-desc">Summarize repository structure and git status</span>
+              </span>
+            </span>
+            <span class="quick-row-cta">Run</span>
+          </button>
+          <button class="quick-row" type="button" data-view="mcp">
+            <span class="quick-row-left">
+              <span class="quick-row-icon"><svg viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg></span>
+              <span class="quick-row-text">
+                <span class="quick-row-title">GitHub &amp; MCP</span>
+                <span class="quick-row-desc">Connect repositories, pull requests, and 12 MCP presets</span>
+              </span>
+            </span>
+            <span class="quick-row-cta">Connect</span>
+          </button>
+          <button class="quick-row chip" type="button" data-prompt="Run diagnostics and report any warnings or test failures.">
+            <span class="quick-row-left">
+              <span class="quick-row-icon"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
+              <span class="quick-row-text">
+                <span class="quick-row-title">Run diagnostics</span>
+                <span class="quick-row-desc">Check build health, warnings, and test suite</span>
+              </span>
+            </span>
+            <span class="quick-row-cta">Run</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-files" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>Workspace Explorer &amp; Git Status
+            <span class="row">
+              <button id="files-diff-btn" class="btn secondary" type="button">Git Diff</button>
+              <button id="files-refresh" class="btn secondary" type="button">Reload</button>
+            </span>
+          </h3>
+          <div class="row">
+            <input id="files-filter" class="input" placeholder="Filter workspace files...">
+            <button id="file-insert-ref" class="btn accent" type="button">Insert @file in chat</button>
+          </div>
+          <div class="files-split">
+            <div id="files-list" style="overflow:auto;border:1px solid var(--border);border-radius:7px;padding:6px;background:var(--bg-rail);max-height:480px;">Loading...</div>
+            <div style="display:flex;flex-direction:column;gap:8px;min-width:0;">
+              <pre id="git-status-box" class="mono" style="margin:0;padding:8px 10px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;max-height:110px;overflow:auto;"></pre>
+              <pre id="file-preview-box" class="mono" style="margin:0;padding:10px 12px;background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;flex:1;overflow:auto;max-height:360px;">Select a file to inspect.</pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-general-settings" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner" style="max-width:920px;">
+          <div class="page-head" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <h1>Einstellungen</h1>
+              <p>Alles an einem Ort konfigurieren — greift sofort live und wird sicher (`0600`) gespeichert.</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <span id="settings-save-status" class="hint" style="font-size:12px;"></span>
+              <button id="settings-save-btn" class="btn accent" type="button">Speichern</button>
+            </div>
+          </div>
+
+          <div id="settings-tabs-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
+            <button class="btn accent settings-tab-btn" data-stab="ui" type="button" style="height:30px;font-size:12px;">Oberfläche &amp; Chat</button>
+            <button class="btn secondary settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;">Live-Anruf (1-Klick)</button>
+            <button class="btn secondary settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;">Agent &amp; Sicherheit</button>
+            <button class="btn secondary settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;">Medien &amp; Sprache</button>
+            <button class="btn secondary settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;">Browser &amp; Terminal</button>
+            <button class="btn secondary settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;">Proaktiv &amp; Backup</button>
+          </div>
+
+          <!-- Tab 1: Oberfläche & Chat -->
+          <div class="card settings-pane" data-spane="ui" style="display:flex;flex-direction:column;gap:14px;">
+            <h3>Oberfläche, Design &amp; Chat-Verhalten</h3>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-theme">Farbschema (Theme)</label>
+                <select id="set-theme" class="input">
+                  <option value="dark">Dunkel (Dark)</option>
+                  <option value="light">Hell (Light)</option>
+                  <option value="system">System automatisch</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-accent">Akzentfarbe</label>
+                <select id="set-accent" class="input">
+                  <option value="amber">Warm Amber (Standard)</option>
+                  <option value="emerald">Emerald Grün</option>
+                  <option value="cobalt">Cobalt Blau</option>
+                  <option value="violet">Violett</option>
+                  <option value="rose">Rose / Rot</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-font-scale">Schriftgröße</label>
+                <select id="set-font-scale" class="input">
+                  <option value="compact">Kompakt (92 %)</option>
+                  <option value="normal">Normal (100 %)</option>
+                  <option value="comfortable">Groß &amp; entspannt (110 %)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-show-thinking-collapsed" type="checkbox"> <span>Thinking standardmäßig zugeklappt (aufklappbar)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-compact-tools" type="checkbox"> <span>Tool-Calls kompakt („Arbeite…“ / aufklappbar)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-scroll" type="checkbox"> <span>Chat beim Streamen automatisch mitscrollen</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span>Enter sendet Nachricht (Shift+Enter = Zeilenumbruch)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span>Antworten automatisch vorlesen (Cloud-TTS)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span>Dezente Sound-Signale bei Inbox / Abschluss</span></label>
+            </div>
+          </div>
+
+          <!-- Tab 2: Live-Anruf (1-Klick) -->
+          <div class="card settings-pane" data-spane="live" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Gemini Live Anruf (Einmal einstellen → 1-Klick-Anruf!)</h3>
+            <p class="hint" style="margin-top:-6px;">Wenn „Sofort starten“ aktiv ist, startet ein Klick auf das Telefon-Symbol im Chat direkt den Anruf mit diesen Einstellungen — ohne jedes Mal neu wählen zu müssen.</p>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+              <input id="set-live-one-click" type="checkbox">
+              <span>1-Klick-Anruf: Telefon-Button startet sofort ohne Auswahl-Menü</span>
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:190px;">
+                <label for="set-live-backend">Standard-Backend</label>
+                <select id="set-live-backend" class="input">
+                  <option value="auto">Automatisch (Vertex bevorzugt)</option>
+                  <option value="vertex">Google Vertex AI (LlmBidiService)</option>
+                  <option value="gemini_api">Gemini API (AI Studio)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:190px;">
+                <label for="set-live-voice">Stimme</label>
+                <select id="set-live-voice" class="input">
+                  <option value="Puck">Puck (Lebendig)</option>
+                  <option value="Charon">Charon (Tief &amp; ruhig)</option>
+                  <option value="Kore">Kore (Klar &amp; neutral)</option>
+                  <option value="Fenrir">Fenrir (Markant)</option>
+                  <option value="Aoede">Aoede (Warm &amp; natürlich)</option>
+                  <option value="Zephyr">Zephyr (Hell &amp; locker)</option>
+                  <option value="Leda">Leda (Sanft)</option>
+                  <option value="Orus">Orus (Direkt)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:190px;">
+                <label for="set-live-vad">Spracherkennung (VAD)</label>
+                <select id="set-live-vad" class="input">
+                  <option value="fast">Schnell (450 ms Pause)</option>
+                  <option value="balanced">Ausgewogen (650 ms Pause)</option>
+                  <option value="calm">Ruhig (800 ms Pause)</option>
+                </select>
+              </div>
+            </div>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:2;min-width:240px;">
+                <label for="set-live-model">Live-Modell (leer = automatisch aus models.dev / Live-Discovery)</label>
+                <select id="set-live-model-picker" class="input" style="margin-bottom:4px;"></select>
+                <input id="set-live-model" class="input mono" placeholder="Leer lassen für Auto oder beliebige Modell-ID eingeben">
+              </div>
+              <div class="field" style="flex:1;min-width:160px;">
+                <label for="set-live-fps">Kamera / Screen-Share FPS</label>
+                <select id="set-live-fps" class="input">
+                  <option value="0.5">0,5 FPS (Sparsam)</option>
+                  <option value="1">1 FPS (Standard)</option>
+                  <option value="2">2 FPS (Flüssig)</option>
+                </select>
+              </div>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-barge-in" type="checkbox"> <span>Echtes Barge-In (Agent verstummt sofort beim Dazwischensprechen)</span></label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-transcript" type="checkbox"> <span>Live-Transkription im Chat-Verlauf anzeigen</span></label>
+            </div>
+          </div>
+
+          <!-- Tab 3: Agent & Sicherheit -->
+          <div class="card settings-pane" data-spane="agent" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Agent-Verhalten, Sicherheit &amp; System-Regeln</h3>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-approval-mode">Genehmigungsmodus</label>
+                <select id="set-approval-mode" class="input">
+                  <option value="ask">Genehmigung fragen (Sicher)</option>
+                  <option value="auto_edits">Datei-Edits automatisch</option>
+                  <option value="full_auto">Full Auto (Alles automatisch freigeben)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-effort">Standard-Reasoning-Stufe</label>
+                <select id="set-effort" class="input">
+                  <option value="minimal">Minimal</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="max">Max</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:160px;">
+                <label for="set-max-steps">Max. Tool-Schritte pro Turn</label>
+                <input id="set-max-steps" class="input mono" type="number" min="10" max="5000" value="1000">
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="set-share-web-term" type="checkbox">
+              <span>Offene Live-PTY-Terminals automatisch mit dem Agenten teilen (Agent sieht Session-ID &amp; Output)</span>
+            </label>
+            <div class="field">
+              <label for="set-system-append">Persönliche Zusatz-Anweisungen an den Agenten (werden an jeden Turn angehängt)</label>
+              <textarea id="set-system-append" class="input" rows="4" placeholder="z. B. Antworte immer direkt auf Deutsch, erkläre kurz deine Befehle, verwende keine Floskeln..."></textarea>
+            </div>
+          </div>
+
+          <!-- Tab 4: Medien & Sprache -->
+          <div class="card settings-pane" data-spane="media" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Medien-, Video-, Bild-, Musik- &amp; Sprach-Modelle (Dynamische Overrides)</h3>
+            <p class="hint" style="margin-top:-6px;">Leer lassen = automatischer dynamischer Default / Env-Variable. Hier kannst du jede beliebige alte, neue oder zukünftige Modell-ID eintragen — ohne Neukompilieren.</p>
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+              <div class="field"><label for="set-m-video">Video / Omni Modell (Google)</label><input id="set-m-video" class="input mono" placeholder="Auto (z. B. gemini-omni-1.2-flash)"></div>
+              <div class="field"><label for="set-m-veo">Veo Modell (Google)</label><input id="set-m-veo" class="input mono" placeholder="Auto (z. B. veo-3.1-fast-generate-001)"></div>
+              <div class="field"><label for="set-m-image">Bild-Modell (Google)</label><input id="set-m-image" class="input mono" placeholder="Auto (z. B. gemini-nano-banana-3)"></div>
+              <div class="field"><label for="set-m-az-image">Bild-Deployment (Azure / OpenAI)</label><input id="set-m-az-image" class="input mono" placeholder="Auto (z. B. gpt-image-1)"></div>
+              <div class="field"><label for="set-m-music">Musik-Modell (Lyria)</label><input id="set-m-music" class="input mono" placeholder="Auto (z. B. lyria-3-pro-preview)"></div>
+              <div class="field"><label for="set-m-tts">TTS-Modell (Google)</label><input id="set-m-tts" class="input mono" placeholder="Auto (z. B. gemini-3.8-flash-tts)"></div>
+              <div class="field"><label for="set-m-az-tts">TTS-Deployment (Azure / OpenAI)</label><input id="set-m-az-tts" class="input mono" placeholder="Auto (z. B. gpt-4o-mini-tts)"></div>
+              <div class="field"><label for="set-m-tts-voice">Standard-Vorlesestimme (TTS)</label><input id="set-m-tts-voice" class="input mono" placeholder="Puck"></div>
+              <div class="field"><label for="set-m-stt">STT-Modell (Google)</label><input id="set-m-stt" class="input mono" placeholder="Auto (z. B. gemini-3.5-transcribe)"></div>
+              <div class="field"><label for="set-m-az-stt">STT-Deployment (Azure / Whisper)</label><input id="set-m-az-stt" class="input mono" placeholder="Auto (z. B. whisper-1)"></div>
+              <div class="field"><label for="set-m-live-v">Live-Anruf Override (Vertex AI)</label><input id="set-m-live-v" class="input mono" placeholder="Auto (dynamisch aus models.dev)"></div>
+              <div class="field"><label for="set-m-live-g">Live-Anruf Override (Gemini API)</label><input id="set-m-live-g" class="input mono" placeholder="Auto (dynamisch aus models.dev)"></div>
+            </div>
+          </div>
+
+          <!-- Tab 5: Browser & Terminal -->
+          <div class="card settings-pane" data-spane="browser-term" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Browser-Agent &amp; Live-Terminal (PTY)</h3>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-br-jpeg">Browser Screenshot JPEG-Qualität (<span id="set-br-jpeg-val">65</span>)</label>
+                <input id="set-br-jpeg" type="range" min="35" max="95" value="65">
+              </div>
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-br-settle">Smart-Wait DOM-Settle (ms)</label>
+                <input id="set-br-settle" class="input mono" type="number" min="50" max="2000" value="220">
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="set-br-diff" type="checkbox">
+              <span>Visuelle Change-Detection (pixel-identische Screenshots überspringen — spart Vision-Tokens)</span>
+            </label>
+            <hr style="border:none;border-top:1px solid var(--border);margin:4px 0;">
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-term-font">Terminal Schriftgröße (<span id="set-term-font-val">12.5</span> px)</label>
+                <input id="set-term-font" type="range" min="10" max="20" step="0.5" value="12.5">
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-term-sb">Scrollback-Puffer (KB)</label>
+                <input id="set-term-sb" class="input mono" type="number" min="16" max="1024" value="64">
+              </div>
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-term-shell">Bevorzugte Shell (leer = Auto $SHELL / bash)</label>
+                <input id="set-term-shell" class="input mono" placeholder="/bin/bash">
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 6: Proaktiv & Backup -->
+          <div class="card settings-pane" data-spane="proactive-backup" style="display:none;flex-direction:column;gap:14px;">
+            <h3>Proaktiver Always-On Agent (Opt-In) &amp; Katalog / Backup</h3>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+              <input id="set-proactive-enabled" type="checkbox">
+              <span>Proaktiven Read-Only Research-Loop aktivieren (Standard: AUS = 0 Solo-Kosten)</span>
+            </label>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-proactive-iv">Prüf-Intervall (Sekunden)</label>
+                <input id="set-proactive-iv" class="input mono" type="number" min="60" max="86400" value="900">
+              </div>
+              <div class="field" style="flex:1;min-width:200px;">
+                <label for="set-proactive-budget">Tages-Token-Budget (Hard Cap)</label>
+                <input id="set-proactive-budget" class="input mono" type="number" min="1000" max="5000000" value="50000">
+              </div>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input id="set-auto-sync-mdev" type="checkbox">
+              <span>models.dev Katalog alle 24 h automatisch aktualisieren</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+              <button id="set-sync-mdev-now" class="btn secondary" type="button">models.dev jetzt synchronisieren</button>
+              <button id="set-export-btn" class="btn secondary" type="button">Einstellungen als JSON exportieren</button>
+              <button id="set-import-btn" class="btn secondary" type="button">JSON importieren</button>
+              <input id="set-import-file" type="file" accept="application/json" style="display:none;">
+              <button id="set-reset-btn" class="btn ghost" style="color:var(--red);margin-left:auto;" type="button">Werkseinstellungen zurücksetzen</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-providers" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner">
+          <div class="page-head">
+            <div>
+              <h1>Models &amp; Providers</h1>
+              <p>Select any provider to configure credentials and default models, or add a custom endpoint.</p>
+            </div>
+          </div>
+          <div class="toolbar-row">
+            <div class="search-wrap" style="max-width:340px;flex:1;">
+              <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="prov-filter" class="input" style="height:32px;" placeholder="Filter providers...">
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <button id="prov-only-configured-btn" class="btn secondary" style="height:32px;font-size:12px;" type="button" title="Nur konfigurierte Provider anzeigen">Nur konfigurierte</button>
+              <button id="model-tier-toggle-btn" class="btn secondary" style="height:32px;font-size:12px;" type="button" title="Zwischen neuesten Flaggschiff-Modellen und allen Modellen umschalten">Modelle: Neueste</button>
+              <button id="sync-models-dev-btn" class="btn secondary" style="height:32px;" type="button" title="Fetch latest 330+ OpenCode providers &amp; models from models.dev">
+                <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                Sync models.dev
+              </button>
+              <button id="open-custom-prov-modal" class="btn secondary" style="height:32px;" type="button">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Custom endpoint
+              </button>
+            </div>
+          </div>
+          <div id="models-dev-meta" class="hint" style="margin-top:-10px;display:none;"></div>
+          <div id="providers-grid" class="prov-list">Loading...</div>
+        </div>
+      </div>
+
+      <div id="prov-modal" class="modal-backdrop">
+        <div class="modal-card" style="max-width:520px;">
+          <div class="modal-head">
+            <h3 id="prov-modal-title">Configure Provider</h3>
+            <button id="prov-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="field">
+            <label for="prov-id">Provider</label>
+            <div class="row">
+              <input id="prov-id" class="input mono" placeholder="openrouter">
+              <button id="prov-fetch-models" class="btn secondary" type="button">Fetch /models</button>
+            </div>
+          </div>
+          <div id="prov-oauth-box" class="field" style="display:none;padding:10px 12px;border-radius:8px;background:var(--bg-track);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label style="margin:0;color:var(--text);">Subscription OAuth Login</label>
+              <span id="prov-oauth-badge" class="meta-pill">Not connected</span>
+            </div>
+            <span id="prov-oauth-note" class="helper"></span>
+            <div class="row" style="margin-top:4px;">
+              <button id="prov-oauth-start" class="btn secondary" style="height:30px;" type="button">Start OAuth Login</button>
+              <button id="prov-oauth-disconnect" class="btn ghost" style="height:30px;display:none;color:var(--red);" type="button">Disconnect OAuth</button>
+            </div>
+            <div id="prov-oauth-step2" style="display:none;margin-top:6px;flex-direction:column;gap:6px;">
+              <a id="prov-oauth-link" href="#" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);word-break:break-all;">Open authorization page ↗</a>
+              <div class="row">
+                <input id="prov-oauth-code" class="input mono" style="height:30px;" placeholder="Paste OAuth authorization code or token...">
+                <button id="prov-oauth-complete" class="btn accent" style="height:30px;" type="button">Complete</button>
+              </div>
+            </div>
+          </div>
+          <div id="prov-preset-wrap" class="field" style="display:none;">
+            <label for="prov-endpoint-preset">Region / Endpoint Preset</label>
+            <select id="prov-endpoint-preset" class="input"></select>
+          </div>
+          <div class="field">
+            <label for="prov-key">API Key</label>
+            <input id="prov-key" class="input mono" type="password" placeholder="sk-...">
+            <span class="helper">Stored locally with 0600 permissions. Leave blank to keep existing key or use OAuth.</span>
+          </div>
+          <div class="field">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <label for="prov-model">Standard-Modell (Default Model)</label>
+              <button id="prov-discover-live-btn" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button" title="Aktive Modelle / Deployments live vom Account abrufen">Live vom Account abrufen</button>
+            </div>
+            <select id="prov-model-picker" class="input" style="display:none;margin-bottom:4px;"></select>
+            <input id="prov-model" class="input mono" placeholder="Beliebige Modell-ID oder Azure-Deployment eingeben...">
+          </div>
+          <div class="field" style="padding:10px 12px;border-radius:10px;background:var(--bg-track);border:1px solid var(--border);">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <label style="margin:0;color:var(--text);font-weight:600;">Meine Modelle (Chat-Picker)</label>
+              <span id="prov-models-source-badge" class="meta-pill" style="font-size:10.5px;">Katalog</span>
+            </div>
+            <div id="prov-allowed-chips" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;"></div>
+            <div class="row" style="gap:6px;">
+              <input id="prov-allowed-add-input" class="input mono" style="height:30px;font-size:12px;" placeholder="Modell-ID hinzufügen (auch mehrere mit Komma)…">
+              <button id="prov-allowed-add-btn" class="btn secondary" style="height:30px;padding:0 10px;font-size:12px;flex-shrink:0;" type="button">+ Hinzufügen</button>
+            </div>
+            <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:12px;color:var(--text-2);cursor:pointer;">
+              <input id="prov-only-discovered" type="checkbox" style="width:14px;height:14px;accent-color:var(--accent);">
+              <span>Nur meine / live entdeckte Account-Modelle anzeigen (kein fremder models.dev-Katalog)</span>
+            </label>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:2;">
+              <label for="prov-url">Base URL / Endpoint (optional)</label>
+              <input id="prov-url" class="input mono" placeholder="https://api.example.com/v1">
+            </div>
+            <div id="prov-region-wrap" class="field" style="flex:1;display:none;">
+              <label for="prov-region">Region</label>
+              <input id="prov-region" class="input mono" placeholder="eu-central-1">
+            </div>
+          </div>
+          <div id="prov-status" class="hint mono"></div>
+          <div class="modal-foot">
+            <button id="prov-modal-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="prov-save" class="btn accent" type="button">Save &amp; Activate</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="custom-prov-modal" class="modal-backdrop">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h3>Add Custom Endpoint</h3>
+            <button id="cust-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label for="cust-id">Slug</label>
+              <input id="cust-id" class="input mono" placeholder="my-vllm">
+            </div>
+            <div class="field" style="flex:1;">
+              <label for="cust-wire">Protocol</label>
+              <select id="cust-wire" class="input">
+                <option value="chat_completions">OpenAI Chat</option>
+                <option value="responses">OpenAI Responses</option>
+                <option value="messages">Anthropic Messages</option>
+                <option value="gemini">Google Gemini</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="cust-url">Base URL</label>
+            <input id="cust-url" class="input mono" placeholder="http://127.0.0.1:8000/v1">
+          </div>
+          <div class="row">
+            <div class="field" style="flex:1;">
+              <label for="cust-model">Default Model</label>
+              <input id="cust-model" class="input mono" placeholder="llama-3.3-70b">
+            </div>
+            <div class="field" style="flex:1;">
+              <label for="cust-key">API Key (optional)</label>
+              <input id="cust-key" class="input mono" type="password" placeholder="optional">
+            </div>
+          </div>
+          <div class="modal-foot">
+            <button id="cust-modal-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="cust-save" class="btn accent" type="button">Save Custom Provider</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-mcp" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner">
+          <div class="page-head">
+            <div>
+              <h1>MCP &amp; GitHub</h1>
+              <p>Connect GitHub and external MCP tools with one click, or run the interactive CLI wizard.</p>
+            </div>
+            <div class="page-actions">
+              <button id="copy-setup-cmd" class="cli-chip" type="button" style="cursor:pointer;" title="Copy command"><span class="prompt-sym">$</span><span>primecortex setup</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="opacity:0.65;"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2>GitHub Integration</h2>
+                <span id="gh-badge" class="meta-pill"><span class="status-pill-dot"></span>Not connected</span>
+              </div>
+              <button id="gh-disconnect-btn" class="btn ghost" type="button" style="display:none;color:var(--red);">Disconnect</button>
+            </div>
+            <div class="card">
+              <div class="field">
+                <label for="gh-token-input">Personal Access Token</label>
+                <div class="row">
+                  <div class="input-with-eye">
+                    <input id="gh-token-input" class="input mono" type="password" placeholder="ghp_... or github_pat_...">
+                    <button id="gh-eye-btn" class="eye-btn" type="button" title="Show or hide token" aria-label="Toggle visibility">
+                      <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <button id="gh-connect-btn" class="btn accent" style="height:34px;padding:0 16px;" type="button">Connect GitHub</button>
+                </div>
+                <span id="gh-status-line" class="helper">Leave blank to auto-detect <code>gh CLI</code> or <code>GITHUB_TOKEN</code>. Enables Official Remote GitHub MCP.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2>Configured MCP Servers</h2>
+                <span id="mcp-count" class="count-badge">0</span>
+              </div>
+              <button id="open-custom-mcp-modal" class="btn secondary" type="button">
+                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                Custom server
+              </button>
+            </div>
+            <div class="card" style="padding:14px 16px;">
+              <div id="mcp-active-list" class="hint">Loading...</div>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2>MCP Presets</h2>
+                <span class="count-badge">12</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <div class="search-wrap" style="width:185px;">
+                  <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                  <input id="mcp-preset-search" class="input" style="height:29px;font-size:12px;" placeholder="Filter presets...">
+                </div>
+                <div class="mcp-filter-tabs" role="tablist" aria-label="Filter MCP presets">
+                  <button class="mcp-filter-tab active" data-mcp-filter="all" type="button">All</button>
+                  <button class="mcp-filter-tab" data-mcp-filter="http" type="button">Remote</button>
+                  <button class="mcp-filter-tab" data-mcp-filter="stdio" type="button">Local</button>
+                </div>
+              </div>
+            </div>
+            <div id="mcp-presets-grid" class="prov-list"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="custom-mcp-modal" class="modal-backdrop">
+        <div class="modal-card">
+          <div class="modal-head">
+            <h3>Add Custom MCP Server</h3>
+            <button id="mcp-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="field">
+            <label for="mcp-add-name">Server Name</label>
+            <input id="mcp-add-name" class="input mono" placeholder="my-mcp">
+          </div>
+          <div class="field">
+            <label for="mcp-add-target">Endpoint URL or Command</label>
+            <input id="mcp-add-target" class="input mono" placeholder="https://example.com/mcp or npx -y @pkg/server">
+            <span class="helper">URLs starting with http(s) use Streamable HTTP; commands run over stdio.</span>
+          </div>
+          <div class="field">
+            <label for="mcp-add-auth">Bearer Token (optional, HTTP only)</label>
+            <input id="mcp-add-auth" class="input mono" type="password" placeholder="optional">
+          </div>
+          <label class="hint" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input id="mcp-add-deferred" type="checkbox" checked> Deferred exposure (activate on demand via tool_search)
+          </label>
+          <div class="modal-foot">
+            <button id="mcp-modal-cancel" class="btn ghost" type="button">Cancel</button>
+            <button id="mcp-add-btn" class="btn accent" type="button">Add Server</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-teams" class="view">
+      <div class="panel-scroll">
+        <div class="card" style="margin-bottom:12px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <h3 style="margin:0;">Shared Team Knowledge Base (Multi-Container Sync)</h3>
+              <div id="team-sync-meta" class="hint mono" style="margin-top:2px;">Loading team sync status...</div>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button id="team-sync-now" class="btn accent" type="button">Sync Now</button>
+              <button id="team-sync-refresh" class="btn secondary" type="button">Refresh</button>
+            </div>
+          </div>
+          <div class="grid-2" style="margin-bottom:10px;">
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <strong style="font-size:12.5px;color:var(--text);">Teilen mit dem ganzen Team</strong>
+              <input id="tk-title" class="input" placeholder="Titel (z. B. Core-Switch SW-01 Port 24 -> VLAN 40)">
+              <div class="row">
+                <label style="flex:1;display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                  <span>Topic</span>
+                  <input id="tk-topic" class="input" value="infra" placeholder="infra, network, deploy, runbook">
+                </label>
+                <label style="flex:1;display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);">
+                  <span>Tags (kommagetrennt)</span>
+                  <input id="tk-tags" class="input" placeholder="z. B. switch,vlan">
+                </label>
+              </div>
+              <textarea id="tk-body" class="input" rows="2" placeholder="Was wurde geändert / gelernt? Alle Container-Agenten im Team wissen es sofort..."></textarea>
+              <button id="tk-share-btn" class="btn accent" type="button">Mit Team teilen</button>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:6px;">
+              <strong style="font-size:12.5px;color:var(--text);">Container- &amp; Hub-Anbindung</strong>
+              <div class="row">
+                <input id="ts-author" class="input" placeholder="Dein Name (z. B. Alice)">
+                <input id="ts-hub" class="input mono" placeholder="Hub URL (z. B. http://primecortex-hub:8765)">
+              </div>
+              <div class="row">
+                <input id="ts-peers" class="input mono" placeholder="Peers kommagetrennt (optional)">
+                <input id="ts-token" class="input mono" type="password" placeholder="Team-Token (optional)">
+              </div>
+              <button id="ts-save-cfg" class="btn secondary" type="button">Sync-Konfiguration speichern</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+            <input id="tk-search" class="input" placeholder="Team-Wissen durchsuchen (z. B. switch, vlan, deploy, dns)...">
+          </div>
+          <div id="tk-entries" class="hint">Noch keine Team-Einträge. Teile eine Änderung oder verbinde einen Hub/Peer.</div>
+        </div>
+        <div class="card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <h3 style="margin:0;">Live Recursive Subagent Tree (depth up to 3)</h3>
+            <button id="subagents-refresh" class="btn secondary" type="button">Refresh Tree</button>
+          </div>
+          <div id="subagents-list" class="hint">No subagents spawned yet. Ask the agent to delegate parallel or nested subtasks.</div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Create or update team</h3>
+            <input id="team-name" class="input" placeholder="Team name (e.g. code-council)">
+            <input id="team-members" class="input" placeholder="Members JSON: [{&quot;name&quot;:&quot;sec&quot;,&quot;role&quot;:&quot;Security reviewer&quot;}]">
+            <input id="team-synth" class="input" placeholder="Coordinator prompt (optional)">
+            <button id="team-save" class="btn accent" type="button">Save team</button>
+          </div>
+          <div class="card">
+            <h3>Run team in parallel</h3>
+            <select id="team-select" class="input"></select>
+            <textarea id="team-task" class="input" rows="3" placeholder="Goal for all team members..."></textarea>
+            <button id="team-run" class="btn accent" type="button">Run team</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Registered teams</h3>
+          <div id="teams-list" class="hint">Loading...</div>
+        </div>
+        <div class="card" id="team-output-card" style="display:none;">
+          <h3>Last team synthesis</h3>
+          <pre id="team-output" class="mono" style="white-space:pre-wrap;margin:0;"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-routines" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add routine or webhook</h3>
+            <input id="rt-id" class="input" placeholder="ID (e.g. deploy-hook)">
+            <input id="rt-kind" class="input" value="webhook" placeholder="Kind: webhook or digest">
+            <input id="rt-prompt" class="input" placeholder="Prompt template ({{payload}})">
+            <input id="rt-secret" class="input" placeholder="Optional secret env var (e.g. WEBHOOK_SECRET)">
+            <button id="rt-save" class="btn accent" type="button">Save routine</button>
+          </div>
+          <div class="card">
+            <h3>Configured routines</h3>
+            <div id="routines-list" class="hint">Loading...</div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Add cron schedule</h3>
+            <input id="sched-label" class="input" placeholder="Label (e.g. nightly-audit)">
+            <input id="sched-expr" class="input" value="0 0 * * * *" placeholder="Cron (6-field sec min hour dom mon dow)">
+            <input id="sched-zone" class="input" value="UTC" placeholder="Timezone (e.g. Europe/Berlin)">
+            <input id="sched-prompt" class="input" placeholder="Autonomous prompt">
+            <button id="sched-save" class="btn accent" type="button">Create cron job</button>
+          </div>
+          <div class="card">
+            <h3>Scheduled cron jobs</h3>
+            <div id="schedules-list" class="hint">Loading...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-terminal" class="view">
+      <div class="panel-scroll" style="display:flex;flex-direction:column;height:100%;gap:12px;">
+        <div class="page-head" style="margin-bottom:0;">
+          <div>
+            <h2>Persistent PTY Terminal</h2>
+            <p class="hint">Live WebSocket-streamed shells shared across agent tools and web UI — keep SSH, builds, and interactive sessions open.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="term-new-btn" class="btn accent" type="button">+ New Shell</button>
+            <button id="term-refresh-btn" class="btn secondary" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="term-sessions-bar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></div>
+        <div class="card" style="flex:1;display:flex;flex-direction:column;min-height:380px;padding:0;overflow:hidden;background:#121110;border:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 14px;border-bottom:1px solid var(--border);background:var(--bg-rail);">
+            <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+              <span id="term-status-dot" style="width:8px;height:8px;border-radius:50%;background:var(--text-faint);flex-shrink:0;"></span>
+              <span id="term-active-meta" class="mono hint" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">No active session — click "+ New Shell" to start a persistent PTY.</span>
+              <span id="term-mode-badge" class="meta-pill" style="font-size:10.5px;">Click terminal for raw keys (vim/htop)</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button id="term-ctrlc-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Send Ctrl+C">Ctrl+C</button>
+              <button id="term-ctrld-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button" title="Send Ctrl+D (EOF)">Ctrl+D</button>
+              <button id="term-clear-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;" type="button">Clear</button>
+              <button id="term-kill-btn" class="btn secondary" style="height:26px;font-size:11.5px;padding:0 8px;color:var(--red);border-color:rgba(224,108,117,0.35);margin-left:4px;" type="button">Kill</button>
+            </div>
+          </div>
+          <pre id="term-output" tabindex="0" class="mono" style="flex:1;margin:0;padding:12px 14px;overflow:auto;font-size:12.5px;line-height:1.45;color:#e6e2da;white-space:pre-wrap;word-break:break-word;outline:none;cursor:text;"></pre>
+          <form id="term-form" style="display:flex;gap:8px;padding:10px 14px;border-top:1px solid var(--border);background:var(--bg-rail);">
+            <span class="mono" style="color:var(--accent);align-self:center;font-weight:600;">$</span>
+            <input id="term-input" class="input mono" style="flex:1;height:32px;" autocomplete="off" placeholder="Command (↑/↓ history · or click above for full interactive vim/htop/ssh)">
+            <button class="btn secondary" style="height:32px;" type="submit">Send</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-browser" class="view">
+      <div class="panel-scroll" style="display:flex;flex-direction:column;height:100%;gap:10px;">
+        <div class="page-head" style="margin-bottom:0;">
+          <div>
+            <h2>Browser</h2>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button id="browser-launch-btn" class="btn accent" style="display:none;" type="button">Neu öffnen</button>
+            <button id="browser-close-btn" class="btn secondary" style="color:var(--red);border-color:rgba(224,108,117,0.35);" type="button">Close</button>
+          </div>
+        </div>
+        <div id="browser-sessions-bar" style="display:none;gap:6px;flex-wrap:wrap;align-items:center;"></div>
+        <div class="card" style="flex:1;display:flex;flex-direction:column;gap:0;min-height:480px;padding:0;overflow:hidden;border:1px solid var(--border);background:#0a0908;">
+          <form id="browser-nav-form" style="display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--bg-rail);">
+            <button id="browser-back-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Back" disabled>←</button>
+            <button id="browser-fwd-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Forward" disabled>→</button>
+            <button id="browser-reload-btn" class="btn secondary" style="height:30px;padding:0 10px;" type="button" title="Reload" disabled>↻</button>
+            <input id="browser-url-input" class="input mono" style="flex:1;height:30px;" placeholder="https://www.google.com">
+            <button id="browser-go-btn" class="btn secondary" style="height:30px;" type="submit">Go</button>
+            <span id="browser-status-badge" class="meta-pill" style="display:none;">idle</span>
+          </form>
+          <div id="browser-stage" tabindex="0" style="flex:1;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;background:#0a0908;outline:none;cursor:default;">
+            <img id="browser-viewport" alt="Browser" draggable="false" style="display:none;max-width:100%;max-height:100%;object-fit:contain;user-select:none;">
+            <div id="browser-empty" style="text-align:center;padding:24px;color:var(--muted);font-size:12.5px;">
+              <div id="browser-empty-hint" class="hint">…</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-memory" class="view">
+      <div class="panel-scroll">
+        <div class="card" style="margin-bottom:16px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+            <div>
+              <h3 style="margin:0;">Shared Pure-Rust Knowledge Vault &amp; Git Sync</h3>
+              <div id="vault-meta" class="hint mono" style="margin-top:3px;">Loading vault...</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="vault-sync-btn" class="btn secondary" style="height:30px;" type="button">Sync with Git</button>
+              <button id="vault-reload-btn" class="btn secondary" style="height:30px;" type="button">Reload</button>
+            </div>
+          </div>
+          <div style="padding-bottom:14px;margin-bottom:14px;border-bottom:1px solid var(--border);">
+            <label for="vault-remote-url" class="hint" style="display:block;font-size:11.5px;margin-bottom:5px;">Optional Git remote (multi-container sync)</label>
+            <div class="row">
+              <input id="vault-remote-url" class="input mono" style="flex:1;" placeholder="git@github.com:org/team-vault.git or /path/to/bare.git">
+              <button id="vault-attach-remote" class="btn secondary" type="button">Attach Git Remote</button>
+            </div>
+          </div>
+          <div class="grid-2" style="gap:16px;">
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--text);">Create / Update Note</div>
+              <div class="row">
+                <div style="flex:1;display:flex;flex-direction:column;gap:4px;">
+                  <label for="vault-key" class="hint" style="font-size:11px;">Note key</label>
+                  <input id="vault-key" class="input mono" placeholder="infra/servers">
+                </div>
+                <div style="width:130px;display:flex;flex-direction:column;gap:4px;">
+                  <label for="vault-category" class="hint" style="font-size:11px;">Category</label>
+                  <select id="vault-category" class="input">
+                    <option value="infra">infra</option>
+                    <option value="memory">memory</option>
+                    <option value="skill">skill</option>
+                    <option value="runbook">runbook</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <label for="vault-title" class="hint" style="font-size:11px;">Title</label>
+                <input id="vault-title" class="input" placeholder="Production Hosts &amp; Services">
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;">
+                <label for="vault-body" class="hint" style="font-size:11px;">Markdown body</label>
+                <textarea id="vault-body" class="input mono" rows="3" style="resize:vertical;" placeholder="Durable Markdown note indexed by pure-Rust BM25 + content-addressed VCS..."></textarea>
+              </div>
+              <div class="row" style="justify-content:space-between;align-items:center;">
+                <span id="vault-status" class="hint mono" style="font-size:11.5px;"></span>
+                <button id="vault-save-btn" class="btn accent" type="button">Save &amp; Commit Note</button>
+              </div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+              <div style="font-size:12px;font-weight:600;color:var(--text);">Vault Notes &amp; Topology Graph</div>
+              <div class="row">
+                <input id="vault-search-q" class="input" style="flex:1;" placeholder="BM25 full-text search across vault notes...">
+                <button id="vault-search-btn" class="btn secondary" type="button">Search</button>
+              </div>
+              <div id="vault-notes-list" style="max-height:175px;overflow:auto;display:flex;flex-direction:column;gap:6px;"></div>
+              <div style="padding-top:8px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:6px;">
+                <div class="row">
+                  <input id="vault-edge-from" class="input mono" style="flex:1;" placeholder="host:app-01">
+                  <input id="vault-edge-rel" class="input mono" style="width:95px;" placeholder="runs">
+                  <input id="vault-edge-to" class="input mono" style="flex:1;" placeholder="svc:db">
+                  <button id="vault-edge-add" class="btn secondary" type="button">Link</button>
+                </div>
+                <div id="vault-edges-list" class="hint mono" style="font-size:11.5px;max-height:60px;overflow:auto;"></div>
+                <div id="vault-commits-list" class="hint mono" style="font-size:11px;max-height:70px;overflow:auto;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Store durable memory</h3>
+            <select id="mem-kind" class="input">
+              <option value="fact">fact</option>
+              <option value="preference">preference</option>
+              <option value="lesson">lesson</option>
+              <option value="procedure">procedure</option>
+            </select>
+            <textarea id="mem-text" class="input" rows="3" placeholder="Fact, convention, or preference to recall across sessions..."></textarea>
+            <button id="mem-save" class="btn accent" type="button">Save memory</button>
+          </div>
+          <div class="card">
+            <h3>Search memory (hybrid FTS + decay)</h3>
+            <div class="row">
+              <input id="mem-query" class="input" placeholder="Filter or query...">
+              <button id="mem-search" class="btn secondary" type="button">Search</button>
+            </div>
+            <div id="memory-list" class="hint">Loading...</div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Knowledge Graph relations <button id="graph-refresh" class="btn secondary" type="button">Reload Graph</button></h3>
+          <div class="row">
+            <input id="link-from" class="input" placeholder="From memory ID">
+            <select id="link-kind" class="input">
+              <option value="supports">supports</option>
+              <option value="contradicts">contradicts</option>
+              <option value="supersedes">supersedes</option>
+              <option value="derived_from">derived_from</option>
+              <option value="extends">extends</option>
+            </select>
+            <input id="link-to" class="input" placeholder="To memory ID">
+            <button id="link-save" class="btn accent" type="button">Link nodes</button>
+          </div>
+          <div id="graph-list" class="hint">Click Reload Graph to view edges.</div>
+          <svg id="graph-svg" width="100%" height="220" viewBox="0 0 760 220" style="background:var(--bg-rail);border:1px solid var(--border);border-radius:7px;display:none;"></svg>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-skills" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Author or edit SKILL.md</h3>
+            <textarea id="skill-raw" class="input mono" rows="10" placeholder="---&#10;name: my-skill&#10;description: Short description&#10;---&#10;&#10;Instructions..."></textarea>
+            <button id="skill-save" class="btn accent" type="button">Save skill</button>
+          </div>
+          <div class="card">
+            <h3>Installed skills &amp; catalog templates</h3>
+            <div id="skills-list" class="hint">Loading...</div>
+            <h4 style="margin:8px 0 0;font-size:12.5px;color:var(--muted);">Curated skill templates</h4>
+            <div id="skills-catalog" class="hint">Loading...</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-plugins" class="view">
+      <div class="panel-scroll">
+        <div class="panel-inner" style="max-width:960px;">
+          <div class="plugin-store-head">
+            <div style="display:flex;align-items:center;gap:14px;">
+              <h1 class="plugin-store-title">Plugins</h1>
+              <span id="native-plugins-count" class="meta-pill" style="font-size:11.5px;">Lade…</span>
+              <span id="oauth-toast" class="hint mono" style="font-size:12px;"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+              <label class="plugin-search-pill">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex-shrink:0;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                <input id="native-plugin-search" type="search" placeholder="Plugins suchen (z. B. Gmail, GitHub, Notion, Microsoft)…">
+              </label>
+              <button id="native-plugins-refresh" class="btn secondary" style="height:38px;border-radius:999px;padding:0 16px;" type="button">Aktualisieren</button>
+            </div>
+          </div>
+
+          <div id="native-plugin-cats" class="mcp-filter-tabs" style="flex-wrap:wrap;margin-bottom:20px;"></div>
+
+          <div id="native-plugins-grid">Lade Plugins…</div>
+
+          <details class="card" style="padding:12px 16px;margin-top:20px;">
+            <summary style="cursor:pointer;font-size:13px;font-weight:500;color:var(--muted);">Eigene Workspace-Plugins &amp; Manifeste verwalten</summary>
+            <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
+              <div class="row">
+                <input id="plug-name" class="input" placeholder="Plugin-Slug (z. B. mein-workflow)">
+                <input id="plug-desc" class="input" placeholder="Kurzbeschreibung">
+                <button id="plug-create" class="btn accent" type="button">Erstellen</button>
+              </div>
+              <div id="plugins-list" class="hint">Loading...</div>
+            </div>
+          </details>
+        </div>
+      </div>
+
+      <div id="plugin-connect-modal" class="plugin-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pcm-title">
+        <div class="plugin-modal-card">
+          <button id="pcm-close" class="plugin-modal-close" type="button" aria-label="Schließen">×</button>
+          <div style="display:flex;flex-direction:column;align-items:center;text-align:center;">
+            <div id="pcm-icon" class="plugin-icon-badge" style="width:58px;height:58px;border-radius:16px;font-size:22px;margin-bottom:14px;">PC</div>
+            <h2 id="pcm-title" style="margin:0;font-size:20px;font-weight:650;color:var(--text);">App</h2>
+            <p id="pcm-desc" style="margin:6px 0 0;font-size:13px;color:var(--muted);line-height:1.45;"></p>
+            <div id="pcm-status-row" style="margin-top:10px;font-size:12px;"></div>
+          </div>
+
+          <div id="pcm-body" style="margin-top:16px;"></div>
+          <div id="pcm-manual-box" style="display:none;margin-top:14px;padding:12px;border-radius:12px;background:color-mix(in srgb, var(--text) 4%, transparent);border:1px solid var(--border);"></div>
+          <div id="pcm-feedback" class="hint mono" style="margin-top:10px;font-size:12px;text-align:center;min-height:16px;"></div>
+
+          <div id="pcm-actions" style="display:flex;flex-direction:column;gap:9px;margin-top:16px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-audit" class="view">
+      <div class="panel-scroll">
+        <div class="card">
+          <h3>90-day action audit <button id="audit-refresh" class="btn secondary" type="button">Reload</button></h3>
+          <div class="table-wrap">
+            <table class="table">
+              <thead><tr><th>When</th><th>Tool</th><th>Status</th><th>Detail</th></tr></thead>
+              <tbody id="audit-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Policy rules (rules.toml) <button id="rules-save" class="btn accent" type="button">Save rules</button></h3>
+          <textarea id="rules-toml" class="input mono" rows="6" placeholder="[[rule]]&#10;tool = &quot;shell.run&quot;&#10;pattern = &quot;cargo test*&quot;&#10;action = &quot;allow&quot;"></textarea>
+          <div id="rules-status" class="hint"></div>
+        </div>
+        <div class="card">
+          <h3>Session OpenTelemetry export</h3>
+          <pre id="otel-output" class="mono" style="white-space:pre-wrap;margin:0;max-height:320px;overflow:auto;">Click OTel in the top bar for the active session.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-assistants" class="view">
+      <div class="panel-scroll">
+        <div class="grid-2">
+          <div class="card">
+            <h3>Personal assistants (@assistant:)</h3>
+            <ul id="assistants-list" class="sessions-list" style="max-height:220px;"></ul>
+            <input id="as-name" class="input" placeholder="Name (e.g. reviewer)">
+            <input id="as-agent" class="input" placeholder="Agent id">
+            <input id="as-options" class="input" placeholder="Options (e.g. model=anthropic/claude-sonnet-4)">
+            <textarea id="as-instructions" class="input" rows="2" placeholder="Standing instructions"></textarea>
+            <button id="as-save" class="btn accent" type="button">Save assistant</button>
+          </div>
+          <div class="card">
+            <h3>Local remote control and devices</h3>
+            <div class="row">
+              <input id="pair-label" class="input" placeholder="Device label (e.g. Phone)">
+              <button id="pair-start" class="btn accent" type="button">Start pairing</button>
+            </div>
+            <div id="pairing-code" class="meta-pill mono" hidden></div>
+            <div class="row">
+              <input id="pair-code-input" class="input" placeholder="Enter pairing code">
+              <button id="pair-complete" class="btn secondary" type="button">Pair</button>
+            </div>
+            <div id="pair-credential" class="hint mono" hidden></div>
+            <div class="row">
+              <button id="remote-watch" class="btn secondary" type="button">Watch active session</button>
+            </div>
+            <div class="row">
+              <input id="steer-text" class="input" placeholder="Steer active session...">
+              <button id="steer-send" class="btn accent" type="button">Steer</button>
+            </div>
+            <ul id="devices-list" class="sessions-list" style="max-height:180px;"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+      </div><!-- /.views-stage -->
+    </div><!-- /.workspace-body -->
+  </main>
+
+  <aside id="inbox-drawer" style="display:none;position:fixed;top:52px;right:16px;width:380px;max-width:calc(100vw - 32px);max-height:74vh;background:var(--surface-2, #151518);border:1px solid var(--border);border-radius:14px;box-shadow:0 18px 48px rgba(0,0,0,0.5);z-index:200;flex-direction:column;overflow:hidden;">
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--border);">
+      <div>
+        <div style="font-size:13.5px;font-weight:600;color:var(--text);">Proaktive Agent-Inbox</div>
+        <div style="font-size:11px;color:var(--muted);">Autonome Updates, Team-Änderungen &amp; Hintergrund-Tasks</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="inbox-read-all" class="btn ghost" style="height:26px;font-size:11.5px;padding:0 8px;" type="button">Alle gelesen</button>
+        <button id="inbox-close" class="btn ghost icon-only" style="width:26px;height:26px;" type="button" aria-label="Close">×</button>
+      </div>
+    </div>
+    <div id="proactive-bar" style="padding:8px 12px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;gap:6px;background:rgba(255,255,255,0.015);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text);cursor:pointer;">
+          <input id="proactive-optin-toggle" type="checkbox">
+          <span>Always-On Proactive (Read-Only, Opt-In)</span>
+        </label>
+        <span id="proactive-budget-pill" style="font-size:10.5px;color:var(--muted);">0 / 50k Tok</span>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="proactive-add-resp" class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" type="button">+ Aufgabe</button>
+        <button id="proactive-run-now" class="btn ghost" style="height:24px;font-size:11px;padding:0 8px;" type="button">Jetzt prüfen</button>
+        <span id="proactive-resp-count" style="font-size:10.5px;color:var(--muted);margin-left:auto;">0 Aufgaben</span>
+      </div>
+    </div>
+    <div id="proactive-cards-list" style="overflow-y:auto;padding:8px 10px 0 10px;display:flex;flex-direction:column;gap:8px;"></div>
+    <div id="inbox-list" style="overflow-y:auto;padding:10px;display:flex;flex-direction:column;gap:8px;max-height:calc(74vh - 132px);">
+      <div class="hint" style="padding:16px;text-align:center;">Noch keine proaktiven Nachrichten.</div>
+    </div>
+  </aside>
+
+  <div id="oauth-setup-modal" class="modal-backdrop" style="z-index:260;padding:16px;align-items:center;">
+    <div class="modal-card" style="max-width:480px;max-height:calc(100vh - 32px);overflow-y:auto;padding:18px 20px;gap:10px;">
+      <div class="modal-head">
+        <h3 id="oauth-modal-title">OAuth-Anmeldung einrichten</h3>
+        <button id="oauth-modal-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
+      </div>
+      <div id="oauth-modal-desc" class="hint" style="font-size:12.5px;line-height:1.5;margin-bottom:10px;"></div>
+      <div class="field" style="margin-bottom:10px;">
+        <label>1. Diese Redirect-URI in der Entwickler-Konsole eintragen</label>
+        <div class="row">
+          <input id="oauth-modal-redirect" class="input mono" readonly style="font-size:11.5px;">
+          <button id="oauth-copy-redirect" class="btn secondary" type="button" style="white-space:nowrap;">Kopieren</button>
+        </div>
+        <div style="margin-top:6px;">
+          <a id="oauth-modal-console" href="#" target="_blank" rel="noopener noreferrer" class="btn secondary" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none;height:30px;font-size:12px;">Entwickler-Konsole öffnen ↗</a>
+        </div>
+      </div>
+      <div class="field" style="margin-bottom:8px;">
+        <label for="oauth-modal-cid">2. Client ID</label>
+        <input id="oauth-modal-cid" class="input mono" placeholder="Client ID aus der Konsole...">
+      </div>
+      <div class="field" style="margin-bottom:10px;">
+        <label for="oauth-modal-csec">Client Secret (falls vom Anbieter verlangt)</label>
+        <input id="oauth-modal-csec" class="input mono" type="password" placeholder="Optional bei Public PKCE Apps">
+        <span id="oauth-modal-env-hint" class="helper mono" style="font-size:11px;"></span>
+      </div>
+      <div id="oauth-modal-err" class="hint" style="color:#f87171;font-size:12px;min-height:16px;"></div>
+      <div class="modal-foot">
+        <button id="oauth-modal-cancel" class="btn ghost" type="button">Abbrechen</button>
+        <button id="oauth-modal-save-go" class="oauth-btn" type="button">Speichern &amp; jetzt anmelden →</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="split-resizer" class="split-resizer" title="Drag to resize split pane"></div>
+  <aside id="codeg-inspector" class="inspector" aria-label="Live Split Workspace">
+    <div class="inspector-head">
+      <div class="inspector-tabs" role="tablist">
+        <button class="insp-tab active" data-split-tab="browser" type="button" title="Browser">
+          <span id="split-browser-dot" class="tab-dot"></span>
+          <span id="split-browser-tab-title">Browser</span>
+        </button>
+        <button class="insp-tab" data-split-tab="terminal" type="button" title="Persistent VT100 Terminal">
+          <span>Terminal</span>
+        </button>
+        <button class="insp-tab" data-split-tab="canvas" type="button" title="Pages &amp; Presentations">
+          <span>Seite</span>
+        </button>
+        <button class="insp-tab" data-split-tab="files" type="button" title="Files &amp; Git">
+          <span>Git &amp; Files</span>
+        </button>
+        <button class="insp-tab" data-split-tab="newtab" type="button" title="Neuer Tab">
+          <span>+ Neuer Tab</span>
+        </button>
+      </div>
+      <div style="display:flex;align-items:center;gap:2px;flex-shrink:0;">
+        <button id="split-fullscreen" class="btn ghost icon-only" type="button" title="Fullscreen" aria-label="Fullscreen">
+          <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <button id="insp-refresh" class="btn ghost icon-only" type="button" title="Refresh" aria-label="Refresh" style="display:none;">
+          <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+        </button>
+        <button id="insp-close" class="btn ghost icon-only" type="button" title="Split-Pane schließen" aria-label="Close split pane">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="inspector-body">
+      <!-- Split Panel 1: Shared Human + Agent Live Browser (Multi-Tab + Edge-to-Edge + Live Agent Cursor!) -->
+      <div id="split-panel-browser" class="split-pane-panel active">
+        <div id="split-browser-tabs-strip" style="display:none;align-items:center;gap:4px;padding:5px 8px;border-bottom:1px solid var(--border);background:var(--bg-panel);overflow-x:auto;flex-shrink:0;"></div>
+        <form id="split-browser-form" style="display:flex;gap:5px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-rail);flex-shrink:0;">
+          <button id="split-b-back" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Back" disabled>←</button>
+          <button id="split-b-fwd" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Forward" disabled>→</button>
+          <button id="split-b-reload" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Reload" disabled>↻</button>
+          <input id="split-b-url" class="input mono" style="flex:1;height:28px;font-size:12px;border-radius:999px;padding:0 12px;" placeholder="https://www.google.com">
+          <button id="split-b-newtab" class="btn ghost icon-only" style="width:28px;height:28px;display:none;font-size:16px;" type="button" title="New tab">+</button>
+          <button id="split-b-launch" class="btn accent" style="height:28px;padding:0 10px;font-size:11.5px;display:none;" type="button">Start</button>
+          <button id="split-b-close" class="btn ghost icon-only" style="width:28px;height:28px;font-size:14px;color:var(--muted);display:none;" type="button" title="Close browser">×</button>
+        </form>
+        <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
+          <canvas id="split-browser-canvas" style="display:none;width:100%;height:100%;user-select:none;touch-action:none;cursor:default;"></canvas>
+          <img id="split-browser-img" alt="Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;" draggable="false">
+          <div id="split-agent-banner" class="agent-browser-banner" aria-live="polite">
+            <span class="agent-banner-dot"></span>
+            <span id="split-agent-banner-text"></span>
+          </div>
+          <div id="split-agent-cursor" class="agent-cursor-overlay" aria-hidden="true">
+            <div class="agent-cursor-ripple"></div>
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="#d97745" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
+            <span id="split-agent-cursor-label" class="agent-cursor-badge">Agent</span>
+          </div>
+          <div id="split-browser-empty" style="text-align:center;padding:24px;color:var(--muted);font-size:12.5px;">
+            <div id="split-browser-hint">…</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Split Panel 2: Live PTY Terminal beside Chat -->
+      <div id="split-panel-terminal" class="split-pane-panel" style="background:#0c0b0a;">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-rail);font-size:11.5px;">
+          <span id="split-term-status" class="mono">Shell bereit</span>
+          <div style="display:flex;gap:4px;">
+            <button id="split-term-open" class="btn secondary" style="height:24px;font-size:11px;padding:0 8px;" type="button">+ Shell</button>
+            <button id="split-term-ctrlc" class="btn ghost" style="height:24px;font-size:11px;padding:0 6px;" type="button">Ctrl+C</button>
+          </div>
+        </div>
+        <pre id="split-term-out" tabindex="0" class="mono" style="flex:1;margin:0;padding:10px 12px;overflow:auto;color:#e6e2da;font-size:12px;line-height:1.38;white-space:pre-wrap;outline:none;">Klicke „+ Shell“ oder öffne eine Terminal-Session — live geteilt mit dem Agenten.</pre>
+        <form id="split-term-form" style="display:flex;gap:6px;padding:6px 8px;border-top:1px solid var(--border);background:var(--bg-rail);">
+          <span class="mono" style="color:var(--accent);padding:5px 2px 0;">$</span>
+          <input id="split-term-in" class="input mono" style="flex:1;height:28px;font-size:12px;" placeholder="Befehl ausführen...">
+          <button class="btn secondary" style="height:28px;font-size:11.5px;" type="submit">Run</button>
+        </form>
+      </div>
+
+      <!-- Split Panel 3: Pages & Presentations (Canvas Artifacts) -->
+      <div id="split-panel-canvas" class="split-pane-panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--bg-rail);gap:6px;">
+          <select id="split-canvas-select" class="input" style="height:28px;font-size:12px;flex:1;"></select>
+          <button id="split-canvas-refresh" class="btn ghost" style="height:28px;font-size:11.5px;" type="button">Reload</button>
+        </div>
+        <iframe id="split-canvas-frame" sandbox="allow-scripts" title="Canvas Artifact Preview" style="flex:1;border:0;width:100%;background:#ffffff;display:none;"></iframe>
+        <div id="split-canvas-empty" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;color:var(--muted);">
+          <div style="font-size:14px;font-weight:600;color:var(--text);margin-bottom:6px;">Seiten &amp; Präsentationen</div>
+          <div style="font-size:12.5px;max-width:300px;line-height:1.5;">Wenn der Agent mit <code>canvas.render</code> eine HTML-Seite, ein Dashboard oder eine Präsentation erstellt, erscheint sie hier live neben dem Chat.</div>
+        </div>
+      </div>
+
+      <!-- Split Panel 4: Git & Files Inspector -->
+      <div id="split-panel-files" class="split-pane-panel" style="padding:10px 12px;overflow-y:auto;gap:10px;">
+        <div id="inspector-body" style="display:flex;flex-direction:column;gap:10px;">Loading workspace...</div>
+      </div>
+
+      <!-- Split Panel 5: New Tab Launcher -->
+      <div id="split-panel-newtab" class="split-pane-panel">
+        <div class="newtab-wrap">
+          <form id="newtab-search-form" class="newtab-search">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--muted);flex-shrink:0;"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="newtab-search-input" placeholder="Dateien suchen oder URL eingeben...">
+          </form>
+          <div style="width:100%;max-width:460px;">
+            <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">Öffnen</div>
+            <div class="newtab-grid">
+              <button class="newtab-tile" data-newtab-open="browser" type="button">
+                <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                <span>Live Browser</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="terminal" type="button">
+                <svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span>Terminal</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="canvas" type="button">
+                <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="7" y1="9" x2="17" y2="9"/><line x1="7" y1="13" x2="13" y2="13"/></svg>
+                <span>Seite / Slides</span>
+              </button>
+              <button class="newtab-tile" data-newtab-open="files" type="button">
+                <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                <span>Git &amp; Files</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script type="module" src="/ui/js/main.js"></script>
+</body>
+</html>
