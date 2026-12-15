@@ -7,7 +7,7 @@ use super::runner::COMMAND_CHECK_TIMEOUT_SECS;
 use crate::scenario::{ArtifactCheck, CheckResult, TraceInfo, evaluate_check, safe_join};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -57,23 +57,43 @@ pub(crate) fn restore_pristine(task: &HarnessTask, root: &Path) {
         let Some(dest) = safe_join(root, &dir.rel) else {
             continue;
         };
-        let _ = std::fs::remove_dir_all(&dest);
+        // PROV-13: if the agent replaced the pristine path with a
+        // symlink, remove the LINK itself — following it (or
+        // writing through it) would touch files outside the
+        // workspace.
+        if std::fs::symlink_metadata(&dest)
+            .is_ok_and(|md| md.file_type().is_symlink())
+        {
+            let _ = std::fs::remove_file(&dest);
+        } else {
+            let _ = std::fs::remove_dir_all(&dest);
+        }
         let _ = copy_tree(&dir.abs, &dest);
     }
 }
 
-/// Copy a directory tree (files only; symlinks not followed into
-/// new locations — `copy_seed`'s walk shape).
+/// Copy a directory tree (files only; symlinks are NEVER followed
+/// or copied — PROV-13: a symlinked entry is skipped, so a loop
+/// or an escape to the served site page cannot enter a workspace
+/// or a scoring copy). Oversize regular files (>512 MiB) fail the
+/// copy instead of filling the disk.
 fn copy_tree(src: &Path, dest: &Path) -> Option<()> {
     std::fs::create_dir_all(dest).ok()?;
     for entry in std::fs::read_dir(src).ok()? {
         let entry = entry.ok()?;
+        let file_type = entry.file_type().ok()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         let target = dest.join(&name);
-        if path.is_dir() {
+        if file_type.is_dir() {
             copy_tree(&path, &target)?;
-        } else {
+        } else if file_type.is_file() {
+            if entry.metadata().ok()?.len() > 512 * 1024 * 1024 {
+                return None;
+            }
             std::fs::copy(&path, &target).ok()?;
         }
     }
@@ -86,61 +106,16 @@ pub(crate) fn copy_workspace_tree(src: &Path, dest: &Path) -> Option<()> {
     copy_tree(src, dest)
 }
 
-/// `command_exit0` with the bank's 60s cap (the shared rig evaluator
-/// applies no timeout; bench tasks must not hang a run forever).
+/// `command_exit0` with the bank's cap — delegates to the shared
+/// scenario evaluator (PROV-12: process-group kill, discarded
+/// output) so every evaluator behaves identically.
 fn evaluate_command_capped(command: &str, args: &[String], root: &Path) -> CheckResult {
-    let label = ArtifactCheck::CommandExit0 {
-        command: command.to_owned(),
-        args: args.to_vec(),
-    }
-    .label();
-    let mut child = match std::process::Command::new(command)
-        .args(args)
-        .current_dir(root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return CheckResult {
-                label,
-                passed: false,
-                detail: format!("{command} spawn failed: {e}"),
-            };
-        }
-    };
-    let deadline = Instant::now() + Duration::from_secs(COMMAND_CHECK_TIMEOUT_SECS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return CheckResult {
-                    label,
-                    passed: status.success(),
-                    detail: format!("{command} exited {:?}", status.code()),
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return CheckResult {
-                        label,
-                        passed: false,
-                        detail: format!("{command} exceeded {}s cap", COMMAND_CHECK_TIMEOUT_SECS),
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(e) => {
-                return CheckResult {
-                    label,
-                    passed: false,
-                    detail: format!("{command} wait failed: {e}"),
-                };
-            }
-        }
-    }
+    crate::scenario::evaluate_command_capped(
+        command,
+        args,
+        root,
+        Duration::from_secs(COMMAND_CHECK_TIMEOUT_SECS),
+    )
 }
 
 pub(crate) fn first_html_rel(seed: &Path) -> Option<String> {
@@ -148,6 +123,10 @@ pub(crate) fn first_html_rel(seed: &Path) -> Option<String> {
         let mut names: Vec<PathBuf> = Vec::new();
         for entry in std::fs::read_dir(dir).ok()? {
             let Ok(entry) = entry else { continue };
+            // PROV-13: never walk/serve through symlinks.
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
             names.push(entry.path());
         }
         names.sort();
@@ -186,18 +165,29 @@ pub(crate) fn first_html_rel(seed: &Path) -> Option<String> {
 
 pub(crate) fn make_workspace(task: &HarnessTask) -> Option<PathBuf> {
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
+    // PROV-14: fresh private dir with random suffix — never a
+    // predictable pid/seq path a prior killed run could dirty.
+    let root = crate::scenario::fresh_temp_dir(&format!(
         "pc-harness-bench-{}-{seq}-{}",
         std::process::id(),
         task.id
-    ));
-    std::fs::create_dir_all(&root).ok()?;
-    copy_seed(&task.seed_path, &root)?;
+    ))?;
+    if copy_seed(&task.seed_path, &root).is_none() {
+        let _ = std::fs::remove_dir_all(&root);
+        return None;
+    }
     root.canonicalize().ok().or(Some(root))
 }
 
 fn copy_seed(seed: &Path, root: &Path) -> Option<()> {
-    if seed.is_file() {
+    // PROV-13: a symlinked seed file is never copied (it could
+    // leak the served browser page past the browser-only gate);
+    // inside the walk, symlinked entries are skipped entirely.
+    let seed_md = std::fs::symlink_metadata(seed).ok()?;
+    if seed_md.file_type().is_symlink() {
+        return None;
+    }
+    if seed_md.is_file() {
         let name = seed.file_name()?;
         std::fs::copy(seed, root.join(name)).ok()?;
         return Some(());
@@ -205,14 +195,18 @@ fn copy_seed(seed: &Path, root: &Path) -> Option<()> {
     fn walk(src_dir: &Path, base: &Path, root: &Path) -> Option<()> {
         for entry in std::fs::read_dir(src_dir).ok()? {
             let entry = entry.ok()?;
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_symlink() {
+                continue;
+            }
             let path = entry.path();
             let rel = path.strip_prefix(base).ok()?;
             // Reuse the rig-v2 escape rule for every copied name.
             let dest = safe_join(root, &rel.to_string_lossy())?;
-            if path.is_dir() {
+            if file_type.is_dir() {
                 std::fs::create_dir_all(&dest).ok()?;
                 walk(&path, base, root)?;
-            } else {
+            } else if file_type.is_file() {
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent).ok()?;
                 }
