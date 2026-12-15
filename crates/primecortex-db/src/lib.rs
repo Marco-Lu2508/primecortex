@@ -18,6 +18,8 @@ pub mod segment;
 pub mod state;
 pub mod table;
 
+pub use db::{Db, Stats};
 pub use error::{Error, Result};
 pub use maintainer::{IndexDef, Maintainer, TableDef};
 pub use options::{Durability, IoHook, Options};
+pub use table::Table;

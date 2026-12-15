@@ -1,1 +1,351 @@
-//! Database handle (implementation in progress).
+//! Database handle, shared state, and administrative operations.
+//!
+//! Lock order (never inverted): `admin` → file lock (`LOCK`) →
+//! `commit_serial` → `state` (RwLock) → `group` (Mutex). Readers take
+//! only `state` (and `group` inside catch-up). Group commit details live
+//! in `write`/`commit`; catch-up in `catch_up`; the read view in `read`.
+
+pub mod catch_up;
+pub mod commit;
+pub mod read;
+pub mod write;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+pub use write::Tx;
+
+use crate::cache::ShardedCache;
+use crate::codec::frame::{Op, OpLoc};
+use crate::error::{Error, Result};
+use crate::lock::{ExclusiveLock, SharedLock};
+use crate::maintainer::{IndexMaintainer, Maintainer, TableDef};
+use crate::manifest::{sync_dir, Manifest};
+use crate::options::{IoHook, Options};
+use crate::state::State;
+
+/// One prepared op inside a group-commit frame, with the pre-image
+/// captured at transaction time for maintainer notification.
+#[derive(Debug, Clone)]
+pub struct FrameOp {
+    /// The frame op to encode/apply.
+    pub op: Op,
+    /// Value before this op (put/delete), if any.
+    pub old: Option<Vec<u8>>,
+    /// `(key, old value)` pairs removed by a delete-prefix, in key order.
+    pub removed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// One encoded transaction frame awaiting group write/apply.
+#[derive(Debug)]
+pub struct PreparedFrame {
+    /// Start offset of this frame inside the group buffer.
+    pub start: usize,
+    /// Frame length in bytes.
+    pub len: usize,
+    /// Global monotonic txid (order check only; identity is position).
+    pub txid: u64,
+    /// Buffer generation this frame belongs to.
+    pub generation: u64,
+    /// Ops with pre-images.
+    pub ops: Vec<FrameOp>,
+    /// Per-op payload locations from encoding.
+    pub locs: Vec<OpLoc>,
+    /// Segment name chosen at write time.
+    pub seg_name: String,
+    /// Frame offset within its segment, chosen at write time.
+    pub frame_offset: u64,
+    /// Completion channel notified once the group commits or rolls back.
+    pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
+}
+
+/// In-flight group-commit accumulation (writers encode under this lock).
+#[derive(Debug)]
+pub struct GroupInner {
+    /// Visible-but-unapplied writes: `(table_id, key) -> (generation, value)`.
+    pub overlay: BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>,
+    /// Tables created by not-yet-applied frames: `(id, name, generation)`.
+    pub new_tables: Vec<(u64, String, u64)>,
+    /// Next table id to allocate (monotonic, gaps allowed).
+    pub next_table_id: u64,
+    /// Next txid to assign (monotonic, gaps allowed after rollbacks).
+    pub next_txid: u64,
+    /// Encoded frames of the current generation, contiguously.
+    pub buf: Vec<u8>,
+    /// Reusable payload staging buffer for frame encoding.
+    pub scratch: Vec<u8>,
+    /// Prepared frames of the current generation.
+    pub frames: Vec<PreparedFrame>,
+    /// Current buffer generation id.
+    pub generation: u64,
+    /// A leader is currently writing/applying a taken generation.
+    pub leader_active: bool,
+}
+
+/// Database state behind the `state` RwLock.
+pub struct DbInner {
+    /// Replayed/applied in-memory state.
+    pub state: State,
+    /// Manifest mirror (segment list + generation).
+    pub manifest: Manifest,
+    /// `(len, mtime)` of MANIFEST as last seen; catch-up re-reads the
+    /// file only when this stamp changes.
+    pub manifest_stamp: Option<(u64, std::time::SystemTime)>,
+    /// Built-in secondary-index maintainer.
+    pub index_maintainer: Arc<IndexMaintainer>,
+    /// Custom maintainers by table name.
+    pub maintainers: Vec<(String, Arc<dyn Maintainer>)>,
+    /// Registered table definitions (for rebuilds after reload).
+    pub table_defs: HashMap<String, TableDef>,
+}
+
+/// All shared database state. `Db` clones are cheap `Arc` handles.
+pub struct DbShared {
+    /// Database directory.
+    pub dir: PathBuf,
+    /// Open options for this handle.
+    pub options: Options,
+    /// In-memory state (reads under read lock, writes under write lock).
+    pub state: RwLock<DbInner>,
+    /// Group-commit accumulation.
+    pub group: Mutex<GroupInner>,
+    /// Serializes physical write+apply of generations.
+    pub commit_serial: Mutex<()>,
+    /// Serializes admin operations (define/flush/backup).
+    pub admin: Mutex<()>,
+    /// Sharded LRU value cache keyed by `ValueRef` identity.
+    pub cache: ShardedCache,
+    /// `LOCK` file handle for inter-process locking.
+    pub lock_file: File,
+    /// Read handles for segment files, by name.
+    pub seg_readers: Mutex<HashMap<String, File>>,
+    /// Bytes dropped by recovery during `open` (torn tail or repair).
+    pub repaired_bytes: u64,
+}
+
+/// CortexDB handle. Cloneable; all clones share one database.
+#[derive(Clone)]
+pub struct Db {
+    shared: Arc<DbShared>,
+}
+
+/// Point-in-time counters returned by [`Db::stats`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Current generation.
+    pub generation: u64,
+    /// Number of segment files.
+    pub segments: usize,
+    /// Total valid segment bytes.
+    pub total_bytes: u64,
+    /// Encoded bytes belonging to live records.
+    pub live_bytes: u64,
+    /// `total_bytes - live_bytes`.
+    pub dead_bytes: u64,
+    /// Live keys across all tables (including `__tables`).
+    pub keys: usize,
+    /// Registered tables (including `__tables` once created).
+    pub tables: usize,
+    /// Highest txid applied by this process.
+    pub last_txid: u64,
+    /// Active segment length in bytes.
+    pub active_segment_bytes: u64,
+    /// Cached file-backed values.
+    pub cache_entries: usize,
+    /// Cached value bytes.
+    pub cache_bytes: u64,
+    /// Bytes dropped by recovery at open.
+    pub repaired_bytes: u64,
+}
+
+/// Validate a user table name (system tables use the `__` prefix).
+pub(crate) fn validate_table_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with("__") {
+        return Err(Error::InvalidTable(name.to_string()));
+    }
+    Ok(())
+}
+
+/// `(len, mtime)` stamp of the MANIFEST file, if present.
+pub(crate) fn manifest_stamp_of(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(dir.join("MANIFEST")).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+impl DbShared {
+    pub(crate) fn lock_state_write(&self) -> std::sync::RwLockWriteGuard<'_, DbInner> {
+        self.state.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_state_read(&self) -> std::sync::RwLockReadGuard<'_, DbInner> {
+        self.state.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_group(&self) -> std::sync::MutexGuard<'_, GroupInner> {
+        self.group.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_serial(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit_serial.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn lock_admin(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.admin.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn hook(&self) -> Option<&dyn IoHook> {
+        self.options.io_hook.as_deref()
+    }
+
+    /// Refresh the cheap MANIFEST stamp after a load/store.
+    pub(crate) fn refresh_stamp(&self, inner: &mut DbInner) {
+        inner.manifest_stamp = manifest_stamp_of(&self.dir);
+    }
+
+}
+
+impl Db {
+    /// Open (creating if needed) the database at `dir`.
+    ///
+    /// Recovery runs under the exclusive `LOCK` file lock so a torn tail
+    /// is truncated only while no peer writer is mid-append.
+    pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Db> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir)?;
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(dir.join("LOCK"))?;
+        let outcome = {
+            let _guard = ExclusiveLock::acquire(&lock_file)?;
+            crate::recovery::load(&dir, &options, true)?
+        };
+        let stamp = manifest_stamp_of(&dir);
+        let shared = Arc::new(DbShared {
+            group: Mutex::new(GroupInner {
+                overlay: BTreeMap::new(),
+                new_tables: Vec::new(),
+                next_table_id: outcome.state.next_table_id,
+                next_txid: outcome.state.last_txid + 1,
+                buf: Vec::new(),
+                scratch: Vec::new(),
+                frames: Vec::new(),
+                generation: 0,
+                leader_active: false,
+            }),
+            state: RwLock::new(DbInner {
+                state: outcome.state,
+                manifest: outcome.manifest,
+                manifest_stamp: stamp,
+                index_maintainer: Arc::new(IndexMaintainer::new()),
+                maintainers: Vec::new(),
+                table_defs: HashMap::new(),
+            }),
+            commit_serial: Mutex::new(()),
+            admin: Mutex::new(()),
+            cache: ShardedCache::new(options.cache_bytes),
+            seg_readers: Mutex::new(HashMap::new()),
+            repaired_bytes: outcome.repaired_bytes,
+            dir,
+            options,
+            lock_file,
+        });
+        Ok(Self { shared })
+    }
+
+    /// Database directory.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.shared.dir
+    }
+
+    /// Bytes dropped by recovery during `open`.
+    #[must_use]
+    pub fn repaired_bytes(&self) -> u64 {
+        self.shared.repaired_bytes
+    }
+
+    /// Sync the active segment (and directory) to disk. This is the
+    /// durability point for `Durability::Normal` handles.
+    pub fn flush(&self) -> Result<()> {
+        let _admin = self.shared.lock_admin();
+        let _file_lock = ExclusiveLock::acquire(&self.shared.lock_file)?;
+        let active = {
+            let mut inner = self.shared.lock_state_write();
+            let mut group = self.shared.lock_group();
+            catch_up::catch_up_inner(&self.shared, &mut inner, &mut group)?;
+            inner
+                .manifest
+                .segments
+                .last()
+                .cloned()
+                .ok_or_else(|| Error::Codec("database has no segments".into()))?
+        };
+        let path = self.shared.dir.join(&active);
+        if let Some(hook) = self.shared.hook() {
+            hook.on_sync(&path)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .sync_all()?;
+        sync_dir(&self.shared.dir)
+    }
+
+    /// Consistent copy of the whole database into `target_dir` (which
+    /// must not already contain a `MANIFEST`). Taken under a shared file
+    /// lock plus the in-process admin lock, so no writer in any process
+    /// appends while files are copied; the manifest is copied last.
+    pub fn backup_to(&self, target_dir: impl AsRef<Path>) -> Result<()> {
+        let target = target_dir.as_ref();
+        let _admin = self.shared.lock_admin();
+        let _shared_lock = SharedLock::acquire(&self.shared.lock_file)?;
+        let (segments, snapshot) = {
+            let mut inner = self.shared.lock_state_write();
+            let mut group = self.shared.lock_group();
+            catch_up::catch_up_inner(&self.shared, &mut inner, &mut group)?;
+            (inner.manifest.segments.clone(), inner.manifest.snapshot.clone())
+        };
+        std::fs::create_dir_all(target)?;
+        if target.join("MANIFEST").exists() {
+            return Err(Error::Codec(
+                "backup target already contains a MANIFEST".into(),
+            ));
+        }
+        let mut files: Vec<String> = segments;
+        if let Some(snapshot) = &snapshot {
+            if self.shared.dir.join(snapshot).exists() {
+                files.push(snapshot.clone());
+            }
+        }
+        for name in &files {
+            std::fs::copy(self.shared.dir.join(name), target.join(name))?;
+            File::open(target.join(name))?.sync_all()?;
+        }
+        std::fs::copy(
+            self.shared.dir.join("MANIFEST"),
+            target.join("MANIFEST"),
+        )?;
+        File::open(target.join("MANIFEST"))?.sync_all()?;
+        sync_dir(target)
+    }
+
+    /// Write an index snapshot. Not yet implemented (later slice);
+    /// returns [`Error::Unsupported`] rather than faking a snapshot.
+    pub fn snapshot(&self) -> Result<()> {
+        Err(Error::Unsupported(
+            "index snapshots land in a later slice".into(),
+        ))
+    }
+
+    /// Compact the log. Not yet implemented (later slice); returns
+    /// [`Error::Unsupported`] rather than faking compaction.
+    pub fn compact(&self) -> Result<()> {
+        Err(Error::Unsupported(
+            "compaction lands in a later slice".into(),
+        ))
+    }
+}

@@ -138,6 +138,12 @@ impl State {
         self.tables_by_id.get(&id).map(String::as_str)
     }
 
+    /// Segment names in replay order.
+    #[must_use]
+    pub fn segments_names(&self) -> Vec<String> {
+        self.segments.iter().map(|m| m.name.clone()).collect()
+    }
+
     /// Total number of live keys across all tables (including `__tables`).
     #[must_use]
     pub fn key_count(&self) -> usize {
