@@ -653,8 +653,10 @@ impl Agent {
         // mid-turn; see `inject_lessons_for_scope`). The rendered
         // reflection (if any) pre-charges the dedicated lesson
         // budget so lessons and reflections share the 1,200 chars.
-        let mut lesson_state = LessonTurnState::default();
-        lesson_state.rendered_chars = reflections_charged;
+        let mut lesson_state = LessonTurnState {
+            rendered_chars: reflections_charged,
+            ..Default::default()
+        };
         let lesson_call_log: Vec<String> = Vec::new();
         // pc16 turn-start point: `task_start` lessons scoped to
         // paths named in the prompt ride the tail of the dynamic
