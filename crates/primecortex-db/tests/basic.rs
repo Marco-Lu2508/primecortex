@@ -11,10 +11,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "pcx1-db-basic-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("pcx1-db-basic-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -176,14 +173,29 @@ fn typed_table_json() {
     let db = Db::open(&dir, Options::default()).unwrap();
     let notes: Table<Note> = Table::new(db.clone(), "notes").unwrap();
     notes
-        .put(b"n1", &Note { title: "héllo".into(), pinned: true })
+        .put(
+            b"n1",
+            &Note {
+                title: "héllo".into(),
+                pinned: true,
+            },
+        )
         .unwrap();
     notes
-        .put(b"n2", &Note { title: "plain".into(), pinned: false })
+        .put(
+            b"n2",
+            &Note {
+                title: "plain".into(),
+                pinned: false,
+            },
+        )
         .unwrap();
     assert_eq!(
         notes.get(b"n1").unwrap(),
-        Some(Note { title: "héllo".into(), pinned: true })
+        Some(Note {
+            title: "héllo".into(),
+            pinned: true
+        })
     );
     let rows = notes.scan_prefix(b"n").unwrap();
     assert_eq!(rows.len(), 2);
@@ -208,10 +220,8 @@ fn kind_index(value: &[u8]) -> Vec<Vec<u8>> {
 fn secondary_index() {
     let dir = temp_dir("index");
     let db = Db::open(&dir, Options::default()).unwrap();
-    db.define(
-        TableDef::new("items").with_index(IndexDef::new("by_kind", kind_index)),
-    )
-    .unwrap();
+    db.define(TableDef::new("items").with_index(IndexDef::new("by_kind", kind_index)))
+        .unwrap();
     let put_item = |key: &str, kind: &str| {
         let value = format!("{{\"kind\":\"{kind}\",\"name\":\"{key}\"}}");
         db.put("items", key.as_bytes(), value.as_bytes()).unwrap();
@@ -234,7 +244,10 @@ fn secondary_index() {
 
     // Delete removes it; unknown index errors.
     assert!(db.delete("items", b"c").unwrap());
-    assert_eq!(db.index_scan("items", "by_kind", b"fruit").unwrap().len(), 0);
+    assert_eq!(
+        db.index_scan("items", "by_kind", b"fruit").unwrap().len(),
+        0
+    );
     assert!(matches!(
         db.index_scan("items", "nope", b""),
         Err(Error::IndexNotFound(_))
@@ -243,10 +256,8 @@ fn secondary_index() {
     // Index survives reopen after define.
     drop(db);
     let db = Db::open(&dir, Options::default()).unwrap();
-    db.define(
-        TableDef::new("items").with_index(IndexDef::new("by_kind", kind_index)),
-    )
-    .unwrap();
+    db.define(TableDef::new("items").with_index(IndexDef::new("by_kind", kind_index)))
+        .unwrap();
     assert_eq!(db.index_scan("items", "by_kind", b"veg").unwrap().len(), 2);
     cleanup(&dir);
 }
@@ -312,11 +323,7 @@ fn custom_maintainer_events_and_rebuild() {
 fn flush_backup_and_full_durability() {
     let dir = temp_dir("backup");
     let backup_dir = temp_dir("backup-target");
-    let db = Db::open(
-        &dir,
-        Options::default().durability(Durability::Full),
-    )
-    .unwrap();
+    let db = Db::open(&dir, Options::default().durability(Durability::Full)).unwrap();
     db.put("t", b"k", b"v").unwrap();
     db.flush().unwrap();
     db.backup_to(&backup_dir).unwrap();
@@ -331,11 +338,7 @@ fn flush_backup_and_full_durability() {
 #[test]
 fn invalid_names_and_no_catchup() {
     let dir = temp_dir("names");
-    let db = Db::open(
-        &dir,
-        Options::default().read_catch_up(false),
-    )
-    .unwrap();
+    let db = Db::open(&dir, Options::default().read_catch_up(false)).unwrap();
     assert!(matches!(
         db.put("__tables", b"k", b"v"),
         Err(Error::InvalidTable(_))
@@ -356,11 +359,7 @@ fn invalid_names_and_no_catchup() {
 #[test]
 fn threaded_writers_group_commit() {
     let dir = temp_dir("threads");
-    let db = Db::open(
-        &dir,
-        Options::default().durability(Durability::Full),
-    )
-    .unwrap();
+    let db = Db::open(&dir, Options::default().durability(Durability::Full)).unwrap();
     db.put("counters", b"n", &0u64.to_le_bytes()).unwrap();
     let mut handles = Vec::new();
     for _ in 0..8 {
@@ -387,4 +386,3 @@ fn threaded_writers_group_commit() {
     );
     cleanup(&dir);
 }
-

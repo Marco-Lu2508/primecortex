@@ -3,8 +3,7 @@
 
 use std::fs::File;
 
-use serde::de::DeserializeOwned;
-
+use super::view::ReadView;
 use super::{Db, DbShared, Stats};
 use crate::error::{Error, Result};
 use crate::state::{State, ValueRef};
@@ -17,8 +16,7 @@ impl DbShared {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>> {
-        let len = usize::try_from(len)
-            .map_err(|_| Error::Codec("value length overflow".into()))?;
+        let len = usize::try_from(len).map_err(|_| Error::Codec("value length overflow".into()))?;
         let mut buf = vec![0u8; len];
         #[cfg(unix)]
         {
@@ -52,11 +50,7 @@ impl DbShared {
 
     /// Materialize one value reference (inline clone or cached file read).
     /// Only values above `inline_max` enter the cache.
-    pub(crate) fn materialize_ref(
-        &self,
-        state: &State,
-        value_ref: &ValueRef,
-    ) -> Result<Vec<u8>> {
+    pub(crate) fn materialize_ref(&self, state: &State, value_ref: &ValueRef) -> Result<Vec<u8>> {
         if let Some(bytes) = value_ref.inline_bytes() {
             return Ok(bytes.to_vec());
         }
@@ -110,141 +104,6 @@ impl DbShared {
             for (key, value_ref) in map {
                 let value = self.materialize_ref(state, value_ref)?;
                 out.push((key.clone(), value));
-            }
-        }
-        Ok(out)
-    }
-
-}
-
-/// Consistent read view handed to `Db::read` closures. All methods read
-/// the state as of the closure start (after catch-up, when enabled).
-pub struct ReadView<'a> {
-    shared: &'a DbShared,
-    inner: &'a super::DbInner,
-}
-
-impl<'a> ReadView<'a> {
-    pub(crate) fn new(shared: &'a DbShared, inner: &'a super::DbInner) -> Self {
-        Self { shared, inner }
-    }
-
-    fn table_id(&self, table: &str) -> Option<u64> {
-        self.inner.state.table_id(table)
-    }
-
-    /// Fetch one raw value.
-    pub fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let Some(tid) = self.table_id(table) else {
-            return Ok(None);
-        };
-        self.shared.materialize(&self.inner.state, tid, key)
-    }
-
-    /// Fetch and JSON-decode one value.
-    pub fn get_json<V: DeserializeOwned>(&self, table: &str, key: &[u8]) -> Result<Option<V>> {
-        match self.get(table, key)? {
-            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// All `(key, value)` pairs whose key starts with `prefix`, in order.
-    pub fn scan_prefix(&self, table: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let Some(tid) = self.table_id(table) else {
-            return Ok(Vec::new());
-        };
-        self.scan_keys(tid, prefix, false)
-    }
-
-    /// Prefix scan in reverse key order.
-    pub fn scan_rev(&self, table: &str, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let Some(tid) = self.table_id(table) else {
-            return Ok(Vec::new());
-        };
-        self.scan_keys(tid, prefix, true)
-    }
-
-    /// Pairs with `start <= key < end`, in order. An empty `end` means
-    /// unbounded above.
-    pub fn scan_range(
-        &self,
-        table: &str,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let Some(tid) = self.table_id(table) else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        if let Some(map) = self.inner.state.data.get(&tid) {
-            let range: Box<dyn Iterator<Item = (&Vec<u8>, &ValueRef)>> =
-                if end.is_empty() {
-                    Box::new(map.range(start.to_vec()..))
-                } else {
-                    Box::new(map.range(start.to_vec()..end.to_vec()))
-                };
-            for (key, value_ref) in range {
-                out.push((key.clone(), self.shared.materialize_ref(&self.inner.state, value_ref)?));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Number of keys with `prefix` (values are not read).
-    #[must_use]
-    pub fn count_prefix(&self, table: &str, prefix: &[u8]) -> usize {
-        let Some(tid) = self.table_id(table) else {
-            return 0;
-        };
-        match self.inner.state.data.get(&tid) {
-            Some(map) => map
-                .range(prefix.to_vec()..)
-                .take_while(|(key, _)| key.starts_with(prefix))
-                .count(),
-            None => 0,
-        }
-    }
-
-    /// Secondary-index lookup: `(primary_key, value)` pairs whose index
-    /// key starts with `prefix`, ordered by `(index_key, primary_key)`.
-    pub fn index_scan(
-        &self,
-        table: &str,
-        index: &str,
-        prefix: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let Some(tid) = self.table_id(table) else {
-            return Err(Error::TableNotFound(table.to_string()));
-        };
-        let Some(pairs) = self.inner.index_maintainer.scan(table, index, prefix) else {
-            return Err(Error::IndexNotFound(format!("{table}/{index}")));
-        };
-        let mut out = Vec::with_capacity(pairs.len());
-        for (_, primary) in pairs {
-            if let Some(value) = self.shared.materialize(&self.inner.state, tid, &primary)? {
-                out.push((primary, value));
-            }
-        }
-        Ok(out)
-    }
-
-    fn scan_keys(
-        &self,
-        tid: u64,
-        prefix: &[u8],
-        reverse: bool,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        if let Some(map) = self.inner.state.data.get(&tid) {
-            for (key, value_ref) in map.range(prefix.to_vec()..) {
-                if !key.starts_with(prefix) {
-                    break;
-                }
-                out.push((key.clone(), self.shared.materialize_ref(&self.inner.state, value_ref)?));
-            }
-            if reverse {
-                out.reverse();
             }
         }
         Ok(out)
@@ -321,11 +180,7 @@ impl Db {
             keys: state.key_count(),
             tables: state.tables_by_name.len(),
             last_txid: state.last_txid,
-            active_segment_bytes: state
-                .segments
-                .last()
-                .map(|m| m.len)
-                .unwrap_or_default(),
+            active_segment_bytes: state.segments.last().map(|m| m.len).unwrap_or_default(),
             cache_entries: self.shared.cache.len(),
             cache_bytes: self.shared.cache.bytes(),
             repaired_bytes: self.shared.repaired_bytes,

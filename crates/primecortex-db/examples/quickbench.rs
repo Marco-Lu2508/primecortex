@@ -11,11 +11,8 @@ use primecortex_db::{Db, Durability, Key, Options};
 fn main() {
     let dir = std::env::temp_dir().join(format!("pcx1-quickbench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let db = Db::open(
-        &dir,
-        Options::default().durability(Durability::Normal),
-    )
-    .expect("open bench db");
+    let db =
+        Db::open(&dir, Options::default().durability(Durability::Normal)).expect("open bench db");
 
     // Single-put transactions.
     let puts = 2_000u64;
@@ -25,7 +22,10 @@ fn main() {
             .expect("put");
     }
     let elapsed = start.elapsed().as_secs_f64();
-    println!("puts: {:.0} ops/s ({puts} single-tx puts)", puts as f64 / elapsed);
+    println!(
+        "puts: {:.0} ops/s ({puts} single-tx puts)",
+        puts as f64 / elapsed
+    );
 
     // Point gets over the same keys.
     let gets = 20_000u64;
@@ -33,10 +33,17 @@ fn main() {
     let mut sum = 0usize;
     for i in 0..gets {
         let key = format!("k{:08}", i % puts);
-        sum += db.get("bench", key.as_bytes()).expect("get").map(|v| v.len()).unwrap_or(0);
+        sum += db
+            .get("bench", key.as_bytes())
+            .expect("get")
+            .map(|v| v.len())
+            .unwrap_or(0);
     }
     let elapsed = start.elapsed().as_secs_f64();
-    println!("gets: {:.0} ops/s ({gets} durable-read gets, {sum} bytes)", gets as f64 / elapsed);
+    println!(
+        "gets: {:.0} ops/s ({gets} durable-read gets, {sum} bytes)",
+        gets as f64 / elapsed
+    );
 
     // 1k-row prefix scans.
     db.write(|tx| {

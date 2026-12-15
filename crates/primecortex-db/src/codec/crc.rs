@@ -51,8 +51,13 @@ impl Crc32c {
     /// Feed more bytes.
     pub fn update(&mut self, data: &[u8]) {
         let mut crc = self.0;
-        let mut chunks = data.chunks_exact(8);
-        for chunk in &mut chunks {
+        for chunk in data.chunks(8) {
+            if chunk.len() < 8 {
+                for &byte in chunk {
+                    crc = TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+                }
+                break;
+            }
             let lo = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default()) ^ crc;
             let hi = u32::from_le_bytes(chunk[4..8].try_into().unwrap_or_default());
             crc = TABLES[7][(lo & 0xFF) as usize]
@@ -63,9 +68,6 @@ impl Crc32c {
                 ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
                 ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
                 ^ TABLES[0][((hi >> 24) & 0xFF) as usize];
-        }
-        for &byte in chunks.remainder() {
-            crc = TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
         }
         self.0 = crc;
     }

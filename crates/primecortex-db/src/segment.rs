@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::codec::crc;
-use crate::codec::frame::{decode_payload, Op, OpLoc, HEADER_LEN, MAGIC, MIN_PAYLOAD_LEN};
+use crate::codec::frame::{HEADER_LEN, MAGIC, MIN_PAYLOAD_LEN, Op, OpLoc, decode_payload};
 use crate::error::Result;
 
 /// Format a segment file name for `(generation, seq)`.

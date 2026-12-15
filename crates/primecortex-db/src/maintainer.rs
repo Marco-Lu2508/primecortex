@@ -75,12 +75,7 @@ pub trait Maintainer: Send + Sync {
 
     /// A prefix delete was applied; `removed` holds `(key, old_value)`
     /// pairs in key order. Default forwards to [`Self::on_delete`].
-    fn on_delete_prefix(
-        &self,
-        table: &str,
-        _prefix: &[u8],
-        removed: &[(Vec<u8>, Vec<u8>)],
-    ) {
+    fn on_delete_prefix(&self, table: &str, _prefix: &[u8], removed: &[(Vec<u8>, Vec<u8>)]) {
         for (key, old) in removed {
             self.on_delete(table, key, old);
         }
@@ -98,12 +93,17 @@ pub struct IndexMaintainer {
     inner: Mutex<IndexInner>,
 }
 
+/// `(table, index)` identity for index storage.
+type IndexId = (String, String);
+/// `(index_key, primary_key)` pairs for one index.
+type IndexPairs = BTreeSet<(Vec<u8>, Vec<u8>)>;
+
 #[derive(Default)]
 struct IndexInner {
     // (table, index) -> extractor
-    extractors: HashMap<(String, String), ExtractFn>,
+    extractors: HashMap<IndexId, ExtractFn>,
     // (table, index) -> {(index_key, primary_key)}
-    data: HashMap<(String, String), BTreeSet<(Vec<u8>, Vec<u8>)>>,
+    data: HashMap<IndexId, IndexPairs>,
 }
 
 impl IndexMaintainer {
@@ -117,15 +117,15 @@ impl IndexMaintainer {
     /// data (a following `rebuild` repopulates it).
     pub fn register_table(&self, table: &str, indexes: &[IndexDef]) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .extractors
-            .retain(|(t, _), _| t != table);
+        inner.extractors.retain(|(t, _), _| t != table);
         inner.data.retain(|(t, _), _| t != table);
         for index in indexes {
             inner
                 .extractors
                 .insert((table.into(), index.name.clone()), index.extract.clone());
-            inner.data.insert((table.into(), index.name.clone()), BTreeSet::new());
+            inner
+                .data
+                .insert((table.into(), index.name.clone()), BTreeSet::new());
         }
     }
 
@@ -144,12 +144,7 @@ impl IndexMaintainer {
     /// Primary keys whose index key starts with `prefix`, ordered by
     /// `(index_key, primary_key)`.
     #[must_use]
-    pub fn scan(
-        &self,
-        table: &str,
-        index: &str,
-        prefix: &[u8],
-    ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    pub fn scan(&self, table: &str, index: &str, prefix: &[u8]) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let set = inner.data.get(&(table.into(), index.into()))?;
         let start = (prefix.to_vec(), Vec::new());

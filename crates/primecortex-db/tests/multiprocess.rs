@@ -15,10 +15,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "pcx1-db-mp-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("pcx1-db-mp-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -173,7 +170,10 @@ fn kill_writer_mid_loop_reopens_consistent() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(reported >= 25, "writer never got going (reported={reported})");
+    assert!(
+        reported >= 25,
+        "writer never got going (reported={reported})"
+    );
 
     child.kill().expect("kill writer");
     let _ = child.wait();

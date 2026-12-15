@@ -3,8 +3,8 @@
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use primecortex_db::{Db, Durability, Error, IoHook, Options};
 
@@ -12,10 +12,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "pcx1-db-recovery-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("pcx1-db-recovery-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -47,8 +45,12 @@ fn build_fixture(dir: &Path, n: u64) -> (u64, u64) {
         if i == n {
             before_last = std::fs::metadata(segment_path(dir)).unwrap().len();
         }
-        db.put("t", format!("k{i}").as_bytes(), format!("value-{i}").as_bytes())
-            .unwrap();
+        db.put(
+            "t",
+            format!("k{i}").as_bytes(),
+            format!("value-{i}").as_bytes(),
+        )
+        .unwrap();
     }
     let after = std::fs::metadata(segment_path(dir)).unwrap().len();
     (before_last, after)
@@ -88,10 +90,7 @@ fn truncate_last_frame_at_every_offset() {
         let copy = temp_dir(&format!("trunc-copy-{off}"));
         copy_db(&dir, &copy);
         let seg = segment_path(&copy);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&seg)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
         file.set_len(off).unwrap();
         drop(file);
         let db = Db::open(&copy, Options::default())
@@ -185,44 +184,27 @@ struct Faults {
 }
 
 impl IoHook for Faults {
-    fn on_write(
-        &self,
-        segment: &Path,
-        offset: u64,
-        data: &[u8],
-    ) -> Option<std::io::Result<()>> {
+    fn on_write(&self, segment: &Path, offset: u64, data: &[u8]) -> Option<std::io::Result<()>> {
         if self.fail_write_partial.load(Ordering::SeqCst) {
             // Simulate a torn write: half the frame lands, then failure.
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(segment)
-                .ok()?;
+            let mut file = std::fs::OpenOptions::new().write(true).open(segment).ok()?;
             file.seek(SeekFrom::Start(offset)).ok()?;
             file.write_all(&data[..data.len() / 2]).ok()?;
-            return Some(Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "injected partial write",
-            )));
+            return Some(Err(std::io::Error::other("injected partial write")));
         }
         None
     }
 
     fn on_sync(&self, _segment: &Path) -> std::io::Result<()> {
         if self.fail_sync.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "injected sync failure",
-            ));
+            return Err(std::io::Error::other("injected sync failure"));
         }
         Ok(())
     }
 
     fn on_rename(&self, _from: &Path, _to: &Path) -> std::io::Result<()> {
         if self.fail_rename.load(Ordering::SeqCst) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "injected rename failure",
-            ));
+            return Err(std::io::Error::other("injected rename failure"));
         }
         Ok(())
     }
@@ -298,14 +280,18 @@ fn hook_failed_rename_during_rotation_rolls_back() {
         .io_hook(faults.clone());
     let db = Db::open(&dir, opts.clone()).unwrap();
     for i in 0..5u64 {
-        db.put("t", format!("k{i}").as_bytes(), b"v1234567890").unwrap();
+        db.put("t", format!("k{i}").as_bytes(), b"v1234567890")
+            .unwrap();
     }
     faults.fail_rename.store(true, Ordering::SeqCst);
     // This put needs rotation (segment is near/full past 512 bytes) and
     // the manifest store during rotation fails -> put fails cleanly.
     let mut failed = false;
     for i in 100..140u64 {
-        if db.put("t", format!("k{i}").as_bytes(), b"v1234567890").is_err() {
+        if db
+            .put("t", format!("k{i}").as_bytes(), b"v1234567890")
+            .is_err()
+        {
             failed = true;
             break;
         }
@@ -321,4 +307,3 @@ fn hook_failed_rename_during_rotation_rolls_back() {
     assert_eq!(db.get("t", b"resume").unwrap(), Some(b"yes".to_vec()));
     cleanup(&dir);
 }
-

@@ -57,6 +57,12 @@ impl ValueCache {
         self.index.len()
     }
 
+    /// Whether the cache holds no values.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
     /// Total cached value bytes.
     #[must_use]
     pub fn bytes(&self) -> u64 {
@@ -151,7 +157,7 @@ impl ValueCache {
             self.remove_at(tail);
         }
         let idx = self.alloc_node(Node {
-            key: key.clone(),
+            key,
             value,
             size,
             prev: None,
@@ -251,6 +257,12 @@ impl ShardedCache {
             .iter()
             .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).len())
             .sum()
+    }
+
+    /// Whether the cache holds no values.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Total cached bytes across shards.

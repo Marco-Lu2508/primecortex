@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::codec::crc::crc32c;
 use crate::codec::varint::{decode_u64, encode_u64};
 use crate::error::{Error, Result};
-use crate::options::{IoHook, FORMAT_VERSION};
+use crate::options::{FORMAT_VERSION, IoHook};
 
 const MAGIC: [u8; 4] = *b"CDBM";
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);

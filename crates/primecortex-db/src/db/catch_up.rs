@@ -180,7 +180,7 @@ fn apply_peer_frame(
                 }
             }
         };
-        super::commit::apply_one(shared, inner, &fop, loc, seg_idx, frame.offset);
+        super::apply::apply_one(shared, inner, &fop, loc, seg_idx, frame.offset);
     }
     Ok(())
 }
@@ -193,10 +193,7 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
     inner.manifest = outcome.manifest;
     shared.cache.clear();
     {
-        let mut readers = shared
-            .seg_readers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut readers = shared.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
         readers.clear();
     }
     group.overlay.clear();

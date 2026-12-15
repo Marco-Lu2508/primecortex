@@ -257,7 +257,10 @@ mod tests {
     #[test]
     fn string_order_is_byte_order() {
         let words = ["", "a", "a\0x", "aa", "ab", "b", "schon", "schön", "z"];
-        let keys: Vec<Vec<u8>> = words.iter().map(|w| Key::new().str(w).into_bytes()).collect();
+        let keys: Vec<Vec<u8>> = words
+            .iter()
+            .map(|w| Key::new().str(w).into_bytes())
+            .collect();
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted);
@@ -266,12 +269,18 @@ mod tests {
     #[test]
     fn numeric_order_is_byte_order() {
         let ints: Vec<i64> = vec![i64::MIN, -1, 0, 1, i64::MAX];
-        let keys: Vec<Vec<u8>> = ints.iter().map(|v| Key::new().i64(*v).into_bytes()).collect();
+        let keys: Vec<Vec<u8>> = ints
+            .iter()
+            .map(|v| Key::new().i64(*v).into_bytes())
+            .collect();
         let mut sorted = keys.clone();
         sorted.sort();
         assert_eq!(keys, sorted);
-        let floats = [-2.5f64, -0.0, 0.0, 0.5, 3.14, 1e300];
-        let fkeys: Vec<Vec<u8>> = floats.iter().map(|v| Key::new().f64(*v).into_bytes()).collect();
+        let floats = [-2.5f64, -0.0, 0.0, 0.5, 3.25, 1e300];
+        let fkeys: Vec<Vec<u8>> = floats
+            .iter()
+            .map(|v| Key::new().f64(*v).into_bytes())
+            .collect();
         let mut fsorted = fkeys.clone();
         fsorted.sort();
         assert_eq!(fkeys, fsorted);
@@ -300,9 +309,7 @@ mod tests {
         let mut by_tuple = tuples.clone();
         by_tuple.sort();
         let mut by_bytes: Vec<(String, u64, i64)> = tuples.clone();
-        by_bytes.sort_by_key(|(word, n, neg)| {
-            Key::new().str(word).u64(*n).i64(*neg).into_bytes()
-        });
+        by_bytes.sort_by_key(|(word, n, neg)| Key::new().str(word).u64(*n).i64(*neg).into_bytes());
         assert_eq!(by_tuple, by_bytes);
     }
 
@@ -315,4 +322,3 @@ mod tests {
         assert!(!other.as_bytes().starts_with(base.as_bytes()));
     }
 }
-

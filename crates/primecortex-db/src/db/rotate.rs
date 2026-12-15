@@ -1,0 +1,91 @@
+//! Segment rotation and failed-generation rollback.
+
+use std::fs::{File, OpenOptions};
+
+use super::DbShared;
+use crate::error::{Error, Result};
+use crate::manifest::{Manifest, sync_dir};
+use crate::segment::{parse_segment_name, segment_name};
+
+fn open_append(shared: &DbShared, segment_name: &str) -> Result<File> {
+    Ok(OpenOptions::new()
+        .append(true)
+        .open(shared.dir.join(segment_name))?)
+}
+
+/// Create the next segment after `current`, register it in state and
+/// manifest (atomic store + directory fsync), and return its append
+/// handle. On failure the created file is removed best-effort.
+pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str) -> Result<File> {
+    let (generation, seq) = parse_segment_name(current)
+        .ok_or_else(|| Error::Codec(format!("bad segment name {current}")))?;
+    let _group = shared.lock_group();
+    let mut inner = shared.lock_state_write();
+    let mut seq = seq + 1;
+    loop {
+        let name = segment_name(generation, seq);
+        let path = shared.dir.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                drop(file);
+                sync_dir(&shared.dir)?;
+                let mut new_manifest = inner.manifest.clone();
+                new_manifest.segments.push(name.clone());
+                if let Err(e) = new_manifest.store(&shared.dir, shared.hook()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                inner.state.register_segment(name.clone());
+                inner.manifest = new_manifest;
+                shared.refresh_stamp(&mut inner);
+                created.push(name.clone());
+                return open_append(shared, &name);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                seq += 1;
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+}
+
+/// Undo a failed generation: delete segments it created, truncate the
+/// start segment back to the group start, and restore state/manifest.
+pub(crate) fn rollback(
+    shared: &DbShared,
+    pre_manifest: &Manifest,
+    pre_seg_count: usize,
+    start_seg: &str,
+    start_len: u64,
+    created: &[String],
+) {
+    for name in created {
+        let _ = std::fs::remove_file(shared.dir.join(name));
+    }
+    if let Ok(file) = OpenOptions::new()
+        .write(true)
+        .open(shared.dir.join(start_seg))
+    {
+        let _ = file.set_len(start_len);
+        let _ = file.sync_all();
+    }
+    {
+        let _group = shared.lock_group();
+        let mut inner = shared.lock_state_write();
+        inner.state.segments.truncate(pre_seg_count);
+        if pre_seg_count > 0
+            && let Some(meta) = inner.state.segments.get_mut(pre_seg_count - 1)
+        {
+            meta.len = start_len;
+        }
+        inner.state.rebuild_seg_index();
+        inner.manifest = pre_manifest.clone();
+        shared.refresh_stamp(&mut inner);
+    }
+    // Best effort: if the failure was a failed rename, the on-disk
+    // manifest is already the pre-group one.
+    let _ = pre_manifest.store(&shared.dir, shared.hook());
+    let _group = shared.lock_group();
+    let mut inner = shared.lock_state_write();
+    shared.refresh_stamp(&mut inner);
+}

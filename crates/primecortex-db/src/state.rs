@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::codec::frame::{Op, OpKind, OpLoc, HEADER_LEN};
+use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
 use crate::segment::SegmentMeta;
 
 /// Table id of the system table mapping names to ids.
@@ -158,8 +158,8 @@ impl State {
 
     fn adjust_live(&mut self, segment: usize, delta: i64) {
         if let Some(meta) = self.segments.get_mut(segment) {
-            meta.live_bytes = (i64::try_from(meta.live_bytes).unwrap_or(i64::MAX) + delta)
-                .max(0) as u64;
+            meta.live_bytes =
+                (i64::try_from(meta.live_bytes).unwrap_or(i64::MAX) + delta).max(0) as u64;
         }
     }
 
@@ -177,8 +177,7 @@ impl State {
                 record_len: loc.record_len,
             }
         } else {
-            let value_offset =
-                frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
+            let value_offset = frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
             ValueRef::File {
                 segment,
                 offset: value_offset,
@@ -189,11 +188,11 @@ impl State {
     }
 
     fn remove_key(&mut self, table_id: u64, key: &[u8]) {
-        if let Some(map) = self.data.get_mut(&table_id) {
-            if let Some(old) = map.remove(key) {
-                let (seg, len) = (old.segment(), old.record_len());
-                self.adjust_live(seg, -(len as i64));
-            }
+        if let Some(map) = self.data.get_mut(&table_id)
+            && let Some(old) = map.remove(key)
+        {
+            let (seg, len) = (old.segment(), old.record_len());
+            self.adjust_live(seg, -(len as i64));
         }
     }
 

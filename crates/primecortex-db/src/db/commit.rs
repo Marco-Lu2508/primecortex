@@ -15,15 +15,12 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 
-use super::{Db, DbShared, FrameOp, GroupInner, PreparedFrame};
-use crate::codec::frame::{encode_frame_into, OpKind};
+use super::apply::apply_one;
+use super::rotate::{rollback, rotate};
+use super::{Db, DbShared, GroupInner, PreparedFrame};
+use crate::codec::frame::encode_frame_into;
 use crate::error::{Error, Result};
-use crate::lock::ExclusiveLock;
-use crate::maintainer::Maintainer;
-use crate::manifest::{sync_dir, Manifest};
 use crate::options::Durability;
-use crate::segment::{parse_segment_name, segment_name};
-use crate::state::{State, ValueRef, SYSTEM_TABLE_ID};
 
 /// Maximum estimated encoded bytes per commit generation.
 pub(crate) const GROUP_MAX_BYTES: usize = 1024 * 1024;
@@ -82,121 +79,8 @@ pub(crate) fn abort_if_generator(
     }
 }
 
-impl DbShared {
-    /// Notify the index maintainer and any custom maintainers for
-    /// `table` about one applied op (pre-image captured in `fop`).
-    /// Maintainers must not call back into the database synchronously.
-    pub(crate) fn notify(&self, inner: &super::DbInner, table: &str, fop: &FrameOp) {
-        let key = fop.op.key.as_slice();
-        match fop.op.kind {
-            OpKind::Put => {
-                if let Some(new) = &fop.op.value {
-                    inner
-                        .index_maintainer
-                        .on_put(table, key, fop.old.as_deref(), new);
-                    for (name, maintainer) in &inner.maintainers {
-                        if name == table {
-                            maintainer.on_put(table, key, fop.old.as_deref(), new);
-                        }
-                    }
-                }
-            }
-            OpKind::Delete => {
-                if let Some(old) = &fop.old {
-                    inner.index_maintainer.on_delete(table, key, old);
-                    for (name, maintainer) in &inner.maintainers {
-                        if name == table {
-                            maintainer.on_delete(table, key, old);
-                        }
-                    }
-                }
-            }
-            OpKind::DeletePrefix => {
-                inner
-                    .index_maintainer
-                    .on_delete_prefix(table, key, &fop.removed);
-                for (name, maintainer) in &inner.maintainers {
-                    if name == table {
-                        maintainer.on_delete_prefix(table, key, &fop.removed);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Extract `(segment, offset, len)` cache keys from refs about to be
-/// replaced/removed by `fop`, without cloning inline bytes.
-fn stale_cache_keys(state: &State, fop: &FrameOp) -> Vec<(usize, u64, u64)> {
-    fn key_of(value_ref: &ValueRef) -> Option<(usize, u64, u64)> {
-        match value_ref {
-            ValueRef::File {
-                segment,
-                offset,
-                len,
-                ..
-            } => Some((*segment, *offset, *len)),
-            ValueRef::Inline { .. } => None,
-        }
-    }
-    let mut keys = Vec::new();
-    match fop.op.kind {
-        OpKind::DeletePrefix => {
-            if let Some(map) = state.data.get(&fop.op.table_id) {
-                for (key, value_ref) in map.range(fop.op.key.clone()..) {
-                    if !key.starts_with(&fop.op.key) {
-                        break;
-                    }
-                    if let Some(k) = key_of(value_ref) {
-                        keys.push(k);
-                    }
-                }
-            }
-        }
-        _ => {
-            if let Some(value_ref) = state.get_ref(fop.op.table_id, &fop.op.key) {
-                if let Some(k) = key_of(value_ref) {
-                    keys.push(k);
-                }
-            }
-        }
-    }
-    keys
-}
-
-/// Apply one op to state (cache invalidation, index update, maintainer
-/// notification). Caller holds the state write lock.
-pub(crate) fn apply_one(
-    shared: &DbShared,
-    inner: &mut super::DbInner,
-    fop: &FrameOp,
-    loc: &crate::codec::frame::OpLoc,
-    seg_idx: usize,
-    frame_offset: u64,
-) {
-    for key in stale_cache_keys(&inner.state, fop) {
-        shared.cache.invalidate(&key);
-    }
-    let table_name = if fop.op.table_id == SYSTEM_TABLE_ID {
-        None
-    } else {
-        inner.state.table_name(fop.op.table_id).map(str::to_string)
-    };
-    inner.state.apply_op(
-        &fop.op,
-        loc,
-        seg_idx,
-        frame_offset,
-        shared.options.inline_max,
-    );
-    if let Some(name) = &table_name {
-        shared.notify(inner, name, fop);
-    }
-}
-
 fn open_append(shared: &DbShared, segment_name: &str) -> Result<File> {
     Ok(OpenOptions::new()
-        .write(true)
         .append(true)
         .open(shared.dir.join(segment_name))?)
 }
@@ -244,81 +128,6 @@ pub(crate) fn run_leader(db: &Db, first: Taken) {
     }
 }
 
-/// Create the next segment after `current`, register it in state and
-/// manifest (atomic store + directory fsync), and return its append
-/// handle. On failure the created file is removed best-effort.
-fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str) -> Result<File> {
-    let (generation, seq) = parse_segment_name(current)
-        .ok_or_else(|| Error::Codec(format!("bad segment name {current}")))?;
-    let mut group = shared.lock_group();
-    let mut inner = shared.lock_state_write();
-    let mut seq = seq + 1;
-    loop {
-        let name = segment_name(generation, seq);
-        let path = shared.dir.join(&name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => {
-                drop(file);
-                sync_dir(&shared.dir)?;
-                let mut new_manifest = inner.manifest.clone();
-                new_manifest.segments.push(name.clone());
-                if let Err(e) = new_manifest.store(&shared.dir, shared.hook()) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(e);
-                }
-                inner.state.register_segment(name.clone());
-                inner.manifest = new_manifest;
-                shared.refresh_stamp(&mut inner);
-                created.push(name.clone());
-                return open_append(shared, &name);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                seq += 1;
-            }
-            Err(e) => return Err(Error::Io(e)),
-        }
-    }
-}
-
-/// Undo a failed generation: delete segments it created, truncate the
-/// start segment back to the group start, and restore state/manifest.
-fn rollback(
-    shared: &DbShared,
-    pre_manifest: &Manifest,
-    pre_seg_count: usize,
-    start_seg: &str,
-    start_len: u64,
-    created: &[String],
-) {
-    for name in created {
-        let _ = std::fs::remove_file(shared.dir.join(name));
-    }
-    if let Ok(file) = OpenOptions::new().write(true).open(shared.dir.join(start_seg)) {
-        let _ = file.set_len(start_len);
-        let _ = file.sync_all();
-    }
-    {
-        let mut group = shared.lock_group();
-        let mut inner = shared.lock_state_write();
-        inner.state.segments.truncate(pre_seg_count);
-        if pre_seg_count > 0 {
-            if let Some(meta) = inner.state.segments.get_mut(pre_seg_count - 1) {
-                meta.len = start_len;
-            }
-        }
-        inner.state.rebuild_seg_index();
-        inner.manifest = pre_manifest.clone();
-        shared.refresh_stamp(&mut inner);
-    }
-    // Best effort: if the failure was a failed rename, the on-disk
-    // manifest is already the pre-group one.
-    let _ = pre_manifest.store(&shared.dir, shared.hook());
-    let mut group = shared.lock_group();
-    let mut inner = shared.lock_state_write();
-    shared.refresh_stamp(&mut inner);
-    let _ = (&group, &inner);
-}
-
 /// Catch up, assign txids, and encode one generation into `write_buf`.
 /// Runs under the file lock with group→state locks held briefly.
 fn encode_generation(
@@ -330,16 +139,16 @@ fn encode_generation(
     let mut group = shared.lock_group();
     let mut inner = shared.lock_state_write();
     super::catch_up::catch_up_inner(shared, &mut inner, &mut group)?;
-    let mut txid = inner.state.last_txid + 1;
+    let base_txid = inner.state.last_txid + 1;
     write_buf.clear();
-    for frame in frames.iter_mut() {
+    for (idx, frame) in frames.iter_mut().enumerate() {
+        let txid = base_txid + idx as u64;
         let ops_only: Vec<crate::codec::frame::Op> =
             frame.ops.iter().map(|f| f.op.clone()).collect();
         frame.start = write_buf.len();
         frame.locs = encode_frame_into(write_buf, scratch, txid, &ops_only)?;
         frame.len = write_buf.len() - frame.start;
         frame.txid = txid;
-        txid += 1;
     }
     Ok(())
 }
@@ -392,10 +201,10 @@ fn write_and_apply(
             }
             frame.seg_name = cur_seg.clone();
             frame.frame_offset = cur_len;
-            if let Some(hook) = shared.hook() {
-                if let Some(result) = hook.on_write(&shared.dir.join(&cur_seg), cur_len, bytes) {
-                    result?;
-                }
+            if let Some(hook) = shared.hook()
+                && let Some(result) = hook.on_write(&shared.dir.join(&cur_seg), cur_len, bytes)
+            {
+                result?;
             }
             cur_file.write_all(bytes)?;
             cur_len += bytes.len() as u64;
@@ -414,10 +223,21 @@ fn write_and_apply(
             Ok(())
         }
         Err(e) => {
-            rollback(shared, &pre_manifest, pre_seg_count, &start_seg, start_len, &created);
+            rollback(
+                shared,
+                &pre_manifest,
+                pre_seg_count,
+                &start_seg,
+                start_len,
+                &created,
+            );
             let mut group = shared.lock_group();
-            group.overlay.retain(|_, (old_gen, _)| *old_gen != generation);
-            group.new_tables.retain(|(_, _, old_gen)| *old_gen != generation);
+            group
+                .overlay
+                .retain(|_, (old_gen, _)| *old_gen != generation);
+            group
+                .new_tables
+                .retain(|(_, _, old_gen)| *old_gen != generation);
             Err(e)
         }
     }
@@ -449,5 +269,3 @@ fn apply_frames(shared: &DbShared, frames: &[PreparedFrame]) {
         group.new_tables.retain(|(_, _, old)| *old != gen_id);
     }
 }
-
-

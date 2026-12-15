@@ -143,8 +143,8 @@ pub fn encode_frame_into(
             record_len: (scratch.len() - record_start) as u64,
         });
     }
-    let payload_len = u32::try_from(scratch.len())
-        .map_err(|_| Error::Codec("frame payload too large".into()))?;
+    let payload_len =
+        u32::try_from(scratch.len()).map_err(|_| Error::Codec("frame payload too large".into()))?;
     let len_bytes = payload_len.to_le_bytes();
     let mut hasher = super::crc::Crc32c::new();
     hasher.update(&len_bytes);
@@ -223,7 +223,7 @@ fn take_bytes(data: &[u8], pos: &mut usize, len: usize) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_payload, encode_frame, Op, OpKind};
+    use super::{Op, OpKind, decode_payload, encode_frame};
 
     #[test]
     fn round_trip_all_kinds() {
@@ -278,4 +278,3 @@ mod tests {
         assert!(encode_frame(1, &[bad]).is_err());
     }
 }
-

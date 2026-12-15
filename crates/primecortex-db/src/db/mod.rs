@@ -6,9 +6,14 @@
 //! details live in `write`/`commit`; catch-up in `catch_up`; the read
 //! view in `read`.
 
+pub mod admin;
+pub mod apply;
 pub mod catch_up;
 pub mod commit;
 pub mod read;
+pub mod rotate;
+pub mod tx;
+pub mod view;
 pub mod write;
 
 use std::collections::{BTreeMap, HashMap};
@@ -16,14 +21,14 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub use write::Tx;
+pub use tx::Tx;
 
 use crate::cache::ShardedCache;
 use crate::codec::frame::{Op, OpLoc};
 use crate::error::{Error, Result};
-use crate::lock::{ExclusiveLock, SharedLock};
+use crate::lock::ExclusiveLock;
 use crate::maintainer::{IndexMaintainer, Maintainer, TableDef};
-use crate::manifest::{sync_dir, Manifest};
+use crate::manifest::Manifest;
 use crate::options::{IoHook, Options};
 use crate::state::State;
 
@@ -64,11 +69,15 @@ pub struct PreparedFrame {
     pub completed: Option<std::sync::mpsc::Sender<std::result::Result<(), String>>>,
 }
 
+/// Visible unapplied writes for queued generations:
+/// `(table_id, key) -> (generation, value)`.
+pub type OverlayMap = BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>;
+
 /// In-flight group-commit accumulation (writers encode under this lock).
 #[derive(Debug)]
 pub struct GroupInner {
     /// Visible-but-unapplied writes: `(table_id, key) -> (generation, value)`.
-    pub overlay: BTreeMap<(u64, Vec<u8>), (u64, Option<Vec<u8>>)>,
+    pub overlay: OverlayMap,
     /// Tables created by not-yet-applied frames: `(id, name, generation)`.
     pub new_tables: Vec<(u64, String, u64)>,
     /// Next table id to allocate (monotonic, gaps allowed). Allocated
@@ -232,7 +241,6 @@ impl DbShared {
     pub(crate) fn refresh_stamp(&self, inner: &mut DbInner) {
         inner.manifest_stamp = manifest_stamp_of(&self.dir);
     }
-
 }
 
 impl Db {
@@ -247,6 +255,7 @@ impl Db {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(dir.join("LOCK"))?;
         let outcome = {
             let _guard = ExclusiveLock::acquire(&lock_file)?;
@@ -299,88 +308,5 @@ impl Db {
     #[must_use]
     pub fn repaired_bytes(&self) -> u64 {
         self.shared.repaired_bytes
-    }
-
-    /// Sync the active segment (and directory) to disk. This is the
-    /// durability point for `Durability::Normal` handles.
-    pub fn flush(&self) -> Result<()> {
-        let _admin = self.shared.lock_admin();
-        let _gate = self.shared.lock_gate();
-        let _file_lock = ExclusiveLock::acquire(&self.shared.lock_file)?;
-        let active = {
-            let mut group = self.shared.lock_group();
-            let mut inner = self.shared.lock_state_write();
-            catch_up::catch_up_inner(&self.shared, &mut inner, &mut group)?;
-            inner
-                .manifest
-                .segments
-                .last()
-                .cloned()
-                .ok_or_else(|| Error::Codec("database has no segments".into()))?
-        };
-        let path = self.shared.dir.join(&active);
-        if let Some(hook) = self.shared.hook() {
-            hook.on_sync(&path)?;
-        }
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)?
-            .sync_all()?;
-        sync_dir(&self.shared.dir)
-    }
-
-    /// Consistent copy of the whole database into `target_dir` (which
-    /// must not already contain a `MANIFEST`). Taken under a shared file
-    /// lock plus the in-process admin lock, so no writer in any process
-    /// appends while files are copied; the manifest is copied last.
-    pub fn backup_to(&self, target_dir: impl AsRef<Path>) -> Result<()> {
-        let target = target_dir.as_ref();
-        let _admin = self.shared.lock_admin();
-        let _gate = self.shared.lock_gate();
-        let _shared_lock = SharedLock::acquire(&self.shared.lock_file)?;
-        let (segments, snapshot) = {
-            let mut group = self.shared.lock_group();
-            let mut inner = self.shared.lock_state_write();
-            catch_up::catch_up_inner(&self.shared, &mut inner, &mut group)?;
-            (inner.manifest.segments.clone(), inner.manifest.snapshot.clone())
-        };
-        std::fs::create_dir_all(target)?;
-        if target.join("MANIFEST").exists() {
-            return Err(Error::Codec(
-                "backup target already contains a MANIFEST".into(),
-            ));
-        }
-        let mut files: Vec<String> = segments;
-        if let Some(snapshot) = &snapshot {
-            if self.shared.dir.join(snapshot).exists() {
-                files.push(snapshot.clone());
-            }
-        }
-        for name in &files {
-            std::fs::copy(self.shared.dir.join(name), target.join(name))?;
-            File::open(target.join(name))?.sync_all()?;
-        }
-        std::fs::copy(
-            self.shared.dir.join("MANIFEST"),
-            target.join("MANIFEST"),
-        )?;
-        File::open(target.join("MANIFEST"))?.sync_all()?;
-        sync_dir(target)
-    }
-
-    /// Write an index snapshot. Not yet implemented (later slice);
-    /// returns [`Error::Unsupported`] rather than faking a snapshot.
-    pub fn snapshot(&self) -> Result<()> {
-        Err(Error::Unsupported(
-            "index snapshots land in a later slice".into(),
-        ))
-    }
-
-    /// Compact the log. Not yet implemented (later slice); returns
-    /// [`Error::Unsupported`] rather than faking compaction.
-    pub fn compact(&self) -> Result<()> {
-        Err(Error::Unsupported(
-            "compaction lands in a later slice".into(),
-        ))
     }
 }

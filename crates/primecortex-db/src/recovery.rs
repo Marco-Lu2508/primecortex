@@ -14,9 +14,9 @@ use std::fs::OpenOptions;
 use std::path::Path;
 
 use crate::error::{Error, Result};
-use crate::manifest::{sync_dir, Manifest};
+use crate::manifest::{Manifest, sync_dir};
 use crate::options::Options;
-use crate::segment::{list_segment_files, scan_frames, segment_name, ScanEnd};
+use crate::segment::{ScanEnd, list_segment_files, scan_frames, segment_name};
 use crate::state::State;
 
 /// Outcome of [`load`].
@@ -33,12 +33,17 @@ fn create_segment_file(dir: &Path, name: &str) -> Result<()> {
     OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(dir.join(name))?;
     // Directory fsync so the new directory entry itself survives a crash.
     sync_dir(dir)
 }
 
-fn fresh_manifest(dir: &Path, generation: u64, hook: Option<&dyn crate::options::IoHook>) -> Result<Manifest> {
+fn fresh_manifest(
+    dir: &Path,
+    generation: u64,
+    hook: Option<&dyn crate::options::IoHook>,
+) -> Result<Manifest> {
     let name = segment_name(generation, 1);
     create_segment_file(dir, &name)?;
     let manifest = Manifest::fresh(name);
@@ -214,9 +219,11 @@ pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<Load
     }
 
     if let Some(from) = drop_from {
-        for name in manifest.segments[from..].to_vec() {
-            repaired_bytes += std::fs::metadata(dir.join(&name)).map(|m| m.len()).unwrap_or(0);
-            let _ = std::fs::remove_file(dir.join(&name));
+        for name in &manifest.segments[from..] {
+            repaired_bytes += std::fs::metadata(dir.join(name))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let _ = std::fs::remove_file(dir.join(name));
         }
         manifest.segments.truncate(from);
         state.segments.truncate(from);

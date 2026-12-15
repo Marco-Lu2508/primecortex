@@ -5,13 +5,13 @@
 
 use std::marker::PhantomData;
 
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
+use crate::Db;
 use crate::db::validate_table_name;
 use crate::error::Result;
 use crate::maintainer::TableDef;
-use crate::Db;
 
 /// A typed JSON table over CortexDB raw byte storage.
 #[derive(Clone)]
