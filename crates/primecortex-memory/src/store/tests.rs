@@ -57,6 +57,35 @@ mod tests {
     }
 
     #[test]
+    fn recall_last_term_prefix_finds_longer_token() {
+        let store = filler_store();
+        store
+            .upsert(&entry(MemoryKind::Fact, "configuration handbook", 0.9, NOW))
+            .expect("target");
+        store
+            .upsert(&entry(
+                MemoryKind::Fact,
+                "handbook banana split peanut walnut extra filler words here today now",
+                0.9,
+                NOW,
+            ))
+            .expect("weak");
+
+        // Multi-term: last term `conf` prefix-expands to `configuration`;
+        // the target (short doc, rare expanded term) must outrank the
+        // `handbook`-only entry, which matched only the exact first term.
+        let hits = store.recall("handbook conf", 5).expect("prefix recall");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].text, "configuration handbook");
+        assert!(hits[1].text.starts_with("handbook banana"));
+
+        // Single-token type-ahead finds the longer token directly.
+        let hits = store.recall("conf", 5).expect("single prefix recall");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "configuration handbook");
+    }
+
+    #[test]
     fn reinforce_raises_confidence() {
         let store = MemoryStore::in_memory().expect("store");
         let mut e = MemoryEntry::new(MemoryKind::Fact, "ephemeral");

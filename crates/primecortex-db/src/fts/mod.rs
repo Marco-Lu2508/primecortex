@@ -10,7 +10,7 @@ pub mod query;
 pub mod snapshot;
 pub mod tokenize;
 
-pub use query::FtsMode;
+pub use query::{FtsMode, MAX_TERM_PREFIX_EXPANSIONS};
 pub use tokenize::tokenize;
 
 use std::collections::HashMap;
