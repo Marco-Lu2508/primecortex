@@ -6,7 +6,7 @@
 //! overwritten; the caller decides based on `created`/`bytes` in the
 //! result.
 
-use super::path::{atomic_write, relative_display, required_string, resolve_confined};
+use super::path::{atomic_write, relative_display, required_string, resolve_confined_no_git};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{Result, ToolDefinition, ToolOutput};
@@ -40,7 +40,7 @@ impl Tool for WriteFileTool {
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let path_arg = required_string(&arguments, "path")?;
         let content = required_string(&arguments, "content")?;
-        let full = resolve_confined(&ctx.cwd, &path_arg)?;
+        let full = resolve_confined_no_git(&ctx.cwd, &path_arg)?;
         let existed = full.is_file();
         let bytes = content.len();
         atomic_write(&full, content.as_bytes()).await?;
@@ -137,6 +137,28 @@ mod tests {
             .await
             .expect_err("missing content must fail");
         assert!(matches!(err, PrimeCortexError::InvalidInput(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refuses_paths_inside_dot_git() {
+        let dir = temp_cwd("dotgit");
+        std::fs::create_dir_all(dir.join(".git")).expect("git dir");
+        let tool = WriteFileTool;
+        for path in [".git/config", ".GIT/config", "sub/.git/hooks/pre-commit"] {
+            let err = tool
+                .run(
+                    &ctx(&dir),
+                    serde_json::json!({"path": path, "content": "pwned"}),
+                )
+                .await
+                .expect_err("writing inside .git must fail");
+            assert!(
+                matches!(err, PrimeCortexError::PermissionDenied(_)),
+                "{path} got: {err:?}"
+            );
+        }
+        assert!(!dir.join(".git/config").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
