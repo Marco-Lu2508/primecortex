@@ -29,3 +29,12 @@ Notes:
 - Seeds are fixed constants in `src/workload.rs` (`BENCH_SEED`,
   `TORTURE_SEED`) and recorded in the report.
 - Scratch db dirs go to `std::env::temp_dir()` and are removed.
+- Committed A/B results are compact per-row summaries only
+  (`results/ab-*-summary.json`: row, size, engine, variant,
+  arm → n, median/min/max ms/op, load1 range; produced by
+  `scripts/ab.sh` directly, or by `scripts/summarize.py` from
+  raw JSONL). Raw per-sample JSONL stays out of git — reproduce
+  a round with `scripts/ab.sh <base-bin> <head-bin> <out> 3`
+  on release binaries built at the SHAs named in
+  `docs/BENCHMARKS.md`. `results/bench.jsonl` and
+  `results/torture.jsonl` stay committed as-is.
