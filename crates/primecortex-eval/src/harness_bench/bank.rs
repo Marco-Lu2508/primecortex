@@ -70,7 +70,8 @@ pub struct HarnessTask {
 /// A validated task bank.
 #[derive(Debug, Clone)]
 pub struct HarnessBank {
-    /// Bank format version (must be 1).
+    /// Bank format version (supported: 1 and 2; the committed bank
+    /// is version 2 since the `multi-file-output` check fix).
     pub version: u64,
     /// Bank name from `bank.toml`.
     pub name: String,
@@ -210,9 +211,9 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         .map_err(|e| format!("bank.toml unreadable at {}: {e}", toml_path.display()))?;
     let parsed: BankToml = toml::from_str(&text)
         .map_err(|e| format!("bank.toml at {} is invalid: {e}", toml_path.display()))?;
-    if parsed.version != 1 {
+    if parsed.version != 1 && parsed.version != 2 {
         return Err(format!(
-            "bank.toml: unsupported version {} (expected 1)",
+            "bank.toml: unsupported version {} (expected 1 or 2)",
             parsed.version
         ));
     }

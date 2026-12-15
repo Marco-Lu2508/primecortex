@@ -73,6 +73,10 @@ Command (2026-12-15, this worktree, debug binary):
 `primecortex bench harness --bank bench/taskbank --out <dir>`
 (default mode = deterministic fake provider, `arm=fake`).
 Bank: `neutral-v1`, 12 tasks (6 artifact / 3 browser / 3 shell).
+Bank version 2 (T25): the `multi-file-output` check for
+`out/b.txt` is now `text = "B"` (the prompt never asks for a
+trailing newline); v1 rows are not comparable for
+multi-file-output.
 The text-only fake makes no tool calls, so artifact scores come
 only from checks the seed already satisfies; browser rows are
 honestly `passed=false` with an unsupported note (no

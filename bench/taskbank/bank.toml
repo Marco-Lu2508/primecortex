@@ -1,4 +1,4 @@
-version = 1
+version = 2
 name = "neutral-v1"
 
 [[tasks]]
@@ -69,7 +69,7 @@ path = "out/a.txt"
 [[tasks.checks]]
 type = "file_contains"
 path = "out/b.txt"
-text = "B\n"
+text = "B"
 
 [[tasks.checks]]
 type = "glob_matches"

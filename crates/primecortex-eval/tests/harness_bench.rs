@@ -49,7 +49,7 @@ fn sample_row(harness: &str, arm: &str, passed: bool, score: f64) -> BenchRow {
 #[test]
 fn committed_bank_loads_and_validates() {
     let bank = load_bank(&committed_bank()).expect("committed bank must load");
-    assert_eq!(bank.version, 1);
+    assert_eq!(bank.version, 2);
     assert_eq!(
         bank.tasks.len(),
         12,
@@ -69,6 +69,18 @@ fn committed_bank_loads_and_validates() {
             task.id
         );
     }
+    // v2 fix (T25 item 5): the multi-file-output b.txt check asks
+    // for exactly "B" — the prompt never demands a trailing newline.
+    let multi = bank
+        .tasks
+        .iter()
+        .find(|t| t.id == "multi-file-output")
+        .expect("multi-file-output task");
+    assert!(multi.checks.iter().any(|c| matches!(
+        c,
+        primecortex_eval::ArtifactCheck::FileContains { path, needle }
+            if path == "out/b.txt" && needle == "B"
+    )));
 }
 
 #[test]
