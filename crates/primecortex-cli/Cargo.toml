@@ -51,6 +51,7 @@ toml.workspace = true # `rules.toml` parsing/serialization in web API (workspace
 
 [dev-dependencies]
 reqwest.workspace = true # real HTTP fetches against the loopback web server in tests
+primecortex-tools = { workspace = true, features = ["test-support"] } # T29 fake-browser cleanup tests (repl/daemon)
 
 [lints]
 workspace = true

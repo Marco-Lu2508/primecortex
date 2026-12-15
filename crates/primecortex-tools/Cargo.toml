@@ -11,6 +11,12 @@ description.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Test-support seam (T29): lets downstream crates' tests plant a
+# fake browser session (fake CDP + `sleep` child, no real Chromium)
+# to prove command-end cleanup. Off by default; no extra deps.
+test-support = []
+
 [dependencies]
 primecortex-types.workspace = true
 primecortex-provider.workspace = true

@@ -3,6 +3,10 @@
 use super::*;
 
 pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
+    // Browser cleanup on command end (normal, error, panic unwind):
+    // the guard lives for the WHOLE repl session, so browsers stay
+    // open between turns and close only when the command ends.
+    let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
     let profile = profile_or_exit2(&flags);
     let dir = data_dir(&flags);

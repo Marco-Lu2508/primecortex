@@ -324,7 +324,7 @@ pub fn close_all_browser_sessions_sync() {
 
 /// Test-only: serialize tests that plant a fake `"shared"` session
 /// (the session table is global, so parallel planting would race).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn fake_shared_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
@@ -333,7 +333,8 @@ pub(crate) fn fake_shared_lock() -> &'static tokio::sync::Mutex<()> {
 /// Test-only: plant a fake `"shared"` session wired to a fake CDP
 /// WebSocket server (the dummy `sleep` child is reaped on drop), so
 /// `browser.cua` batch semantics can be exercised without Chromium.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(dead_code)] // test-support seam: used by downstream-crate tests
 pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
     plant_fake_session("shared", ws_url, None).await
 }
@@ -343,7 +344,7 @@ pub(crate) async fn plant_fake_shared_session(ws_url: &str) -> Result<()> {
 /// close-path tests (T28 F3) can assert the child is reaped and
 /// the dir removed by a registry close even while the test still
 /// holds an `Arc` clone of the session.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn plant_fake_session(
     key: &str,
     ws_url: &str,
@@ -409,4 +410,49 @@ pub(crate) async fn plant_fake_session(
         table.insert(key.to_owned(), Arc::new(tokio::sync::Mutex::new(sess)));
     }
     Ok(())
+}
+
+/// Test-support (feature `test-support`, T29): the shared lock
+/// serializing fake-session planting across a test process. Tests
+/// in downstream crates hold it while planting + running the code
+/// under test so parallel tests cannot close each other's fake
+/// sessions via the global registry.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn fake_shared_lock_for_tests() -> &'static tokio::sync::Mutex<()> {
+    fake_shared_lock()
+}
+
+/// Test-support (feature `test-support`, T29): plant a fake browser
+/// session under `key` (fake CDP WebSocket server + `sleep` child,
+/// no real Chromium) with an optional ephemeral profile dir, and
+/// return the fake child's PID so callers can assert the child is
+/// reaped and the dir removed when the code under test ends.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn plant_fake_browser_for_tests(
+    key: &str,
+    ephemeral_dir: Option<PathBuf>,
+) -> Result<u32> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| PrimeCortexError::Tool(format!("fake cdp bind: {e}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| PrimeCortexError::Tool(format!("fake cdp addr: {e}")))?;
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    while let Some(Ok(_)) = ws.next().await {}
+                    let _ = ws.close(None).await;
+                }
+            });
+        }
+    });
+    let ws_url = format!("ws://{addr}/devtools/page/fake");
+    plant_fake_session(key, &ws_url, ephemeral_dir).await?;
+    let arc = lookup_web_browser(key)?;
+    Ok(arc.lock().await.child.id())
 }

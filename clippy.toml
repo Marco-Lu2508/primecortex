@@ -1,0 +1,6 @@
+# Clippy config (T29 hygiene): unwrap/expect are denied in
+# production code workspace-wide (root Cargo.toml
+# [workspace.lints.clippy]); test code may use them because a test
+# failure message is the diagnostic.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

@@ -124,6 +124,10 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
             }
         }
         "run" => {
+            // Browser cleanup on daemon-loop end (normal, error,
+            // panic unwind): browsers opened by heartbeat turns
+            // close when the loop stops, not between ticks.
+            let _browser_guard = BrowserCleanupGuard;
             let interval_secs = flags.interval.unwrap_or(5).max(1);
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let (tools, _mcp) = registry_with_mcp(&dir).await?;
@@ -137,6 +141,9 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
             )
             .await
             .map_err(|e| anyhow::anyhow!("daemon run: {e}"))?;
+            // Normal loop end: close explicitly (the guard above
+            // sync-closes whatever remains on error/panic paths).
+            primecortex_tools::close_all_browser_sessions().await;
             Ok(())
         }
         other => {

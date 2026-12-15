@@ -210,6 +210,11 @@ pub(crate) fn map_crossterm_mouse(
 /// this prints one hint line and exits 0 — no panic, no hang, so it is
 /// safe to probe from scripts and tests.
 pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
+    // Browser cleanup on command end (normal, error, panic unwind);
+    // lives for the whole TUI session, dropped when cmd_tui returns.
+    // (The resume-failure process-exit below runs before any browser
+    // can be opened, so no session can outlive it.)
+    let _browser_guard = BrowserCleanupGuard;
     use crossterm::event::{Event, EventStream};
     use crossterm::execute;
     use crossterm::terminal::{

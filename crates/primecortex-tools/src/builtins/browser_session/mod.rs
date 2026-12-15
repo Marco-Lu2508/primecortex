@@ -133,6 +133,8 @@ pub(crate) use view::{attach_session_to_target, fetch_page_targets};
 
 #[cfg(test)]
 pub(crate) use session::{fake_shared_lock, plant_fake_session, plant_fake_shared_session};
+#[cfg(feature = "test-support")]
+pub use session::{fake_shared_lock_for_tests, plant_fake_browser_for_tests};
 
 #[cfg(test)]
 mod close_tests;

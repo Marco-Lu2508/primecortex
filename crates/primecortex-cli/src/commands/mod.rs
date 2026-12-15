@@ -52,6 +52,8 @@ impl Drop for BrowserCleanupGuard {
 }
 
 pub mod acp;
+#[cfg(test)]
+mod browser_cleanup_tests;
 pub mod auth;
 pub mod batch;
 pub mod bench_fixtures;
