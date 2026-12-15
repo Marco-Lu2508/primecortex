@@ -1167,7 +1167,7 @@ impl Tool for BrowserCuaTool {
                 "required": ["actions"],
                 "additionalProperties": false
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
@@ -2205,6 +2205,17 @@ mod tests {
             format_removed_ranges(vec![14, 12, 13, 15, 22, 30, 31]),
             "12-15, 22, 30-31"
         );
+    }
+
+    #[test]
+    fn browser_cua_definition_requires_approval() {
+        let def = BrowserCuaTool.definition();
+        assert_eq!(def.name, "browser.cua");
+        assert!(
+            def.requires_approval,
+            "browser.cua types/clicks in a persistent logged-in profile and must be approval-gated like browser.click/type/act/eval"
+        );
+        assert!(def.mutates);
     }
 
     #[test]
