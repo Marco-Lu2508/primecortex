@@ -106,12 +106,7 @@ impl SandboxBackend {
     /// not enough — `--rm` only removes the container when the
     /// client exits cleanly and the container actually stops).
     #[must_use]
-    pub fn docker_argv(
-        image: &str,
-        workdir: &Path,
-        command: &str,
-        cidfile: &Path,
-    ) -> Vec<String> {
+    pub fn docker_argv(image: &str, workdir: &Path, command: &str, cidfile: &Path) -> Vec<String> {
         vec![
             "run".to_owned(),
             "--rm".to_owned(),
@@ -237,9 +232,7 @@ async fn run_docker(
         .kill_on_drop(true);
     let capped = match proc::run_capped(cmd, proc::CapConfig::new(timeout)).await {
         Ok(capped) => capped,
-        Err(proc::ProcError::Spawn(e))
-            if e.kind() == std::io::ErrorKind::NotFound =>
-        {
+        Err(proc::ProcError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             let _ = tokio::fs::remove_file(&cidfile).await;
             return Err(PrimeCortexError::Unsupported(
                 "docker sandbox backend selected, but `docker` binary is not on PATH".into(),
@@ -377,7 +370,10 @@ mod tests {
         assert!(validate_remote_url("http://[::1]:9000").is_ok());
         let plain = validate_remote_url("http://sandbox.example.com")
             .expect_err("plain http to a remote host must be refused");
-        assert!(matches!(plain, PrimeCortexError::Unsupported(_)), "{plain:?}");
+        assert!(
+            matches!(plain, PrimeCortexError::Unsupported(_)),
+            "{plain:?}"
+        );
         assert!(format!("{plain}").contains("https"), "{plain}");
         assert!(validate_remote_url("ftp://sandbox.example.com").is_err());
         assert!(validate_remote_url("not a url").is_err());

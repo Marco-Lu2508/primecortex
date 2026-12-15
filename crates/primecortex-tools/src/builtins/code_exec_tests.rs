@@ -68,18 +68,42 @@ fn backend_resolution_prefers_launcher_then_unshare_then_bwrap() {
     let _ = std::fs::remove_dir_all(&launcher_dir);
     // No launcher: probed unshare wins over probed bwrap.
     assert_eq!(
-        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), true, true, false, true)
-            .kind(),
+        resolve_backend_inner(
+            None,
+            unshare.clone(),
+            bwrap.clone(),
+            true,
+            true,
+            false,
+            true
+        )
+        .kind(),
         "unshare_namespaces"
     );
     // Unshare probe failed: bwrap wins.
     assert_eq!(
-        resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, true, false, true)
-            .kind(),
+        resolve_backend_inner(
+            None,
+            unshare.clone(),
+            bwrap.clone(),
+            false,
+            true,
+            false,
+            true
+        )
+        .kind(),
         "bwrap"
     );
     // Both probes failed + allow_net=false: honest None naming every check.
-    let got = resolve_backend_inner(None, unshare.clone(), bwrap.clone(), false, false, false, false);
+    let got = resolve_backend_inner(
+        None,
+        unshare.clone(),
+        bwrap.clone(),
+        false,
+        false,
+        false,
+        false,
+    );
     assert_eq!(got.kind(), "none");
     if let SandboxBackend::None { reason } = &got {
         assert!(reason.contains("unshare"), "reason: {reason}");
@@ -105,8 +129,7 @@ fn backend_resolution_prefers_launcher_then_unshare_then_bwrap() {
     // Regression (B9): allow_net=true WITHOUT the operator opt-in must
     // NOT reach the unsandboxed rlimit fallback — the model controls
     // allow_net, only the operator may permit no-isolation runs.
-    let refused =
-        resolve_backend_inner(None, None, None, false, false, true, false);
+    let refused = resolve_backend_inner(None, None, None, false, false, true, false);
     assert_eq!(refused.kind(), "none");
     if let SandboxBackend::None { reason } = &refused {
         assert!(

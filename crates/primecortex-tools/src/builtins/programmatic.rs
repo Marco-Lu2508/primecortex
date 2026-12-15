@@ -1229,18 +1229,28 @@ mod security_tests {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "pc-rlm-sec-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pc-rlm-sec-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
     }
 
     #[test]
     fn harness_key_slug_validation_rejects_traversal() {
-        for bad in ["../escape", "a/b", "..", ".hidden", "a\\b", "", "two words", "a/../b"] {
-            assert!(validate_harness_key(bad).is_err(), "{bad:?} must be refused");
+        for bad in [
+            "../escape",
+            "a/b",
+            "..",
+            ".hidden",
+            "a\\b",
+            "",
+            "two words",
+            "a/../b",
+        ] {
+            assert!(
+                validate_harness_key(bad).is_err(),
+                "{bad:?} must be refused"
+            );
         }
         for good in ["rlm-key", "note_1", "v1.2", "ABC"] {
             assert!(validate_harness_key(good).is_ok(), "{good:?} must pass");
@@ -1261,9 +1271,7 @@ mod security_tests {
         assert!(!root.join("escape.md").exists());
         assert!(!root.join("harness").join("escape.md").exists());
         let prompts = root.join("harness").join("prompts");
-        let entries: Vec<_> = std::fs::read_dir(&prompts)
-            .expect("prompts dir")
-            .collect();
+        let entries: Vec<_> = std::fs::read_dir(&prompts).expect("prompts dir").collect();
         assert!(entries.is_empty(), "traversal attempts wrote files");
         // Legitimate slug keys still round-trip.
         harness

@@ -104,7 +104,10 @@ fn scrubbed_env_from_drops_credentialed_url_values() {
     ];
     let env = scrubbed_env_from(vars);
     assert!(!env.contains_key("MY_ENDPOINT"), "credentialed URL leaked");
-    assert!(env.contains_key("PLAIN_URL"), "passwordless URL must survive");
+    assert!(
+        env.contains_key("PLAIN_URL"),
+        "passwordless URL must survive"
+    );
     assert!(!env.contains_key("DATABASE_URL"));
     assert!(!env.contains_key("LD_PRELOAD"));
 }
@@ -843,8 +846,8 @@ fn pid_guard_never_signals_init_or_broadcast() {
 #[test]
 fn private_temp_dir_is_unique_and_mode_0700() {
     use std::os::unix::fs::PermissionsExt as _;
-    let a = crate::builtins::proc::create_private_temp_dir("pc-proc-test")
-        .expect("create private dir");
+    let a =
+        crate::builtins::proc::create_private_temp_dir("pc-proc-test").expect("create private dir");
     let b = crate::builtins::proc::create_private_temp_dir("pc-proc-test")
         .expect("create second private dir");
     assert_ne!(a, b, "temp dirs must be unique per call");

@@ -117,9 +117,7 @@ async fn run_git(cwd: &Path, args: &[String]) -> Result<(i32, String, String)> {
     {
         Ok(capped) => capped,
         Err(super::proc::ProcError::Spawn(e)) => {
-            return Err(PrimeCortexError::Tool(format!(
-                "failed to spawn git: {e}"
-            )));
+            return Err(PrimeCortexError::Tool(format!("failed to spawn git: {e}")));
         }
         Err(super::proc::ProcError::Wait(e)) => {
             return Err(PrimeCortexError::Tool(format!("git failed: {e}")));

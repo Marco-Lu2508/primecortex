@@ -326,10 +326,7 @@ fn prune_expired_sessions(table: &mut HashMap<String, PtySession>) -> Vec<PtySes
         .filter(|(_, s)| s.last_activity.elapsed() > PTY_SESSION_IDLE_TTL)
         .map(|(k, _)| k.clone())
         .collect();
-    expired
-        .iter()
-        .filter_map(|key| table.remove(key))
-        .collect()
+    expired.iter().filter_map(|key| table.remove(key)).collect()
 }
 
 /// Resolve the session id argument, defaulting to the owning agent session.

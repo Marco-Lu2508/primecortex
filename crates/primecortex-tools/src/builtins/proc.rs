@@ -368,10 +368,8 @@ pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -475,19 +473,18 @@ pub async fn collect_capped(
         .take()
         .map(|reader| tokio::spawn(pump(reader, cap)));
 
-    let (status, timed_out) =
-        match tokio::time::timeout(config.timeout, child.wait()).await {
-            Ok(Ok(status)) => (status, false),
-            Ok(Err(e)) => return Err(ProcError::Wait(e)),
-            Err(_elapsed) => {
-                if let Some(pid) = pid {
-                    kill_tree(pid);
-                }
-                // Reap after the group kill; SIGKILL cannot be ignored.
-                let status = child.wait().await.map_err(ProcError::Wait)?;
-                (status, true)
+    let (status, timed_out) = match tokio::time::timeout(config.timeout, child.wait()).await {
+        Ok(Ok(status)) => (status, false),
+        Ok(Err(e)) => return Err(ProcError::Wait(e)),
+        Err(_elapsed) => {
+            if let Some(pid) = pid {
+                kill_tree(pid);
             }
-        };
+            // Reap after the group kill; SIGKILL cannot be ignored.
+            let status = child.wait().await.map_err(ProcError::Wait)?;
+            (status, true)
+        }
+    };
     // Child exited and was reaped: disarm so the drop guard can
     // never signal a recycled pid.
     guard.disarm();
@@ -530,4 +527,3 @@ pub fn create_private_temp_dir_mapped(prefix: &str, context: &str) -> Result<Pat
     create_private_temp_dir(prefix)
         .map_err(|e| PrimeCortexError::Tool(format!("{context}: create workdir: {e}")))
 }
-
