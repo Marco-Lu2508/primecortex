@@ -704,14 +704,17 @@ pub fn turn_event_is_activity(event: &TurnUiEvent) -> bool {
 /// (`PRIMECORTEX_WEB_TURN_TIMEOUT_SECS`) plus an idle window
 /// (`PRIMECORTEX_WEB_TURN_IDLE_SECS`, `0` = disabled) reset by
 /// every activity event on `activity_rx`. Time with a pending user
-/// approval (`approvals.pending` non-empty) does not count toward
-/// the idle window. Events are forwarded to `forward_rx`'s
-/// consumers by the caller (this helper only observes a clone
-/// tap channel). Returns the turn result or a [`TurnStop`].
+/// approval FOR THIS SESSION (`approvals` entries bound to
+/// `session_id`) does not count toward the idle window; other
+/// sessions' approvals never pause this turn. Events are forwarded
+/// to `forward_rx`'s consumers by the caller (this helper only
+/// observes a clone tap channel). Returns the turn result or a
+/// [`TurnStop`].
 pub async fn run_turn_watched<F>(
     turn_fut: F,
     mut activity_rx: mpsc::Receiver<TurnUiEvent>,
     approvals: &Arc<ApprovalHub>,
+    session_id: SessionId,
 ) -> Result<TurnOutcome, TurnWatchdogError>
 where
     F: std::future::Future<Output = Result<TurnOutcome, String>>,
@@ -723,8 +726,10 @@ where
     let mut last_activity = started;
     loop {
         // Pending-approval time extends the idle deadline: while
-        // the user is being asked, the clock effectively pauses.
-        let approval_waiting = approvals.pending_count() > 0;
+        // the user is being asked IN THIS SESSION, the clock
+        // effectively pauses. Other sessions' approvals do not
+        // pause this turn.
+        let approval_waiting = approvals.pending_count_for_session(&session_id.to_string()) > 0;
         let idle_deadline = if idle_secs == 0 || approval_waiting {
             cap
         } else {
