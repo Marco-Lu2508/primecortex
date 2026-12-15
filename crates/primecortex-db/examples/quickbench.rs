@@ -6,7 +6,8 @@
 use std::time::Instant;
 
 use primecortex_db::codec::crc::crc32c;
-use primecortex_db::{Db, Durability, Key, Options};
+use primecortex_db::fts::FtsMode;
+use primecortex_db::{Db, Durability, FtsDef, Key, Options, TableDef, VectorDef};
 
 fn main() {
     let dir = std::env::temp_dir().join(format!("pcx1-quickbench-{}", std::process::id()));
@@ -85,6 +86,102 @@ fn main() {
     let elapsed = start.elapsed().as_secs_f64();
     let mib = (buffer.len() as f64 * rounds as f64) / (1024.0 * 1024.0);
     println!("crc32c: {:.0} MiB/s (checksum {acc:#010x})", mib / elapsed);
+
+    // Full-text top-10 over 20k documents (debug smoke number).
+    db.define(
+        TableDef::new("bench_fts").with_fts(FtsDef::new(|value: &[u8]| {
+            String::from_utf8_lossy(value).into_owned()
+        })),
+    )
+    .expect("define fts");
+    let fts_docs = 20_000u64;
+    let start = Instant::now();
+    db.write(|tx| {
+        for i in 0..fts_docs {
+            tx.put(
+                "bench_fts",
+                format!("doc{i:06}").as_bytes(),
+                format!("alpha beta gamma common words document number {i} quick brown fox")
+                    .as_bytes(),
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed fts docs");
+    println!(
+        "fts_seed_20k: {:.2}s ({fts_docs} docs in one tx)",
+        start.elapsed().as_secs_f64()
+    );
+    let fts_queries = 50u64;
+    let start = Instant::now();
+    let mut fts_hits = 0usize;
+    for _ in 0..fts_queries {
+        fts_hits += db
+            .search_text("bench_fts", "alpha quick fox", FtsMode::Or, None, 10)
+            .expect("fts search")
+            .len();
+    }
+    println!(
+        "fts_top10_20k: {:.3} ms/query ({fts_queries} queries, {fts_hits} hits)",
+        start.elapsed().as_secs_f64() * 1000.0 / fts_queries as f64
+    );
+
+    // Vector top-10 over 20k x 384 (values are raw LE f32 chunks).
+    db.define(
+        TableDef::new("bench_vec").with_vector(VectorDef::new(384, |value: &[u8]| {
+            if value.len() % 4 != 0 {
+                return None;
+            }
+            Some(
+                value
+                    .chunks_exact(4)
+                    .map(|chunk| match chunk {
+                        [a, b, c, d] => f32::from_le_bytes([*a, *b, *c, *d]),
+                        _ => 0.0,
+                    })
+                    .collect(),
+            )
+        })),
+    )
+    .expect("define vector");
+    let vec_docs = 20_000u64;
+    let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_f32 = move || {
+        lcg ^= lcg << 13;
+        lcg ^= lcg >> 7;
+        lcg ^= lcg << 17;
+        (lcg % 2000) as f32 / 1000.0 - 1.0
+    };
+    let start = Instant::now();
+    db.write(|tx| {
+        for i in 0..vec_docs {
+            let mut bytes = Vec::with_capacity(384 * 4);
+            for _ in 0..384 {
+                bytes.extend_from_slice(&next_f32().to_le_bytes());
+            }
+            tx.put("bench_vec", format!("v{i:06}").as_bytes(), &bytes)?;
+        }
+        Ok(())
+    })
+    .expect("seed vectors");
+    println!(
+        "vector_seed_20kx384: {:.2}s ({vec_docs} docs in one tx)",
+        start.elapsed().as_secs_f64()
+    );
+    let query: Vec<f32> = (0..384).map(|_| next_f32()).collect();
+    let vec_queries = 20u64;
+    let start = Instant::now();
+    let mut vec_hits = 0usize;
+    for _ in 0..vec_queries {
+        vec_hits += db
+            .search_vector("bench_vec", &query, None, 10)
+            .expect("vector search")
+            .len();
+    }
+    println!(
+        "vector_top10_20kx384: {:.3} ms/query ({vec_queries} queries, {vec_hits} hits)",
+        start.elapsed().as_secs_f64() * 1000.0 / vec_queries as f64
+    );
 
     println!("stats: {:?}", db.stats().expect("stats"));
     let _ = std::fs::remove_dir_all(&dir);
