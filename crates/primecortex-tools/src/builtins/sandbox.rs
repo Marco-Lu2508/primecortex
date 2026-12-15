@@ -1,9 +1,11 @@
-//! Pluggable command sandbox backends (`local`, `docker`, `remote`) for `shell.run`.
+//! Pluggable command sandbox backends (`local`, `docker`, `bwrap`, `remote`) for `shell.run`.
 //!
 //! Configured via `PRIMECORTEX_SANDBOX_BACKEND`:
 //! - `local` (default): local workspace-confined subprocess in `shell.rs`.
 //! - `docker`: isolated `docker run --rm --network=none --read-only` container
 //!   mounting the workspace to `/workspace` (requires `docker` on PATH).
+//! - `bwrap`: bubblewrap (`bwrap` on PATH, operator-installed): root bound
+//!   read-only, only the workspace bound read-write, network unshared.
 //! - `remote`: delegates command execution over HTTP `POST /exec` to
 //!   `PRIMECORTEX_SANDBOX_URL` (Modal/Daytona/E2B-style runner).
 
@@ -36,6 +38,9 @@ pub enum SandboxBackend {
         /// Container image tag.
         image: String,
     },
+    /// Bubblewrap process sandbox (root read-only, workspace
+    /// read-write, network unshared; requires `bwrap` on PATH).
+    Bwrap,
     /// Remote HTTP sandbox runner (`POST <url>/exec`).
     RemoteHttp {
         /// Base URL of the sandbox runner.
@@ -56,7 +61,7 @@ pub struct SandboxOutput {
     pub exit_code: Option<i32>,
     /// Whether the execution hit its timeout.
     pub timed_out: bool,
-    /// Backend label recorded in tool output (`docker` / `remote`).
+    /// Backend label recorded in tool output (`docker:<image>` / `bwrap` / `remote`).
     pub backend: String,
 }
 
@@ -66,7 +71,7 @@ impl SandboxBackend {
         let raw = std::env::var(SANDBOX_BACKEND_ENV).unwrap_or_default();
         let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
-            "" | "local" => Ok(Self::Local),
+            "" | "local" | "bwrap" => Self::backend_from_value(&norm),
             "docker" => {
                 let image = std::env::var(SANDBOX_IMAGE_ENV)
                     .ok()
@@ -92,8 +97,20 @@ impl SandboxBackend {
                     .filter(|t| !t.trim().is_empty());
                 Ok(Self::RemoteHttp { url, token })
             }
+            other => Self::backend_from_value(other),
+        }
+    }
+
+    /// Parse the env backend value for the branches that need no
+    /// further env lookups (`local`/`bwrap`/unknown). Split out
+    /// of [`SandboxBackend::from_env`] so the parse is unit-testable
+    /// without mutating process env in parallel tests.
+    fn backend_from_value(norm: &str) -> Result<Self> {
+        match norm {
+            "" | "local" => Ok(Self::Local),
+            "bwrap" => Ok(Self::Bwrap),
             other => Err(PrimeCortexError::Unsupported(format!(
-                "unknown {SANDBOX_BACKEND_ENV}={other:?}; expected local, docker, or remote"
+                "unknown {SANDBOX_BACKEND_ENV}={other:?}; expected local, docker, bwrap, or remote"
             ))),
         }
     }
@@ -129,6 +146,44 @@ impl SandboxBackend {
         ]
     }
 
+    /// Build the exact `bwrap` argv for one command (pure,
+    /// unit-tested; the `bwrap` binary name itself is not part of
+    /// the argv, mirroring [`SandboxBackend::docker_argv`]).
+    ///
+    /// Root is bound read-only (`--ro-bind / /`), then only the
+    /// workspace and the per-run home tmp dir are bound read-write
+    /// over it (later `--bind` wins for those paths), the network
+    /// namespace is unshared, and the process dies with its parent.
+    /// `home_tmp` becomes `$HOME` for the payload.
+    #[must_use]
+    pub fn bwrap_argv(workdir: &Path, command: &str, home_tmp: &Path) -> Vec<String> {
+        let workdir = workdir.to_string_lossy().into_owned();
+        let home_tmp = home_tmp.to_string_lossy().into_owned();
+        vec![
+            "--ro-bind".to_owned(),
+            "/".to_owned(),
+            "/".to_owned(),
+            "--bind".to_owned(),
+            workdir.clone(),
+            workdir,
+            "--bind".to_owned(),
+            home_tmp.clone(),
+            home_tmp.clone(),
+            "--dev".to_owned(),
+            "/dev".to_owned(),
+            "--proc".to_owned(),
+            "/proc".to_owned(),
+            "--unshare-net".to_owned(),
+            "--die-with-parent".to_owned(),
+            "--setenv".to_owned(),
+            "HOME".to_owned(),
+            home_tmp,
+            "sh".to_owned(),
+            "-c".to_owned(),
+            command.to_owned(),
+        ]
+    }
+
     /// Execute `command` inside this non-local backend.
     pub async fn execute(
         &self,
@@ -141,6 +196,7 @@ impl SandboxBackend {
                 "SandboxBackend::execute called for Local".into(),
             )),
             Self::Docker { image } => run_docker(image, workdir, command, timeout).await,
+            Self::Bwrap => run_bwrap(workdir, command, timeout).await,
             Self::RemoteHttp { url, token } => {
                 run_remote_http(url, token.as_deref(), workdir, command, timeout).await
             }
@@ -270,6 +326,112 @@ async fn run_docker(
     })
 }
 
+/// Locate `name` on `PATH` (`PATH` split, first existing file) —
+/// same semantics as `cross_bench::which_binary`: a pure probe
+/// that spawns nothing. Split out with an explicit `PATH` value
+/// so tests need no process-env mutation.
+fn find_on_path_with(name: &str, path_var: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    if name.contains('/') {
+        let p = std::path::PathBuf::from(name);
+        return if p.is_file() { Some(p) } else { None };
+    }
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// [`find_on_path_with`] against the process `PATH`.
+fn find_binary_on_path(name: &str) -> Option<std::path::PathBuf> {
+    find_on_path_with(name, std::env::var_os("PATH").as_deref())
+}
+
+static BWRAP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique per-run home tmp dir for the bwrap payload (`$HOME`
+/// inside the sandbox); created by the caller, removed after.
+fn unique_bwrap_home_tmp() -> std::path::PathBuf {
+    let seq = BWRAP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "primecortex-bwrap-{}-{nanos}-{seq}",
+        std::process::id()
+    ))
+}
+
+/// Build the [`SandboxOutput`] for one finished bwrap run
+/// (label + timeout wording live here so both are unit-tested
+/// without a real `bwrap` binary).
+fn bwrap_output(
+    stdout: String,
+    stderr: String,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    timeout: Duration,
+) -> SandboxOutput {
+    SandboxOutput {
+        stdout,
+        stderr: if timed_out {
+            format!("bwrap sandbox timed out after {}s", timeout.as_secs())
+        } else {
+            stderr
+        },
+        exit_code,
+        timed_out,
+        backend: "bwrap".to_owned(),
+    }
+}
+
+async fn run_bwrap(workdir: &Path, command: &str, timeout: Duration) -> Result<SandboxOutput> {
+    let Some(binary) = find_binary_on_path("bwrap") else {
+        return Err(PrimeCortexError::Unsupported(
+            "bwrap sandbox backend selected, but `bwrap` binary is not on PATH".into(),
+        ));
+    };
+    let home_tmp = unique_bwrap_home_tmp();
+    tokio::fs::create_dir_all(&home_tmp).await.map_err(|e| {
+        PrimeCortexError::Tool(format!(
+            "bwrap sandbox: create home tmp {}: {e}",
+            home_tmp.display()
+        ))
+    })?;
+    let argv = SandboxBackend::bwrap_argv(workdir, command, &home_tmp);
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.args(&argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let capped = proc::run_capped(cmd, proc::CapConfig::new(timeout)).await;
+    let _ = tokio::fs::remove_dir_all(&home_tmp).await;
+    match capped {
+        Ok(capped) => Ok(bwrap_output(
+            String::from_utf8_lossy(&capped.stdout).into_owned(),
+            String::from_utf8_lossy(&capped.stderr).into_owned(),
+            capped.status.code(),
+            capped.timed_out,
+            timeout,
+        )),
+        Err(proc::ProcError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(PrimeCortexError::Unsupported(
+                "bwrap sandbox backend selected, but `bwrap` binary is not on PATH".into(),
+            ))
+        }
+        Err(proc::ProcError::Spawn(e)) => Err(PrimeCortexError::Tool(format!(
+            "bwrap sandbox spawn failed: {e}"
+        ))),
+        Err(proc::ProcError::Wait(e)) => {
+            Err(PrimeCortexError::Tool(format!("bwrap sandbox failed: {e}")))
+        }
+    }
+}
+
 async fn run_remote_http(
     base_url: &str,
     token: Option<&str>,
@@ -380,6 +542,105 @@ mod tests {
         // Lookalike hosts are not loopback.
         assert!(validate_remote_url("http://localhost.example.com").is_err());
         assert!(validate_remote_url("http://127.0.0.1.example.com").is_err());
+    }
+
+    #[test]
+    fn bwrap_argv_binds_root_ro_workdir_rw_and_unshares_network() {
+        let argv =
+            SandboxBackend::bwrap_argv(Path::new("/tmp/ws"), "echo hi", Path::new("/tmp/pc-home"));
+        // Root bound read-only first.
+        assert_eq!(argv[0], "--ro-bind");
+        assert_eq!(argv[1], "/");
+        assert_eq!(argv[2], "/");
+        // Workdir bound rw over the ro root (source == dest).
+        let wd_pos = argv
+            .iter()
+            .position(|a| a == "/tmp/ws")
+            .expect("workdir bound");
+        assert_eq!(argv[wd_pos - 1], "--bind");
+        assert_eq!(argv[wd_pos + 1], "/tmp/ws");
+        // Network unshared, dies with parent, /dev + /proc present.
+        assert!(argv.contains(&"--unshare-net".to_owned()));
+        assert!(argv.contains(&"--die-with-parent".to_owned()));
+        assert!(argv.contains(&"--dev".to_owned()));
+        assert!(argv.contains(&"--proc".to_owned()));
+        // Home tmp bound rw and exported as HOME.
+        let home_pos = argv.iter().position(|a| a == "HOME").expect("HOME setenv");
+        assert_eq!(argv[home_pos + 1], "/tmp/pc-home");
+        // Payload is the trailing `sh -c <command>`.
+        assert_eq!(argv[argv.len() - 3], "sh");
+        assert_eq!(argv[argv.len() - 2], "-c");
+        assert_eq!(argv.last().map(String::as_str), Some("echo hi"));
+    }
+
+    #[test]
+    fn backend_value_parses_bwrap_local_and_rejects_unknown() {
+        assert_eq!(
+            SandboxBackend::backend_from_value("bwrap").expect("bwrap"),
+            SandboxBackend::Bwrap
+        );
+        assert_eq!(
+            SandboxBackend::backend_from_value("").expect("empty"),
+            SandboxBackend::Local
+        );
+        assert_eq!(
+            SandboxBackend::backend_from_value("local").expect("local"),
+            SandboxBackend::Local
+        );
+        let err = SandboxBackend::backend_from_value("bogus").expect_err("unknown");
+        assert!(matches!(err, PrimeCortexError::Unsupported(_)), "{err:?}");
+        let text = format!("{err}");
+        assert!(text.contains("bwrap"), "error names bwrap: {text}");
+    }
+
+    #[test]
+    fn find_on_path_with_locates_existing_file_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "pcx4-bwrap-path-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fake = dir.join("bwrap");
+        std::fs::write(&fake, "not a binary, just a probe file").expect("write fake");
+        let path_var = std::env::join_paths([&dir]).expect("join paths");
+        assert_eq!(
+            find_on_path_with("bwrap", Some(path_var.as_os_str())),
+            Some(fake.clone())
+        );
+        assert_eq!(
+            find_on_path_with("bwrap-missing", Some(path_var.as_os_str())),
+            None
+        );
+        assert_eq!(find_on_path_with("bwrap", None), None);
+        assert_eq!(
+            find_on_path_with(fake.to_str().expect("utf8"), None),
+            Some(fake.clone())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bwrap_output_carries_bwrap_backend_label() {
+        let out = bwrap_output(
+            "hi".to_owned(),
+            String::new(),
+            Some(0),
+            false,
+            Duration::from_secs(5),
+        );
+        assert_eq!(out.backend, "bwrap");
+        assert_eq!(out.stdout, "hi");
+        assert_eq!(out.exit_code, Some(0));
+        let timed = bwrap_output(
+            String::new(),
+            "ignored".to_owned(),
+            None,
+            true,
+            Duration::from_secs(7),
+        );
+        assert_eq!(timed.backend, "bwrap");
+        assert!(timed.stderr.contains("timed out"), "{}", timed.stderr);
     }
 
     #[tokio::test]
