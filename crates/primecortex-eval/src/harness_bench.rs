@@ -10,6 +10,7 @@
 //! acknowledgement flag and a within-cap projection.
 
 pub mod bank;
+pub mod bank_validate;
 pub mod guard;
 pub mod runner;
 pub mod schema;

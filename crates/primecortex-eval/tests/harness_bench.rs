@@ -695,3 +695,98 @@ fn tool_used_check_passes_and_fails_on_synthetic_traces() {
         "empty trace fails tool_used"
     );
 }
+
+/// One-task browser bank for the answer-leak validation tests
+/// (F1): checks demand `Kiel` + `214000` in answer.txt; the
+/// caller controls what the prompt and seed say.
+fn browser_answer_bank(prompt: &str, seed_readme: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pc-browser-leak-{}-{uuid_like}",
+        std::process::id(),
+        uuid_like = uuid_like()
+    ));
+    std::fs::create_dir_all(dir.join("seed")).expect("seed");
+    std::fs::create_dir_all(dir.join("site")).expect("site");
+    std::fs::write(dir.join("seed/README.txt"), seed_readme).expect("seed readme");
+    std::fs::write(dir.join("site/page.html"), "<html>served</html>").expect("site page");
+    std::fs::write(dir.join("prompt.txt"), prompt).expect("prompt");
+    std::fs::write(
+        dir.join("bank.toml"),
+        "version = 2\nname = \"leak-test\"\n\n[[tasks]]\nid = \"b1\"\n\
+         kind = \"browser\"\nprompt = \"prompt.txt\"\nseed = \"seed\"\nsite = \"site\"\n\
+         timeout_secs = 10\n\n[[tasks.checks]]\ntype = \"file_contains\"\npath = \"answer.txt\"\n\
+         text = \"Kiel\"\n\n[[tasks.checks]]\ntype = \"file_contains\"\npath = \"answer.txt\"\n\
+         text = \"214000\"\n\n[[tasks.checks]]\ntype = \"tool_used\"\nprefix = \"browser.\"\n",
+    )
+    .expect("toml");
+    dir
+}
+
+#[test]
+fn loader_rejects_browser_answer_leaked_in_prompt_or_seed() {
+    // The pre-fix shipped city prompt named both answers
+    // verbatim — a model could pass by echoing the prompt.
+    let old_city_prompt = "Open the page at __BENCH_URL__ in the browser. Write `answer.txt` \
+                           in the workspace containing the city name `Kiel` and its population \
+                           figure `214000`, each on its own line.\n";
+    let dir = browser_answer_bank(old_city_prompt, "clean seed\n");
+    let err = load_bank(&dir).expect_err("prompt leak must fail validation");
+    assert!(err.contains("answer leak"), "{err}");
+    assert!(err.contains("prompt"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Grouped-digit variant of the population figure also leaks.
+    let dir = browser_answer_bank(
+        "Open __BENCH_URL__, read the city and population (about 214,000 people), \
+         write answer.txt.\n",
+        "clean seed\n",
+    );
+    let err = load_bank(&dir).expect_err("grouped digit leak must fail validation");
+    assert!(err.contains("answer leak"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Clean prompt but the answer sits in a seed file.
+    let dir = browser_answer_bank(
+        "Open __BENCH_URL__ and write answer.txt from the page.\n",
+        "hint: the city is Kiel\n",
+    );
+    let err = load_bank(&dir).expect_err("seed leak must fail validation");
+    assert!(err.contains("answer leak") && err.contains("seed"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Clean prompt + clean seed loads fine.
+    let dir = browser_answer_bank(
+        "Open __BENCH_URL__ and write answer.txt from the page.\n",
+        "clean seed\n",
+    );
+    assert!(load_bank(&dir).is_ok(), "clean browser bank must load");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shipped_bank_browser_prompts_do_not_leak_answers() {
+    // The whole shipped bank passes loader validation (which now
+    // includes the browser answer-leak check), and no browser
+    // prompt names a checked answer in any digit grouping.
+    let bank = load_bank(&committed_bank()).expect("shipped bank must load");
+    for task in &bank.tasks {
+        if task.kind != TaskKind::Browser {
+            continue;
+        }
+        let prompt_lower = task.prompt_text.to_lowercase();
+        for check in &task.checks {
+            if let primecortex_eval::ArtifactCheck::FileContains { needle, .. } = check {
+                assert!(
+                    !prompt_lower.contains(&needle.to_lowercase()),
+                    "{}: prompt leaks answer {needle:?}",
+                    task.id
+                );
+            }
+        }
+        assert!(
+            !prompt_lower.contains("214,000") && !prompt_lower.contains("214.000"),
+            "{}: prompt leaks grouped population figure",
+            task.id
+        );
+    }
+}

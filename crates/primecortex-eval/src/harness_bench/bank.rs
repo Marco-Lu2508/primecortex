@@ -5,7 +5,9 @@
 //! safety via [`safe_join`]) — there is no second check language.
 //! Validation fails closed: every task's prompt file and seed must
 //! exist, ids must be unique `[a-z0-9-]`, and every check path must
-//! be workspace-relative with no `..` escape.
+//! be workspace-relative with no `..` escape. Browser-task
+//! validity (site/ serving, no answer leak in prompt/seed) lives
+//! in [`super::bank_validate`].
 
 use crate::scenario::{ArtifactCheck, safe_join};
 use serde::Deserialize;
@@ -16,7 +18,8 @@ use std::path::{Path, PathBuf};
 pub enum TaskKind {
     /// File-artifact task scored from the post-run workspace.
     Artifact,
-    /// Browser task over a loopback fixture server (`seed/` HTML).
+    /// Browser task over a loopback fixture server (`site/` HTML,
+    /// served outside the workspace).
     Browser,
     /// Shell/research task (seed + artifact/`command_exit0` checks).
     Shell,
@@ -299,7 +302,7 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
                     t.id
                 ));
             }
-            if seed_contains_html(&seed_path) {
+            if super::bank_validate::seed_contains_html(&seed_path) {
                 return Err(format!(
                     "task {:?}: browser task seed must contain no .html \
                      (the page lives in site/ and is served, never copied)",
@@ -310,6 +313,17 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         let mut checks = Vec::new();
         for (idx, c) in t.checks.iter().enumerate() {
             checks.push(convert_check(&t.id, idx, c)?);
+        }
+        if kind == TaskKind::Browser {
+            // F1 validity: the prompt/seed must not give away any
+            // checked answer, or the task measures prompt echoing
+            // instead of reading the served page.
+            super::bank_validate::validate_browser_answers(
+                &t.id,
+                &prompt_text,
+                &seed_path,
+                &checks,
+            )?;
         }
         tasks.push(HarnessTask {
             id: t.id.clone(),
@@ -329,27 +343,5 @@ pub fn load_bank(dir: &Path) -> Result<HarnessBank, String> {
         name: parsed.name,
         root: dir.to_path_buf(),
         tasks,
-    })
-}
-
-/// True when `seed` is, or recursively contains, an `.html`/`.htm`
-/// file. Browser-task validation uses it to guarantee the served
-/// page never also sits in the agent workspace.
-fn seed_contains_html(seed: &Path) -> bool {
-    fn is_html(p: &Path) -> bool {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
-    }
-    if seed.is_file() {
-        return is_html(seed);
-    }
-    let Ok(entries) = std::fs::read_dir(seed) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let p = e.path();
-        p.is_dir() && !e.file_type().is_ok_and(|t| t.is_symlink()) && seed_contains_html(&p)
-            || p.is_file() && is_html(&p)
     })
 }
