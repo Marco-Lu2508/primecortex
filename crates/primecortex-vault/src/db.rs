@@ -104,10 +104,10 @@ impl RustVaultDb {
         let path = subdir.join(&sha);
         // A truncated/corrupt existing blob must be repaired, not
         // kept forever because the path merely exists.
-        if let Ok(existing) = fs::read(&path) {
-            if sha256_hex(&existing) == sha {
-                return Ok(sha);
-            }
+        if let Ok(existing) = fs::read(&path)
+            && sha256_hex(&existing) == sha
+        {
+            return Ok(sha);
         }
         write_atomic(&path, bytes)?;
         Ok(sha)
@@ -667,15 +667,29 @@ mod tests {
         let root = test_root("ext8");
         let mut db = RustVaultDb::open(&root).expect("open");
         let doc = db
-            .put_note("notes/a.md", "A", "note", "durable body content", vec![], "tester")
+            .put_note(
+                "notes/a.md",
+                "A",
+                "note",
+                "durable body content",
+                vec![],
+                "tester",
+            )
             .expect("put");
         let blob_path = root
             .join(".primecortex-db/objects")
             .join(&doc.content_sha256[..2])
             .join(&doc.content_sha256);
         fs::write(&blob_path, b"x").expect("truncate blob");
-        db.put_note("notes/a.md", "A", "note", "durable body content", vec![], "tester")
-            .expect("re-put");
+        db.put_note(
+            "notes/a.md",
+            "A",
+            "note",
+            "durable body content",
+            vec![],
+            "tester",
+        )
+        .expect("re-put");
         assert_eq!(
             fs::read(&blob_path).expect("read blob"),
             b"durable body content",
@@ -707,8 +721,14 @@ mod tests {
                 "tester",
             )
             .expect_err("write through symlinked dir must be refused");
-        assert!(err.to_string().contains("symlink") || err.to_string().contains("escapes"), "{err}");
-        assert!(!outside.join("evil.md").exists(), "nothing may be written outside");
+        assert!(
+            err.to_string().contains("symlink") || err.to_string().contains("escapes"),
+            "{err}"
+        );
+        assert!(
+            !outside.join("evil.md").exists(),
+            "nothing may be written outside"
+        );
         // Symlinked final component.
         fs::write(outside.join("target.md"), "orig").expect("target");
         std::os::unix::fs::symlink(outside.join("target.md"), root.join("notes/linked.md"))
@@ -718,7 +738,10 @@ mod tests {
                 .is_err(),
             "write through a symlinked file must be refused"
         );
-        assert_eq!(fs::read_to_string(outside.join("target.md")).expect("t"), "orig");
+        assert_eq!(
+            fs::read_to_string(outside.join("target.md")).expect("t"),
+            "orig"
+        );
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
     }

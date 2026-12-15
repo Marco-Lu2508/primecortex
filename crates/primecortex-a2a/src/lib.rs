@@ -482,8 +482,7 @@ impl A2aServer {
                 let found = self.tasks.lock().ok().map(|mut map| {
                     self.prune(&mut map);
                     map.get(id).and_then(|e| {
-                        session_allowed(&e.task.session_id, &req.params)
-                            .then(|| e.task.clone())
+                        session_allowed(&e.task.session_id, &req.params).then(|| e.task.clone())
                     })
                 });
                 match found {
@@ -627,9 +626,8 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
 /// hosts or non-global literal IPs. Hostnames are additionally
 /// checked after DNS resolution in [`pinned_client`].
 fn guard_a2a_url(raw: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(raw).map_err(|e| {
-        PrimeCortexError::InvalidInput(format!("a2a: invalid URL {raw:?}: {e}"))
-    })?;
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| PrimeCortexError::InvalidInput(format!("a2a: invalid URL {raw:?}: {e}")))?;
     match url.scheme() {
         "http" | "https" => {}
         other => {
@@ -690,11 +688,9 @@ fn guard_a2a_url(raw: &str) -> Result<reqwest::Url> {
 async fn pinned_client(url: &reqwest::Url, timeout: Duration) -> Result<reqwest::Client> {
     let allow_private = allow_private_a2a_urls();
     let host = url.host_str().unwrap_or_default().to_owned();
-    let port = url.port().unwrap_or(if url.scheme() == "https" {
-        443
-    } else {
-        80
-    });
+    let port = url
+        .port()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
     let addrs: Vec<SocketAddr> = if let Ok(ip) = host
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -782,9 +778,9 @@ async fn fetch_agent_card(card_url: &str) -> Result<AgentCard> {
                     "a2a discover {current} returned HTTP {status} without a Location header"
                 )));
             };
-            let location = location.to_str().map_err(|e| {
-                PrimeCortexError::Tool(format!("a2a discover redirect: {e}"))
-            })?;
+            let location = location
+                .to_str()
+                .map_err(|e| PrimeCortexError::Tool(format!("a2a discover redirect: {e}")))?;
             current = url
                 .join(location)
                 .map_err(|e| PrimeCortexError::Tool(format!("a2a discover redirect: {e}")))?
@@ -795,7 +791,10 @@ async fn fetch_agent_card(card_url: &str) -> Result<AgentCard> {
         if !status.is_success() {
             return Err(PrimeCortexError::Tool(format!(
                 "a2a discover {current} returned HTTP {status}: {}",
-                String::from_utf8_lossy(&body).chars().take(300).collect::<String>()
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
             )));
         }
         return serde_json::from_slice::<AgentCard>(&body)
@@ -1140,7 +1139,8 @@ mod tests {
             let s = Arc::clone(&srv);
             let e = Arc::clone(&exec);
             handles.push(tokio::spawn(async move {
-                s.handle(rpc(1, "tasks/send", send_params("hang")), &*e).await
+                s.handle(rpc(1, "tasks/send", send_params("hang")), &*e)
+                    .await
             }));
         }
         // Wait until all slots are taken.
@@ -1180,7 +1180,9 @@ mod tests {
             "ftp://example.com/agent.json",
             "https://user:pass@example.com/.well-known/agent.json",
         ] {
-            let err = discover_agent(url).await.expect_err("private target refused");
+            let err = discover_agent(url)
+                .await
+                .expect_err("private target refused");
             assert!(
                 err.to_string().contains("SSRF")
                     || err.to_string().contains("refusing")
@@ -1223,9 +1225,15 @@ mod tests {
         // Missing or wrong session may not read or cancel a
         // session-bound task.
         let missing = srv
-            .handle(rpc(3, "tasks/get", serde_json::json!({"id": task.id})), &EchoExec)
+            .handle(
+                rpc(3, "tasks/get", serde_json::json!({"id": task.id})),
+                &EchoExec,
+            )
             .await;
-        assert!(missing.error.is_some(), "sessionless get must be refused: {missing:?}");
+        assert!(
+            missing.error.is_some(),
+            "sessionless get must be refused: {missing:?}"
+        );
         let wrong = srv
             .handle(
                 rpc(
@@ -1236,16 +1244,25 @@ mod tests {
                 &EchoExec,
             )
             .await;
-        assert!(wrong.error.is_some(), "foreign-session cancel must be refused: {wrong:?}");
+        assert!(
+            wrong.error.is_some(),
+            "foreign-session cancel must be refused: {wrong:?}"
+        );
         // Unbound tasks (no sessionId at send) keep legacy access.
         let res2 = srv
             .handle(rpc(5, "tasks/send", send_params("unbound")), &EchoExec)
             .await;
         let task2: A2aTask = serde_json::from_value(res2.result.expect("result")).expect("task");
         let legacy = srv
-            .handle(rpc(6, "tasks/get", serde_json::json!({"id": task2.id})), &EchoExec)
+            .handle(
+                rpc(6, "tasks/get", serde_json::json!({"id": task2.id})),
+                &EchoExec,
+            )
             .await;
-        assert!(legacy.error.is_none(), "unbound task remains readable: {legacy:?}");
+        assert!(
+            legacy.error.is_none(),
+            "unbound task remains readable: {legacy:?}"
+        );
     }
 
     #[tokio::test]
@@ -1284,7 +1301,10 @@ mod tests {
     fn ext25_body_cap_is_enforced_incrementally() {
         let mut buf = Vec::new();
         append_capped(&mut buf, b"12345", 8).expect("within cap");
-        assert!(append_capped(&mut buf, b"6789", 8).is_err(), "over cap refused");
+        assert!(
+            append_capped(&mut buf, b"6789", 8).is_err(),
+            "over cap refused"
+        );
         assert_eq!(buf, b"12345", "buffer unchanged after refused chunk");
     }
 }

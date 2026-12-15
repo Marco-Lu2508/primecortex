@@ -251,17 +251,16 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
             if let Some(kpos) = ll.find(kw) {
                 // Skip spaces and the quote characters JSON uses
                 // (`"api_key": "value"`) before the separator.
-                let after = l[kpos + kw.len()..]
-                    .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '"' | '\'' | '`'));
+                let after = l[kpos + kw.len()..].trim_start_matches([' ', '\t', '"', '\'', '`']);
                 let sep = after.starts_with('=') || after.starts_with(':');
                 if !sep {
                     continue;
                 }
                 let raw_val = after[1..]
                     .trim_start()
-                    .trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '"' | '\'' | '`'));
+                    .trim_start_matches([' ', '\t', '"', '\'', '`']);
                 let val_end = raw_val
-                    .find(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '}' | ']'))
+                    .find(['"', '\'', ',', ';', '}', ']'].as_slice())
                     .unwrap_or(raw_val.len());
                 let val = raw_val[..val_end]
                     .trim()
@@ -1080,14 +1079,12 @@ impl TeamSyncStore {
             sanitized.push(clean);
         }
         let incoming: &[TeamKnowledgeEntry] = &sanitized;
-        let should_take = |prev: Option<&TeamKnowledgeEntry>, item: &TeamKnowledgeEntry| {
-            match prev {
-                None => true,
-                Some(prev) => {
-                    item.updated_at_unix > prev.updated_at_unix
-                        || (item.updated_at_unix == prev.updated_at_unix
-                            && item.sha256 != prev.sha256)
-                }
+        let should_take = |prev: Option<&TeamKnowledgeEntry>, item: &TeamKnowledgeEntry| match prev
+        {
+            None => true,
+            Some(prev) => {
+                item.updated_at_unix > prev.updated_at_unix
+                    || (item.updated_at_unix == prev.updated_at_unix && item.sha256 != prev.sha256)
             }
         };
         // Winners against the current map (re-checked at persist time).
@@ -1384,21 +1381,29 @@ impl TeamSyncStore {
                 );
                 let pull_req = client.get(&url).bearer_auth(&outbound);
                 let page = match pull_req.send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-                        Ok(v) => match serde_json::from_value::<Vec<TeamKnowledgeEntry>>(v["entries"].clone()) {
-                            Ok(remote) => remote,
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<serde_json::Value>().await {
+                            Ok(v) => match serde_json::from_value::<Vec<TeamKnowledgeEntry>>(
+                                v["entries"].clone(),
+                            ) {
+                                Ok(remote) => remote,
+                                Err(e) => {
+                                    pull_ok = false;
+                                    report
+                                        .errors
+                                        .push(format!("pull {base}: invalid entries JSON: {e}"));
+                                    break;
+                                }
+                            },
                             Err(e) => {
                                 pull_ok = false;
-                                report.errors.push(format!("pull {base}: invalid entries JSON: {e}"));
+                                report
+                                    .errors
+                                    .push(format!("pull {base}: invalid JSON: {e}"));
                                 break;
                             }
-                        },
-                        Err(e) => {
-                            pull_ok = false;
-                            report.errors.push(format!("pull {base}: invalid JSON: {e}"));
-                            break;
                         }
-                    },
+                    }
                     Ok(resp) => {
                         pull_ok = false;
                         report
@@ -1418,7 +1423,8 @@ impl TeamSyncStore {
                 let page_len = page.len();
                 let mut next_cursor = (cursor_ts, cursor_id.clone());
                 for e in &page {
-                    if (e.updated_at_unix, e.id.as_str()) > (next_cursor.0, next_cursor.1.as_str()) {
+                    if (e.updated_at_unix, e.id.as_str()) > (next_cursor.0, next_cursor.1.as_str())
+                    {
                         next_cursor = (e.updated_at_unix, e.id.clone());
                     }
                 }
@@ -1428,7 +1434,9 @@ impl TeamSyncStore {
                     }
                     Err(e) => {
                         pull_ok = false;
-                        report.errors.push(format!("pull {base}: ingest rejected: {e}"));
+                        report
+                            .errors
+                            .push(format!("pull {base}: ingest rejected: {e}"));
                         break;
                     }
                 }
@@ -1453,12 +1461,13 @@ impl TeamSyncStore {
         // Advance the watermark only when every target fully
         // succeeded: a failed/partial pull is retried from the old
         // cursor next round (dedup makes re-ingest safe).
-        if all_targets_ok && !report.synced_targets.is_empty() {
-            if let Ok(mut g) = self.cfg.lock() {
-                g.last_sync_unix = chrono::Utc::now().timestamp();
-                if let Err(e) = self.save_cfg_locked(&g) {
-                    report.errors.push(format!("save sync watermark: {e}"));
-                }
+        if all_targets_ok
+            && !report.synced_targets.is_empty()
+            && let Ok(mut g) = self.cfg.lock()
+        {
+            g.last_sync_unix = chrono::Utc::now().timestamp();
+            if let Err(e) = self.save_cfg_locked(&g) {
+                report.errors.push(format!("save sync watermark: {e}"));
             }
         }
         report.total_entries = self.entries.lock().map(|g| g.len()).unwrap_or(0);
@@ -2077,7 +2086,10 @@ mod tests {
             "Authorization: Basic c3ludGhldGljLXBhc3N3b3JkLTEyMzQ1Njc4OTA=".to_owned(),
             "Bearer *** then Bearer syntheticlongtoken1234567890".to_owned(),
             "postgres://svcuser:syntheticpass@db.example.com/app".to_owned(),
-            format!("DATABASE_URL=postgres://svcuser:{}@db.example.com/app", "syntheticpass"),
+            format!(
+                "DATABASE_URL=postgres://svcuser:{}@db.example.com/app",
+                "syntheticpass"
+            ),
             format!("database_url = {}-value-123456", "synthetic"),
         ];
         for sample in &bad {
@@ -2107,7 +2119,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = TeamSyncStore::open(&dir, None).expect("open");
         let entry = store
-            .publish_local("Hash Cover Note", "infra", "body one", vec!["a".into()], None)
+            .publish_local(
+                "Hash Cover Note",
+                "infra",
+                "body one",
+                vec!["a".into()],
+                None,
+            )
             .expect("publish");
         let now = chrono::Utc::now().timestamp();
         let mut tampers: Vec<(&str, TeamKnowledgeEntry)> = Vec::new();
@@ -2142,7 +2160,10 @@ mod tests {
             let err = store
                 .ingest_entries(&[tampered])
                 .expect_err(&format!("tampered {field} must be rejected"));
-            assert!(err.to_string().contains("sha256 mismatch"), "{field}: {err}");
+            assert!(
+                err.to_string().contains("sha256 mismatch"),
+                "{field}: {err}"
+            );
         }
         // Even with a recomputed hash, a path outside notes/team/** and
         // an id/path mismatch must be rejected.
@@ -2218,9 +2239,7 @@ mod tests {
                             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                             Ok(Ok(n)) => {
                                 buf.extend_from_slice(&chunk[..n]);
-                                if buf.windows(4).any(|w| w == b"\r\n\r\n")
-                                    && body_complete(&buf)
-                                {
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n") && body_complete(&buf) {
                                     break;
                                 }
                             }
@@ -2243,10 +2262,7 @@ mod tests {
                         ("200 OK", "this is not json".to_owned())
                     } else if first.starts_with("GET") {
                         let served = serve_get(&entries.lock().expect("entries"), &first);
-                        (
-                            "200 OK",
-                            serde_json::json!({"entries": served}).to_string(),
-                        )
+                        ("200 OK", serde_json::json!({"entries": served}).to_string())
                     } else {
                         ("404 Not Found", "{}".to_owned())
                     };
@@ -2271,23 +2287,32 @@ mod tests {
         };
         let len: usize = head
             .lines()
-            .filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_owned()))
+            .filter_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().to_owned())
+            })
             .filter_map(|v| v.parse().ok())
             .next()
             .unwrap_or(0);
         body.len() >= len
     }
 
-    fn query_param<'a>(first: &'a str, key: &str) -> Option<String> {
+    fn query_param(first: &str, key: &str) -> Option<String> {
         let query = first.split('?').nth(1)?;
-        query.split('&').filter_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            (k == key).then(|| v.split_whitespace().next().unwrap_or("").to_owned())
-        }).next()
+        query
+            .split('&')
+            .filter_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == key).then(|| v.split_whitespace().next().unwrap_or("").to_owned())
+            })
+            .next()
     }
 
     fn serve_get(all: &[TeamKnowledgeEntry], first: &str) -> Vec<TeamKnowledgeEntry> {
-        let since: i64 = query_param(first, "since").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let since: i64 = query_param(first, "since")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         if let Some(limit_s) = query_param(first, "limit") {
             // Cursor mode (fixed client): oldest-first pages.
             let limit: usize = limit_s.parse().unwrap_or(100);
@@ -2347,10 +2372,7 @@ mod tests {
             store: store.clone(),
         };
         let out = recall
-            .run(
-                &ctx(&dir),
-                serde_json::json!({"query": "anything"}),
-            )
+            .run(&ctx(&dir), serde_json::json!({"query": "anything"}))
             .await
             .expect("recall");
         assert_eq!(out.content["count"], 0);
@@ -2363,7 +2385,10 @@ mod tests {
             store: store.clone(),
         }
         .definition();
-        assert!(share_def.requires_approval, "team.share egress must be approval-gated");
+        assert!(
+            share_def.requires_approval,
+            "team.share egress must be approval-gated"
+        );
         assert!(share_def.mutates);
         let mut reg = ToolRegistry::new();
         store.register_tools(&mut reg);
@@ -2446,14 +2471,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = TeamSyncStore::open(&dir, None).expect("open");
         store
-            .update_config(
-                None,
-                None,
-                Some(hub.base.clone()),
-                None,
-                None,
-                None,
-            )
+            .update_config(None, None, Some(hub.base.clone()), None, None, None)
             .expect("cfg");
         store
             .update_target_tokens(vec![PeerTargetToken {
@@ -2485,14 +2503,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let store = TeamSyncStore::open(&dir, None).expect("open");
         store
-            .update_config(
-                None,
-                None,
-                Some(hub.base.clone()),
-                None,
-                None,
-                None,
-            )
+            .update_config(None, None, Some(hub.base.clone()), None, None, None)
             .expect("cfg");
         // Bound identities are configured, but the per-target
         // outbound credential is not among them: the pull must
@@ -2512,7 +2523,10 @@ mod tests {
             .expect("target tokens");
         let report = store.sync_with_peers().await;
         assert!(
-            report.errors.iter().any(|e| e.contains("bound peer identity")),
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("bound peer identity")),
             "{report:?}"
         );
         assert_eq!(report.pulled, 0);
@@ -2568,12 +2582,26 @@ mod tests {
         // Explicit author disagreeing with the bound identity: rejected.
         assert!(
             store
-                .publish_local_as("Spoof Note", "infra", "body", vec![], Some("mallory"), Some(&identity))
+                .publish_local_as(
+                    "Spoof Note",
+                    "infra",
+                    "body",
+                    vec![],
+                    Some("mallory"),
+                    Some(&identity)
+                )
                 .is_err()
         );
         // No explicit author: bound identity is used for author+node.
         let entry = store
-            .publish_local_as("Bound Note", "infra", "bound body", vec![], None, Some(&identity))
+            .publish_local_as(
+                "Bound Note",
+                "infra",
+                "bound body",
+                vec![],
+                None,
+                Some(&identity),
+            )
             .expect("bound publish");
         assert_eq!(entry.author, "alice");
         assert_eq!(entry.node_id, "node-a");

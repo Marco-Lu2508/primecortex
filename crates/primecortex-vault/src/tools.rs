@@ -566,7 +566,10 @@ mod tests {
             vault: vault.clone(),
         };
         let hdef = history.definition();
-        assert!(!hdef.mutates && !hdef.requires_approval, "history itself is read-only");
+        assert!(
+            !hdef.mutates && !hdef.requires_approval,
+            "history itself is read-only"
+        );
         let refused = history
             .run(
                 &ctx(&dir),
@@ -580,7 +583,9 @@ mod tests {
 
         let mut reg = ToolRegistry::new();
         vault.register_tools(&mut reg);
-        let rollback = reg.get("vault.rollback").expect("vault.rollback tool exists");
+        let rollback = reg
+            .get("vault.rollback")
+            .expect("vault.rollback tool exists");
         let rdef = rollback.definition();
         assert!(rdef.mutates, "rollback mutates the vault");
         assert!(rdef.requires_approval, "rollback must be approval-gated");
@@ -621,6 +626,31 @@ mod tests {
             .expect_err("vault.note must scan bodies for secrets");
         assert!(err.to_string().contains("secret"), "{err}");
         assert!(!dir.join("notes/leak.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ext10_team_ingest_propagates_vault_mirror_failure() {
+        let dir = test_root("ext10ingest");
+        let vault_dir = dir.join("vault");
+        let vault = SharedVault::open(vault_dir, "agent-1").expect("vault");
+        let db = Arc::clone(&vault.db);
+        let handle = std::thread::spawn(move || {
+            let _guard = db.lock().expect("lock");
+            panic!("poison the vault lock");
+        });
+        assert!(handle.join().is_err());
+        let store_dir = dir.join("store");
+        let store = crate::team_sync::TeamSyncStore::open(&store_dir, Some(vault)).expect("store");
+        let err = store
+            .publish_local("Mirror Note", "infra", "mirror body", vec![], None)
+            .expect_err("mirror failure must surface from ingest, not be swallowed");
+        assert!(err.to_string().contains("poison"), "{err}");
+        assert_eq!(
+            store.status().entry_count,
+            0,
+            "entry must not be recorded as accepted when mirroring failed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

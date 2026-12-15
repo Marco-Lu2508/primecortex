@@ -197,7 +197,9 @@ fn validate_remote_url(url: &str) -> Result<()> {
 /// valid refnames (subset of `git check-ref-format` rules).
 fn validate_git_branch(branch: &str) -> Result<()> {
     let invalid = |why: &str| {
-        PrimeCortexError::InvalidInput(format!("invalid git branch {branch:?}: {why} (option-like or malformed branch names are refused)"))
+        PrimeCortexError::InvalidInput(format!(
+            "invalid git branch {branch:?}: {why} (option-like or malformed branch names are refused)"
+        ))
     };
     if branch.is_empty() {
         return Err(invalid("empty branch name"));
@@ -213,9 +215,11 @@ fn validate_git_branch(branch: &str) -> Result<()> {
         || branch.contains("@{")
         || branch == "@"
         || branch.ends_with(".lock")
-        || branch
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+        || branch.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
     {
         return Err(invalid("malformed branch name"));
     }
@@ -256,7 +260,7 @@ impl VaultVcs {
         fs::read_to_string(self.head_path())
             .ok()
             .map(|s| s.trim().to_owned())
-            .filter(|s| is_valid_object_id(&s))
+            .filter(|s| is_valid_object_id(s))
     }
 
     /// Snapshot the vault's knowledge files into a new pure-Rust
@@ -279,7 +283,8 @@ impl VaultVcs {
             }
             let blob_sha = sha256_hex(&bytes);
             let blob_path = self.vcs_dir().join("blobs").join(&blob_sha);
-            let intact = fs::read(&blob_path).is_ok_and(|existing| sha256_hex(&existing) == blob_sha);
+            let intact =
+                fs::read(&blob_path).is_ok_and(|existing| sha256_hex(&existing) == blob_sha);
             if !intact {
                 write_atomic(&blob_path, &bytes)?;
             }
@@ -415,10 +420,7 @@ impl VaultVcs {
         // Recovery snapshot of the current tree before mutating.
         self.commit(
             "rollback-recovery",
-            &format!(
-                "pre-rollback snapshot before {}",
-                &sha[..sha.len().min(12)]
-            ),
+            &format!("pre-rollback snapshot before {}", &sha[..sha.len().min(12)]),
         )?;
         // Remove current snapshot-eligible files absent from target.
         let mut current_files = Vec::new();
@@ -866,7 +868,10 @@ mod tests {
         tree.insert("a-good.md".to_owned(), good);
         tree.insert("z-missing.md".to_owned(), "b".repeat(64));
         let sha = craft_commit(&vcs, &root, tree);
-        assert!(vcs.rollback(&sha).is_err(), "missing blob must fail rollback");
+        assert!(
+            vcs.rollback(&sha).is_err(),
+            "missing blob must fail rollback"
+        );
         assert_eq!(
             fs::read_to_string(root.join("keep.md")).expect("keep survives"),
             "keep me",
@@ -885,7 +890,10 @@ mod tests {
         let vcs = VaultVcs::open(&root).expect("open");
         for (url, branch) in [
             ("--upload-pack=touch /tmp/pwned", Some("main")),
-            ("https://example.com/repo.git", Some("--upload-pack=touch /tmp/pwned")),
+            (
+                "https://example.com/repo.git",
+                Some("--upload-pack=touch /tmp/pwned"),
+            ),
             ("https://example.com/repo.git", Some("-x")),
             ("-f", Some("main")),
         ] {
@@ -915,7 +923,11 @@ mod tests {
         let body = format!("password = {}12345", "syntheticvalue");
         fs::write(root.join("notes/leak.md"), format!("# Leak\n{body}\n")).expect("leak");
         let commit = vcs.commit("tester", "snapshot").expect("commit");
-        assert!(commit.tree.contains_key("notes/ok.md"), "{:?}", commit.tree.keys().collect::<Vec<_>>());
+        assert!(
+            commit.tree.contains_key("notes/ok.md"),
+            "{:?}",
+            commit.tree.keys().collect::<Vec<_>>()
+        );
         for banned in ["credentials.json", "id_rsa", "notes/leak.md"] {
             assert!(
                 !commit.tree.contains_key(banned),
