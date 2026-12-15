@@ -26,8 +26,8 @@ pub mod serve;
 pub use client::{
     DeferredMcpTool, MAX_MCP_DESCRIPTION_CHARS, MRTR_MAX_ROUNDS, McpClient, McpTool,
     NegotiatedProtocol, RegisterReport, ResolvedProtocolMode, annotation_flags,
-    call_result_to_output, framed_mcp_description, list_tools_once, to_tool_definition,
-    to_tool_definition_with_trust,
+    call_result_to_output, call_result_to_output_with_limit, framed_mcp_description,
+    list_tools_once, resource_result_to_text, to_tool_definition, to_tool_definition_with_trust,
 };
 pub use config::{Exposure, McpConfig, McpServerConfig, McpTransport, ProtocolMode};
 pub use deferred::{DeferredBuiltinTool, DeferredEntry, DeferredStore, ToolSearchTool};
@@ -62,6 +62,7 @@ mod tests {
             trusted: false,
             mode: ProtocolMode::Auto,
             tools: HashMap::new(),
+            output_token_limit: None,
         }
     }
 
@@ -140,6 +141,78 @@ mod tests {
         // Unknown upstream tool is a protocol error, surfaced as Tool error.
         let err = client.call_tool_raw("nope", serde_json::json!({})).await;
         assert!(err.is_err(), "unknown tool must error: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn resources_and_prompts_passthrough_over_in_process_pipe() {
+        use super::fake_server::FakeMcpServer;
+        let client = connect_in_process(test_server(Exposure::Direct)).await;
+
+        let resources = client.list_resources().await.expect("resources/list");
+        assert_eq!(resources.len(), 1);
+        assert_eq!(resources[0].uri, FakeMcpServer::RESOURCE_URI);
+        assert_eq!(resources[0].name, "readme");
+
+        let read = client
+            .read_resource(FakeMcpServer::RESOURCE_URI)
+            .await
+            .expect("resources/read");
+        assert_eq!(
+            super::client::resource_result_to_text(&read),
+            FakeMcpServer::RESOURCE_BODY
+        );
+
+        // Unknown URI is a protocol error, surfaced honestly.
+        let err = client.read_resource("fake://missing").await;
+        assert!(err.is_err(), "unknown resource must error: {err:?}");
+
+        let prompts = client.list_prompts().await.expect("prompts/list");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].name, "summarize");
+
+        let got = client
+            .get_prompt(
+                "summarize",
+                Some(
+                    serde_json::json!({ "topic": "rust async" })
+                        .as_object()
+                        .cloned()
+                        .expect("obj"),
+                ),
+            )
+            .await
+            .expect("prompts/get");
+        let rendered = serde_json::to_string(&got.messages).expect("render");
+        assert!(rendered.contains("Summarize rust async"), "{rendered}");
+
+        // Per-server output cap flows through registered tool calls.
+        let mut capped = test_server(Exposure::Direct);
+        capped.output_token_limit = Some(2);
+        let client = connect_in_process(capped).await;
+        let mut registry = ToolRegistry::new();
+        client.register_into(&mut registry).await.expect("register");
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: "cap-test".into(),
+        };
+        let out = registry
+            .dispatch(
+                &ctx,
+                &ToolCall {
+                    id: "c9".into(),
+                    name: "mcp.fake.echo".into(),
+                    arguments: serde_json::json!({ "text": "0123456789abcdef" }),
+                },
+            )
+            .await
+            .expect("echo call");
+        let text = out.content["text"].as_str().expect("text");
+        assert!(
+            text.starts_with("01234567"),
+            "limit 2 tokens = 8 chars kept: {text}"
+        );
+        assert!(text.contains("output_token_limit=2"), "{text}");
+        assert!(text.contains("8 chars elided"), "{text}");
     }
 
     #[tokio::test]
@@ -396,6 +469,7 @@ mod tests {
             mode: ProtocolMode::Auto,
             trusted: false,
             tools: HashMap::new(),
+            output_token_limit: None,
         };
         let client = McpClient::connect_stdio(server)
             .await
@@ -462,6 +536,7 @@ mod tests {
             mode: ProtocolMode::Session,
             trusted: false,
             tools: HashMap::new(),
+            output_token_limit: None,
         };
         let connected = McpClient::connect_http(server).await;
         let result = async {

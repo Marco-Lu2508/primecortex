@@ -111,6 +111,7 @@ async fn in_process_fake_registers_and_calls_through_loader() {
         mode: ProtocolMode::Auto,
         trusted: false,
         tools: HashMap::new(),
+        output_token_limit: None,
     };
     let client = connect_in_process(server).await;
     let mut registry = ToolRegistry::new();
@@ -169,6 +170,7 @@ async fn loader_keeps_clients_alive_for_registered_tools() {
                 mode: ProtocolMode::Auto,
                 trusted: false,
                 tools: HashMap::new(),
+                output_token_limit: None,
             },
         )]),
     };

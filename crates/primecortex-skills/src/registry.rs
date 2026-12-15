@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Source layer a skill was loaded from (higher priority wins on duplicate names:
-/// `Workspace` > `Personal` > `Team`).
+/// `Workspace` > `Personal` > `Compat` > `Team`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillLayer {
@@ -28,6 +28,10 @@ pub enum SkillLayer {
     Workspace,
     /// Optional shared team skills directory (opt-in via `PRIMECORTEX_TEAM_SKILLS_DIR`).
     Team,
+    /// Foreign-tool compat skills (opt-in via `PRIMECORTEX_SKILL_COMPAT=1`;
+    /// e.g. `$HOME/.claude/skills`, `$HOME/.agents/skills`). Loaded below
+    /// `Personal` precedence so a PrimeCortex skill always wins a name clash.
+    Compat,
 }
 
 impl SkillLayer {
@@ -37,6 +41,7 @@ impl SkillLayer {
             Self::Personal => "personal",
             Self::Workspace => "workspace",
             Self::Team => "team",
+            Self::Compat => "compat",
         }
     }
 }
@@ -286,26 +291,49 @@ impl SkillRegistry {
         workspace_dir: Option<&Path>,
         team_dir: Option<&Path>,
     ) -> Result<Self> {
+        let mut layers: Vec<(PathBuf, SkillLayer)> = Vec::new();
+        if let Some(ws) = workspace_dir {
+            layers.push((ws.to_path_buf(), SkillLayer::Workspace));
+        }
+        layers.push((personal_dir.as_ref().to_path_buf(), SkillLayer::Personal));
+        if let Some(team) = team_dir {
+            layers.push((team.to_path_buf(), SkillLayer::Team));
+        }
+        Self::merge_layers(&layers)
+    }
+
+    /// Like [`SkillRegistry::load_layered`] plus foreign-tool compat
+    /// directories appended below `Personal` precedence
+    /// (`workspace` > `personal` > `compat` (in argument order) > `team`).
+    /// Compat dirs that do not exist are skipped. With an empty
+    /// `compat_dirs` slice this is identical to `load_layered`.
+    pub fn load_layered_compat(
+        personal_dir: impl AsRef<Path>,
+        workspace_dir: Option<&Path>,
+        team_dir: Option<&Path>,
+        compat_dirs: &[PathBuf],
+    ) -> Result<Self> {
+        let mut layers: Vec<(PathBuf, SkillLayer)> = Vec::new();
+        if let Some(ws) = workspace_dir {
+            layers.push((ws.to_path_buf(), SkillLayer::Workspace));
+        }
+        layers.push((personal_dir.as_ref().to_path_buf(), SkillLayer::Personal));
+        for dir in compat_dirs {
+            layers.push((dir.clone(), SkillLayer::Compat));
+        }
+        if let Some(team) = team_dir {
+            layers.push((team.to_path_buf(), SkillLayer::Team));
+        }
+        Self::merge_layers(&layers)
+    }
+
+    /// Merge ordered `(dir, layer)` pairs: earlier layers win name
+    /// clashes; non-existent directories are skipped (the solo
+    /// zero-overhead contract — see [`SkillRegistry::load_layered`]).
+    fn merge_layers(layers: &[(PathBuf, SkillLayer)]) -> Result<Self> {
         let mut combined = Self::new();
-        let ordered: [(&Path, SkillLayer, bool); 3] = [
-            (
-                workspace_dir.unwrap_or_else(|| Path::new("")),
-                SkillLayer::Workspace,
-                workspace_dir.is_some_and(Path::is_dir),
-            ),
-            (
-                personal_dir.as_ref(),
-                SkillLayer::Personal,
-                personal_dir.as_ref().is_dir(),
-            ),
-            (
-                team_dir.unwrap_or_else(|| Path::new("")),
-                SkillLayer::Team,
-                team_dir.is_some_and(Path::is_dir),
-            ),
-        ];
-        for (dir, layer, present) in ordered {
-            if !present {
+        for (dir, layer) in layers {
+            if !dir.is_dir() {
                 continue;
             }
             let sub = Self::load_dir(dir)?;
@@ -315,7 +343,7 @@ impl SkillRegistry {
                     continue; // higher-precedence layer wins cleanly
                 }
                 combined.docs.insert(name.clone(), doc);
-                combined.layers.insert(name.clone(), layer);
+                combined.layers.insert(name.clone(), *layer);
                 if let Some(sd) = sub.skill_dirs.get(&name) {
                     combined.skill_dirs.insert(name.clone(), sd.clone());
                 }
@@ -2106,5 +2134,85 @@ mod render_turn_tests {
             reg.load_warnings()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::*;
+    use crate::format::render;
+    use std::collections::BTreeMap;
+
+    fn cdoc(name: &str, desc: &str) -> SkillDocument {
+        SkillDocument {
+            name: name.into(),
+            description: desc.into(),
+            when_to_use: vec!["compat".into()],
+            version: 1,
+            status: SkillStatus::Active,
+            unverified: true,
+            eval_score: None,
+            scope: None,
+            composition: Vec::new(),
+            instructions: format!("Body for {name}"),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn write_skill(dir: &Path, name: &str, desc: &str) {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        std::fs::write(folder.join("SKILL.md"), render(&cdoc(name, desc))).expect("write");
+    }
+
+    #[test]
+    fn compat_dirs_load_below_personal_and_opt_in_off_loads_nothing() {
+        let base = std::env::temp_dir().join(format!("pc-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let personal = base.join("personal");
+        let compat = base.join("compat");
+        std::fs::create_dir_all(&personal).expect("mkdir personal");
+        std::fs::create_dir_all(&compat).expect("mkdir compat");
+        write_skill(&personal, "shared-name", "personal version");
+        write_skill(&compat, "shared-name", "compat version");
+        write_skill(&compat, "compat-only", "only in compat");
+
+        // Opt-in off: plain load_layered never sees compat skills.
+        let plain = SkillRegistry::load_layered(&personal, None, None).expect("plain load");
+        assert!(
+            plain.get("compat-only").is_none(),
+            "opt-in off loads no compat"
+        );
+        assert_eq!(
+            plain.get("shared-name").expect("own").description,
+            "personal version"
+        );
+
+        // Opt-in on: compat-only loads as Compat; own skill beats compat.
+        let merged = SkillRegistry::load_layered_compat(
+            &personal,
+            None,
+            None,
+            std::slice::from_ref(&compat),
+        )
+        .expect("compat load");
+        assert_eq!(
+            merged.get("shared-name").expect("own wins").description,
+            "personal version",
+            "own (personal) skill beats compat same-name"
+        );
+        assert_eq!(merged.layer_of("shared-name"), SkillLayer::Personal);
+        let only = merged.get("compat-only").expect("compat skill loaded");
+        assert_eq!(only.description, "only in compat");
+        assert_eq!(merged.layer_of("compat-only"), SkillLayer::Compat);
+        assert_eq!(SkillLayer::Compat.as_str(), "compat");
+
+        // Empty compat slice == load_layered; missing compat dir skipped.
+        let missing = base.join("does-not-exist");
+        let empty = SkillRegistry::load_layered_compat(&personal, None, None, &[missing])
+            .expect("missing compat skipped");
+        assert_eq!(empty.len(), plain.len());
+        assert!(empty.get("compat-only").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
