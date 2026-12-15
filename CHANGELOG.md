@@ -2,6 +2,35 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
+## Unreleased
+
+CortexDB performance round 3 (T1G): bisected the T1F prefix-scan
+regression to the batched-scan commit and fixed it (single-pass
+scan assembly; frame-grouped batch materialization), cut bulk
+1M-put transactions by measured contributors (periodic-snapshot
+deferral by one commit, fast overlay hasher with avalanche
+finalizer, tx table cache, unobserved-table pre-image skip,
+wholesale overlay merge), and capped value-cache admission at
+8 KiB (20 KB point gets −47% median in their A/B). Final interleaved
+A/B vs integ `5415cad`, 9 samples/arm/row, load1 median 2.37 (full
+table in `docs/BENCHMARKS.md`, section "CortexDB vs SQLite (T1G)"):
+
+| Workload | CortexDB (HEAD) | SQLite best | Ratio |
+| --- | --- | --- | --- |
+| 1k-row prefix scans (vs `NORMAL`-tuned) | 0.0721 ms/op | 0.1092 ms/op | 1.51× faster (5415cad: 0.1136 ms/op) |
+| 1M puts in one transaction | 0.0017 ms/op | 0.0013 ms/op | 0.75× (5415cad: 0.35×) |
+| Random point gets, 200 B / 2 KB / 20 KB | 0.0018 / 0.0030 / 0.0044 ms/op | 0.0038 / 0.0050 / 0.0088 ms/op | 2.08× / 1.66× / 1.98× |
+| Durable single-put (`Full`, 200 B / 20 KB) | 0.168 / 0.438 ms/op | 0.255 / 0.409 ms/op | 1.52× / 0.93× |
+| FTS top-10 over 100k docs | 1.35 ms/query | 8.14 ms/query | 6.02× faster |
+
+No on-disk format change: a database written by `5415cad` opens
+and reads byte-identically on the new code and vice versa
+(verified both directions). Periodic snapshots are now taken
+after the commit following the one that crossed the cadence
+threshold instead of inside it; durability of every commit is
+unchanged. Public API additions: `db::FastHasher` (named by the
+`OverlayMap` alias) and `cache::MAX_CACHED_VALUE_BYTES`.
+
 ## v0.11.0 — 2026-12-15
 
 Wave 3: the session, memory and schedule stores move onto CortexDB; the browser
