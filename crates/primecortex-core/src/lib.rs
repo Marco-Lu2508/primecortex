@@ -83,8 +83,8 @@ pub use rules::{PolicyRule, PolicyRuleSet, RuleAction, RuleSource, SourcedRule};
 pub use session_store::{
     HoldoutArm, HoldoutArmMetrics, HoldoutReport, HoldoutSessionInput,
     INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL, INJECTION_PROVENANCE_STORE,
-    INJECTION_PROVENANCE_STORE_SHADOW, MistakeSignature, SessionHit, SessionStore, TurnInjection,
-    holdout_report,
+    INJECTION_PROVENANCE_STORE_SHADOW, MediaPolicy, MistakeSignature, SessionHit, SessionStore,
+    TurnInjection, holdout_report, strip_media_for_storage,
 };
 pub use sink::{SessionSink, StoreSink};
 pub use subagent::{

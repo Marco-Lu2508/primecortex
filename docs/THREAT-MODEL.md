@@ -151,6 +151,23 @@ with process-group kill, and capped output (30 000 chars/stream).
   `InboxFull` result instead of blocking or unbounded growth.
   Steering takes effect at turn boundaries (see `wave.rs` docs).
 
+### Transcripts at rest (E19)
+
+- Session transcripts strip media payloads by default: under
+  `MediaPolicy::Strip` (the file-backed CLI default, opt out with
+  `PRIMECORTEX_TRANSCRIPT_MEDIA=keep`) each stored media part is
+  replaced by a text placeholder naming mime type, filename, decoded
+  byte count and a SHA-256 prefix of the base64 payload text, so bulk
+  base64 media bytes are not persisted in transcripts. A resumed or
+  forked stripped session shows the placeholder; the bytes are gone
+  by design. Store `.cdb` directories are tightened to `0700` on
+  every open (best-effort, Unix). db files 0600 (CortexDB, separate
+  change). Encryption at rest is explicitly deferred: key management
+  for the whole CortexDB store is its own design task; stripping
+  removes the bulk sensitive payload class (media bytes) today, and
+  the remaining transcript text is protected by directory/file modes
+  and UID separation only — no encryption is claimed.
+
 ## Out of scope / known gaps
 
 - Prompt injection via tool outputs/web content is mitigated by

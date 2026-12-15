@@ -7,6 +7,12 @@
 //! behaves exactly as before. Sink errors after a turn are logged and
 //! flagged on the outcome (`TurnOutcome::persist_error`) — they never
 //! discard a turn that already succeeded.
+//!
+//! [`StoreSink`] saves through `SessionStore::save`, so the store's
+//! media policy ([`crate::MediaPolicy`]) applies at rest: under
+//! `Strip` the stored transcript carries placeholders instead of
+//! media bytes, while the live history handed to `on_turn` is never
+//! mutated.
 
 use primecortex_types::{Message, Result, SessionId};
 use std::sync::Arc;
@@ -44,5 +50,47 @@ impl SessionSink for StoreSink {
         s.updated_at = chrono::Utc::now().timestamp();
         s.state = primecortex_types::SessionState::Idle;
         self.store.save(&s, history)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use primecortex_types::ContentPart;
+
+    #[test]
+    fn store_sink_strips_media_at_rest_under_strip_policy() {
+        let store = Arc::new(
+            crate::SessionStore::in_memory()
+                .expect("store")
+                .with_media_policy(crate::MediaPolicy::Strip),
+        );
+        let session = primecortex_types::Session::new_draft("fake", "fake-model", "/tmp");
+        let sink = StoreSink::new(store.clone(), session.clone());
+        let history = vec![Message::user_with_parts(vec![ContentPart::Media {
+            mime_type: "image/png".into(),
+            data_base64: "QUJD".into(),
+            filename: Some("a.png".into()),
+        }])];
+        sink.on_turn(session.id, &history, 1).expect("on_turn");
+        assert!(
+            matches!(history[0].content[0], ContentPart::Media { .. }),
+            "live history handed to the sink must not be mutated"
+        );
+        let (_, loaded) = store.load(session.id).expect("load");
+        assert!(
+            loaded[0]
+                .plain_text()
+                .contains("[media stripped: image/png"),
+            "stored transcript carries the placeholder: {}",
+            loaded[0].plain_text()
+        );
+        assert!(
+            !loaded[0]
+                .content
+                .iter()
+                .any(|part| matches!(part, ContentPart::Media { .. })),
+            "no media part survives at rest under Strip"
+        );
     }
 }

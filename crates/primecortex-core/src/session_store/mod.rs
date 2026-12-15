@@ -29,6 +29,7 @@ pub mod injections;
 pub mod ledger;
 pub mod ledger_ops;
 pub mod legacy;
+pub mod media_policy;
 pub mod migrate;
 pub mod migrate_verify;
 pub mod power;
@@ -45,6 +46,7 @@ pub use holdout::{
     HOLDOUT_REDUCTION_EPSILON, HoldoutArm, HoldoutArmMetrics, HoldoutDecision, HoldoutPowerCheck,
     HoldoutPowerVerdict, HoldoutSessionInput, MistakeSignature,
 };
+pub use media_policy::{MediaPolicy, strip_media_for_storage};
 pub use power::{holdout_decision, holdout_power_check};
 pub use report::{HoldoutReport, holdout_report};
 pub use state::{

@@ -6,6 +6,7 @@ use super::api::{
     SessionStore, T_INJECTIONS, T_MESSAGES, T_META, T_REFLECTIONS, T_WIRE, db_err, message_key,
     meta_key, session_prefix, write_tx,
 };
+use super::media_policy::{MediaPolicy, strip_media_for_storage};
 use super::state::StoredSessionMeta;
 
 impl SessionStore {
@@ -25,6 +26,19 @@ impl SessionStore {
         parent: Option<SessionId>,
         updated_at: i64,
     ) -> Result<()> {
+        // E19: under MediaPolicy::Strip the stored transcript carries
+        // placeholders instead of media bytes (see the media_policy
+        // module docs for the consequences on resume/fork and
+        // search). Only the stored copy changes — the caller's
+        // in-memory history is never mutated, so repeated saves of
+        // the same history store identical bytes.
+        let stripped: Vec<Message>;
+        let messages: &[Message] = if self.media_policy == MediaPolicy::Strip {
+            stripped = strip_media_for_storage(messages);
+            &stripped
+        } else {
+            messages
+        };
         // Serialize before opening the transaction so a failure here
         // cannot tear the stored transcript.
         let payloads: Vec<Vec<u8>> = messages
