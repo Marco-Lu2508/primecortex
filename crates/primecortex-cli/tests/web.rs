@@ -95,26 +95,50 @@ async fn health_and_empty_session_list_over_http() {
     assert!(index.status().is_success());
     let html = index.text().await.expect("index body");
     assert!(html.contains("PrimeCortex"), "index must be the web UI");
-    assert!(html.contains("/api/sessions"), "UI must call the API");
-    // Voice dictation (Web Speech API): the mic button + handler
-    // live in the composer; feature-detect and the secure-context
-    // honesty must be in the served HTML.
+    // T6 split: the shell is markup-only; JS lives in ES modules under
+    // /ui/js/. The API surface and dictation feature-detects moved with
+    // the code — assert on the shell's module entry plus the served
+    // dictation module.
+    assert!(
+        html.contains("/ui/js/main.js"),
+        "module entry missing:\n{html}"
+    );
+    let sessions_js = client
+        .get(format!("{base}/ui/js/sessions.js"))
+        .send()
+        .await
+        .expect("sessions.js fetch");
+    assert!(sessions_js.status().is_success());
+    let sessions_body = sessions_js.text().await.expect("sessions.js body");
+    assert!(
+        sessions_body.contains("/api/sessions"),
+        "UI must call the API"
+    );
+    // Voice dictation (Web Speech API): the mic button stays in the shell;
+    // the feature-detect + secure-context honesty live in dictation.js.
     assert!(html.contains("id=\"mic\""), "mic button missing:\n{html}");
+    let dictation = client
+        .get(format!("{base}/ui/js/dictation.js"))
+        .send()
+        .await
+        .expect("dictation.js fetch");
+    assert!(dictation.status().is_success());
+    let dictation_body = dictation.text().await.expect("dictation.js body");
     assert!(
-        html.contains("webkitSpeechRecognition"),
-        "SpeechRecognition feature-detect missing:\n{html}"
+        dictation_body.contains("webkitSpeechRecognition"),
+        "SpeechRecognition feature-detect missing:\n{dictation_body}"
     );
     assert!(
-        html.contains("SpeechRecognitionCtor"),
-        "dictation handler missing:\n{html}"
+        dictation_body.contains("SpeechRecognitionCtor"),
+        "dictation handler missing:\n{dictation_body}"
     );
     assert!(
-        html.contains("isSecureContext"),
-        "secure-context gate missing:\n{html}"
+        dictation_body.contains("isSecureContext"),
+        "secure-context gate missing:\n{dictation_body}"
     );
     assert!(
-        html.contains("localhost or HTTPS"),
-        "secure-context hint missing:\n{html}"
+        dictation_body.contains("localhost or HTTPS"),
+        "secure-context hint missing:\n{dictation_body}"
     );
 
     handle.abort();
