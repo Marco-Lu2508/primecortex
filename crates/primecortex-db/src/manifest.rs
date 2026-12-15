@@ -49,10 +49,16 @@ pub fn write_atomic(
     let tmp_name = format!("{file_name}.tmp-{}-{counter}", std::process::id());
     let tmp_path = dir.join(&tmp_name);
     {
-        let mut tmp = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        // T1F item 5: files the db crate creates are 0600 on Unix
+        // (existing files are not chmodded).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut tmp = opts.open(&tmp_path)?;
         tmp.write_all(data)?;
         tmp.sync_all()?;
     }

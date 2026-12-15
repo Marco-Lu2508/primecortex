@@ -12,7 +12,8 @@
 //! A frame never straddles segment rotation (rotate before writing;
 //! oversized frames get their own segment).
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
 
 use super::apply::apply_one_owned;
 use super::rotate::{rollback, rotate};
@@ -181,6 +182,14 @@ fn encode_generation(
     Ok(())
 }
 
+/// Positioned write at logical `offset` (preallocated segments
+/// must never be written through `O_APPEND` positioning).
+fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
 /// Physically write one generation (rotating before any frame that would
 /// straddle), sync per durability mode, then apply it to memory. On any
 /// write/sync failure the generation is rolled back wholesale.
@@ -219,17 +228,31 @@ fn write_and_apply(
         // with a hook, frames are written one by one exactly as
         // before so fault injection sees the same calls).
         let mut run_lo: Option<usize> = None;
+        let mut run_off: u64 = 0;
         let mut run_hi = 0usize;
         for frame in frames.iter_mut() {
             let bytes_len = frame.len as u64;
-            if cur_len > 0 && cur_len + bytes_len > shared.options.segment_bytes {
+            if shared.options.segment_bytes > 0
+                && cur_len > 0
+                && cur_len + bytes_len > shared.options.segment_bytes
+            {
                 if let Some(lo) = run_lo.take() {
-                    cur_file.write_all(&write_buf[lo..run_hi])?;
+                    write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
                 }
                 if let Some(hook) = hook {
                     hook.on_sync(&shared.dir.join(&cur_seg))?;
                 }
-                cur_file.sync_all()?;
+                // Preallocated segments keep a constant size after
+                // creation (synced there), so sync_data suffices
+                // before the manifest may reference the closed
+                // segment; oversized segments grew past the
+                // preallocation and keep sync_all, as do
+                // append-grown (segment_bytes == 0) databases.
+                if shared.options.segment_bytes > 0 && cur_len <= shared.options.segment_bytes {
+                    cur_file.sync_data()?;
+                } else {
+                    cur_file.sync_all()?;
+                }
                 cur_file = rotate(shared, &mut created, &cur_seg)?;
                 cur_seg = created
                     .last()
@@ -241,23 +264,24 @@ fn write_and_apply(
             frame.frame_offset = cur_len;
             if let Some(hook) = hook {
                 if let Some(lo) = run_lo.take() {
-                    cur_file.write_all(&write_buf[lo..run_hi])?;
+                    write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
                 }
                 let bytes = &write_buf[frame.start..frame.start + frame.len];
                 if let Some(result) = hook.on_write(&shared.dir.join(&cur_seg), cur_len, bytes) {
                     result?;
                 }
-                cur_file.write_all(bytes)?;
+                write_at(&mut cur_file, cur_len, bytes)?;
             } else {
                 if run_lo.is_none() {
                     run_lo = Some(frame.start);
+                    run_off = cur_len;
                 }
                 run_hi = frame.start + frame.len;
             }
             cur_len += bytes_len;
         }
         if let Some(lo) = run_lo.take() {
-            cur_file.write_all(&write_buf[lo..run_hi])?;
+            write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
         }
         if shared.options.durability == Durability::Full {
             if let Some(hook) = hook {
@@ -336,5 +360,5 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
     // leader signals completions after this, still under the file
     // lock): any peer reader that observes the new sequence and
     // catches up will find these frames complete on disk.
-    shared.note_commit_seq(inner.state.last_txid);
+    shared.note_commit_seq(&inner.state);
 }

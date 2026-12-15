@@ -3,10 +3,59 @@
 
 use std::fs::File;
 
+use super::SegReader;
 use super::view::ReadView;
 use super::{Db, DbShared, Stats};
 use crate::error::{Error, Result};
 use crate::state::{State, ValueRef};
+
+/// Copy one value out of a closed-segment mapping (bounds are
+/// corruption, never a panic or a short slice).
+fn copy_mapped(map: &memmap2::Mmap, segment_name: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+    let start =
+        usize::try_from(offset).map_err(|_| Error::Codec("value offset overflow".into()))?;
+    let end = start
+        .checked_add(
+            usize::try_from(len).map_err(|_| Error::Codec("value length overflow".into()))?,
+        )
+        .ok_or_else(|| Error::Codec("value offset overflow".into()))?;
+    map.get(start..end)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| Error::Corruption {
+            segment: segment_name.to_string(),
+            offset,
+        })
+}
+
+/// Verify one frame's header-inclusive CRC32C over `frame`
+/// (magic, length, CRC), mapping every mismatch to corruption at
+/// `frame_offset`.
+pub(crate) fn verify_frame_bytes(
+    frame: &[u8],
+    segment_name: &str,
+    frame_offset: u64,
+    frame_len: u64,
+) -> Result<()> {
+    let corrupt = || Error::Corruption {
+        segment: segment_name.to_string(),
+        offset: frame_offset,
+    };
+    if frame.len() < 12 || frame[..4] != crate::codec::frame::MAGIC {
+        return Err(corrupt());
+    }
+    let payload_len = u32::from_le_bytes(frame[4..8].try_into().unwrap_or_default()) as u64;
+    if payload_len + 12 != frame_len {
+        return Err(corrupt());
+    }
+    let stored = u32::from_le_bytes(frame[8..12].try_into().unwrap_or_default());
+    let mut hasher = crate::codec::crc::Crc32c::new();
+    hasher.update(&frame[4..8]);
+    hasher.update(&frame[12..]);
+    if hasher.finish() != stored {
+        return Err(corrupt());
+    }
+    Ok(())
+}
 
 impl DbShared {
     /// Read raw value bytes from a segment at absolute `offset`.
@@ -29,31 +78,84 @@ impl DbShared {
         let slot = &mut readers[segment_idx];
         if slot.as_ref().is_none_or(|(name, _)| name != segment_name) {
             let file = File::open(self.dir.join(segment_name))?;
-            *slot = Some((segment_name.to_string(), file));
+            *slot = Some((segment_name.to_string(), SegReader::File(file)));
         }
-        let Some((_, file)) = slot.as_ref() else {
+        let Some((_, reader)) = slot.as_ref() else {
             return Err(Error::Codec("segment reader missing".into()));
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            let mut done = 0usize;
-            while done < len {
-                let n = file.read_at(&mut buf[done..], offset + done as u64)?;
-                if n == 0 {
-                    return Err(Error::Codec("short read in segment".into()));
+        match reader {
+            SegReader::Mapped { map, .. } => {
+                let start = usize::try_from(offset)
+                    .map_err(|_| Error::Codec("value offset overflow".into()))?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| Error::Codec("value offset overflow".into()))?;
+                let slice = map.get(start..end).ok_or_else(|| Error::Corruption {
+                    segment: segment_name.to_string(),
+                    offset,
+                })?;
+                buf.copy_from_slice(slice);
+                return Ok(buf);
+            }
+            SegReader::File(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt;
+                    let mut done = 0usize;
+                    while done < len {
+                        let n = file.read_at(&mut buf[done..], offset + done as u64)?;
+                        if n == 0 {
+                            return Err(Error::Codec("short read in segment".into()));
+                        }
+                        done += n;
+                    }
                 }
-                done += n;
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let mut file_ref = file;
+                    file_ref.seek(SeekFrom::Start(offset))?;
+                    file_ref.read_exact(&mut buf)?;
+                }
             }
         }
-        #[cfg(not(unix))]
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file_ref = file;
-            file_ref.seek(SeekFrom::Start(offset))?;
-            file_ref.read_exact(&mut buf)?;
-        }
         Ok(buf)
+    }
+
+    /// Mapping for a closed segment, cloning the `Arc` out of the
+    /// readers lock (creating/upgrading the slot on demand).
+    /// `None` for the active segment or when mapping is unavailable
+    /// (callers fall back to `pread`).
+    pub(crate) fn mapped_arc(
+        &self,
+        state: &State,
+        segment: usize,
+        segment_name: &str,
+    ) -> Result<Option<std::sync::Arc<memmap2::Mmap>>> {
+        let closed = segment + 1 < state.segments.len();
+        if !closed {
+            return Ok(None);
+        }
+        let mut readers = self.seg_readers.lock().unwrap_or_else(|e| e.into_inner());
+        if readers.len() <= segment {
+            readers.resize_with(segment + 1, || None);
+        }
+        let needs = match &readers[segment] {
+            None => true,
+            Some((name, reader)) => name != segment_name || matches!(reader, SegReader::File(_)),
+        };
+        if needs
+            && let Some(meta) = state.segments.get(segment)
+            && let Some(opened) = self.open_seg_reader(state, segment, meta)
+        {
+            readers[segment] = Some(opened);
+        }
+        Ok(match &readers[segment] {
+            Some((name, SegReader::Mapped { map, .. })) if name == segment_name => {
+                Some(map.clone())
+            }
+            _ => None,
+        })
     }
 
     /// Materialize one value reference (inline clone or cached file read).
@@ -83,38 +185,46 @@ impl DbShared {
                 offset: *offset,
             });
         };
-        // Lazy value CRC: on first read of a frame, re-read it and
-        // verify its header-inclusive CRC before returning any of
-        // its bytes (mismatch is corruption, never silently
-        // returned data). Later values in the same frame skip
-        // straight to their bytes via the verified-frame set.
+        // Lazy value CRC: on first read of a frame, verify its
+        // header-inclusive CRC before returning any of its bytes
+        // (mismatch is corruption, never silently returned data).
+        // Later values in the same frame skip straight to their
+        // bytes via the verified-frame set. Closed segments serve
+        // both steps from their mapping (no syscall); the active
+        // segment uses positioned reads.
         let frame_key = (*segment, *frame_offset, *frame_len);
+        let mapped = self.mapped_arc(state, *segment, &meta.name)?;
+        let corrupt = || Error::Corruption {
+            segment: meta.name.clone(),
+            offset: *frame_offset,
+        };
         let bytes = if *frame_len > 0 && self.frame_verified(&frame_key) {
-            self.read_segment_value(*segment, &meta.name, *offset, *len)?
+            match &mapped {
+                Some(map) => copy_mapped(map, &meta.name, *offset, *len)?,
+                None => self.read_segment_value(*segment, &meta.name, *offset, *len)?,
+            }
         } else if *frame_len > 0 {
-            let frame = self.read_segment_value(*segment, &meta.name, *frame_offset, *frame_len)?;
-            let corrupt = || Error::Corruption {
-                segment: meta.name.clone(),
-                offset: *frame_offset,
+            let verified_value = |frame: &[u8]| -> Result<Vec<u8>> {
+                verify_frame_bytes(frame, &meta.name, *frame_offset, *frame_len)?;
+                let rel = offset.checked_sub(*frame_offset).ok_or_else(corrupt)? as usize;
+                let end = rel.checked_add(*len as usize).ok_or_else(corrupt)?;
+                Ok(frame.get(rel..end).ok_or_else(corrupt)?.to_vec())
             };
-            if frame.len() < 12 || frame[..4] != crate::codec::frame::MAGIC {
-                return Err(corrupt());
-            }
-            let payload_len = u32::from_le_bytes(frame[4..8].try_into().unwrap_or_default()) as u64;
-            if payload_len + 12 != *frame_len {
-                return Err(corrupt());
-            }
-            let stored = u32::from_le_bytes(frame[8..12].try_into().unwrap_or_default());
-            let mut hasher = crate::codec::crc::Crc32c::new();
-            hasher.update(&frame[4..8]);
-            hasher.update(&frame[12..]);
-            if hasher.finish() != stored {
-                return Err(corrupt());
-            }
+            let value = match &mapped {
+                Some(map) => {
+                    let start = usize::try_from(*frame_offset).map_err(|_| corrupt())?;
+                    let end = start.checked_add(*frame_len as usize).ok_or_else(corrupt)?;
+                    let frame = map.get(start..end).ok_or_else(corrupt)?;
+                    verified_value(frame)?
+                }
+                None => {
+                    let frame =
+                        self.read_segment_value(*segment, &meta.name, *frame_offset, *frame_len)?;
+                    verified_value(&frame)?
+                }
+            };
             self.mark_frame_verified(frame_key);
-            let rel = offset.checked_sub(*frame_offset).ok_or_else(corrupt)? as usize;
-            let end = rel.checked_add(*len as usize).ok_or_else(corrupt)?;
-            frame.get(rel..end).ok_or_else(corrupt)?.to_vec()
+            value
         } else {
             self.read_segment_value(*segment, &meta.name, *offset, *len)?
         };
@@ -143,14 +253,12 @@ impl DbShared {
         state: &State,
         table_id: u64,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        if let Some(map) = state.data.get(&table_id) {
-            for (key, value_ref) in map {
-                let value = self.materialize_ref(state, value_ref)?;
-                out.push((key.clone(), value));
-            }
-        }
-        Ok(out)
+        let Some(map) = state.data.get(&table_id) else {
+            return Ok(Vec::new());
+        };
+        let refs: Vec<&ValueRef> = map.values().collect();
+        let values = self.materialize_refs_batch(state, &refs)?;
+        Ok(map.keys().cloned().zip(values).collect())
     }
 }
 
@@ -180,13 +288,21 @@ impl Db {
     where
         F: Fn(&ReadView<'_>) -> Result<T>,
     {
-        match self.read(|r| f(r)) {
-            Err(e) if crate::db::catch_up::is_stale_generation_error(&e) => {
-                self.shared.force_catch_up()?;
-                self.read(|r| f(r))
+        // A few stale-generation cycles: under a peer compacting in
+        // a tight loop, one force-catch-up can itself land on a
+        // just-swapped generation, so retry the pair a bounded
+        // number of times before surfacing the error.
+        let mut result = self.read(|r| f(r));
+        for _ in 0..3 {
+            match result {
+                Err(e) if crate::db::catch_up::is_stale_generation_error(&e) => {
+                    self.shared.force_catch_up()?;
+                    result = self.read(|r| f(r));
+                }
+                other => return other,
             }
-            other => other,
         }
+        result
     }
 
     /// Fetch one raw value (catch-up per options).

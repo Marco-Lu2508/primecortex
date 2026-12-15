@@ -74,6 +74,32 @@ impl<'a> Tx<'a> {
         self.shared.materialize(self.state, table_id, key)
     }
 
+    /// Pre-image for `put`: overlay values win; a key absent from
+    /// state records `old = None` on existence alone (no value
+    /// bytes are read); an existing key materializes exactly as
+    /// `visible` does (maintainer notification in `apply` needs
+    /// the old bytes for overwrites).
+    fn put_old(&self, table_id: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(value) = self
+            .own_overlay
+            .get(&table_id)
+            .and_then(|entries| entries.get(key))
+        {
+            return Ok(value.clone());
+        }
+        if let Some((_, value)) = self
+            .group_overlay
+            .get(&table_id)
+            .and_then(|entries| entries.get(key))
+        {
+            return Ok(value.clone());
+        }
+        if self.state.get_ref(table_id, key).is_none() {
+            return Ok(None);
+        }
+        self.shared.materialize(self.state, table_id, key)
+    }
+
     fn own_put(&mut self, table_id: u64, key: &[u8], value: Option<Vec<u8>>) {
         self.own_overlay
             .entry(table_id)
@@ -92,7 +118,7 @@ impl<'a> Tx<'a> {
     /// Insert or replace a value (creating the table on first write).
     pub fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
         let tid = self.ensure_table(table)?;
-        let old = self.visible(tid, key)?;
+        let old = self.put_old(tid, key)?;
         self.own_put(tid, key, Some(value.to_vec()));
         self.ops.push(FrameOp {
             op: Op::put(tid, key.to_vec(), value.to_vec()),

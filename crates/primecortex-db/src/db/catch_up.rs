@@ -13,7 +13,7 @@ use super::{DbInner, DbShared, FrameOp, GroupInner};
 use crate::error::{Error, Result};
 use crate::maintainer::Maintainer;
 use crate::manifest::Manifest;
-use crate::segment::scan_frames;
+use crate::segment::{scan_frames, scan_frames_upto};
 
 impl DbShared {
     /// Apply peer-appended frames when `read_catch_up` is enabled.
@@ -67,7 +67,12 @@ pub(crate) fn catch_up_inner(
 ) -> Result<()> {
     group.catch_up_deferred = false;
     let mut result = catch_up_inner_once(shared, inner, group);
-    for _ in 0..3 {
+    // Bounded retries: a reload can race a peer compaction swap
+    // (its segment files unlinked mid-scan). Each retry loads the
+    // newest manifest, so a few attempts span the swap instant;
+    // eight attempts additionally cover a peer compacting in a
+    // tight loop (reloads landing in successive generations).
+    for _ in 0..8 {
         match result {
             Ok(()) => {
                 if group.file_held && !group.catch_up_deferred {
@@ -150,28 +155,38 @@ fn catch_up_inner_once(
         return Ok(());
     }
     let active_idx = seg_count - 1;
-    if inner.state.applied_segment == active_idx {
-        let active_len = std::fs::metadata(shared.dir.join(&disk_manifest.segments[active_idx]))
-            .map(|m| m.len())
-            .unwrap_or_default();
-        if active_len == inner.state.applied_offset {
-            inner.manifest = disk_manifest;
-            shared.refresh_stamp(inner);
-            sync_allocators(inner, group);
-            shared.ensure_segment_readers(&inner.state);
-            return Ok(());
-        }
+    if inner.state.applied_segment == active_idx
+        && let Some((_, _, head_seg, head_len)) = shared.seq_full_snapshot()
+        && head_seg == active_idx as u64
+        && head_len == inner.state.applied_offset
+    {
+        // Published head matches our applied offset exactly: no
+        // peer frame is outstanding (physical file length cannot
+        // say this since T1F preallocation).
+        inner.manifest = disk_manifest;
+        shared.refresh_stamp(inner);
+        sync_allocators(inner, group);
+        shared.ensure_segment_readers(&inner.state);
+        return Ok(());
     }
 
+    let published = shared.seq_full_snapshot();
     let mut seg_idx = inner.state.applied_segment;
     let mut offset = inner.state.applied_offset;
     while seg_idx < seg_count {
         let name = disk_manifest.segments[seg_idx].clone();
-        let outcome = scan_frames(&shared.dir.join(&name), offset)?;
+        let bounded = published.filter(|&(_, _, head_seg, _)| head_seg == seg_idx as u64);
+        let outcome = match bounded {
+            Some((_, _, _, head_len)) => {
+                scan_frames_upto(&shared.dir.join(&name), offset, head_len)?
+            }
+            None => scan_frames(&shared.dir.join(&name), offset)?,
+        };
         let crate::segment::ScanOutcome {
             frames: scanned_frames,
             end: scan_end,
-            file_len: scan_file_len,
+            valid_len: scan_valid_len,
+            ..
         } = outcome;
         for frame in scanned_frames {
             if frame.txid <= inner.state.last_txid {
@@ -194,7 +209,7 @@ fn catch_up_inner_once(
         match scan_end {
             crate::segment::ScanEnd::Eof => {
                 if let Some(meta) = inner.state.segments.get_mut(seg_idx) {
-                    meta.len = scan_file_len;
+                    meta.len = scan_valid_len;
                 }
                 seg_idx += 1;
                 offset = 0;
@@ -280,7 +295,12 @@ fn apply_peer_frame(
 /// Full state reload after a peer generation change, with maintainer
 /// rebuilds. Only runs when no local generation is in flight.
 fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Result<()> {
-    let outcome = crate::recovery::load(&shared.dir, &shared.options, false)?;
+    // Bound the replay scan by the verified published head so a
+    // reload racing peer compactions stays fast (see load_bounded).
+    let head = shared
+        .seq_full_snapshot()
+        .map(|(_, _, seg, len)| (seg as usize, len));
+    let outcome = crate::recovery::load_bounded(&shared.dir, &shared.options, false, head)?;
     let restore_head = if outcome.snapshot_size > 0 {
         Some(outcome.state.last_txid)
     } else {

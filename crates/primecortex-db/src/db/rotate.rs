@@ -4,18 +4,13 @@ use std::fs::{File, OpenOptions};
 
 use super::DbShared;
 use crate::error::{Error, Result};
-use crate::manifest::{Manifest, sync_dir};
-use crate::segment::{parse_segment_name, segment_name};
-
-fn open_append(shared: &DbShared, segment_name: &str) -> Result<File> {
-    Ok(OpenOptions::new()
-        .append(true)
-        .open(shared.dir.join(segment_name))?)
-}
+use crate::manifest::Manifest;
+use crate::segment::{create_segment_file, parse_segment_name, segment_name};
 
 /// Create the next segment after `current`, register it in state and
-/// manifest (atomic store + directory fsync), and return its append
-/// handle. On failure the created file is removed best-effort.
+/// manifest (atomic store + directory fsync), and return its write
+/// handle (positioned writes; see `segment::create_segment_file`).
+/// On failure the created file is removed best-effort.
 pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str) -> Result<File> {
     let (generation, seq) = parse_segment_name(current)
         .ok_or_else(|| Error::Codec(format!("bad segment name {current}")))?;
@@ -25,13 +20,12 @@ pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str
     loop {
         let name = segment_name(generation, seq);
         let path = shared.dir.join(&name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match create_segment_file(&shared.dir, &name, shared.options.segment_bytes) {
             Ok(file) => {
-                drop(file);
-                sync_dir(&shared.dir)?;
                 let mut new_manifest = inner.manifest.clone();
                 new_manifest.segments.push(name.clone());
                 if let Err(e) = new_manifest.store(&shared.dir, shared.hook()) {
+                    drop(file);
                     let _ = std::fs::remove_file(&path);
                     return Err(e);
                 }
@@ -42,17 +36,17 @@ pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str
                 // advancing the sequence: bump the layout epoch so
                 // peer readers re-check instead of trusting their
                 // mirrored segment list.
-                shared.note_epoch_bump(inner.state.last_txid);
+                shared.note_epoch_bump(&inner.state);
                 // The previous segment is now closed: write its hint
                 // (best effort — a failed hint just means scan-on-open).
                 let _ = crate::hint::write_hint(&shared.dir, current);
                 created.push(name.clone());
-                return open_append(shared, &name);
+                return Ok(file);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 seq += 1;
             }
-            Err(e) => return Err(Error::Io(e)),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -76,6 +70,12 @@ pub(crate) fn rollback(
         .open(shared.dir.join(start_seg))
     {
         let _ = file.set_len(start_len);
+        // Restore preallocation (never below the logical start
+        // length: an oversized start segment may exceed it).
+        let target = shared.options.segment_bytes.max(start_len);
+        if target > start_len {
+            let _ = file.set_len(target);
+        }
         let _ = file.sync_all();
     }
     {
@@ -98,5 +98,5 @@ pub(crate) fn rollback(
     let mut inner = shared.lock_state_write();
     shared.refresh_stamp(&mut inner);
     // The manifest was rewritten back; peers must re-check layout.
-    shared.note_epoch_bump(inner.state.last_txid);
+    shared.note_epoch_bump(&inner.state);
 }

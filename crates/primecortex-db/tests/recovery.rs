@@ -43,7 +43,9 @@ fn build_fixture(dir: &Path, n: u64) -> (u64, u64) {
     let mut before_last = 0u64;
     for i in 1..=n {
         if i == n {
-            before_last = std::fs::metadata(segment_path(dir)).unwrap().len();
+            // Logical segment end (files are preallocated since T1F;
+            // physical length no longer tracks appended frames).
+            before_last = db.stats().unwrap().active_segment_bytes;
         }
         db.put(
             "t",
@@ -52,7 +54,7 @@ fn build_fixture(dir: &Path, n: u64) -> (u64, u64) {
         )
         .unwrap();
     }
-    let after = std::fs::metadata(segment_path(dir)).unwrap().len();
+    let after = db.stats().unwrap().active_segment_bytes;
     (before_last, after)
 }
 
@@ -107,7 +109,7 @@ fn bit_flip_in_middle_frame_is_corruption() {
     let dir = temp_dir("flip");
     let db = Db::open(&dir, Options::default()).unwrap();
     db.put("t", b"k1", b"value-1").unwrap();
-    let frame2_start = std::fs::metadata(segment_path(&dir)).unwrap().len();
+    let frame2_start = db.stats().unwrap().active_segment_bytes;
     db.put("t", b"k2", b"value-2").unwrap();
     db.put("t", b"k3", b"value-3").unwrap();
     drop(db);
@@ -132,7 +134,7 @@ fn repair_truncates_and_reports() {
     let dir = temp_dir("repair");
     let db = Db::open(&dir, Options::default()).unwrap();
     db.put("t", b"k1", b"value-1").unwrap();
-    let frame2_start = std::fs::metadata(segment_path(&dir)).unwrap().len();
+    let frame2_start = db.stats().unwrap().active_segment_bytes;
     db.put("t", b"k2", b"value-2").unwrap();
     db.put("t", b"k3", b"value-3").unwrap();
     drop(db);
@@ -162,11 +164,14 @@ fn repair_truncates_and_reports() {
 #[test]
 fn torn_garbage_tail_truncates_on_open() {
     let dir = temp_dir("garbage");
-    build_fixture(&dir, 3);
+    let (_before, valid_len) = build_fixture(&dir, 3);
     let seg = segment_path(&dir);
-    let valid_len = std::fs::metadata(&seg).unwrap().len();
     {
-        let mut file = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
+        // Positioned junk at the logical end (writers never append
+        // through O_APPEND since preallocation): a torn partial
+        // frame where the next frame would have landed.
+        let mut file = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+        file.seek(SeekFrom::Start(valid_len)).unwrap();
         file.write_all(b"junkjunkjunk").unwrap();
     }
     let db = Db::open(&dir, Options::default()).unwrap();
@@ -349,7 +354,11 @@ fn verify_clean_database_passes() {
     assert!(report.frames_checked >= 40, "{report:?}");
     let total: u64 = segs
         .iter()
-        .map(|p| std::fs::metadata(p).unwrap().len())
+        .map(|p| {
+            primecortex_db::segment::scan_frames(p, 0)
+                .unwrap()
+                .valid_len
+        })
         .sum();
     assert_eq!(report.bytes_checked, total);
     cleanup(&dir);
@@ -415,5 +424,148 @@ fn repair_without_damage_reports_zero() {
         db.get("t", b"k005").unwrap(),
         Some(b"value-005-padding".to_vec())
     );
+    cleanup(&dir);
+}
+
+#[test]
+fn preallocated_tail_opens_reads_and_appends_across_rotation() {
+    let dir = temp_dir("prealloc");
+    let opts = Options::default().segment_bytes(4096).auto_compact(false);
+    {
+        let db = Db::open(&dir, opts.clone()).unwrap();
+        db.put("t", b"k0", b"v0").unwrap();
+        // Physical size is the full preallocation from creation;
+        // the logical end stays below it.
+        assert_eq!(std::fs::metadata(segment_path(&dir)).unwrap().len(), 4096);
+        let stats = db.stats().unwrap();
+        assert!(stats.active_segment_bytes < 4096, "{stats:?}");
+        assert!(stats.active_segment_bytes > 0, "{stats:?}");
+    }
+    {
+        let db = Db::open(&dir, opts.clone()).unwrap();
+        assert_eq!(db.get("t", b"k0").unwrap(), Some(b"v0".to_vec()));
+        for i in 1..100u64 {
+            db.put("t", format!("k{i:03}").as_bytes(), &[b'x'; 200])
+                .unwrap();
+        }
+        assert!(db.stats().unwrap().segments >= 3);
+    }
+    // Closed segments keep their preallocated physical size.
+    let names = segment_paths(&dir);
+    assert_eq!(
+        std::fs::metadata(&names[0]).unwrap().len(),
+        4096,
+        "closed segment physical size"
+    );
+    let db = Db::open(&dir, opts).unwrap();
+    assert_eq!(db.get("t", b"k0").unwrap(), Some(b"v0".to_vec()));
+    assert_eq!(db.get("t", b"k099").unwrap(), Some(vec![b'x'; 200]));
+    db.put("t", b"after", b"reopen-append").unwrap();
+    drop(db);
+    let db = Db::open(&dir, Options::default().segment_bytes(4096)).unwrap();
+    assert_eq!(
+        db.get("t", b"after").unwrap(),
+        Some(b"reopen-append".to_vec())
+    );
+    cleanup(&dir);
+}
+
+#[test]
+fn append_grown_old_format_db_opens_and_reads() {
+    // Hand-crafted pre-T1F shape: append-grown segment (physical
+    // length == logical end) plus manifest, built with the codec
+    // frame helpers.
+    use primecortex_db::codec::frame::{Op, encode_frame_into};
+    let dir = temp_dir("oldformat");
+    let ops = vec![
+        Op::put(0, b"t".to_vec(), 1u64.to_le_bytes().to_vec()),
+        Op::put(1, b"k1".to_vec(), b"v1".to_vec()),
+    ];
+    let mut buf: Vec<u8> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
+    encode_frame_into(&mut buf, &mut scratch, 1, &ops).unwrap();
+    std::fs::write(dir.join("seg-000001-000001.log"), &buf).unwrap();
+    primecortex_db::manifest::Manifest::fresh("seg-000001-000001.log".to_string())
+        .store(&dir, None)
+        .unwrap();
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_eq!(db.get("t", b"k1").unwrap(), Some(b"v1".to_vec()));
+    db.put("t", b"k2", b"v2").unwrap();
+    drop(db);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_eq!(db.get("t", b"k1").unwrap(), Some(b"v1".to_vec()));
+    assert_eq!(db.get("t", b"k2").unwrap(), Some(b"v2".to_vec()));
+    cleanup(&dir);
+}
+
+#[test]
+fn closed_segment_mapped_read_detects_corruption() {
+    // T1F item 3: closed segments are served from their mapping;
+    // first-touch frame CRC over the mapped slice must still turn
+    // damage into Corruption, never wrong bytes.
+    let dir = temp_dir("mapped-crc");
+    let segs = build_rotated_fixture(&dir, 40);
+    assert!(segs.len() >= 3, "fixture segments: {segs:?}");
+    let victim = &segs[1];
+    let mut bytes = std::fs::read(victim).unwrap();
+    let flip_at = bytes.len() / 2;
+    bytes[flip_at] ^= 0xFF;
+    std::fs::write(victim, &bytes).unwrap();
+    drop(bytes);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    let mut corruptions = 0u32;
+    for i in 0..40u64 {
+        let key = format!("k{i:03}");
+        match db.get("t", key.as_bytes()) {
+            Ok(Some(value)) => assert_eq!(
+                value,
+                format!("value-{i:03}-padding").into_bytes(),
+                "key {key} must never read back wrong bytes"
+            ),
+            Ok(None) => panic!("key {key} silently missing after mapped corruption"),
+            Err(Error::Corruption { .. }) => corruptions += 1,
+            Err(other) => panic!("key {key}: unexpected error {other:?}"),
+        }
+    }
+    assert!(corruptions >= 1, "mapped CRC detected no corruption");
+    // The batch scan path reports the same corruption instead of
+    // returning a partial/wrong row set.
+    let scanned = db.scan_prefix("t", b"k");
+    assert!(
+        matches!(scanned, Err(Error::Corruption { .. })),
+        "scan must surface corruption, got {scanned:?}"
+    );
+    cleanup(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn created_files_are_0600_on_unix() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = temp_dir("modes");
+    let opts = Options::default().segment_bytes(1024).auto_compact(false);
+    let db = Db::open(&dir, opts).unwrap();
+    for i in 0..40u64 {
+        db.put("t", format!("k{i:03}").as_bytes(), &[b'y'; 100])
+            .unwrap();
+    }
+    db.snapshot().unwrap();
+    drop(db);
+    let mut checked = 0u32;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relevant = name == "MANIFEST"
+            || name == "COMMITSEQ"
+            || (name.starts_with("seg-") && name.ends_with(".log"))
+            || name.ends_with(".hint")
+            || (name.starts_with("snap-") && name.ends_with(".idx"));
+        if relevant {
+            let mode = entry.metadata().unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600, "file {name} mode {mode:o}");
+            checked += 1;
+        }
+    }
+    assert!(checked >= 4, "checked only {checked} files");
     cleanup(&dir);
 }

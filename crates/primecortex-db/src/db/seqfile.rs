@@ -12,6 +12,13 @@
 //!   generation, stored by the commit leader after the frames are
 //!   written (and synced, for `Full`) and applied, before the
 //!   writers are released.
+//! - slots 2/3 (`seg`, `seg_len`): segment index and logical length
+//!   of the applied head at that publish (T1F: with preallocated
+//!   segments the physical file length no longer tells a reader
+//!   where the log ends, so catch-up scans only up to `seg_len`).
+//!   Publishers store slots 2/3 before slots 0/1; readers verifying
+//!   a full snapshot reload slots 0/1 and accept only a stable pair
+//!   (a torn full snapshot falls back to an unbounded scan).
 //!
 //! Readers compare the pair against what they last applied: equal
 //! means "nothing new anywhere", and the read takes no write lock
@@ -35,6 +42,10 @@ const SEQ_FILE_LEN: usize = 4096;
 const EPOCH_SLOT: usize = 0;
 /// Slot holding the committed `last_txid`.
 const SEQ_SLOT: usize = 1;
+/// Slot holding the applied head segment index.
+const SEG_SLOT: usize = 2;
+/// Slot holding the applied head logical segment length.
+const SEG_LEN_SLOT: usize = 3;
 
 /// Memory-mapped view of the `COMMITSEQ` file.
 pub(crate) struct SeqFile {
@@ -56,13 +67,15 @@ impl SeqFile {
     /// running the full catch-up, exactly as before this file
     /// existed.
     pub(crate) fn open(dir: &Path) -> Option<Self> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join(SEQ_FILE_NAME))
-            .ok()?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        // T1F item 5: created 0600 on Unix (existing file untouched).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(dir.join(SEQ_FILE_NAME)).ok()?;
         if file.metadata().ok()?.len() < SEQ_FILE_LEN as u64 {
             file.set_len(SEQ_FILE_LEN as u64).ok()?;
         }
@@ -93,31 +106,53 @@ impl SeqFile {
         )
     }
 
-    /// Publish `(epoch, seq)`. Callers hold the exclusive file lock
-    /// (commit leaders and layout changers), so stores from two
-    /// writers cannot interleave.
-    pub(crate) fn store(&self, epoch: u64, seq: u64) {
-        self.slot(EPOCH_SLOT).store(epoch, Ordering::Release);
+    /// Publish `(epoch, seq, seg, seg_len)`. Callers hold the
+    /// exclusive file lock (commit leaders and layout changers), so
+    /// stores from two writers cannot interleave. Stores go
+    /// seg/len first and epoch/seq last (see module doc).
+    pub(crate) fn store_full(&self, epoch: u64, seq: u64, seg: u64, seg_len: u64) {
+        self.slot(SEG_SLOT).store(seg, Ordering::Release);
+        self.slot(SEG_LEN_SLOT).store(seg_len, Ordering::Release);
         self.slot(SEQ_SLOT).store(seq, Ordering::Release);
+        self.slot(EPOCH_SLOT).store(epoch, Ordering::Release);
+    }
+
+    /// Verified `(epoch, seq, seg, seg_len)` snapshot: slots 0/1
+    /// are loaded before and after slots 2/3 and must be stable,
+    /// otherwise the snapshot may tear across a publish and `None`
+    /// tells the caller to scan unbounded instead.
+    pub(crate) fn load_full_verified(&self) -> Option<(u64, u64, u64, u64)> {
+        for _ in 0..8 {
+            let epoch = self.slot(EPOCH_SLOT).load(Ordering::Acquire);
+            let seq = self.slot(SEQ_SLOT).load(Ordering::Acquire);
+            let seg = self.slot(SEG_SLOT).load(Ordering::Acquire);
+            let seg_len = self.slot(SEG_LEN_SLOT).load(Ordering::Acquire);
+            let epoch2 = self.slot(EPOCH_SLOT).load(Ordering::Acquire);
+            let seq2 = self.slot(SEQ_SLOT).load(Ordering::Acquire);
+            if epoch == epoch2 && seq == seq2 {
+                return Some((epoch, seq, seg, seg_len));
+            }
+        }
+        None
     }
 
     /// Reset at open (caller holds the exclusive lock): advance the
     /// epoch past anything a previous, possibly crashed, holder
     /// published, and set `seq` to the recovered head. Returns the
     /// stored pair.
-    pub(crate) fn reset(&self, seq: u64) -> (u64, u64) {
+    pub(crate) fn reset(&self, seq: u64, seg: u64, seg_len: u64) -> (u64, u64) {
         let (epoch, _) = self.load();
         let pair = (epoch.wrapping_add(1), seq);
-        self.store(pair.0, pair.1);
+        self.store_full(pair.0, pair.1, seg, seg_len);
         pair
     }
 
     /// Advance the epoch (layout changed without a new commit),
     /// keeping `seq`. Returns the stored pair.
-    pub(crate) fn bump_epoch(&self, seq: u64) -> (u64, u64) {
+    pub(crate) fn bump_epoch(&self, seq: u64, seg: u64, seg_len: u64) -> (u64, u64) {
         let (epoch, _) = self.load();
         let pair = (epoch.wrapping_add(1), seq);
-        self.store(pair.0, pair.1);
+        self.store_full(pair.0, pair.1, seg, seg_len);
         pair
     }
 }
@@ -142,12 +177,13 @@ mod tests {
         let b = SeqFile::open(&dir);
         if let (Some(a), Some(b)) = (a, b) {
             assert_eq!(a.load(), (0, 0));
-            a.store(7, 42);
+            a.store_full(7, 42, 3, 4096);
             assert_eq!(b.load(), (7, 42));
-            let pair = b.bump_epoch(43);
+            assert_eq!(b.load_full_verified(), Some((7, 42, 3, 4096)));
+            let pair = b.bump_epoch(43, 3, 8192);
             assert_eq!(pair, (8, 43));
             assert_eq!(a.load(), (8, 43));
-            let pair = a.reset(100);
+            let pair = a.reset(100, 0, 0);
             assert_eq!(pair, (9, 100));
             assert_eq!(b.load(), (9, 100));
         }

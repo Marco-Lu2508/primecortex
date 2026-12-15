@@ -15,6 +15,9 @@ pub(super) fn truncate_segment(dir: &Path, name: &str, at: u64) -> Result<()> {
     let file = OpenOptions::new().write(true).open(dir.join(name))?;
     file.set_len(at)?;
     file.sync_all()?;
+    // A hint built for the pre-truncation length must not resurrect
+    // the dropped frames on a later open.
+    remove_hint(dir, name);
     Ok(())
 }
 
@@ -50,7 +53,8 @@ pub(super) fn cleanup_orphan_files(dir: &Path, manifest: &Manifest) {
 }
 
 /// Scan-apply one segment from `from`. Returns `Some(drop_from)` when
-/// repair truncated the log at this segment.
+/// repair truncated the log at this segment. `upto` bounds the scan
+/// at a published logical end (see `load_bounded`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn replay_scanned(
     state: &mut State,
@@ -60,10 +64,14 @@ pub(super) fn replay_scanned(
     idx: usize,
     is_last: bool,
     from: u64,
+    upto: Option<u64>,
     options: &Options,
     tail: Option<&mut Vec<crate::state::AppliedOp>>,
 ) -> Result<Option<usize>> {
-    let outcome = scan_frames(&dir.join(name), from)?;
+    let outcome = match upto {
+        Some(upto) => crate::segment::scan_frames_upto(&dir.join(name), from, upto)?,
+        None => scan_frames(&dir.join(name), from)?,
+    };
     let mut drop_from: Option<usize> = None;
     let bad_at = match outcome.end {
         ScanEnd::Eof => None,
@@ -128,7 +136,7 @@ pub(super) fn replay_scanned(
             });
         }
     }
-    let valid_len = bad_at.or(violation_at).unwrap_or(outcome.file_len);
+    let valid_len = bad_at.or(violation_at).unwrap_or(outcome.valid_len);
     let mut tail = tail;
     // Consume the scanned ops: apply moves keys/values into the
     // index instead of cloning them out of the frame buffers.

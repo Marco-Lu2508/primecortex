@@ -1,13 +1,13 @@
 //! The compaction run itself (see the parent module for policy).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::Write;
 
 use crate::codec::frame::{HEADER_LEN, Op, encode_frame_into};
 use crate::db::{DbInner, DbShared};
 use crate::error::{Error, Result};
 use crate::hint;
-use crate::manifest::{Manifest, sync_dir, write_atomic};
+use crate::manifest::{Manifest, write_atomic};
 use crate::options::FORMAT_VERSION;
 use crate::snapshot::{build_snapshot, encode_snapshot, snapshot_name};
 use crate::state::{State, ValueRef};
@@ -60,11 +60,11 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
     if created.is_empty() {
         // No live records: one empty segment keeps a valid log shape.
         let name = crate::segment::segment_name(new_generation, 1);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(&name))?;
-        sync_dir(dir)?;
+        drop(crate::segment::create_segment_file(
+            dir,
+            &name,
+            shared.options.segment_bytes,
+        )?);
         candidate.register_segment(name.clone());
         created.push(name);
     }
@@ -132,7 +132,7 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
     }
     // Generation swapped: peers must reload instead of trusting
     // their mirrored segment list.
-    shared.note_epoch_bump(inner.state.last_txid);
+    shared.note_epoch_bump(&inner.state);
     Ok(())
 }
 
@@ -161,7 +161,11 @@ fn write_new_segments(
         txid += 1;
         let locs = encode_frame_into(&mut buf, &mut scratch, txid, ops)?;
         let frame_len = buf.len() as u64;
-        if cur_file.is_some() && cur_len > 0 && cur_len + frame_len > shared.options.segment_bytes {
+        if cur_file.is_some()
+            && cur_len > 0
+            && shared.options.segment_bytes > 0
+            && cur_len + frame_len > shared.options.segment_bytes
+        {
             let name = created[cur_idx].clone();
             if let Some(hook) = hook {
                 hook.on_sync(&dir.join(&name))?;
@@ -174,11 +178,8 @@ fn write_new_segments(
         if cur_file.is_none() {
             seq += 1;
             let name = crate::segment::segment_name(generation, seq);
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dir.join(&name))?;
-            sync_dir(dir)?;
+            let file =
+                crate::segment::create_segment_file(dir, &name, shared.options.segment_bytes)?;
             candidate.register_segment(name.clone());
             cur_idx = created.len();
             created.push(name);
