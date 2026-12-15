@@ -2,6 +2,7 @@
 import { activateView } from "./core-views.js";
 import { addMsg, renderMarkdown } from "./markdown.js";
 import { $, busy, currentId, currentLang, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
+import { formatRelativeTime } from "./ui-helpers.js";
 import { addThinkingBlock, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
 
 async function loadModelsHeader() {
@@ -73,12 +74,9 @@ function renderSessionsList() {
     const age = document.createElement("span");
     age.className = "sage";
     if (s.updated_at) {
-      const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(s.updated_at));
-      age.textContent = diff < 60 ? "now"
-        : diff < 3600 ? Math.floor(diff / 60) + "m"
-        : diff < 86400 ? Math.floor(diff / 3600) + "h"
-        : diff < 2592000 ? Math.floor(diff / 86400) + "d"
-        : Math.floor(diff / 2592000) + "mo";
+      const nowLabels = { de: "jetzt", fr: "à l'instant", es: "ahora", ja: "今", zh: "刚刚" };
+      age.textContent = formatRelativeTime(s.updated_at, Date.now(), nowLabels[currentLang] || "now");
+      if (s.updated_at) age.title = new Date(Number(s.updated_at) * 1000).toLocaleString();
     }
     if (s.running) {
       const dot = document.createElement("span");

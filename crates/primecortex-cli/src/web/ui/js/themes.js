@@ -8,7 +8,7 @@ const WEB_THEMES = {
     segActive: "#25252b", segShadow: "0 1px 2px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.06)",
     track: "rgba(255,255,255,0.05)", hover: "rgba(255,255,255,0.055)", active: "rgba(255,255,255,0.09)",
     border: "rgba(255,255,255,0.075)", borderStrong: "rgba(255,255,255,0.14)",
-    text: "#f2f2f5", textDim: "#aeaeb8", muted: "#82828f", accent: "#f2f2f5", accentHover: "#ffffff", onAccent: "#0f0f11",
+    text: "#f2f2f5", textDim: "#aeaeb8", muted: "#8b8b98", accent: "#d97a4a", accentHover: "#e58c5c", onAccent: "#200f06",
     btnBg: "#1c1c21", inputBg: "#141418",
     btnShadow: "inset 0 0 0 1px rgba(255,255,255,0.08)",
     btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
@@ -22,7 +22,7 @@ const WEB_THEMES = {
     segActive: "#ffffff", segShadow: "0 1px 3px rgba(42,37,29,0.10), inset 0 0 0 1px rgba(42,37,29,0.08)",
     track: "rgba(42,37,29,0.06)", hover: "rgba(42,37,29,0.055)", active: "rgba(42,37,29,0.095)",
     border: "rgba(42,37,29,0.10)", borderStrong: "rgba(42,37,29,0.18)",
-    text: "#22201c", textDim: "#524f48", muted: "#716d64", accent: "#c25a34", accentHover: "#b24f2b",
+    text: "#22201c", textDim: "#524f48", muted: "#6b675e", accent: "#a94f28", accentHover: "#9a4a24", onAccent: "#ffffff",
     btnBg: "#ffffff", inputBg: "#ffffff",
     btnShadow: "0 1px 2px rgba(42,37,29,0.07), inset 0 0 0 1px rgba(42,37,29,0.14)",
     btnHover: "linear-gradient(180deg, rgba(42,37,29,0.01) 0%, rgba(42,37,29,0.04) 100%)",
@@ -35,7 +35,7 @@ const WEB_THEMES = {
     scheme: "dark", bg: "#161722", rail: "#10111a", drawer: "#10111a", panel: "#191b28", elev: "#1e2030", menu: "#23263a",
     segActive: "#2e324a", track: "rgba(255,255,255,0.055)", hover: "rgba(255,255,255,0.06)", active: "rgba(255,255,255,0.095)",
     border: "rgba(255,255,255,0.09)", borderStrong: "rgba(255,255,255,0.16)",
-    text: "#e6eaf5", textDim: "#a9b1d6", muted: "#6c7399", accent: "#7aa2f7", accentHover: "#8eb2ff",
+    text: "#e6eaf5", textDim: "#a9b1d6", muted: "#8b93b8", accent: "#7aa2f7", accentHover: "#8eb2ff", onAccent: "#10111a",
     btnBg: "#232638", btnShadow: "0 1px 1px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.07), inset 0 0 0 1px rgba(255,255,255,0.09)",
     btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
     inputShadow: "inset 0 1px 2px rgba(0,0,0,0.22), inset 0 0 0 1px rgba(255,255,255,0.09)",
@@ -46,7 +46,7 @@ const WEB_THEMES = {
     scheme: "dark", bg: "#1e1e2e", rail: "#151521", drawer: "#151521", panel: "#212134", elev: "#26263a", menu: "#2a2a40",
     segActive: "#363650", track: "rgba(255,255,255,0.055)", hover: "rgba(255,255,255,0.06)", active: "rgba(255,255,255,0.095)",
     border: "rgba(255,255,255,0.09)", borderStrong: "rgba(255,255,255,0.16)",
-    text: "#cdd6f4", textDim: "#a6adc8", muted: "#7f849c", accent: "#b48ead", accentHover: "#c59fbe",
+    text: "#cdd6f4", textDim: "#a6adc8", muted: "#9aa0b8", accent: "#b48ead", accentHover: "#c59fbe", onAccent: "#17121f",
     btnBg: "#2c2c42", btnShadow: "0 1px 1px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.07), inset 0 0 0 1px rgba(255,255,255,0.09)",
     btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
     inputShadow: "inset 0 1px 2px rgba(0,0,0,0.22), inset 0 0 0 1px rgba(255,255,255,0.09)",
@@ -57,7 +57,7 @@ const WEB_THEMES = {
     scheme: "dark", bg: "#1d2021", rail: "#151718", drawer: "#151718", panel: "#222526", elev: "#282828", menu: "#2e2c2b",
     segActive: "#3c3836", track: "rgba(255,255,255,0.055)", hover: "rgba(255,255,255,0.06)", active: "rgba(255,255,255,0.095)",
     border: "rgba(255,255,255,0.09)", borderStrong: "rgba(255,255,255,0.16)",
-    text: "#ebdbb2", textDim: "#bdae93", muted: "#928374", accent: "#d65d0e", accentHover: "#e56d1c",
+    text: "#ebdbb2", textDim: "#bdae93", muted: "#a89a83", accent: "#e56d1c", accentHover: "#f07f2e", onAccent: "#2a1400",
     btnBg: "#32302f", btnShadow: "0 1px 1px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.07), inset 0 0 0 1px rgba(255,255,255,0.09)",
     btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
     inputShadow: "inset 0 1px 2px rgba(0,0,0,0.22), inset 0 0 0 1px rgba(255,255,255,0.09)",
@@ -68,7 +68,7 @@ const WEB_THEMES = {
     scheme: "dark", bg: "#121212", rail: "#0a0a0a", drawer: "#0a0a0a", panel: "#161616", elev: "#1b1b1b", menu: "#202020",
     segActive: "#2e2e2e", track: "rgba(255,255,255,0.055)", hover: "rgba(255,255,255,0.06)", active: "rgba(255,255,255,0.095)",
     border: "rgba(255,255,255,0.095)", borderStrong: "rgba(255,255,255,0.16)",
-    text: "#f0f0f0", textDim: "#b0b0b0", muted: "#777777", accent: "#e5e5e5", accentHover: "#ffffff",
+    text: "#f0f0f0", textDim: "#b0b0b0", muted: "#9a9a9a", accent: "#e5e5e5", accentHover: "#ffffff", onAccent: "#121212",
     btnBg: "#222222", btnShadow: "0 1px 1px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.07), inset 0 0 0 1px rgba(255,255,255,0.095)",
     btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
     inputShadow: "inset 0 1px 2px rgba(0,0,0,0.22), inset 0 0 0 1px rgba(255,255,255,0.095)",
@@ -100,6 +100,16 @@ function applyWebTheme(slug) {
   r.setProperty("--muted", t.muted);
   r.setProperty("--accent", t.accent);
   r.setProperty("--accent-hover", t.accentHover || t.accent);
+  r.setProperty("--primary", t.accent);
+  r.setProperty("--primary-hover", t.accentHover || t.accent);
+  r.setProperty("--accent-soft", `color-mix(in oklab, ${t.accent} 16%, transparent)`);
+  r.setProperty("--primary-soft", `color-mix(in oklab, ${t.accent} 16%, transparent)`);
+  r.setProperty("--on-accent", t.onAccent || "#0f0f11");
+  r.setProperty("--on-primary", t.onAccent || "#0f0f11");
+  r.setProperty("--text-2", t.textDim);
+  r.setProperty("--text-3", t.muted);
+  r.setProperty("--bg-2", t.elev);
+  docEl.dataset.theme = t.scheme === "light" ? "light" : "dark";
   r.setProperty("--btn-neutral-bg", t.btnBg || t.elev);
   r.setProperty("--input-bg", t.inputBg || t.elev);
   r.setProperty("--btn-neutral-shadow", t.btnShadow || "inset 0 0 0 1px var(--border)");

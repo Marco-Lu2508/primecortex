@@ -2,18 +2,18 @@
 import { apiFetch } from "./api.js";
 import { loadApprovalMode } from "./approval-mode.js";
 import { escapeHtml } from "./markdown.js";
-import { $, transcript } from "./state.js";
+import { $, transcript, userPickedTheme } from "./state.js";
 
 // ---------------------------------------------------------------------------
 // Central Comprehensive Settings Page (#view-general-settings) + Live Apply
 // ---------------------------------------------------------------------------
 (function initGeneralSettingsUi() {
   const ACCENT_MAP = {
-    amber:   { accent: "#d97757", soft: "rgba(217,119,87,0.16)" },
-    emerald: { accent: "#10b981", soft: "rgba(16,185,129,0.16)" },
-    cobalt:  { accent: "#3b82f6", soft: "rgba(59,130,246,0.16)" },
-    violet:  { accent: "#8b5cf6", soft: "rgba(139,92,246,0.16)" },
-    rose:    { accent: "#f43f5e", soft: "rgba(244,63,94,0.16)" },
+    amber:   { accent: "#a94f28", hover: "#9a4a24", onAccent: "#ffffff", soft: "rgba(169,79,40,0.14)" },
+    emerald: { accent: "#047857", hover: "#065f46", onAccent: "#ffffff", soft: "rgba(4,120,87,0.14)" },
+    cobalt:  { accent: "#2563eb", hover: "#1d4ed8", onAccent: "#ffffff", soft: "rgba(37,99,235,0.14)" },
+    violet:  { accent: "#6d28d9", hover: "#5b21b6", onAccent: "#ffffff", soft: "rgba(109,40,217,0.14)" },
+    rose:    { accent: "#be123c", hover: "#9f1239", onAccent: "#ffffff", soft: "rgba(190,18,60,0.14)" },
   };
 
   function openSettingsTab(tabName) {
@@ -40,25 +40,25 @@ import { $, transcript } from "./state.js";
       ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")
       : (s.theme || "dark");
     root.dataset.theme = effTheme;
-    if (effTheme === "light") {
-      root.style.setProperty("--bg", "#f7f6f3");
-      root.style.setProperty("--bg-2", "#ffffff");
-      root.style.setProperty("--bg-rail", "#efede8");
-      root.style.setProperty("--text", "#1a1917");
-      root.style.setProperty("--text-2", "#57534e");
-      root.style.setProperty("--border", "rgba(26,25,23,0.12)");
-    } else {
-      root.style.removeProperty("--bg");
-      root.style.removeProperty("--bg-2");
-      root.style.removeProperty("--bg-rail");
-      root.style.removeProperty("--text");
-      root.style.removeProperty("--text-2");
-      root.style.removeProperty("--border");
+    // Surface tokens come from css/theme.css via [data-theme]; clear any
+    // stale inline surface overrides from older settings so the token
+    // layer (and the theme picker in themes.js) governs both modes.
+    // A theme the user just picked in the picker wins over this load.
+    if (!userPickedTheme) {
+      for (const prop of ["--bg", "--bg-2", "--bg-rail", "--text", "--text-2", "--border"]) {
+        root.style.removeProperty(prop);
+      }
     }
-    // Accent color
+    // Accent color (every option darkened until white text passes AA)
     const ac = ACCENT_MAP[s.accent_color] || ACCENT_MAP.amber;
     root.style.setProperty("--accent", ac.accent);
+    root.style.setProperty("--accent-hover", ac.hover);
+    root.style.setProperty("--primary", ac.accent);
+    root.style.setProperty("--primary-hover", ac.hover);
     root.style.setProperty("--accent-soft", ac.soft);
+    root.style.setProperty("--primary-soft", ac.soft);
+    root.style.setProperty("--on-accent", ac.onAccent);
+    root.style.setProperty("--on-primary", ac.onAccent);
     // Font scale
     const scaleMap = { compact: "13px", normal: "14px", comfortable: "15.5px" };
     root.style.fontSize = scaleMap[s.font_scale] || "14px";
@@ -70,7 +70,7 @@ import { $, transcript } from "./state.js";
     if ($("live-defaults-badge")) {
       const bLabel = s.live_backend === "vertex" ? "Vertex" : (s.live_backend === "gemini_api" ? "Gemini" : "Auto");
       const vLabel = s.live_vad_profile === "calm" ? "Ruhig" : (s.live_vad_profile === "balanced" ? "Ausgewogen" : "Schnell");
-      $("live-defaults-badge").textContent = `${bLabel} · ${s.live_voice || "Puck"} · ${vLabel}`;
+      $("live-defaults-badge").textContent = `${bLabel}, ${s.live_voice || "Puck"}, ${vLabel}`;
     }
     // Sync approval mode pill in composer if function exists
     if (typeof loadApprovalMode === "function") void loadApprovalMode();
