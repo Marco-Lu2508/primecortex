@@ -117,6 +117,10 @@ pub struct DbInner {
     pub manifest_stamp: Option<(u64, std::time::SystemTime)>,
     /// Built-in secondary-index maintainer.
     pub index_maintainer: Arc<IndexMaintainer>,
+    /// Built-in full-text maintainer.
+    pub fts_maintainer: Arc<crate::fts::FtsMaintainer>,
+    /// Built-in vector maintainer.
+    pub vector_maintainer: Arc<crate::vector::VectorMaintainer>,
     /// Custom maintainers by table name.
     pub maintainers: Vec<(String, Arc<dyn Maintainer>)>,
     /// Registered table definitions (for rebuilds after reload).
@@ -192,6 +196,14 @@ pub struct Stats {
     pub cache_bytes: u64,
     /// Bytes dropped by recovery at open.
     pub repaired_bytes: u64,
+    /// Approximate resident bytes of full-text inverted indexes.
+    pub fts_bytes: u64,
+    /// Approximate resident bytes of stored vectors.
+    pub vector_bytes: u64,
+    /// Values rejected from vector indexing for wrong dimensionality.
+    pub vector_wrong_dims: u64,
+    /// Values rejected from vector indexing as zero/non-finite vectors.
+    pub vector_zero_vectors: u64,
 }
 
 /// Validate a user table name (system tables use the `__` prefix).
@@ -281,6 +293,8 @@ impl Db {
                 manifest: outcome.manifest,
                 manifest_stamp: stamp,
                 index_maintainer: Arc::new(IndexMaintainer::new()),
+                fts_maintainer: Arc::new(crate::fts::FtsMaintainer::new()),
+                vector_maintainer: Arc::new(crate::vector::VectorMaintainer::new()),
                 maintainers: Vec::new(),
                 table_defs: HashMap::new(),
             }),

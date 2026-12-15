@@ -209,10 +209,22 @@ impl Db {
         inner
             .index_maintainer
             .register_table(&def.name, &def.indexes);
+        inner
+            .fts_maintainer
+            .register_table(&def.name, def.fts.as_ref());
+        inner
+            .vector_maintainer
+            .register_table(&def.name, def.vector.as_ref());
         if let Some(tid) = inner.state.table_id(&def.name) {
             let entries = shared.table_entries(&inner.state, tid)?;
             inner
                 .index_maintainer
+                .rebuild(&def.name, Box::new(entries.clone().into_iter()));
+            inner
+                .fts_maintainer
+                .rebuild(&def.name, Box::new(entries.clone().into_iter()));
+            inner
+                .vector_maintainer
                 .rebuild(&def.name, Box::new(entries.into_iter()));
         }
         inner.table_defs.insert(def.name.clone(), def);

@@ -19,6 +19,12 @@ impl DbShared {
                     inner
                         .index_maintainer
                         .on_put(table, key, fop.old.as_deref(), new);
+                    inner
+                        .fts_maintainer
+                        .on_put(table, key, fop.old.as_deref(), new);
+                    inner
+                        .vector_maintainer
+                        .on_put(table, key, fop.old.as_deref(), new);
                     for (name, maintainer) in &inner.maintainers {
                         if name == table {
                             maintainer.on_put(table, key, fop.old.as_deref(), new);
@@ -29,6 +35,8 @@ impl DbShared {
             OpKind::Delete => {
                 if let Some(old) = &fop.old {
                     inner.index_maintainer.on_delete(table, key, old);
+                    inner.fts_maintainer.on_delete(table, key, old);
+                    inner.vector_maintainer.on_delete(table, key, old);
                     for (name, maintainer) in &inner.maintainers {
                         if name == table {
                             maintainer.on_delete(table, key, old);
@@ -39,6 +47,12 @@ impl DbShared {
             OpKind::DeletePrefix => {
                 inner
                     .index_maintainer
+                    .on_delete_prefix(table, key, &fop.removed);
+                inner
+                    .fts_maintainer
+                    .on_delete_prefix(table, key, &fop.removed);
+                inner
+                    .vector_maintainer
                     .on_delete_prefix(table, key, &fop.removed);
                 for (name, maintainer) in &inner.maintainers {
                     if name == table {

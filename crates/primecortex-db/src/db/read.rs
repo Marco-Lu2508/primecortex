@@ -164,6 +164,30 @@ impl Db {
         self.read(|r| r.index_scan(table, index, prefix))
     }
 
+    /// Full-text BM25 search (see [`ReadView::search_text`]).
+    pub fn search_text(
+        &self,
+        table: &str,
+        query: &str,
+        mode: crate::fts::FtsMode,
+        prefix: Option<&[u8]>,
+        k: usize,
+    ) -> Result<Vec<(Vec<u8>, f64)>> {
+        self.read(|r| r.search_text(table, query, mode, prefix, k))
+    }
+
+    /// Brute-force cosine vector search (see
+    /// [`ReadView::search_vector`]).
+    pub fn search_vector(
+        &self,
+        table: &str,
+        query: &[f32],
+        prefix: Option<&[u8]>,
+        k: usize,
+    ) -> Result<Vec<(Vec<u8>, f32)>> {
+        self.read(|r| r.search_vector(table, query, prefix, k))
+    }
+
     /// Point-in-time counters (catches up first, per options).
     pub fn stats(&self) -> Result<Stats> {
         self.shared.catch_up()?;
@@ -184,6 +208,10 @@ impl Db {
             cache_entries: self.shared.cache.len(),
             cache_bytes: self.shared.cache.bytes(),
             repaired_bytes: self.shared.repaired_bytes,
+            fts_bytes: inner.fts_maintainer.memory_bytes(),
+            vector_bytes: inner.vector_maintainer.memory_bytes(),
+            vector_wrong_dims: inner.vector_maintainer.wrong_dims(),
+            vector_zero_vectors: inner.vector_maintainer.zero_vectors(),
         })
     }
 }

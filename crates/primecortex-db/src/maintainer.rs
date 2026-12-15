@@ -3,11 +3,15 @@
 //! A [`Maintainer`] observes every applied put/delete (own commits and
 //! frames caught up from other processes) and can be rebuilt from a full
 //! table scan. The built-in [`IndexMaintainer`] implements secondary
-//! indexes from [`IndexDef`] extractors; full-text and vector maintainers
-//! are implemented by a later slice against the same trait.
+//! indexes from [`IndexDef`] extractors; the `fts` and `vector`
+//! modules implement full-text and vector maintainers against the
+//! same trait.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
+
+use crate::fts::FtsDef;
+use crate::vector::VectorDef;
 
 /// Extractor producing every index key for one stored value.
 pub type ExtractFn = Arc<dyn Fn(&[u8]) -> Vec<Vec<u8>> + Send + Sync>;
@@ -35,14 +39,19 @@ impl IndexDef {
     }
 }
 
-/// Schema for one table: name plus its secondary indexes. Full-text and
-/// vector definitions are added by a later slice.
+/// Schema for one table: name, secondary indexes, and optional
+/// full-text / vector definitions. Registered at open via
+/// `Db::define`; schema lives in code.
 #[derive(Clone, Default)]
 pub struct TableDef {
     /// Table name.
     pub name: String,
     /// Secondary indexes on this table.
     pub indexes: Vec<IndexDef>,
+    /// Full-text (BM25) definition, if this table is text-searchable.
+    pub fts: Option<FtsDef>,
+    /// Vector (cosine) definition, if this table holds embeddings.
+    pub vector: Option<VectorDef>,
 }
 
 impl TableDef {
@@ -52,6 +61,8 @@ impl TableDef {
         Self {
             name: name.into(),
             indexes: Vec::new(),
+            fts: None,
+            vector: None,
         }
     }
 
@@ -59,6 +70,20 @@ impl TableDef {
     #[must_use]
     pub fn with_index(mut self, index: IndexDef) -> Self {
         self.indexes.push(index);
+        self
+    }
+
+    /// Attach full-text (BM25) search over extracted text.
+    #[must_use]
+    pub fn with_fts(mut self, fts: FtsDef) -> Self {
+        self.fts = Some(fts);
+        self
+    }
+
+    /// Attach brute-force cosine vector search.
+    #[must_use]
+    pub fn with_vector(mut self, vector: VectorDef) -> Self {
+        self.vector = Some(vector);
         self
     }
 }
