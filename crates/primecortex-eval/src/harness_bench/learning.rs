@@ -324,6 +324,34 @@ mod tests {
     }
 
     #[test]
+    fn scoped_lesson_in_real_store_counts_one() {
+        // T32 item 1 regression: the writer opens `<dir>/memory.db`
+        // which lands on disk as `memory.db.cdb`; the old counter
+        // stat'ed `memory.db` (never exists) and counted only the
+        // global scope, so a scoped lesson read back as 0.
+        let dir = std::env::temp_dir().join(format!(
+            "pc-t32-counter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        {
+            let store = primecortex_memory::MemoryStore::open(dir.join("memory.db"))
+                .expect("open store");
+            let mut lesson = primecortex_memory::Lesson::new(
+                "When running schema migrations, run `sqlx migrate run` for this project setup",
+                primecortex_memory::LessonProvenance::verified("t32", "s1", 1_700_000_000),
+            );
+            lesson.scope_glob = "migrations/**".to_owned();
+            store.upsert_lesson(&lesson).expect("write lesson");
+        }
+        assert_eq!(global_lesson_count(&dir), 1, "scoped lesson must count");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn partial_token_side_has_no_total_and_is_disclosed() {
         // PROV-20 regression.
         assert_eq!(total_tokens(&row(Some(10), Some(5))), Some(15));

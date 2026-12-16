@@ -8,6 +8,7 @@
 //! no server, no network.
 
 pub mod expel;
+pub mod fingerprint;
 pub mod graph;
 pub mod lessons;
 pub mod playbook;
@@ -18,11 +19,15 @@ pub use expel::{
     INSIGHT_START_COUNT, InsightOp, apply_insight_op, extract_insight_from_pair, pool_add,
 };
 
+pub use fingerprint::{
+    fingerprint_hash16, fingerprint_scope_matches, is_fingerprint_scope, title_tokens,
+    url_path_pattern, web_path_hash, web_path_probe, web_scope, web_title_hash, workspace_scope,
+};
 pub use graph::{Relation, RelationKind};
 pub use lessons::{
     InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
     LESSON_PRUNE_MIN_INJECTIONS, LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT,
-    LESSON_TTL_SECS, Lesson, LessonProvenance, LessonTrigger, ScopeOptions,
+    LESSON_TTL_SECS, Lesson, LessonProvenance, LessonTrigger, MAX_LESSONS_PER_SCOPE, ScopeOptions,
 };
 pub use rank::{
     FusionMode, RankWeights, RecallQuery, ScoreParts, ScoredEntry, contradiction_decay_factor,
