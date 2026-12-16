@@ -797,8 +797,9 @@ lesson per pattern:
   call (`reflect::is_verification_call`) failed and the same
   check identity later passed;
 - **(c) long exploration, short path:** ≥6 resulted tool calls
-  before a non-empty final answer; the lesson is the compressed
-  tail chain of successful tool names, never the answer.
+  before a non-empty final answer; the lesson names the
+  navigation structure that produced the answer (§12), never
+  the answer and never tool names.
 
 Distillation is one reflector call (≤400 tokens) when a real
 provider is configured (never a `fake`-slug provider — the
@@ -912,3 +913,75 @@ same seed structure, shared data dir) contains it in the
 `## Lessons (scoped)` block; a fresh-arm instance 2 does not.
 Live-model transfer (steps on instances 2..N) is *not* proven
 here — that remains the orchestrator's live acceptance run.
+
+## 12. Lesson quality (T35)
+
+T32's live acceptance stores showed three junk shapes reaching
+the table — a tool-name chain as pattern-(c) text, a retry whose
+only change was an internal `session` key as pattern-(a) text,
+and a raw tool-result echo (`fs.edit … → ok: {…}`) stored by the
+sub-trajectory miner — while the best lesson in the store (the
+model's own `memory.add` report) was never injected. T35 fixes
+the writers, the serving order, and inspection:
+
+**Pattern (c) learns the path, or nothing.** The tool-name-chain
+template is gone. A compressed-path lesson must name navigation
+structure: for browser turns, the link texts that led page to
+page plus the answer page's path pattern (e.g. `Shop Index →
+'Archive' → '2024 prices' (path /archive/{n}.html)`; link texts
+come from digest `links`, HTML anchors, `follow_link` labels, or
+the clicked link, and purely numeric link texts render `<n>`);
+for workspace turns, the files and command shapes of the final
+successful calls. No extractable structure → no lesson.
+
+**Pattern (a) specificity.** A retry teaches only when the
+*interface* changed: an added/changed flag (enumerated values
+kept), a subcommand, or a non-plumbing argument key. Changes to
+internal parameters (`session`, `timeout_ms`, ids and `*_id`
+keys, retry/attempt counters) or a path merely made absolute/
+relative are plumbing and yield no lesson.
+
+**One shared validator.** Every non-force production writer —
+discovered, sub-trajectory, pair-distilled, costly-success and
+agent-reported (`memory.add`) — passes
+`primecortex_memory::lessons_quality::validate_lesson_text` at
+`upsert_lesson` (checked after the discovered guard and in the
+distillation grounding gate as well). Rules: 20..=600 chars; no
+`→ ok:`/`→ error:` result echoes; no JSON object literals; no
+tool-name chains (`a.b -> c.d`); no `(keys: …)` list made only
+of plumbing keys; at least three alphabetic words. Sub-trajectory
+lessons now read as guidance naming the changing calls ("When
+this check fails, fix it via `fs.edit app/textutil.py` and
+re-run…") instead of the raw excerpt line. `force` seeding
+(placebo/oracle arms) stays exempt, as with specificity.
+
+**Ranking and serving.** Retrieval sorts by tier first:
+agent-reported lessons and positively attributed lessons
+(`helpful > harmful`, `helpful >= 1`) rank above auto-templated
+ones, then attribution score, recency, injections, id (the web
+fingerprint precision tier still precedes the provenance tier
+for structure probes). Serve up to 3 lessons per turn within the
+unchanged budgets (400 chars per block, 1,200 chars dedicated
+per turn). The probation coin-flip never starves an
+agent-reported lesson, and structure-scoped lessons keep their
+T32 exemption.
+
+**Attribution demotes junk.** A rendered lesson that was not
+followed in a turn whose steps exceeded the task-class p50
+records an unhelpful injection; after K=2 such turns (with zero
+helpful) it is excluded from retrieval (`unhelpful_injections`
+counter, `force` exempt).
+
+**Truthful inspection.** `primecortex memory lessons` lists the
+lessons table across all scopes — id, scope, trigger,
+provenance (`agent`/`verified`/`auto`), injections,
+helpful/harmful, probation, text — with `--scope GLOB`,
+`--json`, `--limit N` (and `--force` retention prune);
+insights and kind=lesson entries list in their own sections.
+The CLI store opener prefers the CLI layout
+(`primecortex.memory.db`) and falls back to the bench layout
+(`memory.db`/`sessions.db`) when only that exists, so bench
+stores inspect instead of spawning an empty store beside them.
+`learning report` takes its injection **total** from the
+lessons-table counters the injector writes (the included/shadow
+split still comes from the per-call session log).

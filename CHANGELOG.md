@@ -4,6 +4,27 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Lesson quality (W5 T35): pattern-(c) lessons now learn the
+navigation path or nothing — browser lessons carry the link
+texts and path pattern that led to the answer page, workspace
+lessons the files/commands of the final calls; tool-name chains
+are refused. Pattern-(a) retries refuse plumbing-only changes
+(session/timeout/ids, paths merely made absolute). One shared
+validator (`validate_lesson_text`, enforced in `upsert_lesson`
+for every non-force writer) refuses raw tool-output/JSON echoes,
+tool chains and plumbing-only texts; sub-trajectory lessons are
+now guidance naming the fix calls instead of excerpt echoes.
+Agent-reported and positively attributed lessons rank above
+auto-templated ones, up to 3 serve per turn within the existing
+budgets, and probation never starves agent-reported lessons;
+lessons injected-but-unfollowed in over-p50 turns demote after
+2 such turns. Inspection is truthful: `memory lessons` lists
+the lessons table across all scopes (`--scope/--json/--limit`,
+insights and lesson entries in their own sections), the CLI
+opens bench-layout stores (`memory.db`) when no CLI-layout
+store exists, and `learning report` counts injection totals
+from the lessons-table counters. Details: `docs/LEARNING-SYSTEM.md` §12.
+
 Browser efficiency round 2 (W5 T34): `browser.wait`/`wait_for` gained
 visible-text `change: true` waits (delta vs call-start text incl.
 same-origin frames, `stable_ms` stability window default 300/max 5000,
