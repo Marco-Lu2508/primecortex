@@ -63,6 +63,7 @@ pub mod web;
 pub(crate) mod web_html;
 pub(crate) mod web_http;
 pub mod write;
+pub(crate) mod write_preview;
 
 // ---------------------------------------------------------------------------
 // Tool-output shaping (masterplan 1.4): head+tail budgeting for large

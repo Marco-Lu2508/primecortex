@@ -4,6 +4,25 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Agent efficiency round 3 (W5 T38): digest text is now rendered
+with light markdown structure (headings `#`–`######`, `- ` list
+items, `> ` blockquotes, `| a | b |` table rows, `[button: …]`
+for non-link buttons) everywhere page text is produced —
+`browser.open` digests and the repeated-open cache, `browser.wait`
+digests and change deltas, `browser.run` extraction,
+`browser.snapshot` text and `browser.find` snippets — so an
+arrived `<h2>` is visibly present content next to a still-loading
+paragraph. Read-only browser surfaces (`extract`, `wait_for`,
+`browser.wait`, `browser.find`, `browser.snapshot`) ignore
+unknown argument keys with a `warnings` entry and run with
+defaults, while mutating actions/tools stay strict.
+`fs.write`/`fs.edit` results are self-verifying: they carry
+`content_preview` (first ≤240 chars of the real file content
+after the write, `null` with `binary: true` for binary content),
+`lines`, and for edits the `edited_region` (replaced span ±1
+line), so the follow-up verification read is no longer needed.
+Details: `docs/BROWSER.md` §Structured digest text.
+
 Lesson quality (W5 T35): pattern-(c) lessons now learn the
 navigation path or nothing — browser lessons carry the link
 texts and path pattern that led to the answer page, workspace

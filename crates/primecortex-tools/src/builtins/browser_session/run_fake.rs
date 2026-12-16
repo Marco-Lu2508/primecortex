@@ -42,6 +42,10 @@ pub(crate) struct FakeCfg {
     pub(crate) site: Vec<FakePage>,
     /// Scripted `pcx_wait_text` poll sequence (clamped; empty = `page_text`).
     pub(crate) wait_texts: Vec<String>,
+    /// Structured (markdown-ish) page text returned for the
+    /// `pcx_structured_text` extraction expression; empty falls
+    /// back to `page_text`/`submitted_text`.
+    pub(crate) structured_text: String,
 }
 
 impl Default for FakeCfg {
@@ -66,6 +70,7 @@ impl Default for FakeCfg {
             ax_nodes_json: "[]".to_owned(),
             site: Vec::new(),
             wait_texts: Vec::new(),
+            structured_text: String::new(),
         }
     }
 }
@@ -111,6 +116,16 @@ fn respond(
                             cfg.page_text.clone(),
                             cfg.link_hrefs.clone(),
                         ),
+                    };
+                    // Structured-extraction pages carry the
+                    // markdown-ish rendering instead of flat text.
+                    let text = if expr.contains("pcx_structured_text")
+                        && !cfg.structured_text.is_empty()
+                        && page.is_none()
+                    {
+                        cfg.structured_text.clone()
+                    } else {
+                        text
                     };
                     serde_json::json!({"title": title, "url": st.url.clone(), "text": text, "links": links}).to_string()
                 } else if expr.contains("pcx_wait_text") {
@@ -170,6 +185,14 @@ fn respond(
                     cfg.frames_json.clone()
                 } else if expr.contains("pcx_run_extract_selector") {
                     cfg.selector_text.clone()
+                } else if expr.contains("pcx_structured_text") {
+                    if !cfg.structured_text.is_empty() {
+                        cfg.structured_text.clone()
+                    } else if st.submitted && !cfg.submitted_text.is_empty() {
+                        cfg.submitted_text.clone()
+                    } else {
+                        cfg.page_text.clone()
+                    }
                 } else if expr.contains("elementFromPoint") {
                     cfg.point_label.clone()
                 } else if expr == "location.href" {

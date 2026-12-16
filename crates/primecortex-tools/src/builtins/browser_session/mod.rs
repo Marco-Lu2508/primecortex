@@ -127,11 +127,14 @@ pub(crate) use consent::{
     classify_consent_label, report_from_candidates, select_reject_index,
 };
 pub(crate) use default_session::{
-    clear_last_browser_sessions, forget_last_browser_session, normalize_browser_args,
-    normalize_object_keys, reject_unknown_browser_keys, remember_last_browser_session,
-    resolve_browser_session, resolve_browser_session_or_shared,
+    browser_unknown_key_warning, clear_last_browser_sessions, forget_last_browser_session,
+    normalize_browser_args, normalize_browser_args_lenient, normalize_object_keys,
+    reject_unknown_browser_keys, remember_last_browser_session, resolve_browser_session,
+    resolve_browser_session_or_shared,
 };
-pub(crate) use digest::{build_page_digest, cap_digest};
+pub(crate) use digest::{
+    STRUCTURED_TEXT_FN_JS, build_page_digest, cap_digest, structured_text_eval,
+};
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
 pub(crate) use frames::{collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset};
 pub(crate) use human::{
@@ -171,6 +174,8 @@ mod conn_flag_tests;
 mod default_session_tests;
 #[cfg(test)]
 mod digest_cache_tests;
+#[cfg(test)]
+mod efficiency38_tests;
 #[cfg(test)]
 mod find_tests;
 #[cfg(test)]

@@ -45,10 +45,11 @@ impl WaitCondition {
     /// Parse from a JSON arguments/action object. Recognised keys:
     /// `text`, `selector`, `url_contains`, `url_changed`,
     /// `network_idle`, `change`, `stable_ms`, `ignore_selector`.
-    /// At least one condition is required. Keys normalised first (W5 T36).
+    /// At least one condition is required. Keys normalised first (W5 T36);
+    /// unknown keys are ignored (W5 T38 leniency — callers surface
+    /// the warning via [`browser_unknown_key_warning`]).
     pub(crate) fn from_value(args: &serde_json::Value) -> Result<Self> {
         let normalized = normalize_object_keys(args);
-        reject_unknown_browser_keys("browser.wait", &normalized, WAIT_ALLOWED_KEYS)?;
         let args = &normalized;
         let cond = Self {
             text: optional_string(args, "text")?.filter(|s| !s.is_empty()),
@@ -239,7 +240,7 @@ impl Tool for BrowserWaitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "browser.wait".to_owned(),
-            description: "Wait (bounded, in ONE call) until the current page shows given text, a visible CSS selector, a URL substring, a URL change, a visible-text *change* since the wait started (`change: true`, then stable for `stable_ms` default 300 — returns the bounded new-text `delta`, ideal when the late content is unknown in advance; exclude ticking clocks with `ignore_selector`), or honest network idle (`network_idle`: no in-flight request for the `stable_ms` quiet window via CDP Network events, `readyState` only as a labelled fallback). Every result also carries the bounded current page `digest` (same caps as browser.open), so a timed-out wait still shows the page; a `change` timeout adds a `hint` that the text never changed during the wait (the content may already have been present before it). Polling happens here, not in model steps: a delayed notice is one `browser.wait` plus one extraction, not a re-polling loop. Default timeout 10000 ms, maximum 30000 ms. Returns honest status: `satisfied` is false when the time ran out first. For multi-step flows prefer a single `browser.run` with a `wait_for` action."
+            description: "Wait (bounded, in ONE call) until the current page shows given text, a visible CSS selector, a URL substring, a URL change, a visible-text *change* since the wait started (`change: true`, then stable for `stable_ms` default 300 — returns the bounded new-text `delta`, ideal when the late content is unknown in advance; exclude ticking clocks with `ignore_selector`), or honest network idle (`network_idle`: no in-flight request for the `stable_ms` quiet window via CDP Network events, `readyState` only as a labelled fallback). Every result also carries the bounded markdown-structured current page `digest` (same caps as browser.open), so a timed-out wait still shows the page; a `change` timeout adds a `hint` that the text never changed during the wait (the content may already have been present before it). Polling happens here, not in model steps: a delayed notice is one `browser.wait` plus one extraction, not a re-polling loop. Default timeout 10000 ms, maximum 30000 ms. Returns honest status: `satisfied` is false when the time ran out first. For multi-step flows prefer a single `browser.run` with a `wait_for` action."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -264,7 +265,9 @@ impl Tool for BrowserWaitTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let arguments = normalize_browser_args("browser.wait", &arguments, WAIT_ALLOWED_KEYS)?;
+        // Read-only tool (W5 T38): unknown keys are ignored with
+        // a warning instead of failing the call.
+        let (arguments, warnings) = normalize_browser_args_lenient(&arguments, WAIT_ALLOWED_KEYS);
         let key = resolve_browser_session(ctx, &arguments)?;
         let cond = WaitCondition::from_value(&arguments)?;
         let timeout_ms =
@@ -291,6 +294,9 @@ impl Tool for BrowserWaitTool {
             payload["idle_via_events"] = serde_json::json!(via);
         }
         payload["digest"] = current_wait_digest(&mut sess).await;
+        if !warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(warnings);
+        }
         if cond.change && !outcome.satisfied {
             payload["hint"] = serde_json::json!(WAIT_NO_CHANGE_HINT);
         }

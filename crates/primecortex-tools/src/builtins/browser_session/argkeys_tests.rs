@@ -1,8 +1,9 @@
 //! T36 tolerant browser argument keys: malformed keys with
 //! trailing `:` parse as their proper names through
-//! `WaitCondition`, `browser.wait` and `browser.run` `wait_for`,
-//! while genuinely unknown keys are still rejected with the
-//! allowed-key list.
+//! `WaitCondition`, `browser.wait` and `browser.run` `wait_for`.
+//! Since W5 T38 genuinely unknown keys are ignored with a
+//! warning on read-only actions/tools and still rejected on
+//! mutating ones.
 use super::default_session::normalize_browser_key;
 use super::run_fake::{FakeCfg, plant_run_fake, run_tool_timeout};
 use super::wait::WaitCondition;
@@ -57,21 +58,19 @@ async fn malformed_keys_work_through_wait_tool_and_run_wait_for() {
 }
 
 #[tokio::test]
-async fn genuinely_unknown_keys_are_still_rejected_with_allowed_list() {
-    let err = WaitCondition::from_value(&serde_json::json!({"text": "x", "bogus_key": 1}))
-        .expect_err("unknown wait key must refuse");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("bogus_key") && msg.contains("selector") && msg.contains("allowed"),
-        "rejection must name the unknown key and the allowed keys: {msg}"
-    );
+async fn genuinely_unknown_keys_warn_on_read_only_and_stay_strict_on_mutating() {
+    // Read-only condition parsing ignores the unknown key.
+    let cond = WaitCondition::from_value(&serde_json::json!({"text": "x", "bogus_key": 1}))
+        .expect("unknown wait key must be ignored (read-only leniency)");
+    assert_eq!(cond.text.as_deref(), Some("x"), "{cond:?}");
 
     let _guard = fake_shared_lock().lock().await;
     let (ctx, _state) = plant_run_fake("t36-unknown", FakeCfg::default()).await;
+    // A mutating click carrying the unknown key still halts.
     let out = run_tool_timeout(BrowserRunTool.run(
         &ctx,
         serde_json::json!({"actions": [
-            {"type": "extract", "kind": "text", "bogus_key": 1}
+            {"type": "click", "text": "Continue", "bogus_key": 1}
         ]}),
     ))
     .await
@@ -85,13 +84,18 @@ async fn genuinely_unknown_keys_are_still_rejected_with_allowed_list() {
         "run action rejection must list allowed keys: {err_text}"
     );
 
-    let wait_err = BrowserWaitTool
-        .run(&ctx, serde_json::json!({"text": "x", "bogus_key": 1}))
-        .await
-        .expect_err("unknown browser.wait key must refuse");
+    // browser.wait (read-only) runs and carries the warning.
+    let wait_out = run_tool_timeout(BrowserWaitTool.run(
+        &ctx,
+        serde_json::json!({"text": "Hello", "bogus_key": 1, "timeout_ms": 2000}),
+    ))
+    .await
+    .expect("wait output");
+    assert_eq!(wait_out.content["satisfied"], true, "{}", wait_out.content);
+    let joined = wait_out.content["warnings"].to_string();
     assert!(
-        wait_err.to_string().contains("bogus_key"),
-        "wait tool rejection must name the key: {wait_err}"
+        joined.contains("bogus_key") && joined.contains("allowed keys"),
+        "wait warning must name the key and allowed keys: {joined}"
     );
     let _ = close_browser_session("t36-unknown").await;
 }

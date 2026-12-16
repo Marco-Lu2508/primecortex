@@ -23,8 +23,9 @@ const TABLE_JS_TEMPLATE: &str = r#"(() => {
   return JSON.stringify({ headers, rows });
 })()"#;
 
-const FRAMES_JS: &str = r#"(() => {
+const FRAMES_JS_TEMPLATE: &str = r#"(() => {
   const pcx_run_frames = true;
+  __STRUCTURED_FN__
   const clean = (s, n) => ((s || '') + '').trim().slice(0, n);
   const out = [];
   for (const fr of Array.from(document.querySelectorAll('iframe')).slice(0, 6)) {
@@ -34,7 +35,7 @@ const FRAMES_JS: &str = r#"(() => {
       const d = fr.contentDocument;
       if (d) {
         sameOrigin = true;
-        text = clean(d.body ? d.body.innerText : '', 600);
+        text = clean(d.body ? pcx_structured_text(d.body, '') : '', 600);
       }
     } catch (_) {}
     out.push({ src: clean(fr.src || fr.getAttribute('src'), 300), same_origin: sameOrigin, text });
@@ -95,7 +96,7 @@ pub(crate) async fn exec_extract(
     };
     let (extraction, entry) = match kind {
         "text" => {
-            let text = eval_string(sess, "document.body ? document.body.innerText : ''")
+            let text = eval_string(sess, &structured_text_eval("document.body"))
                 .await
                 .unwrap_or_default();
             let text = cap_text(&text, 8_000);
@@ -115,9 +116,11 @@ pub(crate) async fn exec_extract(
             }
             let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "\"\"".into());
             let expr = format!(
-                "(() => {{ const pcx_run_extract_selector = true; \
+                "(() => {{ const pcx_run_extract_selector = true; {STRUCTURED_TEXT_FN_JS} \
                  try {{ const el = document.querySelector({sel_json}); if (!el) return ''; \
-                 return (el.innerText || el.value || el.textContent || '').slice(0, 8000); }} \
+                 if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') \
+                 return (el.value || '').slice(0, 8000); \
+                 return pcx_structured_text(el, '').slice(0, 8000); }} \
                  catch (_) {{ return ''; }} }})()"
             );
             match eval_string(sess, &expr).await.filter(|s| !s.is_empty()) {
@@ -154,7 +157,9 @@ pub(crate) async fn exec_extract(
             }
         }
         "frames" => {
-            let raw = eval_string(sess, FRAMES_JS)
+            let frames_expr =
+                FRAMES_JS_TEMPLATE.replace("__STRUCTURED_FN__", STRUCTURED_TEXT_FN_JS);
+            let raw = eval_string(sess, &frames_expr)
                 .await
                 .unwrap_or_else(|| "[]".into());
             let frames: serde_json::Value =

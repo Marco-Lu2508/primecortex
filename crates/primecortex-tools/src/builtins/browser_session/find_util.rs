@@ -86,8 +86,9 @@ pub(crate) fn make_snippet(text: &str, query: &str) -> Option<String> {
     Some(snippet)
 }
 
-const FIND_PAGE_JS: &str = r#"(() => {
+const FIND_PAGE_JS_TEMPLATE: &str = r#"(() => {
   const pcx_find_page = true;
+  __STRUCTURED_FN__
   const clean = (s, n) => ((s || '') + '').replace(/\s+/g, ' ').trim().slice(0, n);
   const links = [];
   const seen = new Set();
@@ -99,9 +100,17 @@ const FIND_PAGE_JS: &str = r#"(() => {
     links.push(href.slice(0, 1000));
     if (links.length >= 100) break;
   }
-  const bodyText = document.body ? (document.body.innerText || '') : '';
+  const bodyText = document.body ? pcx_structured_text(document.body, '') : '';
   return JSON.stringify({ title: document.title || '', url: location.href, text: bodyText.slice(0, 20000), links });
 })()"#;
+
+/// The `browser.find` page extraction expression with the
+/// structured walker inlined (page text keeps its markdown-ish
+/// structure, so match snippets carry heading/list markers).
+#[must_use]
+pub(crate) fn find_page_js() -> String {
+    FIND_PAGE_JS_TEMPLATE.replace("__STRUCTURED_FN__", STRUCTURED_TEXT_FN_JS)
+}
 
 pub(crate) struct RawPage {
     pub(crate) title: String,
@@ -162,7 +171,7 @@ pub(crate) async fn visit_page(
     }
     tokio::time::sleep(Duration::from_millis(FIND_SETTLE_MS)).await;
     let consent = handle_consent_banner(sess).await;
-    let raw = eval_string(sess, FIND_PAGE_JS).await?;
+    let raw = eval_string(sess, &find_page_js()).await?;
     parse_raw_page(&raw).map(|page| (page, consent))
 }
 

@@ -60,9 +60,15 @@ Argument keys are tolerant on every browser tool and on
 and trailing `:` are trimmed from keys before validation, so the
 live-trace object `{"change:": true, "text:": "Loading",
 "timeout_ms:": 30000, "type": "wait_for"}` parses as `change`,
-`text` and `timeout_ms`. Genuinely unknown keys are still rejected
-(with the allowed-key list; in `browser.run` the offending action
-halts the batch as `failed`).
+`text` and `timeout_ms`. Genuinely unknown keys on read-only
+surfaces (`extract`, `wait_for`, `browser.wait`, `browser.find`,
+`browser.snapshot`) are ignored since W5 T38: the action runs
+with defaults and the result carries
+`warnings: ["ignored unknown argument(s) …; allowed keys: …"]`,
+so a corrupted key on a read-only call no longer costs a whole
+model step. Unknown keys on mutating actions/tools (click, fill,
+submit, open/goto navigation, `browser.cua`) still halt/error
+with the allowed-key list.
 
 Every `browser.wait` result and every `wait_for` action entry in
 `browser.run` now also carries the bounded current page `digest`
@@ -80,7 +86,8 @@ was already in the earlier `browser.open` digest.
 The `digest` in an open result and the default `extract` result of
 `browser.run` is capped twice (in the page JS and again in Rust):
 
-- visible text: ≤ 2 000 chars
+- visible text: ≤ 2 000 chars (rendered with light markdown
+  structure, see next section)
 - links: ≤ 24, deduplicated by (href, text); text ≤ 80, href ≤ 300 chars
 - forms: ≤ 6, fields ≤ 20/form (name ≤ 60, label ≤ 60, type ≤ 20 chars)
 - same-origin frames: ≤ 4, text ≤ 600 chars each (cross-origin
@@ -90,6 +97,44 @@ All page-controlled strings are control-char redacted and the
 payload is marked `untrusted_page_content`. Table extraction is
 bounded separately (≤ 80 rows, ≤ 20 cells/row, ≤ 140 chars/cell);
 text/selector extraction ≤ 8 000 chars.
+
+## Structured digest text (W5 T38)
+
+Digest text is rendered page-side (and in the fake-CDP harness)
+as light markdown instead of flat `innerText`, with the same
+caps as above (char-boundary safe in JS and again in Rust):
+
+- `#`…`######` for `<h1>`–`<h6>`
+- `- ` for list items
+- `> ` for blockquotes
+- table rows as `| a | b |`
+- `[button: Label]` for buttons that are not links
+
+A page whose still-loading paragraph sits next to the arrived
+heading therefore reads as structure, not as one flat blob:
+
+```text
+# Depot notice
+
+Loading the notice…
+
+## Morning ferry at dawn
+
+- Sail at six
+> Harbour code 4821
+| Route | Time |
+| North | 06:00 |
+[button: Continue]
+```
+
+The `##` line is visibly a heading (present content), while the
+plain `Loading…` line is an ordinary paragraph — the model no
+longer has to guess which lines are the answer. The same
+rendering applies wherever page text is produced for the model:
+`browser.open` and cached digests, `browser.wait` digests and
+`wait_for` change deltas, `browser.run` `extract` (text /
+selector / frames kinds), `browser.snapshot` text, and the page
+text behind `browser.find` match snippets.
 
 ## Guards (identical for `browser.run` and the single tools)
 
