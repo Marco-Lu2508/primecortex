@@ -36,10 +36,10 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
 
     match sub {
         "recall" => {
-            let query = flags.positional.join(" ");
-            let limit = flags.limit.unwrap_or(10);
+            let query = flags.common.positional.join(" ");
+            let limit = flags.cmd.limit.unwrap_or(10);
             let mut q = primecortex_memory::RecallQuery::at(query.clone(), now);
-            if flags.vector {
+            if flags.cmd.vector {
                 // Vector recall: embed the query and mix cosine in.
                 // Without a configured embedder this stays pure FTS
                 // (honest note on stderr, same results as before).
@@ -92,12 +92,12 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         "add" => {
             // Usage: memory add [--kind fact|preference|lesson|procedure] "<text>"
             // (--kind may appear before or after the text; parse_flags
-            // already extracted it into flags.kind.)
-            let kind = match &flags.kind {
+            // already extracted it into flags.cmd.kind.)
+            let kind = match &flags.cmd.kind {
                 Some(k) => parse_kind(k)?,
                 None => MemoryKind::Fact,
             };
-            let text = flags.positional.join(" ");
+            let text = flags.common.positional.join(" ");
             if text.trim().is_empty() {
                 eprintln!(
                     "usage: primecortex memory add [--kind fact|preference|lesson|procedure] \"<text>\""
@@ -118,7 +118,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         "list" => {
             let q = primecortex_memory::RecallQuery::at("", now);
             let scored = store
-                .recall_scored(&q, flags.limit.unwrap_or(20).min(100))
+                .recall_scored(&q, flags.cmd.limit.unwrap_or(20).min(100))
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             if scored.is_empty() {
                 println!("memory is empty");
@@ -137,7 +137,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         }
         "link" => {
             // `memory link <from-id> <supports|contradicts|supersedes|derived_from|extends> <to-id> [--weight W]`
-            let pos = &flags.positional;
+            let pos = &flags.common.positional;
             if pos.len() < 3 {
                 eprintln!(
                     "usage: primecortex memory link <from-id> <supports|contradicts|supersedes|derived_from|extends> <to-id> [--weight W]"
@@ -145,7 +145,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
                 std::process::exit(2);
             }
             let relation = primecortex_memory::RelationKind::from_str_lossy(&pos[1]);
-            let weight = flags.score.unwrap_or(1.0);
+            let weight = flags.cmd.score.unwrap_or(1.0);
             store
                 .add_relation(&pos[0], relation, &pos[2], weight)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -159,7 +159,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         }
         "unlink" => {
             // `memory unlink <from-id> <relation> <to-id>`
-            let pos = &flags.positional;
+            let pos = &flags.common.positional;
             if pos.len() < 3 {
                 eprintln!(
                     "usage: primecortex memory unlink <from-id> <supports|contradicts|supersedes|derived_from|extends> <to-id>"
@@ -181,7 +181,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         }
         "edges" => {
             // `memory edges <id>` — outgoing + incoming edges of one entry.
-            let Some(id) = flags.positional.first() else {
+            let Some(id) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex memory edges <id>");
                 std::process::exit(2);
             };
@@ -234,8 +234,8 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             // reflection: when the importance sum over the newest
             // entries crosses the threshold (or --force), the
             // reflector writes a reflection citing evidence ids.
-            let force = flags.force || flags.positional.iter().any(|a| a == "--force");
-            let window = flags.limit.unwrap_or(12);
+            let force = flags.cmd.force || flags.common.positional.iter().any(|a| a == "--force");
+            let window = flags.cmd.limit.unwrap_or(12);
             let recent = store
                 .recent_entries(window)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -293,7 +293,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         }
         "insight" => {
             // `memory insight <add|edit|upvote|downvote> <id?> "<text>"`
-            let pos = &flags.positional;
+            let pos = &flags.common.positional;
             let op_name = pos.first().map(String::as_str).unwrap_or("");
             let text = pos.get(2).cloned().unwrap_or_default();
             let id = pos.get(1).cloned();
@@ -333,6 +333,19 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// Reflection index argument for `reflect show <n>`: absent = 0
+/// (newest); a present value must parse as a non-negative index —
+/// junk is a usage error naming the value, never silently index 0
+/// of a different reflection (C12 audit).
+pub(crate) fn reflection_index_arg(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        None => Ok(0),
+        Some(s) => s.parse::<usize>().map_err(|_| {
+            format!("invalid reflection index {s:?} (expected a non-negative integer)")
+        }),
+    }
+}
+
 /// `primecortex reflect list [--session ID] | show <n>`
 /// Episodic reflection buffer (Reflexion). `list` shows newest first;
 /// `show <n>` prints reflection n (0 = newest) in full with evidence.
@@ -343,11 +356,19 @@ pub(crate) async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let session_id = flags
+        .cmd
         .session
         .clone()
-        .or_else(|| flags.positional.first().filter(|_| sub == "list").cloned())
+        .or_else(|| {
+            flags
+                .common
+                .positional
+                .first()
+                .filter(|_| sub == "list")
+                .cloned()
+        })
         .unwrap_or_default();
-    let limit = flags.limit.unwrap_or(20).min(100);
+    let limit = flags.cmd.limit.unwrap_or(20).min(100);
     let reflections = store
         .list_reflections(&session_id, limit)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -370,11 +391,14 @@ pub(crate) async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let n: usize = flags
-                .positional
-                .first()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let n: usize =
+                match reflection_index_arg(flags.common.positional.first().map(String::as_str)) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
             let Some(r) = reflections.get(n) else {
                 eprintln!(
                     "reflection index {n} out of range ({} stored)",
@@ -423,7 +447,7 @@ pub(crate) async fn cmd_playbook(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let Some(id) = flags.positional.first() else {
+            let Some(id) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex playbook show <id>");
                 std::process::exit(2);
             };

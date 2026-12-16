@@ -167,7 +167,10 @@ pub(crate) fn spawn_ai_session_title(
         }
         if let Ok((mut sess, msgs)) = store.load(session_id) {
             sess.title = Some(clean);
-            let _ = store.save(&sess, &msgs);
+            // E19: re-save through the shared blob strip so a
+            // Keep-policy store cannot resurrect a transient blob.
+            let clean_msgs = crate::strip_transient_vision_blobs(&msgs);
+            let _ = store.save(&sess, &clean_msgs);
         }
     });
 }
@@ -204,25 +207,10 @@ impl SessionSink for WebPersistSink {
         }
         s.updated_at = chrono::Utc::now().timestamp();
         s.state = SessionState::Idle;
-        // Strip transient base64 vision screenshot blobs before writing session history to disk.
-        let clean_history: Vec<Message> = history
-            .iter()
-            .map(|m| {
-                if m.role != Role::Tool {
-                    return m.clone();
-                }
-                let mut cloned = m.clone();
-                for part in &mut cloned.content {
-                    if let ContentPart::ToolResult { content, .. } = part
-                        && let Some(obj) = content.as_object_mut()
-                        && obj.remove("_vision_image_data_url").is_some()
-                    {
-                        obj.insert("vision_attached".to_owned(), serde_json::json!(true));
-                    }
-                }
-                cloned
-            })
-            .collect();
+        // Strip transient base64 vision screenshot blobs before
+        // writing session history to disk (shared E19 helper, also
+        // used by the TUI and CLI sinks).
+        let clean_history = crate::strip_transient_vision_blobs(history);
         self.store.save(&s, &clean_history)
     }
 }

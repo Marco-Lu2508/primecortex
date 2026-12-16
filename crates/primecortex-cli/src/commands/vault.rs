@@ -92,7 +92,7 @@ pub(crate) fn cmd_audit(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
-    if let Some(id_str) = &flags.otel {
+    if let Some(id_str) = &flags.cmd.otel {
         let id: SessionId = id_str
             .trim()
             .parse()
@@ -103,8 +103,8 @@ pub(crate) fn cmd_audit(args: &[String]) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&otel)?);
         return Ok(());
     }
-    let days = flags.days.unwrap_or(90).clamp(1, 365);
-    let limit = flags.limit.unwrap_or(100);
+    let days = flags.cmd.days.unwrap_or(90).clamp(1, 365);
+    let limit = flags.cmd.limit.unwrap_or(100);
     let since = chrono::Utc::now().timestamp() - days * 86_400;
     let rows = store
         .query_action_audit(since, limit)

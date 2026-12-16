@@ -167,30 +167,30 @@ pub(crate) fn run_lessons(
     store: &primecortex_memory::MemoryStore,
     flags: &Flags,
 ) -> anyhow::Result<()> {
-    if flags.force {
+    if flags.cmd.force {
         match store.prune_lessons() {
             Ok(removed) => println!("pruned {removed} lesson(s)"),
             Err(e) => println!("prune failed: {e}"),
         }
     }
-    let limit = flags.limit.unwrap_or(20).min(100);
-    let scope = flags.scope.as_deref();
+    let limit = flags.cmd.limit.unwrap_or(20).min(100);
+    let scope = flags.cmd.scope.as_deref();
     // T35: --prune-invalid deletes validator-failing rows
     // before listing (count printed / reported in JSON).
-    let pruned = if flags.prune_invalid {
+    let pruned = if flags.cmd.prune_invalid {
         let removed = store
             .prune_invalid_lessons()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if !flags.json {
+        if !flags.bench.json {
             println!("pruned {} invalid lesson(s)", removed.len());
         }
         removed
     } else {
         Vec::new()
     };
-    if flags.json {
+    if flags.bench.json {
         let mut value = lessons_value(store, scope, limit)?;
-        if flags.prune_invalid {
+        if flags.cmd.prune_invalid {
             value["pruned_invalid_count"] = serde_json::json!(pruned.len());
             let mut rows = Vec::new();
             for l in &pruned {

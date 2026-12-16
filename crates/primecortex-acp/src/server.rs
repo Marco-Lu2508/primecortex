@@ -719,6 +719,23 @@ impl AcpServer {
         let context_window_tokens = cfg.compaction.max_context_tokens;
         let cwd_str: String = cwd.into();
         let mut cfg = cfg;
+        // A10/D1 (T40-A): ACP must not run uncapped. Fill the
+        // documented defaults for any field the caller left unset —
+        // turn/session token budgets (2M/10M) and the per-call output
+        // cap (16384) — matching the CLI builders (`flags_agent_config`,
+        // T33). Explicit caller values (including a deliberate
+        // provider-default output cap is NOT expressible here: `None`
+        // means unset) are preserved; the CLI path passes already-
+        // resolved values through unchanged.
+        if cfg.budget.max_turn_tokens.is_none() {
+            cfg.budget.max_turn_tokens = Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS);
+        }
+        if cfg.budget.max_session_tokens.is_none() {
+            cfg.budget.max_session_tokens = Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS);
+        }
+        if cfg.max_output_tokens.is_none() {
+            cfg.max_output_tokens = Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS);
+        }
         if cfg.guardrails.rules.is_none()
             && let Ok(rules) = primecortex_core::PolicyRuleSet::load_default(
                 None,
@@ -5855,3 +5872,7 @@ mod tests {
         format!("{}", N.fetch_add(1, Ordering::Relaxed))
     }
 }
+
+#[cfg(test)]
+#[path = "server_budget_tests.rs"]
+mod budget_tests;

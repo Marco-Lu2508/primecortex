@@ -50,6 +50,7 @@ pub(crate) const ROUTING_FILE_NAME: &str = "routing.toml";
 /// doctor/error messages).
 pub(crate) fn routing_source(flags: &Flags) -> Option<PathBuf> {
     flags
+        .common
         .config
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_CONFIG").map(PathBuf::from))
@@ -68,7 +69,8 @@ pub(crate) fn routing_source(flags: &Flags) -> Option<PathBuf> {
 ///   role resolution fails (unknown provider/wire) → loud `Err`
 ///   naming the file. Never a silent fake.
 pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<RoutingConfig>> {
-    let named_explicit = flags.config.is_some() || env_nonempty("PRIMECORTEX_CONFIG").is_some();
+    let named_explicit =
+        flags.common.config.is_some() || env_nonempty("PRIMECORTEX_CONFIG").is_some();
     let Some(path) = routing_source(flags) else {
         return Ok(None);
     };
@@ -99,7 +101,7 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
     let _ = named_explicit;
     apply_env_overrides(&mut cfg);
     // --model override layers onto the worker provider route model.
-    if let Some(model) = &flags.model
+    if let Some(model) = &flags.common.model
         && let Ok(worker) = cfg.resolve(ModelRole::Worker)
         && let Some(route) = cfg.providers.get_mut(&worker.slug)
     {
@@ -115,7 +117,9 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
 /// smoke check into live paid calls, and a broken data-dir routing
 /// file never breaks `--fake`.
 pub(crate) fn fake_wins(flags: &Flags) -> bool {
-    flags.fake && flags.config.is_none() && env_nonempty("PRIMECORTEX_CONFIG").is_none()
+    flags.common.fake
+        && flags.common.config.is_none()
+        && env_nonempty("PRIMECORTEX_CONFIG").is_none()
 }
 
 /// Per-role `reasoning_effort` from the invocation's routing config
@@ -158,15 +162,15 @@ pub(crate) fn pick_provider_for_role(
             )
         });
     }
-    if !flags.fake
-        && let Some(cfg) = live_config(flags.model.as_deref())
+    if !flags.common.fake
+        && let Some(cfg) = live_config(flags.common.model.as_deref())
     {
         return Ok(live_provider(&cfg));
     }
-    if !flags.fake {
+    if !flags.common.fake {
         let dir = data_dir(flags);
         if let Ok(pcfg) = ProvidersConfig::load(&dir)
-            && let Some(r) = pcfg.resolve_active_any(flags.model.as_deref())
+            && let Some(r) = pcfg.resolve_active_any(flags.common.model.as_deref())
         {
             return Ok(primecortex_provider::catalog::build_provider_for_wire(
                 &r.id,
@@ -182,7 +186,7 @@ pub(crate) fn pick_provider_for_role(
 }
 
 pub(crate) fn provider_key_status_for(flags: &Flags) -> String {
-    if flags.fake {
+    if flags.common.fake {
         return "offline".to_owned();
     }
     if env_nonempty("PRIMECORTEX_API_KEY").is_some() {
@@ -190,7 +194,7 @@ pub(crate) fn provider_key_status_for(flags: &Flags) -> String {
     }
     let dir = data_dir(flags);
     if let Ok(pcfg) = ProvidersConfig::load(&dir)
-        && let Some(r) = pcfg.resolve_active_any(flags.model.as_deref())
+        && let Some(r) = pcfg.resolve_active_any(flags.common.model.as_deref())
     {
         if r.is_custom {
             return if r.api_key.is_empty() {
@@ -274,6 +278,7 @@ pub(crate) fn apply_env_overrides(cfg: &mut RoutingConfig) {
 /// (fallback chain ends at the worker route). `None` = disabled.
 pub(crate) fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
     let budget = flags
+        .agent
         .max_context_tokens
         .or_else(|| env_nonempty("PRIMECORTEX_MAX_CONTEXT_TOKENS").and_then(|v| v.parse().ok()))
         .unwrap_or(0);
@@ -281,13 +286,14 @@ pub(crate) fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Com
         return None;
     }
     let keep_recent = flags
+        .agent
         .keep_recent
         .or_else(|| env_nonempty("PRIMECORTEX_KEEP_RECENT").and_then(|v| v.parse().ok()))
         .unwrap_or(6);
     let cfg = match load_routing_config(flags) {
         Ok(Some(cfg)) if !fake_wins(flags) => cfg,
         Ok(Some(_)) => RoutingConfig::fake(),
-        Ok(None) if flags.fake => RoutingConfig::fake(),
+        Ok(None) if flags.common.fake => RoutingConfig::fake(),
         Ok(None) => RoutingConfig::default(),
         Err(e) => {
             eprintln!("primecortex: routing config error (compaction disabled): {e}");
@@ -342,7 +348,7 @@ pub(crate) fn pick_side_provider(flags: &Flags) -> Option<Arc<dyn Provider>> {
             return Some(provider);
         }
     }
-    if !flags.fake
+    if !flags.common.fake
         && let Some(cfg) = live_config(Some(&side_model))
     {
         return Some(live_provider(&cfg));
@@ -406,8 +412,11 @@ mod provider_tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("routing.toml"), "this is not [ valid toml").expect("broken");
         let flags = crate::cli::Flags {
-            fake: true,
-            data_dir: Some(dir.clone()),
+            common: crate::cli::CommonFlags {
+                fake: true,
+                data_dir: Some(dir.clone()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         assert!(super::fake_wins(&flags));

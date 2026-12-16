@@ -257,7 +257,8 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    let profile = if flags.profile.is_some() || env_nonempty("PRIMECORTEX_PROFILE").is_some() {
+    let profile = if flags.agent.profile.is_some() || env_nonempty("PRIMECORTEX_PROFILE").is_some()
+    {
         profile_or_exit2(&flags)
     } else {
         HarnessProfile::Smart
@@ -276,8 +277,8 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
             .filter(|h| !h.hooks.is_empty());
     let provider_for_factory = Arc::clone(&provider);
     let store_for_factory = Arc::clone(&store);
-    let approve_all_flag = flags.approve_all;
-    let deny_gated_flag = flags.deny_gated;
+    let approve_all_flag = flags.agent.approve_all;
+    let deny_gated_flag = flags.agent.deny_gated;
     // Live `/model` + `/reasoning` overrides: the factory reads these
     // per turn so slash commands take effect without a restart. The
     // provider is rebuilt when the model changes (key/base/slug from
@@ -295,7 +296,7 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     )));
     let overrides_for_factory = Arc::clone(&live_overrides);
     let reasoning_for_factory = reasoning.clone();
-    let fake_requested = flags.fake;
+    let fake_requested = flags.common.fake;
     let dir_for_factory = dir.clone();
     let compactor_for_factory = build_compactor(&flags);
     // Learning layer (one attach per TUI invocation; the factory

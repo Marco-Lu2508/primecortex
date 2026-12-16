@@ -228,7 +228,10 @@ impl SessionSink for TuiPersistSink {
         }
         session.updated_at = chrono::Utc::now().timestamp();
         session.state = primecortex_types::SessionState::Idle;
-        self.store.save(&session, history)
+        // E19: strip transient vision blobs before persisting
+        // (shared helper with the web/CLI sinks).
+        let clean = crate::strip_transient_vision_blobs(history);
+        self.store.save(&session, &clean)
     }
 }
 
@@ -1361,7 +1364,12 @@ impl TuiRuntime {
                 .iter()
                 .map(primecortex_core::estimate_message_tokens)
                 .sum();
-            let _ = store.save(&session, &compacted);
+            // E19: persist the blob-stripped form; the adopted
+            // in-memory history below keeps the live blobs for the
+            // next turn's vision promotion (the sink strips again
+            // on the next save).
+            let to_persist = crate::strip_transient_vision_blobs(&compacted);
+            let _ = store.save(&session, &to_persist);
             let saved = before_tokens.saturating_sub(after_tokens);
             let _ = tx.blocking_send(WorkerMsg::BlockingDone(BlockingOutcome {
                 notice: Some(format!(
@@ -2409,3 +2417,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[cfg(test)]
+#[path = "runtime_sink_tests.rs"]
+mod sink_tests;

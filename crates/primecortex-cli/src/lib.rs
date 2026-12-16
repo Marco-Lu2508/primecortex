@@ -27,9 +27,16 @@ pub mod integrations;
 /// Telegram surface (`primecortex telegram`): long-poll gateway with
 /// a mandatory chat-id allowlist, one agent turn per allowed message.
 pub mod telegram;
+/// Shared sink helper stripping transient base64 vision blobs
+/// before session histories are persisted (E19).
+pub mod transient_strip;
 /// Interactive terminal UI (`primecortex tui`): pure state machine,
 /// thin ratatui rendering, async runtime wiring. See `tui::state`.
 pub mod tui;
+pub use transient_strip::{strip_transient_vision_blobs, strip_vision_blob_from_value};
+/// Scheduler slot leases + persisted heartbeat anchor (F5):
+/// exactly-once firing of due slots across concurrent tickers.
+pub mod schedule_lease;
 /// Web surface (`primecortex web`): axum server with embedded UI,
 /// session/chat SSE API and `/v1/*` OpenAI-compatible endpoints.
 pub mod web;
@@ -1464,6 +1471,10 @@ pub async fn run_due_once(
         .due_jobs_since(since, now, cfg.interval, cfg.catch_up)
         .await
         .map_err(|e| anyhow::anyhow!("due_jobs: {e}"))?;
+    // F5: claim each due (job, slot) transactionally before firing
+    // so two tickers over one store fire a slot exactly once. No-op
+    // without a lease store (legacy direct-call behaviour).
+    let due = schedule_lease::claim_due_slots(cfg, due, now)?;
     fire_jobs(registry, cfg, due).await
 }
 
@@ -1711,6 +1722,14 @@ where
             Err(e) => eprintln!("schedule ticker: previous_tick load failed: {e}"),
         }
     }
+    // F5: resume the heartbeat wake interval from the persisted
+    // anchor so a restart does not fire an immediate extra wake.
+    if cfg.heartbeat_last.is_none()
+        && let Some(store) = &cfg.previous_tick_store
+        && let Ok(Some(t)) = store.heartbeat_last()
+    {
+        cfg.heartbeat_last = Some(t);
+    }
     let interval = cfg.interval;
     let mut ticker = tokio::time::interval(interval);
     // Fire immediately on start (first tick), then every interval.
@@ -1727,8 +1746,8 @@ where
                 // Heartbeat first (wake-up semantics): fire when due,
                 // then advance the anchor so the next wake is one
                 // interval later — never burst-fire missed wakes.
-                match fire_heartbeat_if_due(&cfg, now).await {
-                    Ok(Some(fired_hb)) => {
+                match schedule_lease::fire_heartbeat_claimed(&cfg, now).await {
+                    Ok((Some(fired_hb), _)) => {
                         println!(
                             "heartbeat {} [{}]: {}",
                             fired_hb.heartbeat_id,
@@ -1737,7 +1756,12 @@ where
                         );
                         cfg.heartbeat_last = Some(now);
                     }
-                    Ok(None) => {}
+                    // Lost the wake-slot claim: adopt the persisted
+                    // anchor the winning ticker wrote (F5).
+                    Ok((None, Some(adopted))) => {
+                        cfg.heartbeat_last = Some(adopted);
+                    }
+                    Ok((None, None)) => {}
                     Err(e) => eprintln!("schedule ticker: heartbeat failed: {e}"),
                 }
                 match run_due_once(&registry, &cfg, now).await {

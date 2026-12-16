@@ -22,7 +22,10 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
     let workdir = cwd(&flags);
     let token = primecortex_cli::web::web_token_from_env();
-    let mut web_cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+    let mut web_cfg = with_self_refine(
+        agent_config(flags.agent.reasoning.as_deref()),
+        flags.agent.self_refine,
+    );
     attach_learning(
         &mut web_cfg,
         &flags,
@@ -67,21 +70,23 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_subagents_manager(Arc::clone(&subagents_mgr))
         .with_inbox(Arc::clone(&inbox_store))
         .with_team_sync(Arc::clone(&team_sync_store))
-        .with_fake_locked(flags.fake),
+        .with_fake_locked(flags.common.fake),
     );
     let assistants: Arc<primecortex_orchestrate::AssistantStore> = Arc::new(
         primecortex_orchestrate::open_assistant_store(&dir)
             .map_err(|e| anyhow::anyhow!("open assistants store: {e}"))?,
     );
     let depth = flags
+        .agent
         .delegation_depth
         .unwrap_or_else(primecortex_cli::web::delegation_depth_from_env);
     let skills_root = skills_dir(&dir);
     let _ = primecortex_skills::SkillRegistry::seed_builtin_skills(&skills_root);
     let auth_mgr = Arc::new(primecortex_cli::web::auth::AuthManager::from_env());
     let has_auth = token.is_some() || auth_mgr.is_auth_required(None);
-    let port = flags.port.unwrap_or(8765);
+    let port = flags.web.port.unwrap_or(8765);
     let host = flags
+        .web
         .host
         .clone()
         .unwrap_or_else(|| primecortex_cli::web::web_default_bind().to_owned());
@@ -92,7 +97,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     // expose the agent (PTY terminal, provider keys, MCP installs)
     // to the network. Refuse to start (exit 2) unless the operator
     // passes the explicit --insecure-no-auth override.
-    let insecure_no_auth = flags.insecure_no_auth;
+    let insecure_no_auth = flags.web.insecure_no_auth;
     if !addr.ip().is_loopback() && !has_auth && !insecure_no_auth {
         eprintln!(
             "REFUSED: primecortex web would bind {addr} (not loopback) with no authentication \

@@ -160,7 +160,12 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
                 value.parse::<i64>().map_err(|_| bad("an integer"))?;
             }
             "--score" | "--eval-score" => {
-                value.parse::<f32>().map_err(|_| bad("a number"))?;
+                // Finite only: NaN/inf parse as f32 but every
+                // comparison against them is false (C12 audit).
+                let parsed: f32 = value.parse().map_err(|_| bad("a number"))?;
+                if !parsed.is_finite() {
+                    return Err(bad("a finite number"));
+                }
             }
             "--budget-usd" | "--price-input-per-1m" | "--price-output-per-1m" => {
                 // Money values must be finite and non-negative: `NaN`
@@ -257,14 +262,14 @@ pub(crate) fn positional_bounds(command: &str) -> Option<(usize, usize)> {
     })
 }
 
-/// Validate `flags.positional` against [`positional_bounds`].
+/// Validate `flags.common.positional` against [`positional_bounds`].
 /// On mismatch the error names the command and carries its usage
 /// line (when [`super::usage::usage_for_command`] has one).
 pub(crate) fn validate_positional_count(command: &str, flags: &Flags) -> anyhow::Result<()> {
     let Some((min, max)) = positional_bounds(command) else {
         return Ok(());
     };
-    let got = flags.positional.len();
+    let got = flags.common.positional.len();
     if got < min || got > max {
         let expected = if min == max {
             format!("exactly {min}")
@@ -368,9 +373,9 @@ mod strict_parse_tests {
     #[test]
     fn prune_invalid_flag_parses() {
         let flags = parse_flags_inner(&args(&["lessons", "--prune-invalid"])).expect("parse");
-        assert!(flags.prune_invalid);
+        assert!(flags.cmd.prune_invalid);
         let flags = parse_flags_inner(&args(&["lessons"])).expect("parse");
-        assert!(!flags.prune_invalid);
+        assert!(!flags.cmd.prune_invalid);
     }
 
     #[test]
@@ -404,8 +409,20 @@ mod strict_parse_tests {
         }
         let f = parse_flags_inner(&args(&["--seed", "42", "--budget-usd", "1.5"]))
             .expect("valid seed+budget");
-        assert_eq!(f.seed, Some(42));
-        assert_eq!(f.budget_usd, Some(1.5));
+        assert_eq!(f.bench.seed, Some(42));
+        assert_eq!(f.bench.budget_usd, Some(1.5));
+    }
+
+    #[test]
+    fn score_values_must_be_finite() {
+        // C12 audit (T40-A): `--score nan` parses as f32 but every
+        // comparison against it is false; reject like the money flags.
+        for bad_value in ["nan", "inf", "-inf"] {
+            let err = parse_flags_inner(&args(&["--score", bad_value])).expect_err("score junk");
+            assert!(err.to_string().contains("--score"), "{err}");
+        }
+        let f = parse_flags_inner(&args(&["--score", "0.5"])).expect("valid score");
+        assert_eq!(f.cmd.score, Some(0.5));
     }
 
     #[test]
@@ -432,28 +449,31 @@ mod strict_parse_tests {
     #[test]
     fn valid_invocations_still_parse() {
         let f = parse_flags_inner(&args(&["--acp"])).expect("serve --acp");
-        assert!(f.acp);
+        assert!(f.common.acp);
         let f = parse_flags_inner(&args(&["--fake", "say ready"])).expect("run fake");
-        assert!(f.fake);
+        assert!(f.common.fake);
         // --approval takes a value in both spellings (bench harness).
         let approval = parse_flags_inner(&args(&["--approval", "deny"])).expect("approval deny");
-        assert_eq!(approval.approval.as_deref(), Some("deny"));
+        assert_eq!(approval.bench.approval.as_deref(), Some("deny"));
         let approval = parse_flags_inner(&args(&["--approval=auto"])).expect("approval=auto");
-        assert_eq!(approval.approval.as_deref(), Some("auto"));
+        assert_eq!(approval.bench.approval.as_deref(), Some("auto"));
         assert!(parse_flags_inner(&args(&["--approval"])).is_err());
-        assert_eq!(f.positional, vec!["say ready".to_owned()]);
+        assert_eq!(f.common.positional, vec!["say ready".to_owned()]);
         let f = parse_flags_inner(&args(&["--port=8765", "--host", "127.0.0.1"])).expect("web");
-        assert_eq!(f.port, Some(8765));
+        assert_eq!(f.web.port, Some(8765));
         let f = parse_flags_inner(&args(&["--", "--help"])).expect("separator");
-        assert_eq!(f.positional, vec!["--help".to_owned()]);
+        assert_eq!(f.common.positional, vec!["--help".to_owned()]);
         let f = parse_flags_inner(&args(&["--allow-any-sender"])).expect("any sender");
-        assert!(f.allow_any_sender);
+        assert!(f.web.allow_any_sender);
         // Legacy `daemon start --heartbeat "id|prompt|secs"` routes
         // to daemon_heartbeats; numeric stays the interval.
         let f = parse_flags_inner(&args(&["--heartbeat", "probe|ping|3600"])).expect("legacy hb");
-        assert_eq!(f.daemon_heartbeats, vec!["probe|ping|3600".to_owned()]);
-        assert_eq!(f.heartbeat, None);
+        assert_eq!(
+            f.schedule.daemon_heartbeats,
+            vec!["probe|ping|3600".to_owned()]
+        );
+        assert_eq!(f.schedule.heartbeat, None);
         let f = parse_flags_inner(&args(&["--heartbeat", "30"])).expect("numeric hb");
-        assert_eq!(f.heartbeat, Some(30));
+        assert_eq!(f.schedule.heartbeat, Some(30));
     }
 }

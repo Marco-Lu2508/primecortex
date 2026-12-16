@@ -20,21 +20,21 @@ use super::*;
 /// `serve-fixtures`).
 pub(crate) fn cmd_bench_serve_fixtures(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
-    if flags.help {
+    if flags.common.help {
         println!(
             "usage: bench serve-fixtures --bank DIR --task ID [--port N] [--seed N]   \
              (serve one bank task's site/ on 127.0.0.1; prints url=…; stop with Ctrl-C)"
         );
         return Ok(());
     }
-    if !flags.positional.is_empty() {
+    if !flags.common.positional.is_empty() {
         exit2(&format!(
             "bench serve-fixtures: unexpected positional {:?} (usage: bench serve-fixtures \
              --bank DIR --task ID [--port N] [--seed N])",
-            flags.positional
+            flags.common.positional
         ));
     }
-    let Some(task_id) = flags.task.clone() else {
+    let Some(task_id) = flags.bench.task.clone() else {
         exit2("bench serve-fixtures: --task ID is required");
     };
     let bank_path = bank_dir(&flags);
@@ -42,8 +42,8 @@ pub(crate) fn cmd_bench_serve_fixtures(args: &[String]) -> anyhow::Result<()> {
         Ok(b) => b,
         Err(e) => exit2(&e),
     };
-    let port = flags.port.unwrap_or(0);
-    let seed = flags.seed.unwrap_or(0);
+    let port = flags.web.port.unwrap_or(0);
+    let seed = flags.bench.seed.unwrap_or(0);
     let (_server, url) = match primecortex_eval::serve_task_fixtures(&bank, &task_id, port, seed) {
         Ok(pair) => pair,
         Err(e) => exit2(&e),

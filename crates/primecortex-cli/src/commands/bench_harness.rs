@@ -18,7 +18,7 @@ pub(crate) fn exit2(msg: &str) -> ! {
 }
 
 pub(crate) fn bank_dir(flags: &Flags) -> PathBuf {
-    if let Some(b) = &flags.bank {
+    if let Some(b) = &flags.bench.bank {
         return PathBuf::from(b);
     }
     PathBuf::from(cwd(flags)).join("bench").join("taskbank")
@@ -89,19 +89,20 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let bank_path = bank_dir(&flags);
     let out_dir: PathBuf = flags
+        .cmd
         .out
         .as_ref()
         .map(PathBuf::from)
         .unwrap_or_else(|| bank_path.join("results"));
-    if flags.positional.first().map(String::as_str) == Some("report") {
+    if flags.common.positional.first().map(String::as_str) == Some("report") {
         let rows = read_results_dir(&out_dir)?;
         print!("{}", primecortex_eval::render_report(&rows));
         return Ok(());
     }
-    if !flags.positional.is_empty() {
+    if !flags.common.positional.is_empty() {
         exit2(&format!(
             "bench harness: unexpected positional {:?} (usage: bench harness [report] [--bank DIR] [--out DIR] [--fake|--live --i-understand-cost --runs N [--budget-usd USD] [--spend-file PATH]] [--approval auto|deny] [--profile rich|smart|minimal|bash-only|plan] [--model M] [--provider P] [--learning])",
-            flags.positional
+            flags.common.positional
         ));
     }
     let bank = match primecortex_eval::load_bank(&bank_path) {
@@ -111,10 +112,10 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     // --learning (T30): run only the family tasks, persist vs
     // fresh arms, one pass per instance (runs are meaningless
     // there — instance order IS the repetition axis).
-    let learning = flags.learning;
+    let learning = flags.agent.learning;
     let family_task_count = bank.tasks.iter().filter(|t| !t.family.is_empty()).count();
     if learning {
-        if flags.runs.is_some_and(|r| r > 1) {
+        if flags.bench.runs.is_some_and(|r| r > 1) {
             exit2(
                 "--learning runs each family instance once per arm; --runs > 1 is not supported with --learning",
             );
@@ -131,12 +132,12 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         bank.tasks.len()
     };
     let scoped_arms = if learning { 2 } else { 1 };
-    let runs = flags.runs.unwrap_or(1);
+    let runs = flags.bench.runs.unwrap_or(1);
     if runs == 0 {
         exit2("--runs must be at least 1");
     }
     // --approval auto|deny (default auto): validated before any run.
-    let approval = match flags.approval.as_deref() {
+    let approval = match flags.bench.approval.as_deref() {
         None => primecortex_eval::ApprovalPolicy::Auto,
         Some(raw) => match primecortex_eval::ApprovalPolicy::parse(raw) {
             Some(policy) => policy,
@@ -151,6 +152,7 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     // Every row note stamps `profile=<name>`.
     let profile = profile_or_exit2(&flags);
     let spend_file: PathBuf = flags
+        .bench
         .spend_file
         .as_ref()
         .map(PathBuf::from)
@@ -160,22 +162,26 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         Err(e) => exit2(&e),
     };
     let summary = primecortex_eval::summarise_spend(&spend_rows);
-    let cap = flags.budget_usd.or_else(primecortex_eval::budget_cap_usd);
+    let cap = flags
+        .bench
+        .budget_usd
+        .or_else(primecortex_eval::budget_cap_usd);
     let model_label = flags
+        .common
         .model
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))
         .unwrap_or_else(|| "unknown".to_owned());
     let mode = match primecortex_eval::resolve_mode(
-        flags.fake,
-        flags.live,
-        flags.i_understand_cost,
+        flags.common.fake,
+        flags.bench.live,
+        flags.bench.i_understand_cost,
         scoped_task_count,
         scoped_arms,
         runs,
         &model_label,
-        flags.price_input_per_1m,
-        flags.price_output_per_1m,
+        flags.bench.price_input_per_1m,
+        flags.bench.price_output_per_1m,
         summary.spent_usd,
         summary.unknown_rows,
         cap,
@@ -198,8 +204,8 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
             // CLI provider builder.
             let prices = primecortex_eval::effective_prices(
                 &model_label,
-                flags.price_input_per_1m,
-                flags.price_output_per_1m,
+                flags.bench.price_input_per_1m,
+                flags.bench.price_output_per_1m,
             );
             println!(
                 "{}",
@@ -230,7 +236,7 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         seed_base: 0,
         runs,
         prices,
-        model: flags.model.clone(),
+        model: flags.common.model.clone(),
         approval,
         profile,
         data_dir: None,

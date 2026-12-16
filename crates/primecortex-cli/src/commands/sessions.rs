@@ -21,7 +21,7 @@ pub(crate) fn parse_optional_session_id(text: Option<&str>) -> anyhow::Result<Op
 /// (CLI-11): absent → `None`; present-but-unparseable → usage error
 /// exit 2 naming the bad id.
 pub(crate) fn positional_session_id_or_usage(flags: &Flags, command: &str) -> Option<SessionId> {
-    match parse_optional_session_id(flags.positional.first().map(String::as_str)) {
+    match parse_optional_session_id(flags.common.positional.first().map(String::as_str)) {
         Ok(id) => id,
         Err(e) => exit_usage(&format!(
             "{command}: {e} (pass a session id from `sessions list`, or no positional argument)"
@@ -33,7 +33,7 @@ pub(crate) fn positional_session_id_or_usage(flags: &Flags, command: &str) -> Op
 /// missing or unparseable → usage error exit 2 (one convention for
 /// every argument error).
 pub(crate) fn required_session_id(flags: &Flags, usage: &str) -> SessionId {
-    let Some(text) = flags.positional.first() else {
+    let Some(text) = flags.common.positional.first() else {
         exit_usage(usage);
     };
     match parse_session_id(text) {
@@ -169,7 +169,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
         "fork" => {
             let id = required_session_id(&flags, "usage: sessions fork <id> [--at N]");
             let (child, copied) = store
-                .fork(id, flags.at)
+                .fork(id, flags.cmd.at)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("forked {id} -> {} ({} messages)", child.id, copied.len());
             Ok(())
@@ -179,7 +179,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
                 &flags,
                 "usage: sessions export <id> [--format md|jsonl|transcript-json]",
             );
-            let fmt = flags.format.as_deref().unwrap_or("md");
+            let fmt = flags.common.format.as_deref().unwrap_or("md");
             let (session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             let text = match fmt {
                 "md" | "markdown" => render_markdown(&session, &messages),
@@ -197,7 +197,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "grep" => {
-            let query = flags.positional.join(" ");
+            let query = flags.common.positional.join(" ");
             if query.trim().is_empty() {
                 eprintln!(
                     "usage: sessions grep \"<query>\" [--limit N] [--role user|assistant|system|tool]"
@@ -222,7 +222,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
                     Some(vec![role])
                 }
             };
-            let limit = flags.limit.unwrap_or(50);
+            let limit = flags.cmd.limit.unwrap_or(50);
             // FTS5 first (BM25-ranked, `[…]`-highlighted snippets). The
             // substring scan below is only a fallback for when FTS
             // yields nothing (empty FTS table / no FTS hits, e.g.
@@ -321,7 +321,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             // Load first so an unknown session is a loud NotFound,
             // not an empty-looking ledger.
             store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let limit = flags.limit.unwrap_or(200);
+            let limit = flags.cmd.limit.unwrap_or(200);
             let entries = store
                 .ledger_entries(id, limit)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -372,7 +372,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
         "replay" => {
             let id = required_session_id(&flags, "usage: sessions replay <id> [--limit N]");
             let (_session, messages) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let limit = flags.limit.unwrap_or(1000);
+            let limit = flags.cmd.limit.unwrap_or(1000);
             let entries = store
                 .ledger_entries(id, limit)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;

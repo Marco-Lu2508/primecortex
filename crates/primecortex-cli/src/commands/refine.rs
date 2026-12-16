@@ -132,9 +132,10 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         }));
     }
     let focus = flags
+        .cmd
         .focus
         .clone()
-        .unwrap_or_else(|| flags.positional.join(" "));
+        .unwrap_or_else(|| flags.common.positional.join(" "));
     let focusarg = if focus.trim().is_empty() {
         None
     } else {

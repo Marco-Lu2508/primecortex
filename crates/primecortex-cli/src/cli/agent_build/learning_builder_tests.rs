@@ -70,7 +70,10 @@ fn attach_learning_env_and_wiring_serial() {
     attach_learning(
         &mut cfg_flag,
         &Flags {
-            learning: true,
+            agent: AgentFlags {
+                learning: true,
+                ..Default::default()
+            },
             ..Flags::default()
         },
         &sessions0,
@@ -103,7 +106,10 @@ fn attach_learning_env_and_wiring_serial() {
     .expect("write skill");
     let mut cfg = primecortex_core::AgentConfig::default();
     let flags = Flags {
-        page_budget: Some(321),
+        agent: AgentFlags {
+            page_budget: Some(321),
+            ..Default::default()
+        },
         ..Flags::default()
     };
     attach_learning(
@@ -273,24 +279,27 @@ fn parse_flags_accepts_profile_forms() {
         "hi".to_owned(),
     ])
     .expect("parse spaced");
-    assert_eq!(spaced.profile.as_deref(), Some("minimal"));
+    assert_eq!(spaced.agent.profile.as_deref(), Some("minimal"));
 
     let equals =
         parse_flags(&["--profile=bash-only".to_owned(), "hi".to_owned()]).expect("parse equals");
-    assert_eq!(equals.profile.as_deref(), Some("bash-only"));
+    assert_eq!(equals.agent.profile.as_deref(), Some("bash-only"));
 
     // Unknown VALUES parse (raw storage); validation is the
     // command's job (exit 2 / unsupported text), never a parser
     // bail or panic — this is the stable eval-facing contract.
     let bogus = parse_flags(&["--profile".to_owned(), "bogus".to_owned()])
         .expect("bogus value still parses");
-    assert_eq!(bogus.profile.as_deref(), Some("bogus"));
-    assert!(resolve_profile_from(bogus.profile.as_deref(), None).is_err());
+    assert_eq!(bogus.agent.profile.as_deref(), Some("bogus"));
+    assert!(resolve_profile_from(bogus.agent.profile.as_deref(), None).is_err());
 
     // flags_agent_config carries the resolved profile (env-free
     // here because the flag is explicit).
     let cfg = flags_agent_config(&Flags {
-        profile: Some("minimal".to_owned()),
+        agent: AgentFlags {
+            profile: Some("minimal".to_owned()),
+            ..Default::default()
+        },
         ..Flags::default()
     });
     assert_eq!(cfg.profile, HarnessProfile::Minimal);
@@ -356,7 +365,7 @@ fn max_output_tokens_precedence_flag_env_config_default() {
     // Flag parses in both forms.
     let flags =
         parse_flags(&["--max-output-tokens".to_owned(), "512".to_owned()]).expect("space form");
-    assert_eq!(flags.max_output_tokens, Some(512));
+    assert_eq!(flags.agent.max_output_tokens, Some(512));
     let flags = parse_flags(&["--max-output-tokens=768".to_owned()]).expect("equals form");
-    assert_eq!(flags.max_output_tokens, Some(768));
+    assert_eq!(flags.agent.max_output_tokens, Some(768));
 }

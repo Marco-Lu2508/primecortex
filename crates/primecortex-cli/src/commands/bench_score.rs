@@ -16,7 +16,7 @@ use super::*;
 /// `primecortex bench score [...]` (args after `score`).
 pub(crate) fn cmd_bench_score(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
-    if flags.help {
+    if flags.common.help {
         println!(
             "usage: bench score --bank DIR --task ID --workspace DIR [--seed N] \
              [--tools a,b,c] [--json]   \
@@ -24,17 +24,17 @@ pub(crate) fn cmd_bench_score(args: &[String]) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if !flags.positional.is_empty() {
+    if !flags.common.positional.is_empty() {
         exit2(&format!(
             "bench score: unexpected positional {:?} (usage: bench score --bank DIR \
              --task ID --workspace DIR [--seed N] [--tools a,b,c] [--json])",
-            flags.positional
+            flags.common.positional
         ));
     }
-    let Some(task_id) = flags.task.clone() else {
+    let Some(task_id) = flags.bench.task.clone() else {
         exit2("bench score: --task ID is required");
     };
-    let Some(workspace) = flags.workspace.clone() else {
+    let Some(workspace) = flags.bench.workspace.clone() else {
         exit2("bench score: --workspace DIR is required");
     };
     let bank_path = bank_dir(&flags);
@@ -43,6 +43,7 @@ pub(crate) fn cmd_bench_score(args: &[String]) -> anyhow::Result<()> {
         Err(e) => exit2(&e),
     };
     let tools_raw: Vec<String> = flags
+        .bench
         .tools
         .as_deref()
         .map(|t| {
@@ -57,13 +58,13 @@ pub(crate) fn cmd_bench_score(args: &[String]) -> anyhow::Result<()> {
         &bank,
         &task_id,
         &PathBuf::from(&workspace),
-        flags.seed.unwrap_or(0),
+        flags.bench.seed.unwrap_or(0),
         &tools_raw,
     ) {
         Ok(r) => r,
         Err(e) => exit2(&e),
     };
-    if flags.json {
+    if flags.bench.json {
         println!(
             "{}",
             serde_json::to_string(&report)

@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 pub mod agent_build;
 pub mod flags;
+pub mod flags_groups;
 pub mod flags_strict;
 pub mod provider;
 pub mod usage;
@@ -38,5 +39,6 @@ mod flags_table_tests;
 
 pub(crate) use agent_build::*;
 pub(crate) use flags::*;
+pub(crate) use flags_groups::*;
 pub(crate) use provider::*;
 pub(crate) use usage::USAGE;

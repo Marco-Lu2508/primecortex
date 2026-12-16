@@ -9,7 +9,7 @@ use super::*;
 pub(crate) async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let profile = profile_or_exit2(&flags);
-    if flags.positional.is_empty() {
+    if flags.common.positional.is_empty() {
         eprintln!(
             "usage: primecortex wave \"<prompt>\" [--agents N] [--cwd DIR] [--data-dir DIR] [--fake] | wave <label=goal> [...] [--harness]"
         );
@@ -18,16 +18,16 @@ pub(crate) async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
     // Labelled form (`wave a=<goal> b=<goal>`, sandbox/messaging path) is
     // selected by `--harness` or by every positional being a non-empty
     // `label=goal` spec; otherwise the one-prompt/`--agents N` form runs.
-    let labelled = !flags.positional.is_empty()
-        && flags.positional.iter().all(|spec| {
+    let labelled = !flags.common.positional.is_empty()
+        && flags.common.positional.iter().all(|spec| {
             spec.split_once('=')
                 .is_some_and(|(label, goal)| !label.trim().is_empty() && !goal.trim().is_empty())
         });
-    if flags.harness || (labelled && flags.agents.is_none()) {
+    if flags.schedule.harness || (labelled && flags.schedule.agents.is_none()) {
         return cmd_wave_spawned(args).await;
     }
-    let prompt = flags.positional.join(" ");
-    let agents = flags.agents.unwrap_or(2).clamp(1, 64);
+    let prompt = flags.common.positional.join(" ");
+    let agents = flags.schedule.agents.unwrap_or(2).clamp(1, 64);
     let dir = data_dir(&flags);
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
@@ -108,14 +108,14 @@ pub(crate) fn wave_all_ok(outcomes: &[primecortex_orchestrate::ChildOutcome]) ->
 pub(crate) async fn cmd_wave_spawned(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let profile = profile_or_exit2(&flags);
-    if flags.positional.is_empty() {
+    if flags.common.positional.is_empty() {
         eprintln!(
             "usage: primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR] [--cwd DIR]"
         );
         std::process::exit(2);
     }
     let mut tasks = Vec::new();
-    for (i, spec) in flags.positional.iter().enumerate() {
+    for (i, spec) in flags.common.positional.iter().enumerate() {
         match spec.split_once('=') {
             Some((label, goal)) if !label.trim().is_empty() && !goal.trim().is_empty() => {
                 tasks.push(primecortex_orchestrate::ChildTask {

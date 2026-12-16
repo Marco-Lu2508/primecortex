@@ -122,9 +122,15 @@ async fn central_build_agent_inner_write_runs_through_the_gate() {
     // profile keeps codemode.execute visible regardless of any
     // host PRIMECORTEX_PROFILE).
     let flags = crate::cli::Flags {
-        approve_all: true,
-        profile: Some("rich".to_owned()),
-        data_dir: Some(dir.clone()),
+        agent: crate::cli::AgentFlags {
+            approve_all: true,
+            profile: Some("rich".to_owned()),
+            ..Default::default()
+        },
+        common: crate::cli::CommonFlags {
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let agent = build_agent(

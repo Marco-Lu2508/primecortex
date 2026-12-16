@@ -52,7 +52,7 @@ pub(crate) async fn cmd_eval_bench_screen(
 
     // Provider: --fake stays fake; otherwise the existing
     // pick_provider path builds the live provider, like the pilot.
-    let provider: Arc<dyn Provider> = if flags.fake {
+    let provider: Arc<dyn Provider> = if flags.common.fake {
         Arc::new(FakeProvider::text_only("ready"))
     } else {
         pick_provider_for_role(&flags, flags_role(&flags))?
@@ -455,14 +455,14 @@ pub(crate) async fn cmd_eval_legacy(args: &[String]) -> anyhow::Result<()> {
     // and exits 2 — no panic, no silent rich fallback.
     let profile = profile_or_exit2(&flags);
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-    let mut cfg = agent_config(flags.reasoning.as_deref());
+    let mut cfg = agent_config(flags.agent.reasoning.as_deref());
     cfg.profile = profile;
     // Eval stays bit-stable by default; the learning layer
     // joins only when learning is explicitly enabled (T9 opt-in)
     // AND a paging budget is set (scores must not depend on run
     // history).
     if learning_enabled(&flags)
-        && let Some(budget) = flags.page_budget.filter(|b| *b > 0).or_else(|| {
+        && let Some(budget) = flags.agent.page_budget.filter(|b| *b > 0).or_else(|| {
             env_nonempty("PRIMECORTEX_PAGE_BUDGET")
                 .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
         })
@@ -523,7 +523,7 @@ pub(crate) async fn cmd_eval_legacy(args: &[String]) -> anyhow::Result<()> {
 // --probe-only reports the probe alone and always exits 0).
 pub(crate) async fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
-    if flags.probe_only {
+    if flags.bench.probe_only {
         for harness in primecortex_eval::ExternalHarness::known() {
             match harness.probe() {
                 Some(path) => {
@@ -573,7 +573,7 @@ pub(crate) async fn cmd_bench(args: &[String]) -> anyhow::Result<()> {
     println!(
         "kind: contract (fake-provider scenarios — harness mechanics only, not model quality)"
     );
-    if flags.external {
+    if flags.bench.external {
         for harness in primecortex_eval::ExternalHarness::known() {
             match harness.probe() {
                 Some(path) => {

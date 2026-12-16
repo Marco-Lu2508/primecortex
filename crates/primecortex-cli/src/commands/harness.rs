@@ -81,7 +81,7 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let Some(kind_text) = flags.positional.first().cloned() else {
+            let Some(kind_text) = flags.common.positional.first().cloned() else {
                 exit_usage(
                     "usage: harness show <prompt_notes|memory|skills|subagents|base_prompt> [key]",
                 );
@@ -100,7 +100,7 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let Some(key) = flags.positional.get(1).cloned() else {
+            let Some(key) = flags.common.positional.get(1).cloned() else {
                 exit_usage(&format!("usage: harness show {kind_text} <key>"));
             };
             match harness
@@ -118,7 +118,7 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "rollback" => {
-            let Some(id) = flags.positional.first().cloned() else {
+            let Some(id) = flags.common.positional.first().cloned() else {
                 exit_usage("usage: harness rollback <audit-id>");
             };
             let entry = harness

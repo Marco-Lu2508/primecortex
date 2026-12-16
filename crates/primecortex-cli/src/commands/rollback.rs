@@ -14,13 +14,13 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
     // CLI-25: `--latest` restores the newest checkpoint — a positional
     // alongside it is ambiguous (it used to be silently ignored), and
     // more than one positional is never meaningful here.
-    if flags.latest && !flags.positional.is_empty() {
+    if flags.cmd.latest && !flags.common.positional.is_empty() {
         exit_usage(
             "usage: primecortex rollback [--session ID] [--latest] [--cwd DIR] \
              (a positional checkpoint id cannot be combined with --latest)",
         );
     }
-    if flags.positional.len() > 1 {
+    if flags.common.positional.len() > 1 {
         exit_usage(
             "usage: primecortex rollback [--session ID] [--latest|<checkpoint-id>] [--cwd DIR]",
         );
@@ -29,9 +29,9 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
     // id, resolved across sessions (the advertised
     // `[--latest|<checkpoint-id>]` form). Only when no checkpoint
     // matches does it fall back to the historical session-list form.
-    if flags.session.is_none() && !flags.latest && flags.positional.len() == 1 {
+    if flags.cmd.session.is_none() && !flags.cmd.latest && flags.common.positional.len() == 1 {
         let root = Path::new(&cwd).join(primecortex_core::CHECKPOINT_ROOT);
-        if let Some((session, id)) = find_checkpoint(&store, &root, &flags.positional[0]) {
+        if let Some((session, id)) = find_checkpoint(&store, &root, &flags.common.positional[0]) {
             let m = store
                 .restore(&session, &id)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -43,12 +43,16 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    let session_id = flags
-        .session
-        .clone()
-        .or_else(|| flags.positional.first().filter(|_| !flags.latest).cloned());
+    let session_id = flags.cmd.session.clone().or_else(|| {
+        flags
+            .common
+            .positional
+            .first()
+            .filter(|_| !flags.cmd.latest)
+            .cloned()
+    });
     // `--latest` without a session: newest checkpoint across sessions.
-    if flags.latest && flags.session.is_none() {
+    if flags.cmd.latest && flags.cmd.session.is_none() {
         let root = Path::new(&cwd).join(primecortex_core::CHECKPOINT_ROOT);
         let newest = newest_checkpoint(&store, &root);
         return match newest {
@@ -99,7 +103,7 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
         }
         return Ok(());
     };
-    let id = if flags.latest {
+    let id = if flags.cmd.latest {
         store
             .latest(&session)
             .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -107,6 +111,7 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no checkpoints for session {session}"))?
     } else {
         flags
+            .common
             .positional
             .iter()
             .find(|p| **p != session)

@@ -112,12 +112,14 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
     let base = env_nonempty("PRIMECORTEX_BASE_URL")
         .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_owned());
     let model = flags
+        .common
         .model
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))
         .unwrap_or_else(|| "anthropic/claude-sonnet-4".to_owned());
     let slug = env_nonempty("PRIMECORTEX_PROVIDER").unwrap_or_else(|| "openrouter".to_owned());
     let reasoning = flags
+        .agent
         .reasoning
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_REASONING"))
@@ -167,6 +169,7 @@ pub(crate) async fn cmd_doctor(args: &[String], online: bool) -> anyhow::Result<
         }
     }
     let compaction_budget = flags
+        .agent
         .max_context_tokens
         .or_else(|| env_nonempty("PRIMECORTEX_MAX_CONTEXT_TOKENS").and_then(|v| v.parse().ok()))
         .unwrap_or(0);
@@ -334,12 +337,16 @@ pub(crate) async fn cmd_voice(args: &[String]) -> anyhow::Result<()> {
             // `primecortex voice speak "<text>" [--out PATH] [--cwd DIR]`
             let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
             let flags = parse_flags(rest)?;
-            let text = flags.positional.join(" ");
+            let text = flags.common.positional.join(" ");
             if text.trim().is_empty() {
                 eprintln!("usage: primecortex voice speak \"<text>\" [--out PATH] [--cwd DIR]");
                 std::process::exit(2);
             }
-            let output_path = flags.out.clone().unwrap_or_else(|| "speak.wav".to_owned());
+            let output_path = flags
+                .cmd
+                .out
+                .clone()
+                .unwrap_or_else(|| "speak.wav".to_owned());
             let workdir = cwd(&flags);
             let tool = VoiceSpeakTool::new();
             let ctx = ToolContext {
