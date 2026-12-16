@@ -7,6 +7,13 @@ use super::api::{SessionStore, T_REFLECTIONS, counters_tx, db_err, put_counters_
 use super::state::StoredReflection;
 
 impl SessionStore {
+    /// Total number of stored reflections across all sessions
+    /// (T32 honest bench counter; scans the reflections table).
+    pub fn count_reflections(&self) -> Result<usize> {
+        let rows = self.db.scan_prefix(T_REFLECTIONS, b"").map_err(db_err)?;
+        Ok(rows.len())
+    }
+
     /// Persist one reflection (Reflexion buffer). The id is assigned
     /// from the counters row inside the same transaction.
     pub fn add_reflection(&self, reflection: &crate::reflect::Reflection) -> Result<i64> {

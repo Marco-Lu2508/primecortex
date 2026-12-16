@@ -115,6 +115,7 @@ pub(super) async fn run_learning_after_turn(
     lesson_store_mode: LessonStoreMode,
     costly_success_p50_override: Option<usize>,
     tool_defs_mutates: std::collections::HashMap<String, bool>,
+    structure: crate::agent::lessons::discovered::TurnStructure,
 ) {
     if signal.cancelled {
         return;
@@ -262,6 +263,30 @@ pub(super) async fn run_learning_after_turn(
         eprintln!(
             "primecortex: sub-trajectory lessons mined: {written_sub} \
              (session {session_id}, episode label remains {label})"
+        );
+    }
+    // T32 discovered procedures: fail→changed-retry / verify
+    // fail→pass / long-exploration patterns from THIS clean turn,
+    // template-distilled unless a real reflector provider is
+    // configured, fingerprint-scoped, guard-sanitized. Runs
+    // independently of the verified-reflection gate above — that
+    // independence is the point (browser/CLI discovery turns carry
+    // no verification evidence).
+    let written_disc = super::lessons::discovered::write_discovered_lessons(
+        profile_store.as_ref(),
+        lesson_store_mode,
+        reflector_provider.as_ref(),
+        &session_id,
+        &cwd,
+        &structure,
+        &history,
+        &signal,
+    )
+    .await;
+    if written_disc > 0 {
+        eprintln!(
+            "primecortex: discovered-procedure lessons mined: {written_disc} \
+             (session {session_id})"
         );
     }
     // pc27 coverage floor: ≥5 failed checks in this turn's family

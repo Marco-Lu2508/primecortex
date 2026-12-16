@@ -218,10 +218,26 @@ pub async fn run_bank(
     opts: &RunBankOpts,
 ) -> Vec<BenchRow> {
     let (git_sha, git_src) = git_sha_and_source();
-    let tools = Arc::new(profiled_registry(
-        &primecortex_tools::builtin_registry(),
-        opts.profile,
-    ));
+    let mut base_registry = primecortex_tools::builtin_registry();
+    // T32 agentic path: with a learning data dir the core memory
+    // tools join the offered toolset bound to the SAME store file
+    // the turn attaches as `profile_store`/`cfg` learning store —
+    // `memory.add` (kind=lesson) then lands in the attached
+    // learning store. Under Smart it is eager (see
+    // `SMART_EAGER_TOOLS`); under Rich it is upfront as before.
+    if let Some(data_dir) = &opts.data_dir {
+        let _ = std::fs::create_dir_all(data_dir);
+        if let Ok(memory) = primecortex_memory::MemoryStore::open(data_dir.join("memory.db")) {
+            primecortex_core::register_core_agent_tools(
+                &mut base_registry,
+                &primecortex_core::CoreToolDeps {
+                    memory_store: Some(Arc::new(std::sync::Mutex::new(memory))),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let tools = Arc::new(profiled_registry(&base_registry, opts.profile));
     let runs = opts.runs.max(1);
     let mut rows = Vec::new();
     for task in &bank.tasks {

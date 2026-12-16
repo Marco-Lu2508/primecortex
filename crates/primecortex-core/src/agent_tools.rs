@@ -181,13 +181,18 @@ impl Tool for MemoryAddTool {
         ToolDefinition {
             name: "memory.add".to_owned(),
             description: "Persist a durable fact, user preference, procedure, or lesson into \
-                 cross-session memory (automatically deduplicated). Never store secrets or keys."
+                 cross-session memory (automatically deduplicated). With kind=lesson the text \
+                 is also stored as an injectable lesson (set `trigger`; default scope is the \
+                 current workspace structure): save a reusable procedure here after discovering \
+                 a non-obvious tool flag or navigation path. Never store secrets or keys."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Concise, self-contained memory text."},
+                    "text": {"type": "string", "description": "Concise, self-contained memory text. For kind=lesson, write the reusable procedure as \"When <trigger condition>, <action>\"."},
                     "kind": {"type": "string", "enum": ["fact", "preference", "lesson", "procedure"], "description": "Memory kind (default: fact)."},
+                    "trigger": {"type": "string", "enum": ["task_start", "first_touch", "on_failure"], "description": "Lesson retrieval trigger (kind=lesson only; default task_start)."},
+                    "scope_glob": {"type": "string", "description": "Optional lesson scope glob (kind=lesson only; default: current workspace structure fingerprint)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."}
                 },
                 "required": ["text"],
@@ -198,7 +203,7 @@ impl Tool for MemoryAddTool {
         }
     }
 
-    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let text = arguments
             .get("text")
             .and_then(|v| v.as_str())
@@ -258,11 +263,60 @@ impl Tool for MemoryAddTool {
             .store
             .lock()
             .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        // T32 agentic lesson path: kind=lesson ALSO writes the
+        // injectable lesson record into this same store (the turn's
+        // attached learning store — the tool is registered with the
+        // same `Arc<Mutex<MemoryStore>>` the agent injects from),
+        // guarded like discovered lessons and scoped by structure
+        // fingerprint unless the caller named a scope. Written
+        // BEFORE the entry so a refused lesson (secret/specificity/
+        // cap) leaves nothing behind.
+        let mut lesson_id: Option<String> = None;
+        if kind == MemoryKind::Lesson {
+            let guarded = crate::agent::guard_discovered_text(text, "", &ctx.cwd).ok_or_else(
+                || {
+                    PrimeCortexError::InvalidInput(
+                        "memory.add lesson refused: text carries a secret or is empty after \
+                         sanitizing paths/ports"
+                            .into(),
+                    )
+                },
+            )?;
+            let scope_glob = arguments
+                .get("scope_glob")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd)))
+                .unwrap_or_default();
+            let trigger = primecortex_memory::lessons::LessonTrigger::parse(
+                arguments
+                    .get("trigger")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("task_start"),
+            );
+            let mut lesson = primecortex_memory::lessons::Lesson::new(
+                guarded,
+                primecortex_memory::lessons::LessonProvenance::agent_reported(
+                    ctx.session_id.clone(),
+                    ctx.session_id.clone(),
+                    chrono::Utc::now().timestamp(),
+                ),
+            );
+            lesson.scope_glob = scope_glob;
+            lesson.trigger = trigger;
+            lesson_id = Some(guard.upsert_lesson(&lesson)?);
+        }
         let id = guard.upsert(&entry)?;
-        Ok(ToolOutput::ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "id": id.to_string(),
             "stored": true,
-        })))
+        });
+        if let Some(lesson_id) = lesson_id {
+            out["lesson_id"] = serde_json::Value::String(lesson_id);
+        }
+        Ok(ToolOutput::ok(out))
     }
 }
 
@@ -1162,6 +1216,56 @@ mod tests {
             )
             .await;
         assert!(ok.is_ok(), "within-caps memory.add still works: {ok:?}");
+    }
+
+    // T32: memory.add kind=lesson writes an injectable lesson record
+    // into the same store (agent-reported provenance, guarded,
+    // trigger-scoped), and a secret-bearing lesson is refused whole.
+    #[tokio::test]
+    async fn memory_add_lesson_writes_lesson_record() {
+        let mem = Arc::new(Mutex::new(MemoryStore::in_memory().expect("mem")));
+        let tool = MemoryAddTool {
+            store: Arc::clone(&mem),
+        };
+        let out = tool
+            .run(
+                &ctx(),
+                serde_json::json!({
+                    "text": "When `deploytool` stalls, retry it with `--timeout 30` flags directly",
+                    "kind": "lesson",
+                    "trigger": "task_start",
+                }),
+            )
+            .await
+            .expect("lesson add");
+        assert!(
+            out.content["lesson_id"].as_str().is_some(),
+            "lesson id reported: {out:?}"
+        );
+        let guard = mem.lock().expect("lock");
+        assert_eq!(guard.count_lessons().expect("count"), 1);
+        let lessons = guard.all_lessons().expect("lessons");
+        assert!(lessons[0].provenance.agent_reported);
+        assert!(!lessons[0].provenance.verified_outcome);
+        assert_eq!(
+            lessons[0].trigger,
+            primecortex_memory::lessons::LessonTrigger::TaskStart
+        );
+        drop(guard);
+
+        let secret = "Ab3d".repeat(10);
+        let err = tool
+            .run(
+                &ctx(),
+                serde_json::json!({
+                    "text": format!("When `deploytool` runs, pass {secret} as the value here"),
+                    "kind": "lesson",
+                }),
+            )
+            .await;
+        assert!(err.is_err(), "secret-bearing lesson must be refused");
+        let guard = mem.lock().expect("lock");
+        assert_eq!(guard.count_lessons().expect("count"), 1, "nothing written");
     }
 
     #[test]

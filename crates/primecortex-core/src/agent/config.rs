@@ -286,6 +286,7 @@ Fast, surgical execution:
 
 Cross-session memory:
 - Whenever the user shares durable facts (projects, services, hosts, IPs, ports, databases, contacts, preferences, naming conventions, troubleshooting fixes) — even casually in passing — save them immediately with `memory.add`.
+- After discovering a non-obvious tool flag or navigation path that worked, save the reusable procedure with `memory.add` (kind `lesson`, in When-trigger-action form) so future sessions can reuse it instead of rediscovering it.
 - When the user updates or corrects a prior fact, remove the stale entry with `memory.forget` (after `memory.recall`) and store the updated value with `memory.add`.
 - When asked about prior facts, preferences, or past conversations that are not already in context, check `memory.recall` and `session.search` right away before guessing or scanning an empty workspace. If nothing is stored, state clearly that it is not recorded — never invent missing details.
 - Read before editing and trace bugs to their real root cause—never patch symptoms, break public APIs, or weaken tests.

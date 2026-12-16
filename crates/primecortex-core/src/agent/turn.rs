@@ -130,6 +130,7 @@ impl Agent {
             mut last_provider_touch,
             turn_config_hash,
             tool_defs,
+            structure,
         } = setup;
         // Sink failures accumulate here and flag the outcome
         // (`persist_error`) instead of discarding the turn (item 10).
@@ -805,6 +806,7 @@ impl Agent {
                     &active_playbook_ids,
                     &lesson_state.rendered,
                     &lesson_call_log,
+                    &structure,
                 )
                 .await;
                 return Ok(TurnOutcome {
@@ -994,6 +996,7 @@ impl Agent {
                     &active_playbook_ids,
                     &lesson_state.rendered,
                     &lesson_call_log,
+                    &structure,
                 )
                 .await;
                 return Ok(TurnOutcome {
@@ -2029,6 +2032,7 @@ impl Agent {
                             &active_playbook_ids,
                             &lesson_state.rendered,
                             &lesson_call_log,
+                            &structure,
                         )
                         .await;
                         return Ok(TurnOutcome {
@@ -2170,6 +2174,7 @@ impl Agent {
                             &active_playbook_ids,
                             &lesson_state.rendered,
                             &lesson_call_log,
+                            &structure,
                         )
                         .await;
                         return Ok(TurnOutcome {
@@ -2219,6 +2224,7 @@ impl Agent {
                 &active_playbook_ids,
                 &lesson_state.rendered,
                 &lesson_call_log,
+                &structure,
             )
             .await;
         }

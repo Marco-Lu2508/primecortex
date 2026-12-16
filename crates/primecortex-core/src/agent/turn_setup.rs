@@ -52,6 +52,11 @@ pub(super) struct TurnSetup {
     /// the loop refreshes this only when the deferred-activation
     /// fingerprint changes mid-turn (`tool_search` activations).
     pub(super) tool_defs: Arc<Vec<primecortex_types::ToolDefinition>>,
+    /// Turn-start structure identity (T32): workspace + web
+    /// fingerprint probes computed before any tool runs; the fp
+    /// injection below and the post-turn discovered-procedure
+    /// writer both key on it.
+    pub(super) structure: crate::agent::lessons::discovered::TurnStructure,
 }
 
 impl Agent {
@@ -703,6 +708,32 @@ impl Agent {
                 &mut injection_plan,
             );
         }
+        // T32 fingerprint point (turn start, before any tool runs):
+        // lessons scoped to this turn's *structure* ride the first
+        // request — workspace fingerprint from the cwd listing and,
+        // for URL turns, the path-only web probe. Separate query
+        // (`lessons_for_fingerprint`) so global/path lessons keep
+        // their existing prompt-path behaviour unchanged.
+        let structure =
+            crate::agent::lessons::discovered::TurnStructure::at_turn_start(&ctx.cwd, &user_text);
+        let mut fp_probes: Vec<String> = Vec::new();
+        if !structure.workspace_scope.is_empty() {
+            fp_probes.push(structure.workspace_scope.clone());
+        }
+        if !structure.web_path_probe.is_empty() {
+            fp_probes.push(structure.web_path_probe.clone());
+        }
+        if !fp_probes.is_empty() {
+            self.inject_lessons_for_scope(
+                &ctx.session_id,
+                &fp_probes,
+                &[primecortex_memory::LessonTrigger::TaskStart],
+                &ctx.cwd,
+                &mut lesson_state,
+                &mut dynamic_context,
+                &mut injection_plan,
+            );
+        }
         self.session_start_once(&ctx.session_id).await;
         let turn_start_dynamic_len = dynamic_context.len();
         let sent_annex_offset = turn_start_dynamic_len;
@@ -864,6 +895,7 @@ impl Agent {
             last_provider_touch,
             turn_config_hash,
             tool_defs,
+            structure,
         }
     }
 }

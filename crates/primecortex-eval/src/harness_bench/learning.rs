@@ -13,8 +13,10 @@
 //!   ablation — same tasks, no carry-over).
 //!
 //! Rows are relabelled `arm=persist|fresh` and their notes stamp
-//! `family=…; instance=…; lessons+<n>` (global-scope lesson-count
-//! delta in that data dir's memory store during the instance).
+//! `family=…; instance=…; lessons+<n>; reflections+<n>; playbook+<n>`
+//! (all-scope store-count deltas during the instance — T32 honest
+//! counter; earlier waves reported `lessons+0` unconditionally,
+//! see `docs/BENCHMARKS.md`).
 //! [`render_learning_summary`] reports, per family and arm,
 //! instance 1 vs instances 2..N means for steps/tokens/pass; the
 //! learning effect is the persist arm's step/token reduction on
@@ -74,19 +76,36 @@ pub fn learning_families(bank: &HarnessBank) -> Vec<String> {
     families
 }
 
-/// Global-scope lesson count in `<data_dir>/memory.db` (0 when the
-/// store does not exist yet or cannot be opened). Scoped lessons
-/// are counted by snapshot-hash change in the row-note delta only
-/// via this global count — see module docs.
-fn global_lesson_count(data_dir: &Path) -> i64 {
-    let db = data_dir.join("memory.db");
-    if !db.exists() {
-        return 0;
+/// Honest store counts for one data dir (T32 item 1): lessons in
+/// **all scopes**, reflections, playbook entries — the deltas the
+/// row note stamps. The writer opens `<dir>/memory.db`, which
+/// lands on disk as the `memory.db.cdb` directory (same rule for
+/// `sessions.db.cdb`); the old counter stat'ed `memory.db` (never
+/// exists) and counted only the global scope, so it reported 0
+/// unconditionally. Missing stores count 0 and are never created
+/// by counting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StoreCounts {
+    lessons: i64,
+    reflections: i64,
+    playbook: i64,
+}
+
+fn store_counts(data_dir: &Path) -> StoreCounts {
+    let mut counts = StoreCounts::default();
+    if data_dir.join("memory.db.cdb").exists()
+        && let Ok(store) = primecortex_memory::MemoryStore::open(data_dir.join("memory.db"))
+    {
+        counts.lessons = store.count_lessons().map_or(0, |n| n as i64);
+        counts.playbook = primecortex_memory::load_playbook(&store).map_or(0, |v| v.len() as i64);
     }
-    match primecortex_memory::MemoryStore::open(&db) {
-        Ok(store) => store.lessons_for_scope("").map_or(0, |v| v.len() as i64),
-        Err(_) => 0,
+    if data_dir.join("sessions.db.cdb").exists()
+        && let Ok(sessions) =
+            primecortex_core::SessionStore::open(data_dir.join("sessions.db"))
+    {
+        counts.reflections = sessions.count_reflections().map_or(0, |n| n as i64);
     }
+    counts
 }
 
 /// Run the learning track: every family × both arms, instances in
@@ -120,7 +139,7 @@ pub async fn run_bank_learning(
                         .join("fresh")
                         .join(format!("instance-{}", task.instance)),
                 };
-                let before = global_lesson_count(&data_dir);
+                let before = store_counts(&data_dir);
                 let single = HarnessBank {
                     version: bank.version,
                     name: bank.name.clone(),
@@ -133,13 +152,16 @@ pub async fn run_bank_learning(
                 one_opts.runs = opts.runs.max(1);
                 one_opts.data_dir = Some(data_dir.clone());
                 let mut produced = run_bank(&single, Arc::clone(&provider), &one_opts).await;
-                let after = global_lesson_count(&data_dir);
-                let delta = after - before;
+                let after = store_counts(&data_dir);
+                let delta = after.lessons - before.lessons;
+                let reflections_delta = after.reflections - before.reflections;
+                let playbook_delta = after.playbook - before.playbook;
                 for row in &mut produced {
                     let mode = row.arm.clone();
                     row.arm = arm.as_str().to_owned();
                     let stamp = format!(
-                        "family={family}; instance={}; arm_mode={mode}; lessons+{delta}; runs={}",
+                        "family={family}; instance={}; arm_mode={mode}; lessons+{delta}; \
+                         reflections+{reflections_delta}; playbook+{playbook_delta}; runs={}",
                         task.instance, one_opts.runs
                     );
                     row.note = Some(match &row.note {
@@ -342,12 +364,62 @@ mod tests {
                 .expect("open store");
             let mut lesson = primecortex_memory::Lesson::new(
                 "When running schema migrations, run `sqlx migrate run` for this project setup",
-                primecortex_memory::LessonProvenance::verified("t32", "s1", 1_700_000_000),
+                // Fresh timestamp: open-time TTL prune (90d unused)
+                // would otherwise delete the row before counting.
+                primecortex_memory::LessonProvenance::verified(
+                    "t32",
+                    "s1",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(1_700_000_000, |d| d.as_secs() as i64),
+                ),
             );
             lesson.scope_glob = "migrations/**".to_owned();
             store.upsert_lesson(&lesson).expect("write lesson");
         }
-        assert_eq!(global_lesson_count(&dir), 1, "scoped lesson must count");
+        assert!(
+            dir.join("memory.db.cdb").exists(),
+            "cdb dir must exist after writer open: {:?}",
+            std::fs::read_dir(&dir)
+                .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
+        assert_eq!(store_counts(&dir).lessons, 1, "scoped lesson must count");
+        // Reflections and playbook count through the same .cdb rule.
+        {
+            let sessions = primecortex_core::SessionStore::open(dir.join("sessions.db"))
+                .expect("open sessions");
+            sessions
+                .add_reflection(&primecortex_core::reflect::Reflection {
+                    session_id: "s1".into(),
+                    trigger: primecortex_core::reflect::ReflectionTrigger::TurnOutcome {
+                        outcome: "failure",
+                    },
+                    text: "first attempt failed on the flag".into(),
+                    evidence_ids: Vec::new(),
+                    created_at: 1_700_000_100,
+                })
+                .expect("add reflection");
+        }
+        {
+            let store = primecortex_memory::MemoryStore::open(dir.join("memory.db"))
+                .expect("reopen memory");
+            primecortex_memory::save_playbook_entry(
+                &store,
+                &primecortex_memory::PlaybookEntry {
+                    id: String::new(),
+                    heading: "migrations".into(),
+                    bullet: "run the migrate command before tests".into(),
+                    helpful: 0,
+                    harmful: 0,
+                    updated_at: 1_700_000_200,
+                },
+            )
+            .expect("save playbook");
+        }
+        let counts = store_counts(&dir);
+        assert_eq!(counts.lessons, 1, "{counts:?}");
+        assert_eq!(counts.reflections, 1, "{counts:?}");
+        assert!(counts.playbook >= 1, "playbook entry must count: {counts:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
