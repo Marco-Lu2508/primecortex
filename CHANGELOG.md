@@ -4,6 +4,30 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+CortexDB round 5 (T1I): Full single-put at 20 KB no longer
+loses to SQLite (1.83× in the loaded-host A/B, was 0.88×) —
+segment creation zero-writes+syncs the first 8 MiB window
+and the commit writer extends it ahead of the logical end,
+so frame writes land in already-allocated blocks instead of
+charging block-allocation metadata to each commit's sync
+(~350 µs → ~140 µs at 20 KB on the bench filesystem; crash
+tests in `tests/prealloc.rs`, red/green proven). CRC32C
+gains a runtime-detected SSE4.2 hardware path (~10 GB/s vs
+~1.8 GB/s slicing at 20 KB, identical digests, slicing
+fallback kept). Point reads use a new per-table hash point
+index mirroring the ordered maps (inline bytes duplicated,
+file values as locators), maintained two-phase at frame
+apply and rebuilt lazily on first read after a snapshot
+load (snapshot-open no longer pays the ~500 ms/1M-entry
+build); frame apply also takes a collect bulk-build for
+≥250k-op ascending put runs to fresh unobserved tables.
+Full 2 KB reaches 1.78× (was 1.05×); point_get, scan, bulk
+and Normal 20 KB targets are not all proven under the
+loaded measurement host — see the T1I section of
+`docs/BENCHMARKS.md` for the full table, ranges and
+per-row load sensitivity. No on-disk format change
+(compat probe verified both directions vs `7c2e656`).
+
 Batch output order restored (CLI-34 follow-up): `primecortex batch`
 again writes JSONL records in input order — a record is streamed
 as soon as it and all earlier-index records have completed, with
