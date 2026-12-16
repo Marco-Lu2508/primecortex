@@ -5,7 +5,7 @@ Stand: 2026-12-10 (`main` @ `4288b2d` + wave-6 sandbox commit
 Every row names the file/class that implements the claim. Paper
 references are cited as design lineage, **not** as measured results:
 PrimeCortex has **no cross-harness benchmark numbers** against
-Hermes/Prime/Claude Code/Codex/pi (see `docs/BENCHMARKS.md` for what
+Hermes/Prime/Claude Code/Codex/pi (see `docs/benchmarks/HISTORY.md` for what
 was actually measured locally).
 
 ## The continual harness `H = (ρ, G, K, M)`
@@ -105,7 +105,7 @@ shape as the `programmatic` tool (`primecortex-tools::builtins::programmatic`):
 
 ## Benchmark honesty
 
-`docs/BENCHMARKS.md` records only locally measured numbers (cold-start
+`docs/benchmarks/HISTORY.md` records only locally measured numbers (cold-start
 medians on a shared host, offline eval harness scores against the
 fake provider). There are **no** speed/pass-rate/token comparisons
 against Hermes, Prime, Claude Code, Codex or pi, and the paper
@@ -920,7 +920,7 @@ stores by the writer's path rule (`memory.db.cdb` /
 plus reflections and playbook entries, and stamps
 `lessons+<n>; reflections+<n>; playbook+<n>` deltas per row.
 Earlier `lessons+0` rows were this bug (see
-`docs/BENCHMARKS.md` counting correction); the pre-T32
+`docs/benchmarks/HISTORY.md` counting correction); the pre-T32
 learning-track deltas were noise.
 
 **Proof (offline).** `crates/primecortex-eval/tests/harness_bench_learning.rs`:

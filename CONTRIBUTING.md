@@ -63,6 +63,6 @@ stays out of git. Commit only the compact per-row summary
 (`row, size, engine, variant, arm → n, median, min, max, load1
 range`) that `ab.sh` writes as `summary.json` (or
 `scripts/summarize.py` produces from raw samples), and name the
-base/head SHAs in `docs/BENCHMARKS.md` so the round is
+base/head SHAs in `docs/benchmarks/HISTORY.md` so the round is
 reproducible. `results/bench.jsonl` and `results/torture.jsonl`
 are the deliberate exception and stay committed.

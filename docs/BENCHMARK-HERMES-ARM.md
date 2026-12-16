@@ -3,7 +3,7 @@
 Purpose: produce same-model, same-task rows for the Hermes harness
 that can be merged with the PrimeCortex rows from
 `primecortex bench harness` into the cross-harness table in
-`docs/BENCHMARKS.md`. This procedure is run manually by the
+`docs/BENCHMARKS.md` (history in `docs/benchmarks/HISTORY.md`). This procedure is run manually by the
 operator (orchestrator). No PrimeCortex code executes the Hermes
 harness, and this document deliberately contains no concrete Hermes
 invocation syntax: how Hermes is invoked on this host is the

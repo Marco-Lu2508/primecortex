@@ -4,6 +4,26 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.0.0-rc.1 — 2026-12-16
+
+First release candidate on the road to 1.0.0. The release train
+covers: CortexDB, the pure-Rust embedded store now faster than
+SQLite on every bench row (WAL + BM25 + knowledge graph, hash
+point index, adaptive preallocation — a fresh store costs
+~256 KiB of real disk instead of ~8 MiB; round history in
+`docs/benchmarks/HISTORY.md`, current methodology and results
+in `docs/BENCHMARKS.md`); learning, with lessons that transfer
+across workspaces by subject, a shared validator that refuses
+junk, and a measured learning effect on the Bank-v3 learning
+track; the browser, speaking CDP over a pipe transport by
+default (`--remote-debugging-pipe`, TCP opt-in) with
+`browser.run` batching, `browser.find` site search,
+`browser.wait` change waits and selectable result shapes
+(`full`/`lean`/`outline`); the quality wave, which closed every
+deferred review finding (no production `unwrap`/`expect`,
+workspace clippy gates); and CLI hardening, where `--help`/`-h`
+on every command path prints usage and runs nothing.
+
 Help never runs anything (W5 T43): `--help`/`-h` anywhere before
 a `--` separator now prints the command path's usage and exits 0
 before any handler runs — no files created, no store opened, no
@@ -48,7 +68,7 @@ on-disk format stay unchanged. The window is tunable via
 `Options::prealloc_initial_bytes` / `prealloc_max_bytes`
 (`0` = defaults). Measured fresh-store segment real size:
 8,388,608 B at a998bde vs 262,144 B at the T1J head (details:
-`docs/BENCHMARKS.md` §Disk footprint).
+`docs/benchmarks/HISTORY.md` §Disk footprint).
 
 Close-safety round (W5 T40-D): launched Chromium now speaks CDP
 over `--remote-debugging-pipe` (fds 3/4) by default instead of an
@@ -228,7 +248,7 @@ cost +362 → +162 B/key).
 Full 2 KB reaches 1.78× (was 1.05×); point_get, scan, bulk
 and Normal 20 KB targets are not all proven under the
 loaded measurement host — see the T1I section of
-`docs/BENCHMARKS.md` for the full table, ranges and
+`docs/benchmarks/HISTORY.md` for the full table, ranges and
 per-row load sensitivity. No on-disk format change
 (compat probe verified both directions vs `7c2e656`).
 
@@ -287,7 +307,7 @@ committed CortexDB A/B raw samples (1.26 MB) are replaced by
 compact per-row summaries (74 KB total; `scripts/summarize.py`,
 and `scripts/ab.sh` now writes the compact summary directly) —
 raw samples stay out of git and are reproduced with `ab.sh` at
-the SHAs named in `docs/BENCHMARKS.md`. Browser sessions are now
+the SHAs named in `docs/benchmarks/HISTORY.md`. Browser sessions are now
 closed at `repl`, `tui`, `acp` and `daemon run` end as well
 (whole-command drop guard: browsers stay open between repl turns
 and daemon ticks), with fake-Chromium tests proving the child is
@@ -355,7 +375,7 @@ longer build a transaction overlay for put-only closures
 no writer is queued ahead, with follower closures waiting
 out unmaterialized generations). Final interleaved A/B vs
 integ `0b07365`, 9 samples/arm/row, load1 median 3.89
-(full table in `docs/BENCHMARKS.md`, section "CortexDB vs
+(full table in `docs/benchmarks/HISTORY.md`, section "CortexDB vs
 SQLite (T1H)"; raw samples in
 `bench/cortexdb-bench/results/ab-t1h-samples.jsonl`):
 
@@ -389,7 +409,7 @@ finalizer, tx table cache, unobserved-table pre-image skip,
 wholesale overlay merge), and capped value-cache admission at
 8 KiB (20 KB point gets −47% median in their A/B). Final interleaved
 A/B vs integ `5415cad`, 9 samples/arm/row, load1 median 2.37 (full
-table in `docs/BENCHMARKS.md`, section "CortexDB vs SQLite (T1G)"):
+table in `docs/benchmarks/HISTORY.md`, section "CortexDB vs SQLite (T1G)"):
 
 | Workload | CortexDB (HEAD) | SQLite best | Ratio |
 | --- | --- | --- | --- |
