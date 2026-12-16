@@ -63,7 +63,7 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             Ok(())
         }
         "connect" => {
-            let Some(id) = flags.positional.first() else {
+            let Some(id) = flags.common.positional.first() else {
                 eprintln!(
                     "usage: primecortex providers connect <id> [--base-url URL] [--model M]\n\
                      run `primecortex providers list` for all supported IDs (or use Ctrl-P in `primecortex`)."
@@ -74,7 +74,7 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
                 eprintln!("unknown provider `{id}` — run `primecortex providers list`");
                 std::process::exit(2);
             };
-            let key = if let Some(inline_key) = flags.positional.get(1) {
+            let key = if let Some(inline_key) = flags.common.positional.get(1) {
                 inline_key.clone()
             } else if spec.key_optional {
                 String::new()
@@ -99,8 +99,8 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             cfg.connect_provider(
                 spec.id,
                 key.clone(),
-                flags.base_url.clone(),
-                flags.model.clone(),
+                flags.cmd.base_url.clone(),
+                flags.common.model.clone(),
                 true,
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -114,24 +114,24 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             Ok(())
         }
         "connect-custom" => {
-            let Some(slug) = flags.positional.first() else {
+            let Some(slug) = flags.common.positional.first() else {
                 eprintln!(
                     "usage: primecortex providers connect-custom <slug> <base_url> [api_key] [--model M] [--base-url URL]"
                 );
                 std::process::exit(2);
             };
-            let base_url = flags
+            let base_url = flags.cmd
                 .base_url
                 .clone()
-                .or_else(|| flags.positional.get(1).cloned())
+                .or_else(|| flags.common.positional.get(1).cloned())
                 .unwrap_or_default();
             if base_url.trim().is_empty() {
                 eprintln!("connect-custom requires <base_url> or --base-url URL");
                 std::process::exit(2);
             }
-            let api_key = flags.positional.get(2).cloned().unwrap_or_default();
-            let model = flags.model.clone().unwrap_or_else(|| "default".to_owned());
-            let wire_str = flags
+            let api_key = flags.common.positional.get(2).cloned().unwrap_or_default();
+            let model = flags.common.model.clone().unwrap_or_else(|| "default".to_owned());
+            let wire_str = flags.common
                 .positional
                 .get(3)
                 .map(String::as_str)
@@ -169,7 +169,7 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             Ok(())
         }
         "use" => {
-            let Some(id) = flags.positional.first() else {
+            let Some(id) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex providers use <id> [--model M]");
                 std::process::exit(2);
             };
@@ -177,7 +177,7 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             if let Some(custom) = cfg.custom_providers.get(&slug_norm).cloned() {
                 cfg.active_provider = Some(custom.id.clone());
                 cfg.active_model = Some(
-                    flags
+                    flags.common
                         .model
                         .clone()
                         .unwrap_or_else(|| custom.default_model.clone()),
@@ -195,7 +195,7 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
                 std::process::exit(2);
             };
             cfg.active_provider = Some(spec.id.to_owned());
-            if let Some(m) = &flags.model {
+            if let Some(m) = &flags.common.model {
                 cfg.active_model = Some(m.clone());
             } else if cfg.active_model.is_none() {
                 cfg.active_model = Some(cfg.effective_model(spec));
@@ -209,7 +209,7 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             Ok(())
         }
         "remove" => {
-            let Some(id) = flags.positional.first() else {
+            let Some(id) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex providers remove <id>");
                 std::process::exit(2);
             };
@@ -391,7 +391,7 @@ pub(crate) async fn cmd_oauth(args: &[String]) -> anyhow::Result<()> {
             }
         }
         "start" | "login" => {
-            let Some(pid) = flags.positional.first() else {
+            let Some(pid) = flags.common.positional.first() else {
                 exit_usage(
                     "usage: primecortex oauth start <provider> [--code CODE] (openai-codex|anthropic|google|kiro)",
                 );
@@ -452,7 +452,7 @@ pub(crate) async fn cmd_oauth(args: &[String]) -> anyhow::Result<()> {
             println!("               (paste the bare code or the full redirect URL)");
         }
         "logout" => {
-            let Some(pid) = flags.positional.first() else {
+            let Some(pid) = flags.common.positional.first() else {
                 exit_usage("usage: primecortex oauth logout <provider>");
             };
             let mut store = oauth_store_or_exit(&dir);

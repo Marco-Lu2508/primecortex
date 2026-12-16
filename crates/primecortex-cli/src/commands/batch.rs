@@ -156,7 +156,7 @@ pub(crate) fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
 pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
     let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
-    let Some(file) = flags.positional.first() else {
+    let Some(file) = flags.common.positional.first() else {
         eprintln!(
             "usage: primecortex batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--data-dir DIR]"
         );
@@ -179,13 +179,13 @@ pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
     let cfg = flags_agent_config(&flags);
     let compactor = build_compactor(&flags);
     let cwd = cwd(&flags);
-    let concurrency = flags.max_concurrent.unwrap_or(4);
+    let concurrency = flags.schedule.max_concurrent.unwrap_or(4);
     // CLI-34: stream each record to the writer as soon as it and
     // every earlier-index record are complete (input order via a
     // bounded reorder buffer, no whole-batch String), with
     // writeln! error handling so a closed pipe cannot panic the
     // process (exit 101).
-    let output_path = match flags.output.as_deref() {
+    let output_path = match flags.cmd.output.as_deref() {
         None | Some("-") => None,
         Some(path) => Some(path.to_owned()),
     };

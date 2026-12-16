@@ -63,7 +63,7 @@ pub(crate) fn max_output_tokens_for_flags(flags: &Flags) -> Option<u32> {
     let config = routing_source(flags)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| max_output_tokens_from_config_text(&text));
-    resolve_max_output_tokens(flags.max_output_tokens, env, config)
+    resolve_max_output_tokens(flags.agent.max_output_tokens, env, config)
 }
 
 /// Env-layer cap for helper paths without `Flags`

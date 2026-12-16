@@ -26,7 +26,7 @@ pub(crate) fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "install" => {
-            let Some(target) = flags.positional.first() else {
+            let Some(target) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex plugins install <catalog-name|path-to-plugin>");
                 std::process::exit(2);
             };
@@ -44,7 +44,7 @@ pub(crate) fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "enable" | "disable" => {
-            let Some(name) = flags.positional.first() else {
+            let Some(name) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex plugins {sub} <name>");
                 std::process::exit(2);
             };
@@ -55,7 +55,7 @@ pub(crate) fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "remove" => {
-            let Some(name) = flags.positional.first() else {
+            let Some(name) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex plugins remove <name>");
                 std::process::exit(2);
             };
@@ -74,7 +74,7 @@ pub(crate) fn cmd_plugins(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "init" => {
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 2 {
                 eprintln!("usage: primecortex plugins init \"<name>\" \"<desc>\"");
                 std::process::exit(2);

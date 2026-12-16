@@ -154,7 +154,7 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "install" => {
-            let Some(preset_id) = flags.positional.first() else {
+            let Some(preset_id) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex mcp install <preset-id> [--token TOKEN] [--direct]");
                 std::process::exit(2);
             };
@@ -180,15 +180,15 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "add" => {
-            if flags.positional.len() < 2 {
+            if flags.common.positional.len() < 2 {
                 eprintln!(
                     "usage: primecortex mcp add <name> <url-or-command> [args...] [--auth TOKEN] [--deferred]"
                 );
                 std::process::exit(2);
             }
-            let name = &flags.positional[0];
-            let target = &flags.positional[1];
-            let extra_args: Vec<String> = flags.positional[2..].to_vec();
+            let name = &flags.common.positional[0];
+            let target = &flags.common.positional[1];
+            let extra_args: Vec<String> = flags.common.positional[2..].to_vec();
             let deferred = rest.iter().any(|a| a == "--deferred");
             let auth = match scan_local_token(rest, &["auth", "token"]) {
                 Ok(tok) => tok,
@@ -208,7 +208,7 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "remove" | "rm" => {
-            let Some(name) = flags.positional.first() else {
+            let Some(name) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex mcp remove <name>");
                 std::process::exit(2);
             };
@@ -222,7 +222,7 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
         "resources" => {
             // Read-only: `mcp resources <server>` lists the server's
             // resources; `mcp resources <server> <uri>` also reads it.
-            let Some(server_name) = flags.positional.first() else {
+            let Some(server_name) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex mcp resources <server> [uri]");
                 std::process::exit(2);
             };
@@ -246,7 +246,7 @@ pub(crate) async fn cmd_mcp(args: &[String]) -> anyhow::Result<()> {
             let client = primecortex_tools::mcp_bridge::McpClient::connect(server_cfg)
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            match flags.positional.get(1) {
+            match flags.common.positional.get(1) {
                 Some(uri) => {
                     let result = client
                         .read_resource(uri)
@@ -336,7 +336,7 @@ pub(crate) fn cmd_github(args: &[String]) -> anyhow::Result<()> {
         }
         "connect" => {
             let direct = rest.iter().any(|a| a == "--direct");
-            let token = if let Some(tok) = flags.positional.first() {
+            let token = if let Some(tok) = flags.common.positional.first() {
                 tok.clone()
             } else if let Some((tok, src)) =
                 primecortex_cli::integrations::detect_ambient_github_token()

@@ -13,14 +13,14 @@ pub(crate) fn gateway_approve_all_gate(
     flags: &Flags,
     allowlist_summary: &str,
 ) -> anyhow::Result<()> {
-    if flags.approve_all && !flags.i_understand_remote_exec {
+    if flags.agent.approve_all && !flags.web.i_understand_remote_exec {
         anyhow::bail!(
             "{cmd}: --approve-all gives every allowlisted chat sender tool execution; \
              pass --i-understand-remote-exec to acknowledge remote execution (allowlist: {allowlist_summary})"
         );
     }
     eprintln!("{cmd}: allowlist: {allowlist_summary}");
-    if flags.approve_all {
+    if flags.agent.approve_all {
         eprintln!(
             "{cmd}: WARNING --approve-all is set: allowlisted senders can execute tools without \
              per-call approval (allowlist: {allowlist_summary})"
@@ -59,7 +59,7 @@ pub(crate) async fn cmd_telegram(args: &[String]) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let token =
         primecortex_cli::telegram::bot_token_from_env().map_err(|e| anyhow::anyhow!("{e}"))?;
-    if flags.allow_any_sender {
+    if flags.web.allow_any_sender {
         anyhow::bail!(
             "telegram: --allow-any-sender is not supported (PRIMECORTEX_TELEGRAM_ALLOWED_CHAT_IDS must list explicit chat ids)"
         );
@@ -154,12 +154,12 @@ pub(crate) async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let allowlist = primecortex_cli::gateways::parse_allowlist_gated(
         env_nonempty("PRIMECORTEX_DISCORD_ALLOWED_CHANNELS").as_deref(),
-        flags.allow_any_sender,
+        flags.web.allow_any_sender,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let user_allowlist = match env_nonempty("PRIMECORTEX_DISCORD_ALLOWED_USERS") {
         Some(raw) => Some(
-            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.allow_any_sender)
+            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.web.allow_any_sender)
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         ),
         None => None,
@@ -195,12 +195,12 @@ pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let allowlist = primecortex_cli::gateways::parse_allowlist_gated(
         env_nonempty("PRIMECORTEX_SLACK_ALLOWED_CHANNELS").as_deref(),
-        flags.allow_any_sender,
+        flags.web.allow_any_sender,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let user_allowlist = match env_nonempty("PRIMECORTEX_SLACK_ALLOWED_USERS") {
         Some(raw) => Some(
-            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.allow_any_sender)
+            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.web.allow_any_sender)
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         ),
         None => None,
@@ -219,8 +219,8 @@ pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
-    let port = flags.port.unwrap_or(8766);
+    let host = flags.web.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = flags.web.port.unwrap_or(8766);
     let bind = format!("{host}:{port}");
     let driver = build_gateway_driver(flags, &dir, tools, provider, store);
     let state = primecortex_cli::gateways::slack::SlackState {
@@ -258,7 +258,7 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
         .collect();
     // `*` rooms/users are the any-sender opt-in: only with the flag.
     let wildcard = allowed_rooms.iter().any(|s| s == "*") || allowed_users.iter().any(|s| s == "*");
-    if wildcard && !flags.allow_any_sender {
+    if wildcard && !flags.web.allow_any_sender {
         anyhow::bail!(
             "nextcloud-talk: '*' in PRIMECORTEX_NEXTCLOUD_ALLOWED_ROOMS/USERS rejected: pass --allow-any-sender to open the gateway"
         );
@@ -297,8 +297,8 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
-    let port = flags.port.unwrap_or(8768);
+    let host = flags.web.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = flags.web.port.unwrap_or(8768);
     let bind = format!("{host}:{port}");
     let driver = build_gateway_driver(flags, &dir, tools, provider, store);
     let state =
@@ -310,7 +310,7 @@ pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let allowlist = primecortex_cli::gateways::parse_allowlist_gated(
         env_nonempty("PRIMECORTEX_WHATSAPP_ALLOWED_NUMBERS").as_deref(),
-        flags.allow_any_sender,
+        flags.web.allow_any_sender,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     if primecortex_cli::gateways::is_wildcard_allowlist(&allowlist) {
@@ -336,8 +336,8 @@ pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let host = flags.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
-    let port = flags.port.unwrap_or(8767);
+    let host = flags.web.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let port = flags.web.port.unwrap_or(8767);
     let bind = format!("{host}:{port}");
     let driver = build_gateway_driver(flags, &dir, tools, provider, store);
     let state = primecortex_cli::gateways::whatsapp::WhatsAppState {
@@ -413,10 +413,10 @@ pub(crate) async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
             let text = message
                 .clone()
                 .or_else(|| {
-                    if flags.positional.is_empty() {
+                    if flags.common.positional.is_empty() {
                         None
                     } else {
-                        Some(flags.positional.join(" "))
+                        Some(flags.common.positional.join(" "))
                     }
                 })
                 .unwrap_or_default();
@@ -466,7 +466,7 @@ pub(crate) async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "get" => {
-            let id = flags
+            let id = flags.common
                 .positional
                 .first()
                 .cloned()
@@ -493,7 +493,7 @@ pub(crate) async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
             let workdir = cwd(&flags);
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let (tools, _mcp) = registry_with_mcp(&dir).await?;
-            let cfg = with_self_refine(agent_config(flags.reasoning.as_deref()), flags.self_refine);
+            let cfg = with_self_refine(agent_config(flags.agent.reasoning.as_deref()), flags.agent.self_refine);
             let pid = std::process::id();
             let mut handled = 0usize;
             eprintln!(

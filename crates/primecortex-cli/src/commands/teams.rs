@@ -360,7 +360,7 @@ pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "add" => {
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 3 {
                 eprintln!(
                     "usage: primecortex teams add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\""
@@ -390,7 +390,7 @@ pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "run" => {
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 2 {
                 eprintln!("usage: primecortex teams run \"<name>\" \"<goal>\"");
                 std::process::exit(2);
@@ -449,7 +449,7 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "add-webhook" => {
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 3 {
                 eprintln!(
                     "usage: primecortex routines add-webhook \"<id>\" \"<secret-env>\" \"<prompt>\""
@@ -470,7 +470,7 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
                         event: "*".to_owned(),
                     },
                     prompt: p[2..].join(" "),
-                    cwd: flags.cwd.clone(),
+                    cwd: flags.common.cwd.clone(),
                     enabled: true,
                     legacy_signature: false,
                     last_run_at: None,
@@ -481,7 +481,7 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "add-digest" => {
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 3 {
                 eprintln!(
                     "usage: primecortex routines add-digest \"<id>\" \"<topic>\" \"<prompt>\""
@@ -498,7 +498,7 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
                         every_secs: 86_400,
                     },
                     prompt: p[2..].join(" "),
-                    cwd: flags.cwd.clone(),
+                    cwd: flags.common.cwd.clone(),
                     enabled: true,
                     legacy_signature: false,
                     last_run_at: None,

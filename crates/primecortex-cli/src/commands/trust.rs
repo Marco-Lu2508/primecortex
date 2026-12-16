@@ -19,14 +19,14 @@ fn trust_target(args: &[String]) -> Result<(PathBuf, PathBuf, bool), String> {
     let list = args.iter().any(|a| a == "--list");
     let parser_args = peel_local_flags(args, &[], &["list"]);
     let flags = parse_flags_inner(&parser_args).map_err(|e| e.to_string())?;
-    if flags.positional.len() > 1 {
+    if flags.common.positional.len() > 1 {
         return Err(
             "usage: primecortex trust [PATH] [--list] [--data-dir DIR] | untrust [PATH] [--data-dir DIR]"
                 .to_owned(),
         );
     }
     let data = data_dir(&flags);
-    let ws = flags
+    let ws = flags.common
         .positional
         .first()
         .map(PathBuf::from)

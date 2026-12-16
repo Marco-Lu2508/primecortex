@@ -114,7 +114,7 @@ pub(crate) fn build_agent(
         tools
     };
     let sync_approver =
-        approver_for_with_remember(flags.approve_all, flags.deny_gated, Some(data.clone()));
+        approver_for_with_remember(flags.agent.approve_all, flags.agent.deny_gated, Some(data.clone()));
     // Headless approvals (T25 item 2): when no interactive approver
     // can ask (explicit `--deny-gated`, or stdin is not a terminal),
     // attach no approver at all. The approval outcome is unchanged
@@ -122,7 +122,7 @@ pub(crate) fn build_agent(
     // denial text that tells the model not to retry, instead of a
     // generic not-approved error it can loop on.
     let headless_approvals =
-        !flags.approve_all && (flags.deny_gated || !primecortex_cli::stdin_is_terminal());
+        !flags.agent.approve_all && (flags.agent.deny_gated || !primecortex_cli::stdin_is_terminal());
     let registry_for_auto = Arc::clone(&tools);
     let fallback_sync = Arc::clone(&sync_approver);
     let mut agent = Agent::new(provider, tools, agent_cfg)
@@ -139,7 +139,7 @@ pub(crate) fn build_agent(
     // tools / errors / timeouts / garbage escalate to the sync
     // approver above. Attached before the codemode gate so inner
     // calls get the same conservatism.
-    if primecortex_cli::auto_review::auto_review_enabled(flags.auto_review) {
+    if primecortex_cli::auto_review::auto_review_enabled(flags.agent.auto_review) {
         let fallback: primecortex_core::SharedAsyncApprover = Arc::new(
             primecortex_cli::auto_review::SyncApproverAdapter(fallback_sync),
         );
@@ -234,7 +234,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     // `--mode` validated before anything runs: unknown values
     // exit 2 naming the flag (T17A-4).
-    let mode = match resolve_run_mode(flags.mode.as_deref()) {
+    let mode = match resolve_run_mode(flags.cmd.mode.as_deref()) {
         Ok(mode) => mode,
         Err(message) => {
             eprintln!("error: {message}");
@@ -244,13 +244,13 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let json_mode = mode == RunMode::Json;
     // Unknown --profile/$PRIMECORTEX_PROFILE: exit 2 with the list.
     let profile = profile_or_exit2(&flags);
-    if flags.positional.is_empty() {
+    if flags.common.positional.is_empty() {
         eprintln!(
             "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }
-    let prompt = flags.positional.join("\n");
+    let prompt = flags.common.positional.join("\n");
     // CORE-19: do NOT pre-expand `@`-references here. `prepare_turn`
     // expands exactly once (with the agent's fetcher, CORE-18);
     // pre-expanding rescanned fetched/file content as new references
@@ -279,7 +279,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     // Every process-exit path below closes explicitly first.
     let _browser_guard = BrowserCleanupGuard;
     let mut history: Vec<Message> = Vec::new();
-    if flags.autonomous {
+    if flags.agent.autonomous {
         // Bounded autonomous mode: each non-empty line of the prompt
         // is one goal turn (same conversation). Budgets are LIMITS;
         // only --gate-cmd exit 0 evidences success.
@@ -300,7 +300,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             goals,
             &ctx,
             flags_autonomous_budget(&flags),
-            flags.gate_cmd.clone(),
+            flags.agent.gate_cmd.clone(),
         )
         .await;
         print_headless_denial_hint(&history);

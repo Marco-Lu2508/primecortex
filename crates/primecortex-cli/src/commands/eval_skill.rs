@@ -42,7 +42,7 @@ pub(crate) async fn cmd_eval_bench_skill(
     let bytes = std::fs::read(&skill_file)
         .map_err(|e| anyhow::anyhow!("read {}: {e}", skill_file.display()))?;
     let sha = primecortex_eval::skill_sha256(&bytes);
-    let provider: Arc<dyn Provider> = if flags.fake {
+    let provider: Arc<dyn Provider> = if flags.common.fake {
         Arc::new(FakeProvider::text_only("ready"))
     } else {
         pick_provider_for_role(&flags, flags_role(&flags))?

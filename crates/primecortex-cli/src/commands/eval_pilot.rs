@@ -304,7 +304,7 @@ pub(crate) async fn cmd_eval_bench_pilot(
 
     // Provider: --fake stays fake; otherwise the existing
     // pick_provider path builds the live provider for the flags role.
-    let provider: Arc<dyn Provider> = if flags.fake {
+    let provider: Arc<dyn Provider> = if flags.common.fake {
         Arc::new(FakeProvider::text_only("ready"))
     } else {
         pick_provider_for_role(&flags, flags_role(&flags))?
@@ -313,7 +313,7 @@ pub(crate) async fn cmd_eval_bench_pilot(
     let model_label = provider.default_model().to_owned();
     notes.push(format!(
         "pilot provider: slug={provider_label} model={model_label} fake={}",
-        flags.fake
+        flags.common.fake
     ));
 
     let mut cfg = flags_agent_config(&flags);
@@ -991,7 +991,7 @@ pub(crate) async fn cmd_eval_bench_pilot(
     // Wave 4 pilot validity (the one allowed eval_pilot touch): a
     // live (non-fake) batch that fails any validity gate is refused
     // loudly — deltas from an invalid batch are not interpretable.
-    if !flags.fake
+    if !flags.common.fake
         && let Some(report) = &pilot_report
         && !report.validity.batch_valid
     {

@@ -77,7 +77,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "select" => {
-            let prompt = flags.positional.join(" ");
+            let prompt = flags.common.positional.join(" ");
             if prompt.trim().is_empty() {
                 eprintln!("usage: primecortex skills select \"<prompt>\"");
                 std::process::exit(2);
@@ -102,7 +102,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             // A manual `--score` alone NEVER promotes verified anymore;
             // with `--force-unverified` it promotes as active-unverified,
             // marked in front matter.
-            let name = flags
+            let name = flags.common
                 .positional
                 .first()
                 .cloned()
@@ -147,7 +147,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                         std::process::exit(2);
                     }
                 }
-            } else if let Some(manual) = flags.score.or_else(|| scan_score(rest)) {
+            } else if let Some(manual) = flags.cmd.score.or_else(|| scan_score(rest)) {
                 if !force_unverified {
                     eprintln!(
                         "promotion refused: a manual --score is not promotion evidence anymore; \
@@ -278,7 +278,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let name = flags
+            let name = flags.common
                 .positional
                 .first()
                 .cloned()
@@ -298,16 +298,16 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             // transcript and writes it INACTIVE (status candidate);
             // promotion stays eval-gated via `skills promote`.
             // No auto-activate, ever.
-            let name = flags.positional.first().cloned().ok_or_else(|| {
+            let name = flags.common.positional.first().cloned().ok_or_else(|| {
                 anyhow::anyhow!("usage: skills extract <name> [--text TEXT|--file PATH]")
             })?;
             if let Err(e) = primecortex_skills::validate_skill_name(&name) {
                 eprintln!("{e} (no path separators, control characters or '..')");
                 std::process::exit(2);
             }
-            let transcript_text = if let Some(t) = &flags.text {
+            let transcript_text = if let Some(t) = &flags.cmd.text {
                 t.clone()
-            } else if let Some(f) = &flags.file {
+            } else if let Some(f) = &flags.cmd.file {
                 std::fs::read_to_string(f)
                     .map_err(|e| anyhow::anyhow!("read transcript {f}: {e}"))?
             } else {
@@ -389,7 +389,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             // skills, plus cwd AGENTS.md/SOUL.md/CLAUDE.md with
             // --context. Exit 1 when any high finding exists, else 0.
             // This is a pattern linter, NOT an antivirus verdict.
-            let target = flags
+            let target = flags.common
                 .positional
                 .first()
                 .cloned()
@@ -440,7 +440,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
                 );
             }
             let mut scanned = files.len();
-            if flags.context {
+            if flags.cmd.context {
                 let workdir = PathBuf::from(cwd(&flags));
                 for name in primecortex_skills::AUDIT_CONTEXT_FILES {
                     let candidate = workdir.join(name);
@@ -495,7 +495,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "create" => {
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 2 {
                 eprintln!("usage: primecortex skills create <name> \"<description>\"");
                 std::process::exit(2);
@@ -512,7 +512,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "install" => {
-            let Some(src) = flags.positional.first() else {
+            let Some(src) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex skills install <template-name|path-to-SKILL.md>");
                 std::process::exit(2);
             };
@@ -545,7 +545,7 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "remove" => {
-            let Some(name) = flags.positional.first() else {
+            let Some(name) = flags.common.positional.first() else {
                 eprintln!("usage: primecortex skills remove <name>");
                 std::process::exit(2);
             };

@@ -45,9 +45,9 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
     match sub {
         "start" => {
             // Append operator heartbeats first (validated strictly).
-            if !flags.daemon_heartbeats.is_empty() {
+            if !flags.schedule.daemon_heartbeats.is_empty() {
                 let mut all = primecortex_orchestrate::load_heartbeats(&paths).unwrap_or_default();
-                for spec in &flags.daemon_heartbeats {
+                for spec in &flags.schedule.daemon_heartbeats {
                     let hb = primecortex_orchestrate::parse_heartbeat_spec(spec).ok_or_else(|| {
                         anyhow::anyhow!(
                             "daemon start: bad --daemon-heartbeat {spec:?} (expected \"id|prompt|seconds\")"
@@ -69,7 +69,7 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
-            let interval = flags.interval.unwrap_or(5);
+            let interval = flags.schedule.interval.unwrap_or(5);
             if interval == 0 {
                 anyhow::bail!("daemon start: --interval must be >= 1 second");
             }
@@ -150,7 +150,7 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
             // panic unwind): browsers opened by heartbeat turns
             // close when the loop stops, not between ticks.
             let _browser_guard = BrowserCleanupGuard;
-            let interval_secs = flags.interval.unwrap_or(5).max(1);
+            let interval_secs = flags.schedule.interval.unwrap_or(5).max(1);
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let (tools, _mcp) = registry_with_mcp(&dir).await?;
             // F15 residual: a stop signal drops the loop future
@@ -162,7 +162,7 @@ pub(crate) async fn cmd_daemon(args: &[String]) -> anyhow::Result<()> {
                     std::time::Duration::from_secs(interval_secs),
                     provider,
                     tools,
-                    agent_config(flags.reasoning.as_deref()),
+                    agent_config(flags.agent.reasoning.as_deref()),
                     cwd(&flags),
                 ) => res,
                 _ = daemon_stop_signal() => {

@@ -144,7 +144,7 @@ pub(crate) fn attach_learning(
     }
     // (Skill registry already attached above, before the opt-in
     // gate — user skills inject independent of learning.)
-    let paging_budget = flags.page_budget.filter(|b| *b > 0).or_else(|| {
+    let paging_budget = flags.agent.page_budget.filter(|b| *b > 0).or_else(|| {
         env_nonempty("PRIMECORTEX_PAGE_BUDGET")
             .and_then(|v| v.parse::<usize>().ok().filter(|b| *b > 0))
     });
@@ -249,7 +249,7 @@ pub(crate) fn learning_enabled_from(
 /// routing config.
 pub(crate) fn learning_enabled(flags: &Flags) -> bool {
     learning_enabled_from(
-        flags.learning,
+        flags.agent.learning,
         learning_env_enabled(),
         learning_disabled(),
         learning_from_config(flags),
@@ -269,12 +269,12 @@ pub(crate) fn build_acp_server(
     // mirrors the credential branches of `pick_provider_for_role`
     // (routing config, else the env-key live provider unless `--fake`).
     let authenticated = load_routing_config(flags).ok().flatten().is_some()
-        || (!flags.fake && live_config(flags.model.as_deref()).is_some());
+        || (!flags.common.fake && live_config(flags.common.model.as_deref()).is_some());
     // Context-window size for ACP `usage_update` (same precedence as
     // the compactor budget: flag, else env). Without this the
     // server's size stays 0 on the binary path and `usage_update`
     // is never sent; with it, the notification carries real numbers.
-    let context_window_tokens = flags
+    let context_window_tokens = flags.agent
         .max_context_tokens
         .or_else(|| env_nonempty("PRIMECORTEX_MAX_CONTEXT_TOKENS").and_then(|v| v.parse().ok()))
         .unwrap_or(0);
@@ -405,7 +405,7 @@ pub(crate) fn resolve_profile_from(
 /// [`resolve_profile_from`] for one invocation's flags + env.
 pub(crate) fn resolve_profile(flags: &Flags) -> Result<HarnessProfile, String> {
     resolve_profile_from(
-        flags.profile.as_deref(),
+        flags.agent.profile.as_deref(),
         env_nonempty("PRIMECORTEX_PROFILE").as_deref(),
     )
 }
@@ -500,8 +500,8 @@ pub(crate) fn resolve_reasoning_effort(
 
 pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     let mut cfg = with_self_refine(
-        agent_config_for(flags.reasoning.as_deref(), flags.personality.as_deref()),
-        flags.self_refine,
+        agent_config_for(flags.agent.reasoning.as_deref(), flags.agent.personality.as_deref()),
+        flags.agent.self_refine,
     );
     // --profile (else env, else rich) is the single flags wiring
     // point: build_agent (run/repl), wave and bench all reach it,
@@ -512,7 +512,7 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     // CLI-9: the per-role routing effort reaches the agent here
     // (below env and flag, above the core default).
     cfg.reasoning_effort = resolve_reasoning_effort(
-        flags.reasoning.as_deref(),
+        flags.agent.reasoning.as_deref(),
         env_nonempty("PRIMECORTEX_REASONING").as_deref(),
         route_reasoning_effort(flags, flags_role(flags)).as_deref(),
     );

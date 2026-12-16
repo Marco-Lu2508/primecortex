@@ -11,176 +11,15 @@ pub(crate) use super::flags_strict::pre_dispatch;
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
+/// All parsed invocation flags, grouped by owning command area
+/// (C17): common / agent / web / bench / schedule / per-command.
 pub(crate) struct Flags {
-    pub(crate) positional: Vec<String>,
-    pub(crate) cwd: Option<String>,
-    pub(crate) model: Option<String>,
-    pub(crate) reasoning: Option<String>,
-    pub(crate) data_dir: Option<PathBuf>,
-    pub(crate) approve_all: bool,
-    pub(crate) deny_gated: bool,
-    pub(crate) fake: bool,
-    pub(crate) online: bool,
-    pub(crate) format: Option<String>,
-    pub(crate) at: Option<usize>,
-    pub(crate) limit: Option<usize>,
-    pub(crate) provider: Option<String>,
-    pub(crate) kind: Option<String>,
-    pub(crate) score: Option<f32>,
-    pub(crate) save: bool,
-    pub(crate) interval: Option<u64>,
-    pub(crate) max_concurrent: Option<usize>,
-    pub(crate) catch_up: Option<String>,
-    pub(crate) acp: bool,
-    /// Routing role for this invocation (`--role worker|planner|...`).
-    pub(crate) role: Option<String>,
-    /// Vector recall for `memory recall` (`--vector`): mix cosine
-    /// similarity into the hybrid score via the configured embedder.
-    pub(crate) vector: bool,
-    /// Web server port (`--port`, `primecortex web`).
-    pub(crate) port: Option<u16>,
-    /// Web server bind host (`--host`, `primecortex web`).
-    pub(crate) host: Option<String>,
-    /// Self-Refine rounds (`--self-refine N`, core option; clamped 0..=8).
-    pub(crate) self_refine: Option<usize>,
-    /// Delegation depth cap (`--delegation-depth N` for `web`, 1..=8).
-    pub(crate) delegation_depth: Option<u8>,
-    /// Voice output path (`--out`, `voice speak`).
-    pub(crate) out: Option<String>,
-    /// Routing config TOML path (`--config` / `$PRIMECORTEX_CONFIG`).
-    pub(crate) config: Option<PathBuf>,
-    /// Compaction token budget (`--max-context-tokens`).
-    pub(crate) max_context_tokens: Option<usize>,
-    /// Per-call output cap (`--max-output-tokens N`; `0` =
-    /// provider default; else `$PRIMECORTEX_MAX_OUTPUT_TOKENS` /
-    /// routing-config `max_output_tokens` / core default 16384).
-    pub(crate) max_output_tokens: Option<u32>,
-    /// Newest messages kept verbatim by compaction (`--keep-recent`).
-    pub(crate) keep_recent: Option<usize>,
-    /// Bounded autonomous mode (`--autonomous`): `run` then iterates
-    /// over the multi-line prompt's goals instead of one turn; `repl`
-    /// caps turns/tokens/time. See [`flags_autonomous_budget`].
-    pub(crate) autonomous: bool,
-    /// `--max-turns N` (autonomous/batch turn budget).
-    pub(crate) max_turns: Option<usize>,
-    /// `--max-tokens N` (autonomous token budget).
-    pub(crate) max_tokens: Option<u64>,
-    /// `--max-seconds N` (autonomous wall-clock budget / daemon tick).
-    pub(crate) max_seconds: Option<u64>,
-    /// `--gate-cmd CMD` (autonomous quality gate; exit 0 = passed).
-    pub(crate) gate_cmd: Option<String>,
-    /// `--output FILE` (batch JSONL destination; `-` = stdout).
-    pub(crate) output: Option<String>,
-    /// `--daemon-heartbeat "id|prompt|seconds"` (daemon start; repeatable).
-    /// Separate from `heartbeat` (schedule-run seconds interval) so both
-    /// wave-6 surfaces keep working: daemon specs vs ticker wake interval.
-    pub(crate) daemon_heartbeats: Vec<String>,
-    /// Heartbeat interval for `schedule run` (`--heartbeat SECONDS`).
-    pub(crate) heartbeat: Option<u64>,
-    /// Wave child count for `primecortex wave "<prompt>" --agents N`.
-    pub(crate) agents: Option<usize>,
-    /// Personality preset (`--personality NAME` / /personality).
-    pub(crate) personality: Option<String>,
-    /// MemGPT paging budget in estimated tokens (`--page-budget N`
-    /// / `$PRIMECORTEX_PAGE_BUDGET`); `0`/unset = paging off.
-    pub(crate) page_budget: Option<usize>,
-    /// Learning opt-in (`--learning`): attaches reflections/profile/
-    /// playbook/skills. Default off (T9); also via
-    /// `PRIMECORTEX_LEARNING=1` or routing-config `learning = true`.
-    pub(crate) learning: bool,
-    /// Session id for `goal` subcommands (`--session ID`).
-    pub(crate) session: Option<String>,
-    /// Latest-checkpoint rollback for `rollback` (`--latest`).
-    pub(crate) latest: bool,
-    /// Force flag for `memory reflect --force` (reflect even below
-    /// the importance threshold).
-    pub(crate) force: bool,
-    /// Cross-harness probe for `bench` (`--external`): report foreign
-    /// binaries as installed/not-installed (never spawns them here).
-    pub(crate) external: bool,
-    /// Neutral bench bank directory (`bench harness --bank DIR`).
-    pub(crate) bank: Option<String>,
-    /// Single bank task id (`bench serve-fixtures --task ID`).
-    pub(crate) task: Option<String>,
-    /// Fixture seed (`bench serve-fixtures --seed N`): drives the
-    /// per-seed confirmation codes of declarative POST routes.
-    pub(crate) seed: Option<u64>,
-    /// Post-run workspace to score (`bench score --workspace DIR`).
-    pub(crate) workspace: Option<String>,
-    /// Comma-separated executed tool names (`bench score --tools`).
-    pub(crate) tools: Option<String>,
-    /// JSON output (`bench score --json`).
-    pub(crate) json: bool,
-    /// Guarded live bench mode (`bench harness --live`); refused
-    /// without the explicit acknowledgement flag (see
-    /// `primecortex_eval::harness_bench::resolve_mode`).
-    pub(crate) live: bool,
-    /// Live-mode acknowledgement (`--i-understand-cost`).
-    pub(crate) i_understand_cost: bool,
-    /// Repetitions per task (`bench harness --runs N`).
-    pub(crate) runs: Option<usize>,
-    /// Bench approval policy (`bench harness --approval auto|deny`,
-    /// default `auto`); raw string, validated by the bench handler.
-    pub(crate) approval: Option<String>,
-    /// Optional live budget cap in USD (`--budget-usd`); unset =
-    /// no cap (env `PRIMECORTEX_BENCH_BUDGET_USD` overrides).
-    pub(crate) budget_usd: Option<f64>,
-    /// Caller live prices (`--price-input-per-1m` /
-    /// `--price-output-per-1m`); override the per-model price table.
-    pub(crate) price_input_per_1m: Option<f64>,
-    pub(crate) price_output_per_1m: Option<f64>,
-    /// Spend ledger path (`bench harness --spend-file PATH`).
-    pub(crate) spend_file: Option<String>,
-    /// Probe-only `bench` (`--probe-only`): report foreign harnesses
-    /// as installed/not-installed and exit 0 — no fake scenarios run.
-    pub(crate) probe_only: bool,
-    /// `--harness` (wave: force the spawned-wave path with bus display).
-    pub(crate) harness: bool,
-    /// `--focus TEXT` (refine: narrows the reflector's attention).
-    pub(crate) focus: Option<String>,
-    /// Raw transcript payload for `skills extract` (`--text`).
-    pub(crate) text: Option<String>,
-    /// Transcript file path for `skills extract` (`--file`).
-    pub(crate) file: Option<String>,
-    /// Harness profile (`--profile rich|minimal|bash-only`, else
-    /// `$PRIMECORTEX_PROFILE`, else `rich`). Raw string here;
-    /// validated by [`profile_or_exit2`] on agent-building commands.
-    pub(crate) profile: Option<String>,
-    /// Include cwd context files in `skills audit` (`--context`:
-    /// AGENTS.md/SOUL.md/CLAUDE.md when present).
-    pub(crate) context: bool,
-    /// Action audit lookback window in days (`audit --days N`).
-    pub(crate) days: Option<i64>,
-    /// Export one session as OpenTelemetry OTLP JSON (`audit --otel ID`).
-    pub(crate) otel: Option<String>,
-    /// Custom endpoint base URL (`providers connect --base-url URL`).
-    pub(crate) base_url: Option<String>,
-    /// `--help`/`-h` requested for this subcommand (handler prints
-    /// the subcommand usage; `main` intercepts before dispatch too).
-    pub(crate) help: bool,
-    /// Gateway any-sender opt-in (`--allow-any-sender`): admits a `*`
-    /// allowlist on discord/slack/whatsapp/nextcloud gateways.
-    pub(crate) allow_any_sender: bool,
-    /// Gateway remote-execution acknowledgement
-    /// (`--i-understand-remote-exec`): required alongside gateway
-    /// `--approve-all` so chat senders cannot silently get tool
-    /// execution.
-    pub(crate) i_understand_remote_exec: bool,
-    /// Explicit no-auth override for a non-loopback `web` bind
-    /// (`--insecure-no-auth`): the bind guard refuses to start
-    /// without some auth method unless this is set.
-    pub(crate) insecure_no_auth: bool,
-    /// Output mode for `run` (`--mode text|json`, default `text`):
-    /// raw string here; validated by `cmd_run` (unknown values
-    /// exit 2 naming `--mode`).
-    pub(crate) mode: Option<String>,
-    /// Conservative auto-review approver opt-in (`--auto-review`
-    /// or `PRIMECORTEX_AUTO_REVIEW=1` at agent build time).
-    pub(crate) auto_review: bool,
-    /// Lesson scope filter (`memory lessons --scope GLOB`).
-    pub(crate) scope: Option<String>,
-    /// Delete validator-failing lessons (`memory lessons --prune-invalid`).
-    pub(crate) prune_invalid: bool,
+    pub(crate) common: CommonFlags,
+    pub(crate) agent: AgentFlags,
+    pub(crate) web: WebFlags,
+    pub(crate) bench: BenchFlags,
+    pub(crate) schedule: ScheduleFlags,
+    pub(crate) cmd: CommandFlags,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -218,101 +57,101 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
         match arg.as_str() {
             "--cwd" => {
                 i += 1;
-                flags.cwd = Some(args.get(i).cloned().unwrap_or_default());
+                flags.common.cwd = Some(args.get(i).cloned().unwrap_or_default());
                 let _ = &mut take_value;
             }
             "--model" => {
                 i += 1;
-                flags.model = args.get(i).cloned();
+                flags.common.model = args.get(i).cloned();
             }
             "--reasoning" => {
                 i += 1;
-                flags.reasoning = args.get(i).cloned();
+                flags.agent.reasoning = args.get(i).cloned();
             }
             "--data-dir" => {
                 i += 1;
-                flags.data_dir = args.get(i).map(PathBuf::from);
+                flags.common.data_dir = args.get(i).map(PathBuf::from);
             }
             "--format" => {
                 i += 1;
-                flags.format = args.get(i).cloned();
+                flags.common.format = args.get(i).cloned();
             }
             "--at" => {
                 i += 1;
-                flags.at = args.get(i).and_then(|v| v.parse().ok());
+                flags.cmd.at = args.get(i).and_then(|v| v.parse().ok());
             }
             "--limit" => {
                 i += 1;
-                flags.limit = args.get(i).and_then(|v| v.parse().ok());
+                flags.cmd.limit = args.get(i).and_then(|v| v.parse().ok());
             }
             "--provider" => {
                 i += 1;
-                flags.provider = args.get(i).cloned();
+                flags.common.provider = args.get(i).cloned();
             }
             "--kind" => {
                 i += 1;
-                flags.kind = args.get(i).cloned();
+                flags.cmd.kind = args.get(i).cloned();
             }
             "--score" | "--eval-score" => {
                 i += 1;
-                flags.score = args.get(i).and_then(|v| v.parse().ok());
+                flags.cmd.score = args.get(i).and_then(|v| v.parse().ok());
             }
-            "--acp" => flags.acp = true,
-            "--help" | "-h" => flags.help = true,
-            "--allow-any-sender" => flags.allow_any_sender = true,
-            "--i-understand-remote-exec" => flags.i_understand_remote_exec = true,
-            "--insecure-no-auth" => flags.insecure_no_auth = true,
+            "--acp" => flags.common.acp = true,
+            "--help" | "-h" => flags.common.help = true,
+            "--allow-any-sender" => flags.web.allow_any_sender = true,
+            "--i-understand-remote-exec" => flags.web.i_understand_remote_exec = true,
+            "--insecure-no-auth" => flags.web.insecure_no_auth = true,
             "--interval" => {
                 i += 1;
-                flags.interval = args.get(i).and_then(|v| v.parse().ok());
+                flags.schedule.interval = args.get(i).and_then(|v| v.parse().ok());
             }
             "--max-concurrent" => {
                 i += 1;
-                flags.max_concurrent = args.get(i).and_then(|v| v.parse().ok());
+                flags.schedule.max_concurrent = args.get(i).and_then(|v| v.parse().ok());
             }
             "--catch-up" => {
                 i += 1;
-                flags.catch_up = args.get(i).cloned();
+                flags.schedule.catch_up = args.get(i).cloned();
             }
             "--role" => {
                 i += 1;
-                flags.role = args.get(i).cloned();
+                flags.common.role = args.get(i).cloned();
             }
             "--port" => {
                 i += 1;
-                flags.port = args.get(i).and_then(|v| v.parse().ok());
+                flags.web.port = args.get(i).and_then(|v| v.parse().ok());
             }
             "--host" => {
                 i += 1;
-                flags.host = args.get(i).cloned();
+                flags.web.host = args.get(i).cloned();
             }
             "--out" => {
                 i += 1;
-                flags.out = args.get(i).cloned();
+                flags.cmd.out = args.get(i).cloned();
             }
             "--self-refine" => {
                 i += 1;
-                flags.self_refine = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.self_refine = args.get(i).and_then(|v| v.parse().ok());
             }
             "--delegation-depth" => {
                 i += 1;
-                flags.delegation_depth = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.delegation_depth = args.get(i).and_then(|v| v.parse().ok());
             }
             "--config" => {
                 i += 1;
-                flags.config = args.get(i).map(PathBuf::from);
+                flags.common.config = args.get(i).map(PathBuf::from);
             }
             "--max-context-tokens" => {
                 i += 1;
-                flags.max_context_tokens = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.max_context_tokens = args.get(i).and_then(|v| v.parse().ok());
             }
             "--max-output-tokens" => {
                 i += 1;
-                flags.max_output_tokens = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.max_output_tokens = args.get(i).and_then(|v| v.parse().ok());
             }
             "--keep-recent" => {
                 i += 1;
-                flags.keep_recent = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.keep_recent = args.get(i).and_then(|v| v.parse().ok());
             }
             "--heartbeat" => {
                 i += 1;
@@ -322,281 +161,281 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 // stay the schedule-run interval.
                 if let Some(v) = args.get(i) {
                     match v.parse::<u64>() {
-                        Ok(n) => flags.heartbeat = Some(n),
-                        Err(_) => flags.daemon_heartbeats.push(v.clone()),
+                        Ok(n) => flags.schedule.heartbeat = Some(n),
+                        Err(_) => flags.schedule.daemon_heartbeats.push(v.clone()),
                     }
                 }
             }
             "--agents" => {
                 i += 1;
-                flags.agents = args.get(i).and_then(|v| v.parse().ok());
+                flags.schedule.agents = args.get(i).and_then(|v| v.parse().ok());
             }
             "--page-budget" => {
                 i += 1;
-                flags.page_budget = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.page_budget = args.get(i).and_then(|v| v.parse().ok());
             }
             "--personality" => {
                 i += 1;
-                flags.personality = args.get(i).cloned();
+                flags.agent.personality = args.get(i).cloned();
             }
             "--profile" => {
                 i += 1;
-                flags.profile = args.get(i).cloned();
+                flags.agent.profile = args.get(i).cloned();
             }
             "--mode" => {
                 i += 1;
-                flags.mode = args.get(i).cloned();
+                flags.cmd.mode = args.get(i).cloned();
             }
             "--session" => {
                 i += 1;
-                flags.session = args.get(i).cloned();
+                flags.cmd.session = args.get(i).cloned();
             }
             "--scope" => {
                 i += 1;
-                flags.scope = args.get(i).cloned();
+                flags.cmd.scope = args.get(i).cloned();
             }
-            "--latest" => flags.latest = true,
-            "--prune-invalid" => flags.prune_invalid = true,
-            "--learning" => flags.learning = true,
-            "--force" => flags.force = true,
-            "--external" => flags.external = true,
-            "--live" => flags.live = true,
-            "--i-understand-cost" => flags.i_understand_cost = true,
+            "--latest" => flags.cmd.latest = true,
+            "--prune-invalid" => flags.cmd.prune_invalid = true,
+            "--learning" => flags.agent.learning = true,
+            "--force" => flags.cmd.force = true,
+            "--external" => flags.bench.external = true,
+            "--live" => flags.bench.live = true,
+            "--i-understand-cost" => flags.bench.i_understand_cost = true,
             "--bank" => {
                 i += 1;
-                flags.bank = args.get(i).cloned();
+                flags.bench.bank = args.get(i).cloned();
             }
             "--task" => {
                 i += 1;
-                flags.task = args.get(i).cloned();
+                flags.bench.task = args.get(i).cloned();
             }
             "--seed" => {
                 i += 1;
-                flags.seed = args.get(i).and_then(|v| v.parse().ok());
+                flags.bench.seed = args.get(i).and_then(|v| v.parse().ok());
             }
             "--workspace" => {
                 i += 1;
-                flags.workspace = args.get(i).cloned();
+                flags.bench.workspace = args.get(i).cloned();
             }
             "--tools" => {
                 i += 1;
-                flags.tools = args.get(i).cloned();
+                flags.bench.tools = args.get(i).cloned();
             }
-            "--json" => flags.json = true,
+            "--json" => flags.bench.json = true,
             "--runs" => {
                 i += 1;
-                flags.runs = args.get(i).and_then(|v| v.parse().ok());
+                flags.bench.runs = args.get(i).and_then(|v| v.parse().ok());
             }
             "--approval" => {
                 i += 1;
-                flags.approval = args.get(i).cloned();
+                flags.bench.approval = args.get(i).cloned();
             }
             "--budget-usd" => {
                 i += 1;
-                flags.budget_usd = args.get(i).and_then(|v| v.parse().ok());
+                flags.bench.budget_usd = args.get(i).and_then(|v| v.parse().ok());
             }
             "--price-input-per-1m" => {
                 i += 1;
-                flags.price_input_per_1m = args.get(i).and_then(|v| v.parse().ok());
+                flags.bench.price_input_per_1m = args.get(i).and_then(|v| v.parse().ok());
             }
             "--price-output-per-1m" => {
                 i += 1;
-                flags.price_output_per_1m = args.get(i).and_then(|v| v.parse().ok());
+                flags.bench.price_output_per_1m = args.get(i).and_then(|v| v.parse().ok());
             }
             "--spend-file" => {
                 i += 1;
-                flags.spend_file = args.get(i).cloned();
+                flags.bench.spend_file = args.get(i).cloned();
             }
-            "--probe-only" => flags.probe_only = true,
-            "--approve-all" => flags.approve_all = true,
-            "--auto-review" => flags.auto_review = true,
-            "--deny-gated" => flags.deny_gated = true,
-            "--vector" => flags.vector = true,
-            "--fake" => flags.fake = true,
-            "--online" => flags.online = true,
-            "--save" => flags.save = true,
-            "--autonomous" => flags.autonomous = true,
-            "--harness" => flags.harness = true,
-            "--context" => flags.context = true,
+            "--probe-only" => flags.bench.probe_only = true,
+            "--approve-all" => flags.agent.approve_all = true,
+            "--auto-review" => flags.agent.auto_review = true,
+            "--deny-gated" => flags.agent.deny_gated = true,
+            "--vector" => flags.cmd.vector = true,
+            "--fake" => flags.common.fake = true,
+            "--online" => flags.common.online = true,
+            "--save" => flags.cmd.save = true,
+            "--autonomous" => flags.agent.autonomous = true,
+            "--harness" => flags.schedule.harness = true,
+            "--context" => flags.cmd.context = true,
             "--days" => {
                 i += 1;
-                flags.days = args.get(i).and_then(|v| v.parse().ok());
+                flags.cmd.days = args.get(i).and_then(|v| v.parse().ok());
             }
             "--otel" => {
                 i += 1;
-                flags.otel = args.get(i).cloned();
+                flags.cmd.otel = args.get(i).cloned();
             }
             "--base-url" => {
                 i += 1;
-                flags.base_url = args.get(i).cloned();
+                flags.cmd.base_url = args.get(i).cloned();
             }
             "--max-turns" => {
                 i += 1;
-                flags.max_turns = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.max_turns = args.get(i).and_then(|v| v.parse().ok());
             }
             "--max-tokens" => {
                 i += 1;
-                flags.max_tokens = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.max_tokens = args.get(i).and_then(|v| v.parse().ok());
             }
             "--max-seconds" => {
                 i += 1;
-                flags.max_seconds = args.get(i).and_then(|v| v.parse().ok());
+                flags.agent.max_seconds = args.get(i).and_then(|v| v.parse().ok());
             }
             "--gate-cmd" => {
                 i += 1;
-                flags.gate_cmd = args.get(i).cloned();
+                flags.agent.gate_cmd = args.get(i).cloned();
             }
             "--output" => {
                 i += 1;
-                flags.output = args.get(i).cloned();
+                flags.cmd.output = args.get(i).cloned();
             }
             "--focus" => {
                 i += 1;
-                flags.focus = args.get(i).cloned();
+                flags.cmd.focus = args.get(i).cloned();
             }
             "--text" => {
                 i += 1;
-                flags.text = args.get(i).cloned();
+                flags.cmd.text = args.get(i).cloned();
             }
             "--file" => {
                 i += 1;
-                flags.file = args.get(i).cloned();
+                flags.cmd.file = args.get(i).cloned();
             }
             "--daemon-heartbeat" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    flags.daemon_heartbeats.push(v.clone());
+                    flags.schedule.daemon_heartbeats.push(v.clone());
                 }
             }
             other => {
                 if let Some(v) = other.strip_prefix("--cwd=") {
-                    flags.cwd = Some(v.to_owned());
+                    flags.common.cwd = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--model=") {
-                    flags.model = Some(v.to_owned());
+                    flags.common.model = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--reasoning=") {
-                    flags.reasoning = Some(v.to_owned());
+                    flags.agent.reasoning = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--data-dir=") {
-                    flags.data_dir = Some(PathBuf::from(v));
+                    flags.common.data_dir = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--format=") {
-                    flags.format = Some(v.to_owned());
+                    flags.common.format = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--at=") {
-                    flags.at = v.parse().ok();
+                    flags.cmd.at = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--limit=") {
-                    flags.limit = v.parse().ok();
+                    flags.cmd.limit = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--provider=") {
-                    flags.provider = Some(v.to_owned());
+                    flags.common.provider = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--kind=") {
-                    flags.kind = Some(v.to_owned());
+                    flags.cmd.kind = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--score=") {
-                    flags.score = v.parse().ok();
+                    flags.cmd.score = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--eval-score=") {
-                    flags.score = v.parse().ok();
+                    flags.cmd.score = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--interval=") {
-                    flags.interval = v.parse().ok();
+                    flags.schedule.interval = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--max-concurrent=") {
-                    flags.max_concurrent = v.parse().ok();
+                    flags.schedule.max_concurrent = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--catch-up=") {
-                    flags.catch_up = Some(v.to_owned());
+                    flags.schedule.catch_up = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--role=") {
-                    flags.role = Some(v.to_owned());
+                    flags.common.role = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--port=") {
-                    flags.port = v.parse().ok();
+                    flags.web.port = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--host=") {
-                    flags.host = Some(v.to_owned());
+                    flags.web.host = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--out=") {
-                    flags.out = Some(v.to_owned());
+                    flags.cmd.out = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--self-refine=") {
-                    flags.self_refine = v.parse().ok();
+                    flags.agent.self_refine = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--delegation-depth=") {
-                    flags.delegation_depth = v.parse().ok();
+                    flags.agent.delegation_depth = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--config=") {
-                    flags.config = Some(PathBuf::from(v));
+                    flags.common.config = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--max-context-tokens=") {
-                    flags.max_context_tokens = v.parse().ok();
+                    flags.agent.max_context_tokens = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--max-output-tokens=") {
-                    flags.max_output_tokens = v.parse().ok();
+                    flags.agent.max_output_tokens = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--keep-recent=") {
-                    flags.keep_recent = v.parse().ok();
+                    flags.agent.keep_recent = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--max-turns=") {
-                    flags.max_turns = v.parse().ok();
+                    flags.agent.max_turns = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--max-tokens=") {
-                    flags.max_tokens = v.parse().ok();
+                    flags.agent.max_tokens = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--max-seconds=") {
-                    flags.max_seconds = v.parse().ok();
+                    flags.agent.max_seconds = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--gate-cmd=") {
-                    flags.gate_cmd = Some(v.to_owned());
+                    flags.agent.gate_cmd = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--output=") {
-                    flags.output = Some(v.to_owned());
+                    flags.cmd.output = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--focus=") {
-                    flags.focus = Some(v.to_owned());
+                    flags.cmd.focus = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--text=") {
-                    flags.text = Some(v.to_owned());
+                    flags.cmd.text = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--file=") {
-                    flags.file = Some(v.to_owned());
+                    flags.cmd.file = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--daemon-heartbeat=") {
-                    flags.daemon_heartbeats.push(v.to_owned());
+                    flags.schedule.daemon_heartbeats.push(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--bank=") {
-                    flags.bank = Some(v.to_owned());
+                    flags.bench.bank = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--task=") {
-                    flags.task = Some(v.to_owned());
+                    flags.bench.task = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--seed=") {
-                    flags.seed = v.parse().ok();
+                    flags.bench.seed = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--workspace=") {
-                    flags.workspace = Some(v.to_owned());
+                    flags.bench.workspace = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--tools=") {
-                    flags.tools = Some(v.to_owned());
+                    flags.bench.tools = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--runs=") {
-                    flags.runs = v.parse().ok();
+                    flags.bench.runs = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--approval=") {
-                    flags.approval = Some(v.to_owned());
+                    flags.bench.approval = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--budget-usd=") {
-                    flags.budget_usd = v.parse().ok();
+                    flags.bench.budget_usd = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--price-input-per-1m=") {
-                    flags.price_input_per_1m = v.parse().ok();
+                    flags.bench.price_input_per_1m = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--price-output-per-1m=") {
-                    flags.price_output_per_1m = v.parse().ok();
+                    flags.bench.price_output_per_1m = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--spend-file=") {
-                    flags.spend_file = Some(v.to_owned());
+                    flags.bench.spend_file = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--heartbeat=") {
                     match v.parse::<u64>() {
-                        Ok(n) => flags.heartbeat = Some(n),
-                        Err(_) => flags.daemon_heartbeats.push(v.to_owned()),
+                        Ok(n) => flags.schedule.heartbeat = Some(n),
+                        Err(_) => flags.schedule.daemon_heartbeats.push(v.to_owned()),
                     }
                 } else if let Some(v) = other.strip_prefix("--agents=") {
-                    flags.agents = v.parse().ok();
+                    flags.schedule.agents = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--page-budget=") {
-                    flags.page_budget = v.parse().ok();
+                    flags.agent.page_budget = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--personality=") {
-                    flags.personality = Some(v.to_owned());
+                    flags.agent.personality = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--days=") {
-                    flags.days = v.parse().ok();
+                    flags.cmd.days = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--otel=") {
-                    flags.otel = Some(v.to_owned());
+                    flags.cmd.otel = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--profile=") {
-                    flags.profile = Some(v.to_owned());
+                    flags.agent.profile = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--mode=") {
-                    flags.mode = Some(v.to_owned());
+                    flags.cmd.mode = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
-                    flags.session = Some(v.to_owned());
+                    flags.cmd.session = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--scope=") {
-                    flags.scope = Some(v.to_owned());
+                    flags.cmd.scope = Some(v.to_owned());
                 } else if other == "--" {
                     // everything after is positional
-                    flags.positional.extend_from_slice(&args[i + 1..]);
+                    flags.common.positional.extend_from_slice(&args[i + 1..]);
                     break;
                 } else if other.starts_with("--") {
                     anyhow::bail!("unknown flag: {other}");
                 } else {
-                    flags.positional.push(other.to_owned());
+                    flags.common.positional.push(other.to_owned());
                 }
             }
         }
         i += 1;
     }
-    if flags.approve_all && flags.deny_gated {
+    if flags.agent.approve_all && flags.agent.deny_gated {
         anyhow::bail!("--approve-all and --deny-gated are mutually exclusive");
     }
-    if let Some(role) = &flags.role
+    if let Some(role) = &flags.common.role
         && ModelRole::parse(role).is_none()
     {
         anyhow::bail!(
@@ -647,7 +486,7 @@ pub(crate) fn peel_local_flags(
 /// Resolved routing role for this invocation (`--role`, else
 /// `$PRIMECORTEX_ROLE`, else Worker).
 pub(crate) fn flags_role(flags: &Flags) -> ModelRole {
-    flags
+    flags.common
         .role
         .as_deref()
         .and_then(ModelRole::parse)
@@ -660,11 +499,11 @@ pub(crate) fn flags_role(flags: &Flags) -> ModelRole {
 }
 
 pub(crate) fn data_dir(flags: &Flags) -> PathBuf {
-    resolve_data_dir(flags.data_dir.as_deref(), data_dir_from_env().as_deref())
+    resolve_data_dir(flags.common.data_dir.as_deref(), data_dir_from_env().as_deref())
 }
 
 pub(crate) fn cwd(flags: &Flags) -> String {
-    flags.cwd.clone().unwrap_or_else(|| {
+    flags.common.cwd.clone().unwrap_or_else(|| {
         std::env::current_dir()
             .map_or_else(|_| ".".to_owned(), |p| p.to_string_lossy().into_owned())
     })
@@ -677,9 +516,9 @@ pub(crate) fn cwd(flags: &Flags) -> String {
 /// honestly (a budget is a LIMIT, never a success claim).
 pub(crate) fn flags_autonomous_budget(flags: &Flags) -> primecortex_orchestrate::AutonomousBudget {
     primecortex_orchestrate::AutonomousBudget {
-        max_turns: flags.max_turns,
-        max_tokens: flags.max_tokens,
-        max_duration: flags.max_seconds.map(std::time::Duration::from_secs),
+        max_turns: flags.agent.max_turns,
+        max_tokens: flags.agent.max_tokens,
+        max_duration: flags.agent.max_seconds.map(std::time::Duration::from_secs),
     }
 }
 

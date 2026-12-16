@@ -136,7 +136,7 @@ fn every_table_entry_is_parsed_by_flags_rs() {
 #[test]
 fn insecure_no_auth_parses_as_a_bool_flag() {
     let flags = parse_flags(&["--insecure-no-auth".to_owned()]).expect("parse");
-    assert!(flags.insecure_no_auth);
+    assert!(flags.web.insecure_no_auth);
     // `parse_flags` exits the process on error (by design); the
     // inner parser is the testable surface for the Err arm.
     let err = parse_flags_inner(&["--insecure-no-auth=yes".to_owned()]).expect_err("bool value");
@@ -162,7 +162,7 @@ fn peel_local_flags_drops_locals_and_values() {
     assert_eq!(peeled, vec!["share", "t", "b", "--data-dir", "d"]);
     // The peeled remainder parses cleanly under the strict parser.
     let flags = parse_flags(&peeled).expect("peeled parses");
-    assert_eq!(flags.positional, vec!["share", "t", "b"]);
+    assert_eq!(flags.common.positional, vec!["share", "t", "b"]);
 }
 
 #[test]

@@ -67,7 +67,7 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
         }
         "add" => {
             // Usage: schedule add "<label>" "<cron>" "<zone>" "<prompt>"
-            let p = &flags.positional;
+            let p = &flags.common.positional;
             if p.len() < 4 {
                 eprintln!(
                     "usage: primecortex schedule add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\""
@@ -100,12 +100,12 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
             // Catch-up (--catch-up skip|once|catch-up, default once):
             // slots missed while the ticker was down fire once for the
             // whole stretch instead of bursting or vanishing.
-            let interval_secs = flags.interval.unwrap_or(30);
+            let interval_secs = flags.schedule.interval.unwrap_or(30);
             if interval_secs == 0 {
                 eprintln!("schedule run: --interval must be >= 1 second");
                 std::process::exit(2);
             }
-            let catch_up = match flags.catch_up.as_deref() {
+            let catch_up = match flags.schedule.catch_up.as_deref() {
                 Some(text) => match primecortex_orchestrate::CatchUpPolicy::parse(text) {
                     Ok(policy) => policy,
                     Err(e) => exit_usage(&format!("--catch-up: {e}")),
@@ -115,7 +115,7 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
             let (ticker_tools, _ticker_mcp) = registry_with_mcp(&dir).await?;
             // Heartbeat (--heartbeat SECONDS): wake prompt fired by
             // the ticker on its interval (first tick immediately).
-            let heartbeat = flags.heartbeat.map(|secs| {
+            let heartbeat = flags.schedule.heartbeat.map(|secs| {
                 Heartbeat::new(
                     "cli-heartbeat",
                     "Heartbeat: review open goals and recent failures, then continue autonomously.",
@@ -141,11 +141,11 @@ pub(crate) async fn cmd_schedule(args: &[String]) -> anyhow::Result<()> {
                     pick_provider_for_role(&flags, flags_role(&flags))?,
                     ticker_tools,
                     sched_cfg,
-                    approver_for(flags.approve_all, flags.deny_gated),
+                    approver_for(flags.agent.approve_all, flags.agent.deny_gated),
                     cwd(&flags),
                     std::time::Duration::from_secs(interval_secs),
                 )
-                .with_concurrency(flags.max_concurrent)
+                .with_concurrency(flags.schedule.max_concurrent)
                 .with_catch_up(catch_up)
                 .with_heartbeat(heartbeat)
                 .with_previous_tick_store(tick_store),
@@ -186,13 +186,13 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
     // the show/clear positional) is a usage error (exit 2) — never a
     // fall-through to the most-recent session (`goal clear bogus`
     // must not clear the wrong session's goal).
-    if let Some(id_text) = &flags.session
+    if let Some(id_text) = &flags.cmd.session
         && id_text.parse::<SessionId>().is_err()
     {
         exit_usage(&format!("goal: invalid session id: {id_text}"));
     }
     if action != "start"
-        && let Some(id_text) = flags.positional.first()
+        && let Some(id_text) = flags.common.positional.first()
         && id_text.parse::<SessionId>().is_err()
     {
         exit_usage(&format!("goal: invalid session id: {id_text}"));
@@ -202,12 +202,12 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
     let cwd = cwd(&flags);
 
     let resolve_session = |store: &SessionStore| -> anyhow::Result<Option<Session>> {
-        if let Some(id_text) = &flags.session {
+        if let Some(id_text) = &flags.cmd.session {
             let id = parse_session_id(id_text)?;
             let (session, _) = store.load(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             return Ok(Some(session));
         }
-        if let Some(id_text) = flags.positional.first()
+        if let Some(id_text) = flags.common.positional.first()
             && action != "start"
             && let Ok(id) = id_text.parse::<SessionId>()
         {
@@ -247,13 +247,13 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
         _ => {
             // start: goal text is the positional remainder (flags were
             // already extracted by parse_flags).
-            if action == "start" && flags.positional.is_empty() {
+            if action == "start" && flags.common.positional.is_empty() {
                 eprintln!(
                     "usage: primecortex goal \"<text>\" [--session ID] | goal show [--session ID] | goal clear [--session ID]"
                 );
                 std::process::exit(2);
             }
-            let goal_text = flags.positional.join(" ");
+            let goal_text = flags.common.positional.join(" ");
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let (tools, _mcp) = registry_with_mcp(&dir).await?;
             let (mut session, mut history) = match resolve_session(&store)? {
@@ -287,7 +287,7 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
             });
             let agent = Agent::new(provider, tools, cfg)
                 .with_sink(sink)
-                .with_approver(approver_for(flags.approve_all, flags.deny_gated))
+                .with_approver(approver_for(flags.agent.approve_all, flags.agent.deny_gated))
                 // Code Mode gate (A3): attached after the approver so
                 // inner codemode.execute calls run through it.
                 .with_codemode_gate(session.id.to_string());

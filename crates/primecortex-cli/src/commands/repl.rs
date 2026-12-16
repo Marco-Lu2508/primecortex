@@ -49,17 +49,17 @@ pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         dir.display()
     );
     println!("Type a prompt and press Enter. Empty line or Ctrl-C exits.");
-    let auto_budget = flags.autonomous.then(|| flags_autonomous_budget(&flags));
+    let auto_budget = flags.agent.autonomous.then(|| flags_autonomous_budget(&flags));
     if auto_budget.is_some() {
         println!(
             "[autonomous budgets: turns={} tokens={} seconds={} — limits, not success]",
-            flags
+            flags.agent
                 .max_turns
                 .map_or_else(|| "unbounded".to_owned(), |v| v.to_string()),
-            flags
+            flags.agent
                 .max_tokens
                 .map_or_else(|| "unbounded".to_owned(), |v| v.to_string()),
-            flags
+            flags.agent
                 .max_seconds
                 .map_or_else(|| "unbounded".to_owned(), |v| v.to_string()),
         );
