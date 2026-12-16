@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Canonical command-path table of the binary (used by tests to
+/// enumerate every subcommand; drift-checked against the bin
+/// dispatcher's match arms).
+pub mod command_paths;
 /// Conservative auto-review approver (`--auto-review` /
 /// `PRIMECORTEX_AUTO_REVIEW=1`): model verdicts may auto-allow
 /// confirmed non-mutating tools only; everything else escalates.
