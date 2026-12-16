@@ -26,6 +26,9 @@ fn heading_level_for(name: &str, digest_text: &str) -> Option<usize> {
     for line in digest_text.lines() {
         let hashes = line.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&hashes) {
+            // SAFETY-UTF8: `hashes` counts leading `#` chars (1 byte
+            // each), so byte offset `hashes` is a boundary.
+            #[allow(clippy::string_slice)]
             let rest = line[hashes..].trim();
             if rest.eq_ignore_ascii_case(name) {
                 return Some(hashes);

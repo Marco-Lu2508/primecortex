@@ -274,13 +274,21 @@ fn pct_vs_fresh(persist: Option<f64>, fresh: Option<f64>) -> String {
 pub fn note_field(row: &BenchRow, key: &str) -> Option<String> {
     let note = row.note.as_deref()?;
     let start = note.find(key)? + key.len();
+    // SAFETY-UTF8: `start` crosses the matched `key` in `note` per `find`.
+    #[allow(clippy::string_slice)]
     let rest = &note[start..];
     let end = rest
         .find(|c: char| c == ';' || c.is_whitespace())
         .unwrap_or(rest.len());
+    // SAFETY-UTF8: `end` is a boundary in `rest` per `find` (or its length).
+    #[allow(clippy::string_slice)]
     let value = rest[..end].trim();
     (!value.is_empty()).then(|| value.to_owned())
 }
+
+#[cfg(test)]
+#[path = "learning_utf8_tests.rs"]
+mod utf8_smoke_tests;
 
 #[cfg(test)]
 mod tests {

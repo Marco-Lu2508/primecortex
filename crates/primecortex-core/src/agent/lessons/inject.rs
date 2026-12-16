@@ -249,6 +249,8 @@ pub(in crate::agent) fn strip_partial_block_suffix(dynamic: &mut String, block: 
         if idx == 0 {
             continue;
         }
+        // SAFETY-UTF8: `idx` comes from `char_indices` on `block` itself.
+        #[allow(clippy::string_slice)]
         let prefix = &block[..idx];
         if dynamic.ends_with(prefix) {
             keep = dynamic.len() - prefix.len();
@@ -432,7 +434,12 @@ pub(in crate::agent) fn lesson_error_gate(call_name: &str, raw_error: &str) -> b
 /// hex helper (16 hex chars are ample for a diagnostic id).
 pub(in crate::agent) fn synthetic_injection_id(prefix: &str, material: &str) -> String {
     let hash = crate::session_store::ledger_text_hash(material);
-    format!("{prefix}:{}", &hash[..16])
+    // FIXED (T50): was `&hash[..16]` — a short hash panicked on
+    // out-of-range; hex is ASCII, cut via the boundary helper.
+    format!(
+        "{prefix}:{}",
+        primecortex_types::text::truncate_bytes(&hash, 16)
+    )
 }
 
 /// Render state-retrieval hits as a dynamic-suffix block under a
@@ -841,7 +848,10 @@ mod tests {
     #[test]
     fn partial_reflection_block_is_stripped_and_not_rendered() {
         let block = "\n\n## Reflections from earlier turns\n- [manual] partial text here\n";
-        let mut dynamic = format!("{}{}", "x".repeat(50), &block[..block.len() - 10]);
+        // SAFETY-UTF8: `block` is ASCII; `len() - 10` is a boundary.
+        #[allow(clippy::string_slice)]
+        let partial = &block[..block.len() - 10];
+        let mut dynamic = format!("{}{}", "x".repeat(50), partial);
         assert!(!reflection_fully_rendered(&dynamic, block));
         strip_partial_block_suffix(&mut dynamic, block);
         assert_eq!(dynamic, "x".repeat(50), "partial reflection tail removed");

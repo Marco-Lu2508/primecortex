@@ -679,8 +679,14 @@ pub fn apply_edit(
 /// replacements survive parsing intact.
 pub fn parse_proposed_edit(text: &str) -> Option<ProposedEdit> {
     let start = text.find("REFINE-EDIT:")?;
+    // SAFETY-UTF8: `start + marker.len()` crosses the ASCII marker
+    // matched by `find` on the same string.
+    #[allow(clippy::string_slice)]
     let rest = &text[start + "REFINE-EDIT:".len()..];
     let end = rest.find("END-REFINE-EDIT")?;
+    // SAFETY-UTF8: `end` is the byte index of the ASCII end marker in
+    // `rest` per `find` on the same string.
+    #[allow(clippy::string_slice)]
     let block = &rest[..end];
     let mut kind: Option<ComponentKind> = None;
     let mut key = String::new();

@@ -38,6 +38,8 @@ impl TuiState {
         }
         let start = byte_index_of_char(&self.composer, new_cursor);
         let end = byte_index_of_char(&self.composer, self.cursor);
+        // SAFETY-UTF8: `start`/`end` come from `byte_index_of_char`
+        // (char-count cursor mapped through `char_indices`).
         self.composer.replace_range(start..end, "");
         self.cursor = new_cursor;
     }

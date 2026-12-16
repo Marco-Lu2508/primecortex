@@ -90,7 +90,9 @@ fn run_persists_and_resume_continues() {
         .lines()
         .find(|l| l.starts_with("session: "))
         .expect("session line in run output");
-    let session_id: uuid::Uuid = session_line["session: ".len()..]
+    let session_id: uuid::Uuid = session_line
+        .strip_prefix("session: ")
+        .unwrap_or("")
         .trim()
         .parse()
         .expect("session id parses");
@@ -138,7 +140,9 @@ fn sessions_fork_export_grep_delete() {
     let session_id = text
         .lines()
         .find(|l| l.starts_with("session: "))
-        .expect("session line")["session: ".len()..]
+        .expect("session line")
+        .strip_prefix("session: ")
+        .unwrap_or("")
         .trim()
         .to_owned();
 
@@ -223,7 +227,9 @@ fn sessions_tree_and_fts_grep() {
     let session_id = text
         .lines()
         .find(|l| l.starts_with("session: "))
-        .expect("session line")["session: ".len()..]
+        .expect("session line")
+        .strip_prefix("session: ")
+        .unwrap_or("")
         .trim()
         .to_owned();
 
@@ -869,7 +875,9 @@ fn run_honours_cwd_flag() {
     let session_id = text
         .lines()
         .find(|l| l.starts_with("session: "))
-        .expect("session line")["session: ".len()..]
+        .expect("session line")
+        .strip_prefix("session: ")
+        .unwrap_or("")
         .trim()
         .to_owned();
     let store = SessionStore::open(data.join("primecortex.chat.db")).expect("store");

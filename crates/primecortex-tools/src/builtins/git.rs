@@ -207,7 +207,14 @@ impl Tool for GitStatusTool {
             if line.len() < 3 {
                 continue;
             }
-            let (status, path) = line.split_at(2);
+            // FIXED (T50): `line.split_at(2)` split inside a multi-byte
+            // first char of a porcelain path (`ä…`); take the first two
+            // *chars* as the status, the rest as the path.
+            let mut char_iter = line.char_indices();
+            let status_end = char_iter.nth(2).map_or(line.len(), |(b, _)| b);
+            // SAFETY-UTF8: `status_end` comes from `char_indices`.
+            #[allow(clippy::string_slice)]
+            let (status, path) = (&line[..status_end], &line[status_end..]);
             entries.push(serde_json::json!({
                 "status": status.trim(),
                 "path": path.trim().trim_matches('"'),

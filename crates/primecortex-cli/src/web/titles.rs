@@ -83,7 +83,13 @@ pub fn derive_smart_title(raw: &str) -> String {
         "mach mal ",
     ] {
         if rest.to_lowercase().starts_with(prefix) && rest.len() > prefix.len() + 3 {
-            rest = rest[prefix.len()..].trim().to_owned();
+            // FIXED (T50): `to_lowercase` copy + `rest[prefix.len()..]`
+            // assumed boundary `prefix.len()` on the original — an
+            // umlaut prefix (`öffne mal `) matched on the copy can
+            // misalign. `strip_prefix` on the original is safe.
+            if let Some(stripped) = rest.strip_prefix(prefix) {
+                rest = stripped.trim().to_owned();
+            }
             break;
         }
     }
@@ -107,6 +113,8 @@ pub(crate) fn truncate_title(s: &str, max_chars: usize) -> String {
     }
     let cut: String = trimmed.chars().take(max_chars).collect();
     match cut.rfind(' ') {
+        // SAFETY-UTF8: `idx` is a boundary in `cut` per `rfind` on it.
+        #[allow(clippy::string_slice)]
         Some(idx) if idx > max_chars / 2 => cut[..idx].trim_end().to_owned(),
         _ => cut,
     }

@@ -136,7 +136,12 @@ pub fn parse_when_prefix(text: &str) -> LessonStructure {
     let Some(comma) = rest.find(", ") else {
         return structure;
     };
+    // SAFETY-UTF8: `comma` is the byte index of ", " in `rest` per
+    // `find` on the same string; `+2` crosses the two ASCII bytes.
+    #[allow(clippy::string_slice)]
     let situation = rest[..comma].trim();
+    // SAFETY-UTF8: as above.
+    #[allow(clippy::string_slice)]
     let action = rest[comma + 2..].trim();
     if situation.is_empty()
         || action.is_empty()

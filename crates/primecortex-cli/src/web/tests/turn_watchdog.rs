@@ -291,6 +291,9 @@ async fn turn_watchdog_scenarios() {
                 && std::time::Instant::now() >= answer_due
                 && let Some(pos) = body.find("\"approval_id\":\"")
             {
+                // SAFETY-UTF8: `pos + marker.len()` crosses the ASCII
+                // marker matched by `find` on the same string.
+                #[allow(clippy::string_slice)]
                 let rest = &body[pos + "\"approval_id\":\"".len()..];
                 let aid = rest.split('"').next().unwrap_or_default().to_owned();
                 if !aid.is_empty() {
@@ -386,6 +389,8 @@ async fn turn_watchdog_scenarios() {
         let aid = {
             let text = b_body.lock().expect("mutex").clone();
             let pos = text.find("\"approval_id\":\"").expect("approval id");
+            // SAFETY-UTF8: as above (marker matched by `find`).
+            #[allow(clippy::string_slice)]
             let rest = &text[pos + "\"approval_id\":\"".len()..];
             rest.split('"').next().unwrap_or_default().to_owned()
         };

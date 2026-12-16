@@ -42,6 +42,9 @@ pub(crate) fn chromium_stderr_tail(stderr: &str) -> String {
 /// shared object file: ...`.
 fn shared_library_name(stderr_lower: &str) -> Option<String> {
     let idx = stderr_lower.find("error while loading shared libraries")?;
+    // SAFETY-UTF8: `idx + marker.len()` crosses the ASCII marker found
+    // by `find` on the same string.
+    #[allow(clippy::string_slice)]
     let rest = &stderr_lower[idx + "error while loading shared libraries".len()..];
     let rest = rest.trim_start_matches([':', ' ']);
     let name: String = rest

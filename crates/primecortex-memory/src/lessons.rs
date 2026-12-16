@@ -1339,11 +1339,15 @@ pub fn check_lesson_specificity(
             || tok.starts_with("--")
             || (tok.starts_with('[') && tok.ends_with(']'))
             || tok.contains("= []");
-        let is_cargo_or_err = tok == "cargo"
-            || (tok.starts_with('E')
-                && tok.len() == 5
-                && tok[1..].bytes().all(|b| b.is_ascii_digit()))
-            || tok.contains('_') && tok.len() >= 5;
+        // FIXED (T50): the old inline `tok[1..]` slicing ran *before*
+        // the `starts_with('E')` guard (&& short-circuit order), so a
+        // token starting with a multi-byte char (`→…`, `—…`) panicked.
+        // Guard first, then slice bytes (no string slice needed).
+        let err_tail_digits = tok.starts_with('E')
+            && tok.len() == 5
+            && tok.as_bytes()[1..].iter().all(|b| b.is_ascii_digit());
+        let is_cargo_or_err =
+            tok == "cargo" || err_tail_digits || tok.contains('_') && tok.len() >= 5;
 
         if has_backtick || has_path_sep || has_ext || has_syntax_marker || is_cargo_or_err {
             let clean = tok.trim_matches('`').to_owned();

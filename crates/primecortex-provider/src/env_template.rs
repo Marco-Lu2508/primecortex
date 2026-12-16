@@ -20,14 +20,18 @@ where
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("${") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
+        // SAFETY-UTF8: `start`/`start+2` per `find("${")` on `rest`.
+        #[allow(clippy::string_slice)]
+        let (before, after) = (&rest[..start], &rest[start + 2..]);
+        out.push_str(before);
         let Some(end) = after.find('}') else {
             // Unclosed `${` — keep literal verbatim.
             out.push_str("${");
             rest = after;
             continue;
         };
+        // SAFETY-UTF8: `end` per `find('}')` on `after`.
+        #[allow(clippy::string_slice)]
         let expr = &after[..end];
         let (var_name, default_val) = match expr.split_once(":-") {
             Some((k, d)) => (k, Some(d)),
@@ -37,7 +41,10 @@ where
             out.push_str("${");
             out.push_str(expr);
             out.push('}');
-            rest = &after[end + 1..];
+            // SAFETY-UTF8: `end + 1` crosses ASCII `}`.
+            #[allow(clippy::string_slice)]
+            let next = &after[end + 1..];
+            rest = next;
             continue;
         }
         match lookup(var_name).filter(|v| !v.is_empty()) {
@@ -51,7 +58,10 @@ where
                 }
             },
         }
-        rest = &after[end + 1..];
+        // SAFETY-UTF8: `end + 1` crosses ASCII `}`.
+        #[allow(clippy::string_slice)]
+        let next = &after[end + 1..];
+        rest = next;
     }
     out.push_str(rest);
     Ok(out)
@@ -115,3 +125,7 @@ mod tests {
         assert!(err.contains("MISSING_SECRET"));
     }
 }
+
+#[cfg(test)]
+#[path = "env_template_utf8_tests.rs"]
+mod utf8_smoke_tests;

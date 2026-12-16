@@ -30,3 +30,6 @@ pub use registry::{
     TURN_SKILLS_MAX_CHARS, cosine_similarity, keyword_score, render_turn_skills,
     scan_skill_for_secrets, skill_applies_to,
 };
+#[cfg(test)]
+#[path = "utf8_smoke_tests.rs"]
+mod utf8_smoke_tests;

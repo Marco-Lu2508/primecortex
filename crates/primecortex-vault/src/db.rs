@@ -98,6 +98,8 @@ impl RustVaultDb {
 
     fn write_blob(&self, bytes: &[u8]) -> Result<String> {
         let sha = sha256_hex(bytes);
+        // SAFETY-UTF8: `sha` is lowercase hex (ASCII); byte 2 is a boundary.
+        #[allow(clippy::string_slice)]
         let subdir = self.db_dir().join("objects").join(&sha[..2]);
         fs::create_dir_all(&subdir)
             .map_err(|e| PrimeCortexError::Storage(format!("mkdir blob dir: {e}")))?;
@@ -676,10 +678,11 @@ mod tests {
                 "tester",
             )
             .expect("put");
-        let blob_path = root
-            .join(".primecortex-db/objects")
-            .join(&doc.content_sha256[..2])
-            .join(&doc.content_sha256);
+        let blob_path_root = root.join(".primecortex-db/objects");
+        // SAFETY-UTF8: `content_sha256` is lowercase hex (ASCII).
+        #[allow(clippy::string_slice)]
+        let blob_subdir = &doc.content_sha256[..2];
+        let blob_path = blob_path_root.join(blob_subdir).join(&doc.content_sha256);
         fs::write(&blob_path, b"x").expect("truncate blob");
         db.put_note(
             "notes/a.md",

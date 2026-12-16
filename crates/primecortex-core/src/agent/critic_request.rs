@@ -107,6 +107,9 @@ fn extract_json_object(raw: &str) -> Option<String> {
     if end < start {
         return None;
     }
+    // SAFETY-UTF8: `start`/`end` are byte indices of ASCII `{`/`}` in
+    // `raw` per `find`/`rfind`; inclusive end crosses the `}`.
+    #[allow(clippy::string_slice)]
     Some(raw[start..=end].to_owned())
 }
 

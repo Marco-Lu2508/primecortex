@@ -1769,11 +1769,29 @@ fn score_migration_spec(
 /// file body, if present.
 fn cfg_feature_name(body: &str) -> Option<String> {
     let start = body.find("cfg(feature")?;
+    // SAFETY-UTF8: `start` is the byte index of `cfg(feature` in `body`.
+    #[allow(clippy::string_slice)]
     let rest = &body[start..];
     let open = rest.find('"')?;
+    // SAFETY-UTF8: `open + 1` crosses the ASCII `"`.
+    #[allow(clippy::string_slice)]
     let after = &rest[open + 1..];
     let close = after.find('"')?;
+    // SAFETY-UTF8: `close` is the byte index of `"` in `after` per `find`.
+    #[allow(clippy::string_slice)]
     Some(after[..close].to_owned())
+}
+
+/// Panic-proof: multi-byte chars around the cfg feature quotes.
+#[cfg(test)]
+mod utf8_smoke_tests {
+    use super::*;
+
+    #[test]
+    fn cfg_feature_survives_multibyte_text() {
+        let body = "#[cfg(feature = \"ä♣😀\")] mod x;";
+        assert_eq!(cfg_feature_name(body).as_deref(), Some("ä♣😀"));
+    }
 }
 
 fn cargo_defines_feature(cargo: &str, feature: &str) -> bool {

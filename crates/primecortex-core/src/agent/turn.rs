@@ -327,6 +327,9 @@ impl Agent {
                     messages: build_request_messages(
                         history,
                         paged_request_history.as_ref(),
+                        // SAFETY-UTF8: `turn_start_dynamic_len` is a
+                        // recorded prefix length of this same buffer.
+                        #[allow(clippy::string_slice)]
                         &dynamic_context[..turn_start_dynamic_len],
                         &turn_user_text,
                         &mid_turn_annexes,
@@ -369,6 +372,9 @@ impl Agent {
                     messages: build_request_messages(
                         history,
                         paged_request_history.as_ref(),
+                        // SAFETY-UTF8: `turn_start_dynamic_len` is a
+                        // recorded prefix length of this same buffer.
+                        #[allow(clippy::string_slice)]
                         &dynamic_context[..turn_start_dynamic_len],
                         &turn_user_text,
                         &mid_turn_annexes,
@@ -1637,6 +1643,9 @@ impl Agent {
                         {
                             mid_turn_annexes.push((
                                 tool_msg_idx,
+                                // SAFETY-UTF8: `sent_annex_offset` is a
+                                // recorded length of this same buffer.
+                                #[allow(clippy::string_slice)]
                                 dynamic_context[sent_annex_offset..].to_owned(),
                             ));
                             sent_annex_offset = dynamic_context.len();
@@ -1818,6 +1827,9 @@ impl Agent {
                             {
                                 mid_turn_annexes.push((
                                     tool_msg_idx,
+                                    // SAFETY-UTF8: `sent_annex_offset` is a
+                                    // recorded length of this same buffer.
+                                    #[allow(clippy::string_slice)]
                                     dynamic_context[sent_annex_offset..].to_owned(),
                                 ));
                                 sent_annex_offset = dynamic_context.len();
@@ -2060,6 +2072,9 @@ impl Agent {
                         {
                             mid_turn_annexes.push((
                                 tool_msg_idx,
+                                // SAFETY-UTF8: `sent_annex_offset` is a
+                                // recorded length of this same buffer.
+                                #[allow(clippy::string_slice)]
                                 dynamic_context[sent_annex_offset..].to_owned(),
                             ));
                             sent_annex_offset = dynamic_context.len();

@@ -262,6 +262,8 @@ fn group_has_surviving_member(pgid: i32) -> bool {
         let Some(close) = stat.rfind(')') else {
             continue;
         };
+        // SAFETY-UTF8: `close + 1` crosses the ASCII `)` found by `rfind`.
+        #[allow(clippy::string_slice)]
         let mut fields = stat[close + 1..].split_whitespace();
         let _state = fields.next();
         let _ppid = fields.next();

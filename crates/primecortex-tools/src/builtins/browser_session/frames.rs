@@ -118,7 +118,12 @@ pub(crate) async fn eval_oopif_target_for(
                     .find(|(_, url, _)| {
                         url == iframe_url
                             || (!iframe_url.is_empty()
-                                && url.starts_with(&iframe_url[..iframe_url.len().min(40)]))
+                                // FIXED (T50): was `&iframe_url[..len.min(40)]`
+                                // — a 40-byte cut inside `♣`/`😀` panicked.
+                                && url.starts_with(primecortex_types::text::truncate_bytes(
+                                    iframe_url,
+                                    40,
+                                )))
                     })?
                     .0
                     .clone()

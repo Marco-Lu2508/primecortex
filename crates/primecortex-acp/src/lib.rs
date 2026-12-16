@@ -32,3 +32,6 @@ pub use transport::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_LINE_BYTES, DEFAULT_OUTBOUND_CAPACITY,
     TransportLimits, serve_stdio, serve_stdio_over, serve_stdio_with_limits,
 };
+#[cfg(test)]
+#[path = "utf8_smoke_tests.rs"]
+mod utf8_smoke_tests;

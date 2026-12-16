@@ -70,13 +70,23 @@ pub(crate) fn make_snippet(text: &str, query: &str) -> Option<String> {
         return None;
     }
     let pos = hay.find(&needle)?;
+    // SAFETY-UTF8: `pos` is a boundary in `hay`, a byte-length-preserving
+    // ASCII-lowercase copy of `collapsed`.
+    #[allow(clippy::string_slice)]
     let start = collapsed[..pos]
         .chars()
         .count()
         .saturating_sub(FIND_SNIPPET_CONTEXT);
     let start_byte = collapsed.char_indices().nth(start).map_or(0, |(i, _)| i);
-    let end_byte = (pos + needle.len() + FIND_SNIPPET_CONTEXT).min(collapsed.len());
-    let mut snippet = collapsed[start_byte..end_byte].trim().to_owned();
+    let end_byte = primecortex_types::text::floor_char_boundary(
+        &collapsed,
+        (pos + needle.len() + FIND_SNIPPET_CONTEXT).min(collapsed.len()),
+    );
+    // SAFETY-UTF8: `start_byte` from `char_indices`;
+    // `end_byte` floored to a boundary above.
+    #[allow(clippy::string_slice)]
+    let snippet_slice = &collapsed[start_byte..end_byte];
+    let mut snippet = snippet_slice.trim().to_owned();
     if start_byte > 0 {
         snippet = format!("…{snippet}");
     }

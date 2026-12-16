@@ -693,9 +693,17 @@ pub fn pretty_model_name(model_id: &str) -> String {
         .trim_end_matches("-v1:0");
     // Strip trailing YYYYMMDD date stamp if present.
     let cleaned = if bare.len() > 9 {
+        // SAFETY-UTF8: `bare.len() - 9` is only taken when the final 9
+        // bytes are ASCII (`-` + 8 digits, checked below), so the cut
+        // is a char boundary — the digits/`-` tail is 1-byte each.
+        #[allow(clippy::string_slice)]
         let tail = &bare[bare.len() - 9..];
-        if tail.starts_with('-') && tail[1..].chars().all(|c| c.is_ascii_digit()) {
-            &bare[..bare.len() - 9]
+        if tail.starts_with('-')
+            && tail.chars().skip(1).all(|c| c.is_ascii_digit())
+            && tail.len() == 9
+        {
+            // SAFETY-UTF8: as above, the trailing 9 bytes are ASCII.
+            primecortex_types::text::truncate_bytes(bare, bare.len() - 9)
         } else {
             bare
         }

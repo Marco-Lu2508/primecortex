@@ -115,6 +115,13 @@ axum = { version = "=0.8.9", features = ["ws"] }
 # unreachable!/panic! sites in provider/tool match arms would need
 # a redesign pass first (see docs/CONTRIBUTING lint policy note).
 [workspace.lints.clippy]
+# String slicing on `str` panics on non-char-boundary indices; route
+# through `primecortex_types::text::{floor,ceil}_char_boundary` /
+# `truncate_bytes` / `truncate_chars`. Proven-safe sites carry a narrow
+# `#[allow(clippy::string_slice)]` with a `SAFETY-UTF8:` comment.
+# This table cannot express `not(test)`, so allowances in test code
+# are crate/module scoped there (test code only).
+string_slice = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
 

@@ -68,6 +68,8 @@ fn profile_name_validation_table() {
         ".hidden",
         "a:b",
         "café",
+        // SAFETY-UTF8: `"x".repeat(65)` is ASCII; both ends are boundaries.
+        #[allow(clippy::string_slice)]
         &"x".repeat(65)[..],
     ] {
         let err = validate_profile_name(bad).expect_err("invalid name must refuse");

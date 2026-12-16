@@ -10,6 +10,7 @@ pub mod checkpoint;
 pub mod compaction;
 pub mod config_hooks;
 pub mod context;
+pub mod context_at;
 pub mod guardrails;
 pub mod harness;
 pub mod hooks;
@@ -107,3 +108,6 @@ pub use trust::{
     TRUST_STORE_FILE_NAME, canonical_workspace_key, is_trusted_workspace, list_trusted_workspaces,
     trust_store_path, trust_workspace, untrust_workspace,
 };
+#[cfg(test)]
+#[path = "utf8_smoke_tests.rs"]
+mod utf8_smoke_tests;

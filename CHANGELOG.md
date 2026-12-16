@@ -4,6 +4,20 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **UTF-8 boundary audit (W6 T50).** Shared helpers
+  (`floor_char_boundary`, `ceil_char_boundary`, `truncate_bytes`,
+  `truncate_chars`, `offset_preserving_lowercase`) now live in
+  `primecortex-types::text`; `session_store/search.rs` reuses them.
+  Every production string slice was audited: proven-safe sites
+  (`find`/`char_indices`/`len()` on the same string) carry a narrow
+  `#[allow(clippy::string_slice)]` with a `SAFETY-UTF8:` proof, and
+  `clippy::string_slice` is denied workspace-wide so new slices
+  must justify themselves. Fixed panic sites include fixed-byte
+  URL/hash cuts, `-pä` flag parsing, `contains_word` search
+  offsets, snippet end windows, and lowercase-copy index reuse.
+  Pinned by multi-byte (`ä♣😀中`) panic-proof tests at every
+  offset/limit 0..=40 for the truncating/snippeting scanners.
+
 - **Lessons worth keeping (T44, write side).** Lessons gain
   optional structured parts (`situation`/`action`/`why` plus an
   evidence pointer `{session_id, turn, first_step, last_step}`;

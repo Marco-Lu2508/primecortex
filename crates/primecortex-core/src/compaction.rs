@@ -267,15 +267,30 @@ fn explicit_bookmark_sections(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(pos) = rest.find(BOOKMARK_MARKER) {
+        // SAFETY-UTF8: `pos` is the byte index of the marker in `rest`.
+        #[allow(clippy::string_slice)]
         let seg = &rest[pos..];
-        let end = seg[BOOKMARK_MARKER.len()..]
+        // SAFETY-UTF8: `BOOKMARK_MARKER.len()` crosses the ASCII marker;
+        // `i + len` lands on the next marker per `find` in `seg`.
+        #[allow(clippy::string_slice)]
+        let after_marker = &seg[BOOKMARK_MARKER.len()..];
+        let end = after_marker
             .find(BOOKMARK_MARKER)
             .map_or(seg.len(), |i| i + BOOKMARK_MARKER.len());
-        out.push(seg[..end].trim_end().to_owned());
+        // SAFETY-UTF8: `end` is a boundary in `seg` (marker ends).
+        #[allow(clippy::string_slice)]
+        let section = &seg[..end];
+        out.push(section.trim_end().to_owned());
         if end >= seg.len() {
             break;
         }
-        rest = &seg[end..];
+        // SAFETY-UTF8: `end` is a boundary in `seg` (see above).
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &seg[end..]
+            }
+        };
     }
     out
 }

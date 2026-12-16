@@ -8,12 +8,10 @@
 //! markers stripped, plus the per-instance-collapsed path
 //! pattern a browser chain lesson quotes.
 
-use super::discovered_detect::content_text;
-
 /// Cap on links collected from one tool result.
 const MAX_LINKS: usize = 64;
 
-fn push_link(out: &mut Vec<(String, String)>, text: &str, href: &str) {
+pub(super) fn push_link(out: &mut Vec<(String, String)>, text: &str, href: &str) {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().take(80).collect();
     if text.is_empty() {
@@ -45,18 +43,32 @@ fn markdown_links(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(open) = rest.find('[') {
+        // SAFETY-UTF8: `open + 1` crosses the ASCII `[` found by `find`.
+        #[allow(clippy::string_slice)]
         let after = &rest[open + 1..];
         let Some(close) = after.find("](") else { break };
+        // SAFETY-UTF8: `close` is the byte index of `](` in `after` per `find` on the same string.
+        #[allow(clippy::string_slice)]
         let label = &after[..close];
+        // SAFETY-UTF8: `close + 2` crosses the ASCII `](`.
+        #[allow(clippy::string_slice)]
         let href_part = &after[close + 2..];
         let Some(end) = href_part.find(')') else {
             break;
         };
+        // SAFETY-UTF8: `end` is the byte index of `)` in `href_part`.
+        #[allow(clippy::string_slice)]
         let href = href_part[..end].trim();
         if !label.trim().is_empty() && !href.is_empty() {
             out.push((label.trim().to_owned(), href.to_owned()));
         }
-        rest = &href_part[end + 1..];
+        // SAFETY-UTF8: `end + 1` crosses the ASCII `)`.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &href_part[end + 1..]
+            }
+        };
     }
     out
 }
@@ -107,7 +119,7 @@ fn parse_structured_text(text: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
-fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, String)>, depth: usize) {
+pub(super) fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, String)>, depth: usize) {
     if depth > 6 {
         return;
     }
@@ -160,70 +172,6 @@ fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, String)>, depth:
     }
 }
 
-/// Links a result exposes: `links`/`refs` arrays at any depth,
-/// structured-text candidates from any `text` field, and HTML
-/// anchors in string payloads.
-pub(super) fn links_of(content: &serde_json::Value) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    walk_links(content, &mut out, 0);
-    let raw = content_text(content);
-    let lower = raw.to_ascii_lowercase();
-    let mut rest = 0usize;
-    while let Some(rel) = lower[rest..].find("<a ") {
-        let start = rest + rel;
-        let Some(gt) = raw[start..].find('>') else {
-            break;
-        };
-        let tag = &raw[start..start + gt];
-        let href = tag
-            .split("href=")
-            .nth(1)
-            .map(|v| {
-                v.trim_start_matches(['"', '\''])
-                    .split(['"', '\'', ' '])
-                    .next()
-                    .unwrap_or("")
-                    .to_owned()
-            })
-            .unwrap_or_default();
-        let after = &raw[start + gt + 1..];
-        let text_end = after.find('<').unwrap_or(after.len());
-        push_link(&mut out, &after[..text_end], &href);
-        rest = start + gt + 1;
-        if rest >= raw.len() {
-            break;
-        }
-    }
-    out
-}
+pub(super) use super::discovered_links_html::links_of;
 
-/// Path pattern with per-instance segments collapsed, including
-/// numeric file stems (`2024.html` -> `{n}.html`) that the
-/// shared `url_path_pattern` keeps verbatim.
-pub(super) fn local_path_pattern(url: &str) -> String {
-    primecortex_memory::url_path_pattern(url)
-        .split('/')
-        .map(|seg| match seg.split_once('.') {
-            Some((stem, ext))
-                if !stem.is_empty()
-                    && stem.bytes().all(|b| b.is_ascii_digit())
-                    && !ext.is_empty() =>
-            {
-                format!("{{n}}.{ext}")
-            }
-            _ => seg.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Link text as quoted in a chain lesson: purely numeric texts
-/// are per-instance values, rendered `<n>`.
-pub(super) fn render_link_text(text: &str) -> String {
-    let trimmed = text.trim();
-    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        "<n>".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
+pub(super) use super::discovered_links_html::{local_path_pattern, render_link_text};

@@ -211,13 +211,18 @@ fn safe_loopback_ws_override(raw: &str) -> Option<String> {
     }
     let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
         let end = rest.find(']')?;
+        // SAFETY-UTF8: `end + 1` crosses the ASCII `]` found by `find`.
+        #[allow(clippy::string_slice)]
         let after = &rest[end + 1..];
         let port = match after.strip_prefix(':') {
             Some(p) => Some(p),
             None if after.is_empty() => None,
             None => return None,
         };
-        (&rest[..end], port)
+        // SAFETY-UTF8: `end` is a boundary in `rest` per `find`.
+        #[allow(clippy::string_slice)]
+        let host_part = &rest[..end];
+        (host_part, port)
     } else {
         if authority.matches(':').count() > 1 {
             return None;

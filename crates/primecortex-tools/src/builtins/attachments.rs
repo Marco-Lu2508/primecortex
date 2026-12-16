@@ -10,6 +10,7 @@
 //!   ZIP Central Directory / Local Header parsing + `miniz_oxide` DEFLATE + XML extraction.
 //! - Produces an explicit, honest notice for unsupported audio/video instead of silently dropping it.
 
+use super::attachments_scan::{extract_pdf_text_ops, extract_xml_tag_texts};
 use miniz_oxide::inflate::{
     TINFLStatus, decompress_to_vec_with_limit, decompress_to_vec_zlib_with_limit,
 };
@@ -655,6 +656,9 @@ pub fn extract_xlsx_markdown(bytes: &[u8]) -> std::result::Result<String, String
                 let Some(c_pos) = cell_chunk.rfind("<c") else {
                     continue;
                 };
+                // SAFETY-UTF8: `c_pos` is the byte index of `<c` in
+                // `cell_chunk` per `rfind` on the same string.
+                #[allow(clippy::string_slice)]
                 let cell_xml = &cell_chunk[c_pos..];
                 let is_shared = cell_xml.contains("t=\"s\"") || cell_xml.contains("t='s'");
                 let is_inline = cell_xml.contains("t=\"inlineStr\"");
@@ -789,166 +793,6 @@ pub fn extract_pdf_text(bytes: &[u8]) -> String {
     }
 
     chunks.join("\n")
-}
-
-fn extract_pdf_text_ops(stream: &[u8], out: &mut Vec<String>) {
-    let text = String::from_utf8_lossy(stream);
-    // Extract literal strings `( ... )` and hex strings `<...>` inside `BT ... ET` blocks
-    let mut rest = text.as_ref();
-    while let Some(bt) = rest.find("BT") {
-        let after_bt = &rest[bt + 2..];
-        let Some(et) = after_bt.find("ET") else {
-            break;
-        };
-        let block = &after_bt[..et];
-        let mut line = String::new();
-        let bytes = block.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'(' {
-                i += 1;
-                let mut depth = 1usize;
-                while i < bytes.len() && depth > 0 {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        match bytes[i] {
-                            b'n' => line.push('\n'),
-                            b'r' => line.push('\r'),
-                            b't' => line.push('\t'),
-                            c => line.push(c as char),
-                        }
-                    } else if bytes[i] == b'(' {
-                        depth += 1;
-                        line.push('(');
-                    } else if bytes[i] == b')' {
-                        depth -= 1;
-                        if depth > 0 {
-                            line.push(')');
-                        }
-                    } else if bytes[i].is_ascii_graphic() || bytes[i] == b' ' {
-                        line.push(bytes[i] as char);
-                    }
-                    i += 1;
-                }
-            } else if bytes[i] == b'<' && i + 1 < bytes.len() && bytes[i + 1] != b'<' {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && bytes[i] != b'>' {
-                    i += 1;
-                }
-                let hex = &block[start..i];
-                decode_pdf_hex_string(hex, &mut line);
-                i += 1;
-            } else {
-                i += 1;
-            }
-        }
-        let cleaned = line.trim();
-        if !cleaned.is_empty() {
-            out.push(cleaned.to_owned());
-        }
-        rest = &after_bt[et + 2..];
-    }
-}
-
-fn decode_pdf_hex_string(hex: &str, out: &mut String) {
-    let clean: Vec<u8> = hex.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
-    if clean.len() < 2 {
-        return;
-    }
-    let mut bytes = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.chunks(2) {
-        let hi = hex_val(pair[0]);
-        let lo = if pair.len() == 2 { hex_val(pair[1]) } else { 0 };
-        bytes.push((hi << 4) | lo);
-    }
-    for &b in &bytes {
-        if (0x20..=0x7e).contains(&b) {
-            out.push(b as char);
-        }
-    }
-}
-
-fn hex_val(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - b'a' + 10,
-        b'A'..=b'F' => b - b'A' + 10,
-        _ => 0,
-    }
-}
-
-// ============================================================================
-// XML & byte helpers
-// ============================================================================
-
-fn extract_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(pos) = rest.find(&open) {
-        let after = &rest[pos + open.len()..];
-        // Ensure exact tag boundary (`>`, whitespace, or `/`)
-        let next = after.as_bytes().first().copied().unwrap_or(0);
-        if next != b'>' && next != b' ' && next != b'/' && next != b'\t' && next != b'\n' {
-            rest = after;
-            continue;
-        }
-        let Some(gt) = after.find('>') else {
-            break;
-        };
-        if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
-            // Self-closing tag `<w:t/>`
-            rest = &after[gt + 1..];
-            continue;
-        }
-        let content_start = &after[gt + 1..];
-        let Some(end) = content_start.find(&close) else {
-            break;
-        };
-        out.push(decode_xml_entities(&content_start[..end]));
-        rest = &content_start[end + close.len()..];
-    }
-    out
-}
-
-fn decode_xml_entities(s: &str) -> String {
-    if !s.contains('&') {
-        return s.to_owned();
-    }
-    let mut out = s
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'");
-    // Numeric character refs `&#123;` / `&#x1F;`
-    while let Some(start) = out.find("&#") {
-        let after = &out[start + 2..];
-        let Some(semi) = after.find(';') else {
-            break;
-        };
-        let code_str = &after[..semi];
-        let parsed = if let Some(hex) = code_str
-            .strip_prefix('x')
-            .or_else(|| code_str.strip_prefix('X'))
-        {
-            u32::from_str_radix(hex, 16).ok()
-        } else {
-            code_str.parse::<u32>().ok()
-        };
-        if let Some(ch) = parsed.and_then(char::from_u32) {
-            let mut next = String::with_capacity(out.len());
-            next.push_str(&out[..start]);
-            next.push(ch);
-            next.push_str(&after[semi + 1..]);
-            out = next;
-        } else {
-            break;
-        }
-    }
-    out
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

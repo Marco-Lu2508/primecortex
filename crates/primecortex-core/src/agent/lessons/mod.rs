@@ -7,6 +7,7 @@ pub mod discovered_detect;
 pub mod discovered_guard;
 pub mod discovered_hops;
 pub mod discovered_links;
+pub mod discovered_links_html;
 pub mod discovered_path;
 pub mod discovered_persist;
 pub mod discovered_plumbing;

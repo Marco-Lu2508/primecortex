@@ -9,6 +9,10 @@
 //! inline elements never insert spaces (`a<b>b</b>` stays `ab`).
 //! That is acceptable for feeding static page text to a model.
 
+use super::web_html_scan::{remove_block, replace_ascii_case_insensitive, strip_tags};
+
+pub(crate) use super::web_html_scan::{extract_title, inline_text};
+
 /// Block-level tags that become a line break when stripped.
 const BLOCK_TAGS: &[&str] = &[
     "address",
@@ -88,94 +92,9 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
     collapse_lines(&decoded)
 }
 
-fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let needle_l = needle.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find(&needle_l) {
-        let start = cursor + rel;
-        out.push_str(&input[cursor..start]);
-        out.push_str(replacement);
-        cursor = start + needle_l.len();
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-/// Extract the document `<title>` text, if present and non-empty.
-pub(crate) fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let after_open = start + html[start..].find('>')? + 1;
-    let end_rel = lower[after_open..].find("</title")?;
-    let raw = &html[after_open..after_open + end_rel];
-    let title = collapse_lines(&decode_entities(&strip_tags(raw, false)));
-    if title.is_empty() { None } else { Some(title) }
-}
-
-/// Strip inline markup from a short fragment (search titles/snippets):
-/// tags removed without line breaks, entities decoded, runs of
-/// whitespace collapsed to single spaces.
-pub(crate) fn inline_text(fragment: &str) -> String {
-    let decoded = decode_entities(&strip_tags(fragment, false));
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Remove every `<open…close…>` block. An unclosed block drops the
-/// rest of the input (browser-like enough for script/style bodies).
-fn remove_block(input: &str, open: &str, close: &str) -> String {
-    // `to_ascii_lowercase` preserves byte offsets, so indices found in
-    // `lower` are valid slice points in `input` (matches found are at
-    // ASCII tag boundaries).
-    let lower = input.to_ascii_lowercase();
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0usize;
-    let mut search = 0usize;
-    while let Some(rel) = lower[search..].find(open) {
-        let start = search + rel;
-        out.push_str(&input[cursor..start]);
-        match lower[start..].find(close) {
-            Some(close_rel) => {
-                let after = start + close_rel + close.len();
-                cursor = after;
-                search = after;
-            }
-            None => {
-                cursor = input.len();
-                break;
-            }
-        }
-    }
-    out.push_str(&input[cursor..]);
-    out
-}
-
-/// Strip all HTML tags. When `block_newlines` is set, block-level
-/// tags additionally emit a newline. A stray trailing `<` without a
-/// closing `>` is kept as literal text.
-fn strip_tags(input: &str, block_newlines: bool) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(rel) = rest.find('<') {
-        out.push_str(&rest[..rel]);
-        let after_tag_open = &rest[rel + 1..];
-        let Some(end_rel) = after_tag_open.find('>') else {
-            out.push_str(&rest[rel..]);
-            return out;
-        };
-        if block_newlines && is_block_tag(&after_tag_open[..end_rel]) {
-            out.push('\n');
-        }
-        rest = &after_tag_open[end_rel + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Whether a tag's inner text (between `<` and `>`, e.g. `/div` or
 /// `p class="x"`) names a block-level element.
-fn is_block_tag(inner: &str) -> bool {
+pub(crate) fn is_block_tag(inner: &str) -> bool {
     let name = inner
         .trim_start()
         .trim_start_matches('/')
@@ -189,16 +108,26 @@ fn is_block_tag(inner: &str) -> bool {
 
 /// Decode the common named entities and numeric character references
 /// (`&#65;`, `&#x42;`). Unknown or malformed references stay literal.
-fn decode_entities(input: &str) -> String {
+pub(crate) fn decode_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(rel) = rest.find('&') {
+        // SAFETY-UTF8: `rel` is the byte index of `&` in `rest` per
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         out.push_str(&rest[..rel]);
+        // SAFETY-UTF8: `rel + 1` crosses the ASCII `&`.
+        #[allow(clippy::string_slice)]
         let after_amp = &rest[rel + 1..];
         let Some(semi_rel) = after_amp.find(';') else {
+            // SAFETY-UTF8: `rel` is a boundary (see above).
+            #[allow(clippy::string_slice)]
             out.push_str(&rest[rel..]);
             return out;
         };
+        // SAFETY-UTF8: `semi_rel` is the byte index of `;` in
+        // `after_amp` per `find` on the same string.
+        #[allow(clippy::string_slice)]
         let entity = &after_amp[..semi_rel];
         if entity.len() > 10 || entity.contains(|c: char| c.is_whitespace() || c == '&') {
             out.push('&');
@@ -213,7 +142,13 @@ fn decode_entities(input: &str) -> String {
                 out.push(';');
             }
         }
-        rest = &after_amp[semi_rel + 1..];
+        // SAFETY-UTF8: `semi_rel + 1` crosses the ASCII `;`.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &after_amp[semi_rel + 1..]
+            }
+        };
     }
     out.push_str(rest);
     out
@@ -251,7 +186,7 @@ fn decode_entity(entity: &str) -> Option<String> {
 }
 
 /// Trim each line, drop empty lines, collapse inner whitespace runs.
-fn collapse_lines(text: &str) -> String {
+pub(crate) fn collapse_lines(text: &str) -> String {
     text.lines()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|line| !line.is_empty())

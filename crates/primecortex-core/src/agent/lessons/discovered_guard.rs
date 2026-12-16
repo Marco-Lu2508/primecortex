@@ -48,11 +48,15 @@ fn token_core(token: &str) -> (&str, &str, &str) {
         - token
             .trim_start_matches(['"', '\'', '`', '(', '[', '<'])
             .len();
+    // SAFETY-UTF8: `lead_len` is the byte length of trimmed ASCII lead
+    // punctuation, a boundary of `token`; split_at cannot split a char.
     let (lead, rest) = token.split_at(lead_len);
     let trail_len = rest.len()
         - rest
             .trim_end_matches(['"', '\'', '`', ')', ']', '>', '.', ',', ';', ':'])
             .len();
+    // SAFETY-UTF8: `rest.len() - trail_len` is the byte length of the
+    // core after trimming ASCII trail punctuation — a boundary.
     let (core, trail) = rest.split_at(rest.len() - trail_len);
     (lead, core, trail)
 }
@@ -119,11 +123,23 @@ fn answer_values(final_answer: &str) -> Vec<String> {
     // Quoted strings.
     let mut rest = final_answer;
     while let Some(open) = rest.find('"') {
+        // SAFETY-UTF8: `open + 1` crosses the ASCII `"` found by `find`.
+        #[allow(clippy::string_slice)]
         let after = &rest[open + 1..];
         match after.find('"') {
             Some(close) if (3..=40).contains(&close) => {
-                push(&after[..close], &mut out);
-                rest = &after[close + 1..];
+                // SAFETY-UTF8: `close` is the byte index of the closing
+                // `"` in `after` per `find` on the same string.
+                #[allow(clippy::string_slice)]
+                let quoted = &after[..close];
+                push(quoted, &mut out);
+                // SAFETY-UTF8: `close + 1` crosses that ASCII `"`.
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        &after[close + 1..]
+                    }
+                };
             }
             _ => break,
         }

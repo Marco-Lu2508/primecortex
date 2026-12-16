@@ -1326,8 +1326,13 @@ fn added_line_looks_secret(line: &str) -> bool {
         "secret_key",
     ] {
         if let Some(pos) = lower.find(keyword) {
+            // SAFETY-UTF8: `pos + keyword.len()` crosses the ASCII keyword
+            // matched by `find` in `lower` (ASCII-lowercase copy).
+            #[allow(clippy::string_slice)]
             let rest = &lower[pos + keyword.len()..];
             if let Some(eq) = rest.find(['=', ':']) {
+                // SAFETY-UTF8: `eq + 1` crosses the ASCII `=`/`:`.
+                #[allow(clippy::string_slice)]
                 let value = rest[eq + 1..]
                     .trim()
                     .trim_matches(|c| c == '"' || c == '\'' || c == '`')
@@ -1362,7 +1367,11 @@ fn staged_secret_offenders(dir: &Path) -> Result<Vec<String>> {
             current_file = rest.trim().to_owned();
         } else if line.starts_with('+')
             && !line.starts_with("+++")
-            && added_line_looks_secret(&line[1..])
+            // SAFETY-UTF8: `+` is ASCII, so byte 1 is a boundary.
+            && added_line_looks_secret({
+                #[allow(clippy::string_slice)]
+                &line[1..]
+            })
             && !offenders.iter().any(|o| o.starts_with(&current_file))
         {
             offenders.push(format!("{current_file} (credential-shaped added line)"));

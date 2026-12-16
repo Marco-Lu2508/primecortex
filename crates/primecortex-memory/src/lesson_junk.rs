@@ -48,10 +48,16 @@ pub fn keys_list_is_generic_containers(text: &str) -> bool {
     let Some(open) = lower.find("(keys:") else {
         return false;
     };
+    // SAFETY-UTF8: `(keys:` is ASCII, so indices into `lower` (an
+    // ASCII-lowercase copy, byte-length preserving) are boundaries.
+    #[allow(clippy::string_slice)]
     let rest = &lower[open + 6..];
     let Some(close) = rest.find(')') else {
         return false;
     };
+    // SAFETY-UTF8: `close` is the byte index of `)` in `rest` per
+    // `find` on the same string.
+    #[allow(clippy::string_slice)]
     let keys: Vec<&str> = rest[..close]
         .split(',')
         .map(str::trim)
@@ -68,6 +74,9 @@ pub fn keys_list_is_generic_containers(text: &str) -> bool {
 pub fn action_is_only_retry(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let action = match lower.find(": ") {
+        // SAFETY-UTF8: `colon + 2` crosses the ASCII ": " matched by
+        // `find` on the same (ASCII-lowercased) string.
+        #[allow(clippy::string_slice)]
         Some(colon) => lower[colon + 2..].trim(),
         None => lower.trim(),
     };

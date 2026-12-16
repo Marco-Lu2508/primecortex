@@ -256,13 +256,25 @@ pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
             .char_indices()
             .nth(limit)
             .map_or(rest.len(), |(b, _)| b);
-        if let Some(nl) = rest[..split_byte].rfind('\n')
+        // SAFETY-UTF8: `split_byte` comes from `char_indices` on `rest`.
+        #[allow(clippy::string_slice)]
+        let head = &rest[..split_byte];
+        if let Some(nl) = head.rfind('\n')
             && nl > split_byte / 2
         {
             split_byte = nl + 1;
         }
-        chunks.push(rest[..split_byte].trim_end().to_owned());
-        rest = rest[split_byte..].trim_start();
+        // SAFETY-UTF8: `split_byte` is a boundary (char index / newline).
+        #[allow(clippy::string_slice)]
+        let chunk = &rest[..split_byte];
+        chunks.push(chunk.trim_end().to_owned());
+        // SAFETY-UTF8: as above.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                rest[split_byte..].trim_start()
+            }
+        };
     }
     chunks
 }

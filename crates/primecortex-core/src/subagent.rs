@@ -546,7 +546,15 @@ impl SubagentManager {
         approvers: SubagentApprovers,
     ) -> std::result::Result<String, String> {
         self.check_budget(parent_id.as_deref())?;
-        let id = format!("sub-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        // FIXED (T50): was `&uuid[..8]` — UUID hex is ASCII, but use
+        // the shared boundary helper for the cut.
+        let id = format!(
+            "sub-{}",
+            primecortex_types::text::truncate_bytes(
+                Uuid::new_v4().simple().to_string().as_str(),
+                8
+            )
+        );
         let child_cancel = parent_cancel.child_token();
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
 

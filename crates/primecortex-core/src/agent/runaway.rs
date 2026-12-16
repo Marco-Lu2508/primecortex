@@ -178,7 +178,10 @@ impl DegenerateGuard {
             .char_indices()
             .nth(excess)
             .map_or(self.buffer.len(), |(i, _)| i);
-        self.chars -= self.buffer[..byte_idx].chars().count();
+        // SAFETY-UTF8: `byte_idx` comes from `char_indices`/`len()`.
+        #[allow(clippy::string_slice)]
+        let dropped = self.buffer[..byte_idx].chars().count();
+        self.chars -= dropped;
         self.buffer.drain(..byte_idx);
     }
 
@@ -255,14 +258,20 @@ fn word_spans(text: &str) -> Vec<(usize, &str)> {
     for (idx, ch) in text.char_indices() {
         if ch.is_whitespace() {
             if let Some(s) = start.take() {
-                spans.push((s, &text[s..idx]));
+                // SAFETY-UTF8: `s`/`idx` come from `char_indices`.
+                #[allow(clippy::string_slice)]
+                let word = &text[s..idx];
+                spans.push((s, word));
             }
         } else if start.is_none() {
             start = Some(idx);
         }
     }
     if let Some(s) = start {
-        spans.push((s, &text[s..]));
+        // SAFETY-UTF8: `s` comes from `char_indices`.
+        #[allow(clippy::string_slice)]
+        let word = &text[s..];
+        spans.push((s, word));
     }
     spans
 }

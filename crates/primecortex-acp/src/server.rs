@@ -4613,7 +4613,10 @@ mod tests {
                 .expect("session id")
                 .to_owned();
             assert!(sid.starts_with("pc-session-"), "uuid wire id: {sid}");
-            sid["pc-session-".len()..]
+            // SAFETY-UTF8: `sid` starts with the ASCII `pc-session-`
+            // prefix (asserted above); `strip_prefix` is boundary-safe.
+            sid.strip_prefix("pc-session-")
+                .unwrap_or("")
                 .parse::<uuid::Uuid>()
                 .expect("uuid suffix");
             let prompted = server1

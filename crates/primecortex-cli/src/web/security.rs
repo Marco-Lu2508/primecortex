@@ -45,7 +45,10 @@ pub fn port_of_authority(authority: &str) -> Option<u16> {
     let a = authority.trim();
     let port = if let Some(rest) = a.strip_prefix('[') {
         let end = rest.find(']')?;
-        rest[end + 1..].strip_prefix(':')?
+        // SAFETY-UTF8: `end + 1` crosses the ASCII `]` found by `find`.
+        #[allow(clippy::string_slice)]
+        let after = &rest[end + 1..];
+        after.strip_prefix(':')?
     } else {
         a.split_once(':')?.1
     };

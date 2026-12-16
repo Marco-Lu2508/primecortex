@@ -159,7 +159,16 @@ fn strip_leading_attributes(mut text: &str) -> &str {
         let trimmed = text.trim_start();
         if let Some(rest) = trimmed.strip_prefix("#[") {
             match rest.find(']') {
-                Some(end) => text = rest[end + 1..].trim_start(),
+                // SAFETY-UTF8: `end + 1` crosses the ASCII `]` found by
+                // `find` on the same string.
+                Some(end) => {
+                    text = {
+                        #[allow(clippy::string_slice)]
+                        {
+                            rest[end + 1..].trim_start()
+                        }
+                    }
+                }
                 None => return trimmed,
             }
         } else {

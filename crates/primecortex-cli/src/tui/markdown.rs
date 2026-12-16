@@ -177,7 +177,13 @@ pub fn parse_inline(line: &str) -> Vec<MdSpan> {
             push_text(&mut spans, rest, SpanStyle::PLAIN);
             break;
         };
-        push_text(&mut spans, &rest[..idx], SpanStyle::PLAIN);
+        // SAFETY-UTF8: `idx` comes from `rest.find(marker)` on the same
+        // string; `idx + marker_len` crosses the ASCII match.
+        #[allow(clippy::string_slice)]
+        let before_marker = &rest[..idx];
+        push_text(&mut spans, before_marker, SpanStyle::PLAIN);
+        // SAFETY-UTF8: as above.
+        #[allow(clippy::string_slice)]
         let after_open = &rest[idx + marker_len..];
         match after_open.find(marker) {
             // `**` vs `*` overlap: a single-star search for italic must
@@ -186,8 +192,18 @@ pub fn parse_inline(line: &str) -> Vec<MdSpan> {
             // closer search for `*` may land on a `**` pair; acceptable
             // for markdown-light (content stays intact either way).
             Some(close) if close > 0 => {
-                push_text(&mut spans, &after_open[..close], style);
-                rest = &after_open[close + marker_len..];
+                // SAFETY-UTF8: `close` is the byte index of the closing
+                // marker in `after_open` per `find` on the same string.
+                #[allow(clippy::string_slice)]
+                let inner = &after_open[..close];
+                push_text(&mut spans, inner, style);
+                // SAFETY-UTF8: `close + marker_len` crosses that marker.
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        &after_open[close + marker_len..]
+                    }
+                };
             }
             _ => {
                 // Unclosed marker: keep it literal and move past it.

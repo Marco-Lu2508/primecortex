@@ -92,3 +92,6 @@ pub use playbook::{
     curator_cycle, curator_merge, distill_lessons, load_playbook, needs_refine, persist_playbook,
     prune_playbook, record_playbook_outcome, render_playbook, save_playbook_entry,
 };
+#[cfg(test)]
+#[path = "utf8_smoke_tests.rs"]
+mod utf8_smoke_tests;

@@ -237,7 +237,10 @@ async fn discovered_lesson_injected_into_next_instance_first_request() {
         .cloned()
         .unwrap_or_default();
     if let Some(idx) = first_persist.find("## Lessons (scoped)") {
-        let excerpt: String = first_persist[idx..].chars().take(320).collect();
+        // SAFETY-UTF8: `idx` is a boundary in `first_persist` per `find`.
+        #[allow(clippy::string_slice)]
+        let excerpt_src = &first_persist[idx..];
+        let excerpt: String = excerpt_src.chars().take(320).collect();
         eprintln!("INSTANCE2_FIRST_REQUEST_LESSONS_EXCERPT: {excerpt}");
     }
     assert!(

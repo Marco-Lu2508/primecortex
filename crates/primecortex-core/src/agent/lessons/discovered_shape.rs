@@ -18,19 +18,36 @@ use super::subtraj::arg_command;
 /// lesson injection.
 pub(in crate::agent) fn title_from_text(text: &str) -> String {
     if let Some(open) = text.to_ascii_lowercase().find("<title>") {
+        // SAFETY-UTF8: `<title>` is ASCII and the lowercase copy is
+        // byte-length preserving, so `open + 7` indexes `text` safely.
+        #[allow(clippy::string_slice)]
         let after = &text[open + 7..];
         if let Some(close) = after.to_ascii_lowercase().find("</title>") {
-            return after[..close].trim().chars().take(200).collect();
+            // SAFETY-UTF8: `close` is a boundary in `after` (same
+            // offset-preserving copy argument as above).
+            #[allow(clippy::string_slice)]
+            let title = &after[..close];
+            return title.trim().chars().take(200).collect();
         }
     }
     if let Some(idx) = text.find("\"title\"") {
+        // SAFETY-UTF8: `"title"` is ASCII; `idx + 7` crosses it.
+        #[allow(clippy::string_slice)]
         let after = &text[idx + 7..];
-        if let Some(colon) = after.find(':')
-            && let Some(q1) = after[colon..].find('"')
-        {
-            let rest = &after[colon + q1 + 1..];
-            if let Some(q2) = rest.find('"') {
-                return rest[..q2].trim().chars().take(200).collect();
+        if let Some(colon) = after.find(':') {
+            // SAFETY-UTF8: `colon` is a boundary in `after` per `find`.
+            #[allow(clippy::string_slice)]
+            let from_colon = &after[colon..];
+            if let Some(q1) = from_colon.find('"') {
+                // SAFETY-UTF8: `colon + q1 + 1` crosses the ASCII `"`.
+                #[allow(clippy::string_slice)]
+                let rest = &after[colon + q1 + 1..];
+                if let Some(q2) = rest.find('"') {
+                    // SAFETY-UTF8: `q2` is a boundary in `rest` per `find`.
+                    #[allow(clippy::string_slice)]
+                    let value = &rest[..q2];
+                    return value.trim().chars().take(200).collect();
+                }
             }
         }
     }

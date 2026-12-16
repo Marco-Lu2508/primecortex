@@ -920,3 +920,6 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+#[path = "utf8_smoke_tests.rs"]
+mod utf8_smoke_tests;

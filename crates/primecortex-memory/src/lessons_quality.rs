@@ -163,8 +163,14 @@ pub fn validate_lesson_text(text: &str) -> LessonQualityVerdict {
     }
     // Plumbing-only changed-keys lists, e.g. `(keys: session)`.
     if let Some(open) = lower.find("(keys:") {
+        // SAFETY-UTF8: `(keys:` is ASCII, so indices into `lower` (an
+        // ASCII-lowercase copy, byte-length preserving) are boundaries.
+        #[allow(clippy::string_slice)]
         let rest = &lower[open + 6..];
         if let Some(close) = rest.find(')') {
+            // SAFETY-UTF8: `close` is the byte index of `)` in `rest` per
+            // `find` on the same string.
+            #[allow(clippy::string_slice)]
             let keys: Vec<&str> = rest[..close]
                 .split(',')
                 .map(str::trim)

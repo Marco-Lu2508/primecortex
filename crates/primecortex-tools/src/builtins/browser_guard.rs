@@ -74,9 +74,16 @@ pub(crate) fn fetch_verdict_with(url: &str, allow_private: bool) -> FetchVerdict
 fn ws_mapped_http_url(url: &str) -> Option<String> {
     let lower: String = url.chars().take(6).collect::<String>().to_ascii_lowercase();
     if lower.starts_with("wss://") {
-        Some(format!("https://{}", &url[6..]))
+        // SAFETY-UTF8: `lower` is the first 6 chars lowercased; it can
+        // only start with `wss://` when the first 6 bytes are ASCII.
+        #[allow(clippy::string_slice)]
+        let tail = &url[6..];
+        Some(format!("https://{}", tail))
     } else if lower.starts_with("ws://") {
-        Some(format!("http://{}", &url[5..]))
+        // SAFETY-UTF8: as above for the 5-byte `ws://` prefix.
+        #[allow(clippy::string_slice)]
+        let tail = &url[5..];
+        Some(format!("http://{}", tail))
     } else {
         None
     }

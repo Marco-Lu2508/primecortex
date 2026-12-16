@@ -131,13 +131,19 @@ pub fn render_template(template: &str, fields: &BTreeMap<String, String>, code: 
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
+        // SAFETY-UTF8: `open` is the byte index of `{` in `rest` per `find`.
+        #[allow(clippy::string_slice)]
         out.push_str(&rest[..open]);
+        // SAFETY-UTF8: `open + 1` crosses the ASCII `{`.
+        #[allow(clippy::string_slice)]
         let tail = &rest[open + 1..];
         let Some(close) = tail.find('}') else {
             out.push('{');
             out.push_str(tail);
             return out;
         };
+        // SAFETY-UTF8: `close` is the byte index of `}` in `tail` per `find`.
+        #[allow(clippy::string_slice)]
         let token = &tail[..close];
         if token == "code" {
             out.push_str(code);
@@ -148,7 +154,13 @@ pub fn render_template(template: &str, fields: &BTreeMap<String, String>, code: 
             out.push_str(token);
             out.push('}');
         }
-        rest = &tail[close + 1..];
+        // SAFETY-UTF8: `close + 1` crosses the ASCII `}`.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &tail[close + 1..]
+            }
+        };
     }
     out.push_str(rest);
     out
@@ -208,3 +220,7 @@ pub fn parse_form_body(body: &str) -> BTreeMap<String, String> {
     }
     fields
 }
+
+#[cfg(test)]
+#[path = "routes_utf8_tests.rs"]
+mod utf8_smoke_tests;

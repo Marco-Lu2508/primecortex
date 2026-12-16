@@ -56,6 +56,9 @@ fn path_of(url: &str) -> &str {
         rest.split_once('/').map_or("", |(_, path)| path)
     });
     let end = after_host.find(['?', '#']).unwrap_or(after_host.len());
+    // SAFETY-UTF8: `end` is a boundary in `after_host` per `find`
+    // (or its length).
+    #[allow(clippy::string_slice)]
     &after_host[..end]
 }
 

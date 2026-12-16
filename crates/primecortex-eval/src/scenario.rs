@@ -750,7 +750,9 @@ pub(crate) fn random_hex() -> String {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         out.push_str(&format!("{:016x}", z ^ (z >> 31)));
     }
-    out[..24].to_owned()
+    // FIXED (T50): was `out[..24]` — hex is ASCII, but keep the cut
+    // boundary-safe via the shared helper.
+    primecortex_types::text::truncate_bytes(&out, 24).to_owned()
 }
 
 /// Per-command cap for `command_exit0` checks (PROV-12).

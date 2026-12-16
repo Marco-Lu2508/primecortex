@@ -275,7 +275,10 @@ fn definitions_gate_open_and_write_only() {
 async fn agent_can_list_read_and_write_shared_web_pty_terminal_without_stealing_scrollback() {
     let dir = std::env::temp_dir().join(format!("pc-pty-web-share-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
-    let web_id = format!("web-term-{}", &uuid::Uuid::new_v4().to_string()[..6]);
+    let web_id = format!(
+        "web-term-{}",
+        primecortex_types::text::truncate_bytes(&uuid::Uuid::new_v4().to_string(), 6)
+    );
 
     // 1. User opens a live terminal in the Web UI (owner = "web")
     let info = web_open_session(&dir, &web_id, None).expect("web_open_session");

@@ -208,7 +208,11 @@ pub fn highlight_line(code: &str, lang: SyntaxLang, pal: ThemePalette) -> Vec<Sp
     if lang == SyntaxLang::Config
         && let Some(eq) = code.find('=').or_else(|| code.find(':'))
     {
+        // SAFETY-UTF8: `eq` is the byte index of ASCII `=`/`:` in `code`.
+        #[allow(clippy::string_slice)]
         let key = &code[..eq];
+        // SAFETY-UTF8: `eq` is a boundary in `code` (see above).
+        #[allow(clippy::string_slice)]
         let rest = &code[eq..];
         let mut out = vec![Span::styled(
             key.to_owned(),

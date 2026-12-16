@@ -1,5 +1,10 @@
 //! Small shared text helpers.
 
+pub use crate::text_utf8::{
+    ceil_char_boundary, floor_char_boundary, offset_preserving_lowercase, truncate_bytes,
+    truncate_chars,
+};
+
 /// Truncate `text` to at most `max_chars` characters (counted as Unicode
 /// scalar values, never bytes), preferring a word boundary.
 ///
