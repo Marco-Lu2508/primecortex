@@ -505,6 +505,82 @@ impl State {
         }
     }
 
+    /// Bulk-apply a frame's trailing puts by collecting them into
+    /// a fresh ordered map (T1I). Valid only when every op is a
+    /// put to the same non-system table, keys strictly ascend,
+    /// values are present, and the table map is absent/empty —
+    /// the shape of bulk loads and seed writes. `collect` bulk-
+    /// builds the tree (measured ~100 ns/op vs ~240 ns for
+    /// sequential inserts on the bench host). Returns the ops
+    /// back untouched on any mismatch (validation completes
+    /// before any mutation). The caller owns the observed-table
+    /// gate (maintainer notification needs per-op apply) and
+    /// installs the point index afterwards via
+    /// [`Self::index_from_map`].
+    pub(crate) fn try_apply_bulk_puts(
+        &mut self,
+        ops: Vec<(Op, OpLoc)>,
+        seg_idx: usize,
+        frame_offset: u64,
+        frame_len: u64,
+        inline_max: usize,
+    ) -> Result<(), Vec<(Op, OpLoc)>> {
+        let Some((first, _)) = ops.first() else {
+            return Ok(());
+        };
+        let tid = first.table_id;
+        if tid == SYSTEM_TABLE_ID {
+            return Err(ops);
+        }
+        let mut prev: Option<&[u8]> = None;
+        for (op, _) in &ops {
+            if op.kind != OpKind::Put || op.table_id != tid || op.value.is_none() {
+                return Err(ops);
+            }
+            if let Some(p) = prev
+                && !(p < op.key.as_slice())
+            {
+                return Err(ops);
+            }
+            prev = Some(&op.key);
+        }
+        if self.data.get(&tid).is_some_and(|map| !map.is_empty()) {
+            return Err(ops);
+        }
+        let mut live = 0u64;
+        let map: BTreeMap<Vec<u8>, ValueRef> = ops
+            .into_iter()
+            .map(|(op, loc)| {
+                live += loc.record_len;
+                let value = op.value.unwrap_or_default();
+                let value_ref = Self::make_ref_owned(
+                    value,
+                    &loc,
+                    seg_idx,
+                    frame_offset,
+                    frame_len,
+                    inline_max,
+                );
+                (op.key, value_ref)
+            })
+            .collect();
+        self.data.insert(tid, map);
+        self.adjust_live(seg_idx, live as i64);
+        Ok(())
+    }
+
+    /// (Re)build one table's point-index inner map from its
+    /// ordered map, with exact capacity (bulk collect path).
+    pub(crate) fn index_from_map(&mut self, tid: u64) {
+        if let Some(map) = self.data.get(&tid) {
+            let inner: FastMap<Vec<u8>, PointEntry> = map
+                .iter()
+                .map(|(key, value_ref)| (key.clone(), PointEntry::from_ref(value_ref)))
+                .collect();
+            self.point_index.insert(tid, inner);
+        }
+    }
+
     fn adjust_live(&mut self, segment: usize, delta: i64) {
         if let Some(meta) = self.segments.get_mut(segment) {
             meta.live_bytes =
