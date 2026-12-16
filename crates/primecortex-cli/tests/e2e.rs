@@ -251,20 +251,39 @@ fn run_continue_picks_newest_for_cwd() {
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(err.contains("--continue"), "{err}");
 
-    let mut last_id = String::new();
-    for prompt in ["erstes continue-thema", "zweites continue-thema"] {
-        let out = run(&data, &["run", "--fake", prompt]);
-        assert!(
-            out.status.success(),
-            "seed run failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        last_id = stdout(&out)
-            .lines()
-            .find(|l| l.starts_with("session: "))
-            .expect("session line")["session: ".len()..]
-            .trim()
-            .to_owned();
+    // Seed two sessions; the second is future-dated below so it
+    // is unambiguously the newest (see the tie note there).
+    let out = run(&data, &["run", "--fake", "erstes continue-thema"]);
+    assert!(
+        out.status.success(),
+        "seed run 1 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&data, &["run", "--fake", "zweites continue-thema"]);
+    assert!(
+        out.status.success(),
+        "seed run 2 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let last_id = stdout(&out)
+        .lines()
+        .find(|l| l.starts_with("session: "))
+        .expect("session line")["session: ".len()..]
+        .trim()
+        .to_owned();
+    // `updated_at` has one-second granularity and both seed runs
+    // can land in the same second under parallel load, which
+    // would make "newest" a tie. Push the second session an hour
+    // into the future (`save` clamps only upward) so it is
+    // unambiguously the newest.
+    {
+        let store = SessionStore::open(data.join("primecortex.chat.db")).expect("reopen seed");
+        let second: uuid::Uuid = last_id.parse().expect("second id parses");
+        let (mut session, messages) = store.load(second).expect("load second seed");
+        session.updated_at += 3600;
+        store
+            .save(&session, &messages)
+            .expect("future-date second seed");
     }
 
     let out = run(
