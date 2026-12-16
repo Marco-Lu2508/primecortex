@@ -971,8 +971,8 @@ async fn lesson_force_and_plain_twins_skip_stale_on_matching_touch() {
     // are graduated. LEARN-2: the touch path matches the scope, so
     // NEITHER twin is stale-blocked in this fresh workspace (the
     // plain twin transfers now; force semantics are proven
-    // separately on the on-failure path). One renders per scope
-    // event (top-k = 1), so assert the pair-level outcome.
+    // separately on the on-failure path). T35 dose: up to 3
+    // lessons render per turn, so both twins render here.
     let force_id = seed_lesson(
         &memory,
         "FORCESTALEMARKER verify widget_check_symbol",
@@ -1025,16 +1025,16 @@ async fn lesson_force_and_plain_twins_skip_stale_on_matching_touch() {
         "matching touch is never stale-blocked in a fresh workspace: {rows:?}"
     );
     assert!(
-        rows.iter()
-            .any(|r| (r.item_id == force_id || r.item_id == plain_id) && r.included),
-        "one twin renders on the matching touch: {rows:?}"
+        rows.iter().any(|r| r.item_id == force_id && r.included)
+            && rows.iter().any(|r| r.item_id == plain_id && r.included),
+        "both twins render on the matching touch (T35 top-k=3): {rows:?}"
     );
     let force_injections = stored_lesson(&memory, &force_id).injections;
     let plain_injections = stored_lesson(&memory, &plain_id).injections;
     assert_eq!(
         force_injections + plain_injections,
-        41,
-        "exactly one twin attributed (20 seed each + 1 rendered): force={force_injections} plain={plain_injections}"
+        42,
+        "both twins attributed (20 seed each + 2 rendered): force={force_injections} plain={plain_injections}"
     );
 }
 
@@ -1434,8 +1434,9 @@ fn included_lesson_ids(rows: &[crate::session_store::TurnInjection]) -> Vec<Stri
 }
 
 #[tokio::test]
-async fn scope_event_renders_only_one_lesson_wave4_dose() {
-    // Wave 4 dose: LESSON_INJECTION_TOP_K = 1 per scope event (was 3).
+async fn scope_event_renders_up_to_three_lessons_t35_dose() {
+    // T35 dose: up to 3 lessons render per turn within the
+    // existing budgets (was 1 per scope event in Wave 4).
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -1489,19 +1490,19 @@ async fn scope_event_renders_only_one_lesson_wave4_dose() {
     let included = included_lesson_ids(&rows);
     assert_eq!(
         included.len(),
-        1,
-        "scope event renders exactly 1 lesson (top-k=1): {rows:?}"
+        2,
+        "both seeded lessons render under the T35 top-k=3 dose: {rows:?}"
     );
     assert!(
-        included[0] == first_id || included[0] == second_id,
-        "the rendered lesson is one of the seeded pair: {included:?}"
+        included.contains(&first_id) && included.contains(&second_id),
+        "both seeded lessons render: {included:?}"
     );
 }
 
 #[tokio::test]
-async fn error_event_second_lesson_only_on_exact_tier_wave4_dose() {
-    // Wave 4 dose: in an on-failure event a 2nd lesson renders only
-    // when the first matched the exact error-signature tier.
+async fn error_event_renders_up_to_three_on_exact_tier_t35_dose() {
+    // T35 dose: on an exact-tier first match, up to 3 lessons
+    // render in the on-failure event (was 2 in Wave 4).
     let store = Arc::new(crate::session_store::SessionStore::in_memory().expect("session store"));
     let memory = Arc::new(Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("memory"),
@@ -1530,7 +1531,8 @@ async fn error_event_second_lesson_only_on_exact_tier_wave4_dose() {
         true,
     );
     // Near-tier twin pair (7 of 8 normalized query tokens, Jaccard
-    // 0.875, never exact): the exact pair fills the dose cap first.
+    // 0.875, never exact): the exact pair ranks first, and one
+    // near lesson fills the third T35 dose slot.
     let near_a = seed_lesson(
         &memory,
         "DOSENEARA widen the unique context when old_string is absent",
@@ -1584,19 +1586,23 @@ async fn error_event_second_lesson_only_on_exact_tier_wave4_dose() {
         .expect("turn");
     let rows = lesson_rows(&store, "s-lesson-dose-error");
     let included = included_lesson_ids(&rows);
-    // Exact tier ranks first, so both exact lessons render (cap 2);
-    // the near-tier lessons stay out (dose limit reached).
+    // Exact tier ranks first, so both exact lessons render; one
+    // near lesson takes the third slot (T35 dose cap = 3).
     assert!(
         included.contains(&exact_a) && included.contains(&exact_b),
         "exact-tier pair both render: {included:?} rows={rows:?}"
     );
-    assert!(
-        !included.contains(&near_a) && !included.contains(&near_b),
-        "near-tier lessons stay out once the exact pair rendered: {included:?}"
+    let near_included = [near_a, near_b]
+        .iter()
+        .filter(|id| included.contains(*id))
+        .count();
+    assert_eq!(
+        near_included, 1,
+        "exactly one near lesson fills the third slot: {included:?}"
     );
     assert_eq!(
         included.len(),
-        2,
-        "error event dose cap is 2 on exact tier: {rows:?}"
+        3,
+        "error event dose cap is 3 on exact tier: {rows:?}"
     );
 }

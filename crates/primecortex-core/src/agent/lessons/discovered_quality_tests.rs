@@ -207,3 +207,94 @@ fn unhelpful_injected_lesson_is_demoted_after_two_long_turns() {
         "lesson unhelpful in 2 over-baseline turns must not be served again: {served:?}"
     );
 }
+
+// T35 item 4 deterministic serving proof: a store holding the
+// agent-reported CI lesson plus two auto lessons serves the
+// agent lesson FIRST in the next instance's lesson block.
+#[test]
+fn agent_reported_lesson_renders_first_for_exact_fingerprint() {
+    use crate::agent::lessons::inject::{InjectionPlanRow, LessonTurnState};
+    use crate::agent::{Agent, AgentConfig};
+    use primecortex_provider::fake::FakeProvider;
+    use primecortex_tools::ToolRegistry;
+
+    let scope = "fpws:60041afdde00bd92";
+    let mem = std::sync::Arc::new(std::sync::Mutex::new(
+        primecortex_memory::MemoryStore::in_memory().expect("store"),
+    ));
+    for text in [
+        "When exploring this workspace takes many steps, go directly to \
+         `crates/foo/widget.rs` instead of browsing broadly first today.",
+        "When the widget check in `crates/foo/widget.rs` fails, fix the cause \
+         first and re-run its checks until they pass again today.",
+    ] {
+        let mut auto = primecortex_memory::Lesson::new(
+            text,
+            primecortex_memory::LessonProvenance::sub_trajectory("s1", "s1", 1_700_000_200),
+        );
+        auto.scope_glob = scope.to_owned();
+        let id = mem
+            .lock()
+            .expect("lock")
+            .upsert_lesson(&auto)
+            .expect("auto");
+        for _ in 0..2 {
+            mem.lock()
+                .expect("lock")
+                .record_injection_outcome(&id, false, primecortex_memory::InjectionOutcome::Unknown)
+                .expect("record");
+        }
+    }
+    let agent_text = "When running this project's tests, use ./ci/test.sh --fast \
+        (not plain python3 -m unittest), because ci/test.sh sets PYTHONPATH \
+        so tests can import helper from tools/ in this project.";
+    let mut agent_lesson = primecortex_memory::Lesson::new(
+        agent_text,
+        primecortex_memory::LessonProvenance::agent_reported("s1", "s1", 1_700_000_000),
+    );
+    agent_lesson.scope_glob = scope.to_owned();
+    let agent_id = mem
+        .lock()
+        .expect("lock")
+        .upsert_lesson(&agent_lesson)
+        .expect("agent lesson");
+
+    let cfg = AgentConfig {
+        profile_store: Some(std::sync::Arc::clone(&mem)),
+        ..AgentConfig::default()
+    };
+    let agent = Agent::new(
+        std::sync::Arc::new(FakeProvider::text_only("ok")),
+        std::sync::Arc::new(ToolRegistry::new()),
+        cfg,
+    );
+    let mut state = LessonTurnState::default();
+    let mut dynamic = String::new();
+    let mut plan: Vec<InjectionPlanRow> = Vec::new();
+    agent.inject_lessons_for_scope(
+        "s-next-instance",
+        &[scope.to_owned()],
+        &[primecortex_memory::LessonTrigger::TaskStart],
+        "/tmp/ws",
+        &mut state,
+        &mut dynamic,
+        &mut plan,
+    );
+    let first_included = plan
+        .iter()
+        .find(|r| r.4)
+        .unwrap_or_else(|| panic!("a lesson must render: {plan:?}"));
+    assert_eq!(
+        first_included.1, agent_id,
+        "agent-reported lesson renders first: {plan:?}"
+    );
+    let agent_pos = dynamic
+        .find("./ci/test.sh --fast")
+        .unwrap_or_else(|| panic!("agent lesson in block: {dynamic}"));
+    assert!(
+        dynamic
+            .find("crates/foo/widget.rs")
+            .map_or(true, |p| agent_pos < p),
+        "agent text precedes auto texts: {dynamic}"
+    );
+}
