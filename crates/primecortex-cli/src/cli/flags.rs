@@ -207,6 +207,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             "--prune-invalid" => flags.cmd.prune_invalid = true,
             "--candidates" => flags.cmd.candidates = true,
             "--rejected" => flags.cmd.rejected = true,
+            "--release-rejected" => {
+                i += 1;
+                flags.cmd.release_rejected = args.get(i).cloned();
+            }
             "--learning" => flags.agent.learning = true,
             "--passed" | "--failed" => {}
             "--steps" => {

@@ -1,15 +1,11 @@
 //! Rejected-lesson ledger (T44 item 4): every refused or demoted
 //! lesson lands here keyed by normalised-text hash + scope, with
 //! the reason and the time. All writers consult the ledger before
-//! storing, so a matching proposal is dropped silently (with a
-//! debug log line) instead of being re-proposed forever.
-//!
-//! Storage is its own CortexDB keyspace
-//! (`lesson_rejected`, defined beside the lessons table): rows are
-//! JSON [`RejectedLesson`] values under a composite key
-//! `(text_hash, scope_glob)` built with the order-preserving key
-//! builder, so a lookup is one `get` and the full listing is a
-//! prefix scan in hash order.
+//! storing, so a matching proposal is dropped silently instead of
+//! being re-proposed forever. Storage is its own CortexDB
+//! keyspace (`lesson_rejected`): JSON [`RejectedLesson`] rows
+//! under a `(text_hash, scope_glob)` key, so a lookup is one
+//! `get` and the full listing is a prefix scan in hash order.
 //!
 //! [`MemoryStore::ledger_reject`] is the public seam T46's
 //! attribution demotions call; the write-path consult runs inside
@@ -40,6 +36,11 @@ pub const REJECT_SPECIFICITY: &str = "specificity";
 pub const REJECT_JUNK: &str = "junk";
 /// Demoted by attribution (T46 seam).
 pub const REJECT_DEMOTED: &str = "demoted";
+/// Demotion expiry window (T52): a demoted lesson may be
+/// re-proposed after this many later sessions in its scope, or
+/// immediately via the release command. Counted in verdict
+/// rows recorded after the demotion in the same scope.
+pub const DEMOTION_EXPIRY_SESSIONS: i64 = 10;
 /// Stored as a `candidate` under contrast gating (informational).
 pub const REJECT_CANDIDATE: &str = "candidate";
 /// Provenance gate refusal.
@@ -59,6 +60,11 @@ pub struct RejectedLesson {
     pub detail: String,
     /// Unix seconds the refusal was recorded.
     pub rejected_at: i64,
+    /// Sessions in scope recorded after this demotion (0 for
+    /// non-demotion rows). At [`DEMOTION_EXPIRY_SESSIONS`] the
+    /// row expires and the consult no longer drops proposals.
+    #[serde(default)]
+    pub sessions_since: i64,
     /// Times this (hash, scope) pair was re-proposed and dropped.
     pub hits: i64,
 }
@@ -74,10 +80,9 @@ pub fn rejected_text_hash(text: &str) -> String {
         .collect()
 }
 
-fn ledger_key(text_hash: &str, scope_glob: &str) -> Vec<u8> {
+pub(crate) fn ledger_key(text_hash: &str, scope_glob: &str) -> Vec<u8> {
     Key::new().str(text_hash).str(scope_glob).into_bytes()
 }
-
 impl MemoryStore {
     /// Look up one (hash, scope) pair. `Ok(None)` = not ledgered.
     pub fn ledger_lookup(
@@ -141,6 +146,7 @@ impl MemoryStore {
                     reason: reason.to_owned(),
                     detail: detail.to_owned(),
                     rejected_at: now,
+                    sessions_since: 0,
                     hits: 1,
                 },
             };
@@ -179,21 +185,23 @@ impl MemoryStore {
 
     /// Drop one ledger row (human release of a blacklisted text).
     pub fn ledger_release(&self, text: &str, scope_glob: &str) -> Result<bool> {
-        let key = ledger_key(&rejected_text_hash(text), scope_glob);
-        write_tx(self.db_handle(), |tx| {
-            let existed: Option<RejectedLesson> =
-                tx.get_json(T_LESSON_REJECTED, &key).map_err(db_err)?;
-            if existed.is_some() {
-                tx.delete(T_LESSON_REJECTED, &key).map_err(db_err)?;
-            }
-            Ok(existed.is_some())
-        })
+        self.ledger_release_by_hash(&rejected_text_hash(text), scope_glob)
+    }
+
+    /// Drop one ledger row by (hash, scope) — the
+    /// `--release-rejected <id|hash>` target (T52). See
+    /// `lesson_ledger_expiry`.
+    pub fn ledger_release_by_hash(&self, text_hash: &str, scope_glob: &str) -> Result<bool> {
+        crate::lesson_ledger_expiry::release_by_hash(self, text_hash, scope_glob)
+    }
+
+    /// Advance demotion expiry clocks by one session in scope
+    /// (T52). See `lesson_ledger_expiry`.
+    pub fn ledger_advance_scope_session(&self, scope_glob: &str) -> Result<usize> {
+        crate::lesson_ledger_expiry::advance_scope_session(self, scope_glob)
     }
 }
 
-/// Shared ledger consult for `upsert_lesson` and core writers:
-/// `Ok(Some(_))` = drop silently (the empty-id marker the
-/// upsert returns), `Ok(None)` = proceed. Logs at debug.
 pub fn ledger_consult(store: &MemoryStore, text: &str, scope_glob: &str) -> Result<Option<String>> {
     let text_hash = rejected_text_hash(text);
     match store.ledger_lookup(&text_hash, scope_glob)? {

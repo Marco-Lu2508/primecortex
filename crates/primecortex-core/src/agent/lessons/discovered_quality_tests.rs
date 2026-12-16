@@ -161,6 +161,11 @@ fn pattern_a_plumbing_only_change_yields_no_lesson() {
 
 #[test]
 fn unhelpful_injected_lesson_is_demoted_after_two_long_turns() {
+    // T52: the legacy T35 unhelpful path is REMOVED — a
+    // not-followed lesson is Ignored (never harmful, never
+    // demoted by in-turn attribution alone). Demotion needs
+    // followed+harmful verdicts from distinct sessions (see
+    // `lesson_t52::demotion_needs_distinct_sessions_and_harmful_above_helpful`).
     let store = std::sync::Arc::new(std::sync::Mutex::new(
         primecortex_memory::MemoryStore::in_memory().expect("store"),
     ));
@@ -200,12 +205,18 @@ fn unhelpful_injected_lesson_is_demoted_after_two_long_turns() {
         );
     }
     let guard = store.lock().expect("lock");
+    let stored = guard.get_lesson(&id).expect("get").expect("row");
+    assert_eq!(
+        (stored.helpful, stored.harmful, stored.unhelpful_injections),
+        (0, 0, 0),
+        "not-followed is Ignored under T52 (no legacy demotion): {stored:?}"
+    );
     let served = guard
         .lessons_for_scope("crates/foo/widget.rs")
         .expect("served");
     assert!(
-        served.iter().all(|l| l.id != id),
-        "lesson unhelpful in 2 over-baseline turns must not be served again: {served:?}"
+        served.iter().any(|l| l.id == id),
+        "ignored lesson stays served (demotion needs real harm): {served:?}"
     );
 }
 

@@ -141,10 +141,11 @@ pub fn record_session_verdict(
         let class = memory.record_lesson_verdict_outcome(
             lesson_id,
             followed,
-            verdict.passed,
+            Some(verdict.passed),
             verdict.steps,
             baseline,
             now,
+            session_id,
         )?;
         classified.push((lesson_id.clone(), class));
         followed_flags.push((lesson_id.clone(), followed));

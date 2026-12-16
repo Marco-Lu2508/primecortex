@@ -21,17 +21,26 @@ fn t46_demoted_lesson_lands_in_rejected_ledger() {
     );
     lesson.scope_glob = scope.to_owned();
     let id = store.upsert_lesson(&lesson).expect("store lesson");
-    // Two harmful verdicts (followed + failed) via the T46 path.
-    for _ in 0..2 {
+    // Two harmful verdicts from DISTINCT sessions (T52 demotion
+    // rule) via the T46 path.
+    for sess in ["sess-harm-a", "sess-harm-b"] {
         let class = store
-            .record_lesson_verdict_outcome(&id, true, false, Some(9), Some(5.0), 1_700_000_200)
+            .record_lesson_verdict_outcome(
+                &id,
+                true,
+                Some(false),
+                Some(9),
+                Some(5.0),
+                1_700_000_200,
+                sess,
+            )
             .expect("verdict");
         assert_eq!(class, primecortex_memory::LessonOutcomeClass::Harmful);
     }
     let stored = store.get_lesson(&id).expect("get").expect("row");
     assert!(
         store.lesson_utility_demoted(&stored).expect("demoted?"),
-        ">=2 harmful demotes"
+        ">=2 harmful from distinct sessions demotes (auto lesson)"
     );
     // The selection hook path: offered to the ledger hook.
     primecortex_memory::LedgerRejectHook::ledger_reject(&store, &stored, "utility-demoted (T46)");

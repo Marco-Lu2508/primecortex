@@ -421,8 +421,9 @@ async fn lesson_first_touch_injects_once_per_scope_and_attributes() {
     let after = stored_lesson(&memory, &lesson_id);
     assert_eq!(
         (after.injections, after.helpful, after.harmful),
-        (21, 21, 0),
-        "attribution: followed (later call names widget_check_symbol) + passed (seed graduated 20 + 1)"
+        (21, 20, 0),
+        "attribution (T52): followed + verified-pass with no baseline is Neutral; \
+         injections move once (seed 20 + 1)"
     );
 }
 

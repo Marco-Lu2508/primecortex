@@ -99,6 +99,9 @@ mod hygiene_tests;
 #[path = "learning_track_t51_tests.rs"]
 mod learning_track_t51_tests;
 #[cfg(test)]
+#[path = "learning_track_t52_tests.rs"]
+mod learning_track_t52_tests;
+#[cfg(test)]
 #[path = "discovered_quality_tests.rs"]
 mod quality_tests;
 #[cfg(test)]
