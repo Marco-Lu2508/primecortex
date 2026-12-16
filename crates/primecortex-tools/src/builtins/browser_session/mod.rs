@@ -65,10 +65,14 @@ mod consent;
 mod consent_fixtures;
 mod consent_labels;
 mod digest;
+mod digest_cache;
+mod find;
+mod find_util;
 mod frames;
 mod human;
 mod input;
 mod launch;
+mod netidle;
 mod profile;
 mod render;
 mod run;
@@ -83,8 +87,10 @@ mod tools_extra;
 mod types;
 mod view;
 mod wait;
+mod wait_change;
 mod web_api;
 
+pub use find::BrowserFindTool;
 pub use frames::extract_interactive_ax_refs;
 pub use input::{
     web_browser_action, web_browser_frame, web_browser_key, web_browser_key_fast,
@@ -120,6 +126,7 @@ pub(crate) use consent::{
     classify_consent_label, report_from_candidates, select_reject_index,
 };
 pub(crate) use digest::{build_page_digest, cap_digest};
+pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
 pub(crate) use frames::{collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
@@ -153,6 +160,10 @@ mod close_tests;
 #[cfg(test)]
 mod conn_flag_tests;
 #[cfg(test)]
+mod digest_cache_tests;
+#[cfg(test)]
+mod find_tests;
+#[cfg(test)]
 mod run_digest_tests;
 #[cfg(test)]
 mod run_fake;
@@ -162,3 +173,5 @@ mod run_guard_tests;
 mod run_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wait_change_tests;

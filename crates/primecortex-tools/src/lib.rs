@@ -67,11 +67,11 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
-    BrowserOpenProfileTool, BrowserOpenTool, BrowserRunTool, BrowserScreenshotTool,
-    BrowserSnapshotTool, BrowserWaitTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool,
-    ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool,
-    FsDeleteTool, FsMoveTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
-    ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
+    BrowserFindTool, BrowserOpenProfileTool, BrowserOpenTool, BrowserRunTool,
+    BrowserScreenshotTool, BrowserSnapshotTool, BrowserWaitTool, CodeExecTool, CodeModeExecuteTool,
+    CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
+    EditFileTool, FsDeleteTool, FsMoveTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
+    GrepTool, ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
     ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
     ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
     ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
@@ -166,6 +166,7 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserEvalTool));
     registry.register(std::sync::Arc::new(BrowserCloseTool));
     registry.register(std::sync::Arc::new(BrowserRunTool));
+    registry.register(std::sync::Arc::new(BrowserFindTool));
     registry.register(std::sync::Arc::new(BrowserWaitTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
@@ -221,6 +222,7 @@ pub const SMART_EAGER_TOOLS: &[&str] = &[
 pub const SMART_BROWSER_PREFETCH_TOOLS: &[&str] = &[
     "browser.open",
     "browser.run",
+    "browser.find",
     "browser.wait",
     "browser.snapshot",
     "browser.cua",
@@ -513,7 +515,7 @@ mod tests {
         // Opus 1.7 audit guard (docs/TOOL-AUDIT.md): the registry is a
         // HashMap keyed by name, so a duplicate registration would
         // silently shadow the earlier tool instead of failing. Pin the
-        // audited surface: 53 unique built-in names at audit time.
+        // audited surface: 54 unique built-in names at audit time.
         // Adding or removing a built-in must update this count together
         // with docs/TOOL-AUDIT.md — and a removal additionally needs
         // eval evidence (masterplan STOP rule 1), never this test alone.
@@ -527,7 +529,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            53,
+            54,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -545,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_surface_is_the_consolidated_ten() {
+    fn browser_surface_is_the_consolidated_eleven() {
         let reg = builtin_registry();
         let mut browser_names: Vec<String> = reg
             .definitions()
@@ -561,6 +563,7 @@ mod tests {
                 "browser.cua",
                 "browser.eval",
                 "browser.fetch",
+                "browser.find",
                 "browser.open",
                 "browser.open_profile",
                 "browser.run",
@@ -629,6 +632,11 @@ mod tests {
         assert!(
             !wait.requires_approval && !wait.mutates,
             "wait is pure polling: {wait:?}"
+        );
+        let find = def("browser.find");
+        assert!(
+            !find.requires_approval && !find.mutates,
+            "find is GET-only search: {find:?}"
         );
     }
 
@@ -809,6 +817,22 @@ mod tests {
             assert!(store.is_activated(name), "{name} prefetched");
         }
         assert!(!store.is_activated("browser.eval"), "eval stays deferred");
+    }
+
+    #[test]
+    fn find_schema_cost_is_bounded_and_documented() {
+        // Serialized `browser.find` definition size (chars); the
+        // Smart-prefetch token cost of adding it is documented in
+        // docs/BROWSER.md from this measurement (~4 chars/token).
+        let def = BrowserFindTool.definition();
+        let serialized = serde_json::to_string(&def).expect("definition serializes");
+        assert!(SMART_BROWSER_PREFETCH_TOOLS.contains(&"browser.find"));
+        // Measured 1683 chars at introduction; bound leaves headroom.
+        assert!(
+            serialized.len() < 2_000,
+            "find schema too large: {}",
+            serialized.len()
+        );
     }
 
     #[tokio::test]

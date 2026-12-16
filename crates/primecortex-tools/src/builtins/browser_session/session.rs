@@ -31,6 +31,8 @@ pub(crate) struct BrowserSession {
     /// once the banner is gone).
     pub(crate) last_consent_banner: Option<ConsentReport>,
     pub(crate) last_screenshot_hash: Option<u64>,
+    /// Bounded repeated-open digest cache (see `digest_cache`).
+    pub(crate) digest_cache: std::collections::HashMap<String, CachedDigest>,
     pub(crate) diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
     pub(crate) diagnostics_seen_ts: u64,
     pub(crate) agent_created_tabs: std::collections::HashSet<String>,
@@ -490,6 +492,7 @@ pub(crate) async fn plant_fake_session(
         last_ax_snapshot: None,
         last_consent_banner: None,
         last_screenshot_hash: None,
+        digest_cache: std::collections::HashMap::new(),
         diagnostics,
         diagnostics_seen_ts: 0,
         agent_created_tabs: std::collections::HashSet::new(),

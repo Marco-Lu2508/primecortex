@@ -8,6 +8,15 @@
 use super::*;
 use std::sync::{Arc as StdArc, Mutex as StdMutex};
 
+/// One scripted page for `browser.find` fake-site scenarios.
+#[derive(Debug, Clone)]
+pub(crate) struct FakePage {
+    pub(crate) url: String,
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) links: Vec<String>,
+}
+
 /// Scripted page behaviour for one fake server instance.
 #[derive(Debug, Clone)]
 pub(crate) struct FakeCfg {
@@ -29,6 +38,10 @@ pub(crate) struct FakeCfg {
     pub(crate) selector_text: String,
     pub(crate) consent_json: String,
     pub(crate) ax_nodes_json: String,
+    /// Scripted site graph for `pcx_find_page` (by current URL).
+    pub(crate) site: Vec<FakePage>,
+    /// Scripted `pcx_wait_text` poll sequence (clamped; empty = `page_text`).
+    pub(crate) wait_texts: Vec<String>,
 }
 
 impl Default for FakeCfg {
@@ -51,6 +64,8 @@ impl Default for FakeCfg {
             selector_text: String::new(),
             consent_json: "[]".to_owned(),
             ax_nodes_json: "[]".to_owned(),
+            site: Vec::new(),
+            wait_texts: Vec::new(),
         }
     }
 }
@@ -62,6 +77,7 @@ pub(crate) struct FakeState {
     pub(crate) pressed: usize,
     pub(crate) navigations: Vec<String>,
     pub(crate) wait_polls: usize,
+    pub(crate) wait_text_polls: usize,
     pub(crate) link_calls: usize,
     pub(crate) submitted: bool,
     pub(crate) fill_set_exprs: Vec<String>,
@@ -86,6 +102,41 @@ fn respond(
                 st.exprs.push(expr.clone());
                 if expr.contains("pcx_consent_scan") {
                     cfg.consent_json.clone()
+                } else if expr.contains("pcx_find_page") {
+                    let page = cfg.site.iter().find(|p| p.url == st.url);
+                    let (title, text, links) = match page {
+                        Some(p) => (p.title.clone(), p.text.clone(), p.links.clone()),
+                        None => (
+                            cfg.title.clone(),
+                            cfg.page_text.clone(),
+                            cfg.link_hrefs.clone(),
+                        ),
+                    };
+                    serde_json::json!({"title": title, "url": st.url.clone(), "text": text, "links": links}).to_string()
+                } else if expr.contains("pcx_wait_text") {
+                    let idx = st
+                        .wait_text_polls
+                        .min(cfg.wait_texts.len().saturating_sub(1));
+                    st.wait_text_polls += 1;
+                    let raw_text = if cfg.wait_texts.is_empty() {
+                        cfg.page_text.clone()
+                    } else {
+                        cfg.wait_texts
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| cfg.page_text.clone())
+                    };
+                    // Emulate the JS ignore_selector exclusion for
+                    // scripted ticking-clock lines.
+                    if expr.contains("#clock") {
+                        raw_text
+                            .lines()
+                            .filter(|l| !l.contains("tick:"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        raw_text
+                    }
                 } else if expr.contains("pcx_digest") {
                     cfg.digest_json.clone()
                 } else if expr.contains("pcx_wait_check") {
@@ -125,6 +176,8 @@ fn respond(
                     st.url.clone()
                 } else if expr == "document.title" {
                     cfg.title.clone()
+                } else if expr == "document.readyState" {
+                    "complete".into()
                 } else if expr.contains("document.body ? document.body.innerText") {
                     if st.submitted && !cfg.submitted_text.is_empty() {
                         cfg.submitted_text.clone()

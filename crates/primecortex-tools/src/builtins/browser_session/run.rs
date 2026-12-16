@@ -37,7 +37,8 @@ impl Tool for BrowserRunTool {
             description: "Run an ordered list of guarded browser actions in ONE call (max 12): \
                 open a URL, click by visible text / role+name / CSS selector, fill a field, \
                 submit, wait_for a condition (text, selector, url_contains, url_changed, \
-                network_idle; bounded timeout, default 10000 ms max 30000 ms), follow a link \
+                network_idle, or change:true = visible-text change then stable, returning \
+                the bounded text delta; bounded timeout, default 10000 ms max 30000 ms), follow a link \
                 by text, and extract (text, selector, table rows, frames, or the bounded \
                 page digest). Prefer this over step-by-step open/snapshot/click polling for \
                 multi-step flows: it stops at the first failure and reports per-action \
@@ -68,6 +69,9 @@ impl Tool for BrowserRunTool {
                             "kind": {"type": "string", "enum": ["text", "selector", "table", "frames", "digest"]},
                             "url_contains": {"type": "string"},
                             "url_changed": {"type": "boolean"},
+                            "change": {"type": "boolean"},
+                            "stable_ms": {"type": "integer"},
+                            "ignore_selector": {"type": "string"},
                             "network_idle": {"type": "boolean"},
                             "timeout_ms": {"type": "integer"}
                         }, "required": ["type"]},
