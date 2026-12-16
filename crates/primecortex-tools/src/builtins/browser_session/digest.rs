@@ -40,7 +40,7 @@ pub(crate) const DIGEST_MAX_FRAME_TEXT_CHARS: usize = 600;
 /// that are not links — instead of flat `innerText`, so a
 /// heading is distinguishable from a still-loading paragraph.
 /// `ignoreSel` (may be empty) excludes matching subtrees.
-pub(crate) const STRUCTURED_TEXT_FN_JS: &str = r#"const pcx_structured_text = (root, ignoreSel) => {
+pub(crate) const STRUCTURED_TEXT_FN_JS: &str = r#"const pcx_structured_text = (root, ignoreSel, inlineFrames) => {
   const out = [];
   let buf = '';
   const cleanWs = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim();
@@ -78,6 +78,21 @@ pub(crate) const STRUCTURED_TEXT_FN_JS: &str = r#"const pcx_structured_text = (r
       try { if (node.matches && node.matches(ignoreSel)) return; } catch (_) {}
     }
     if (isHidden(node)) return;
+    if (tag === 'IFRAME' && inlineFrames) {
+      try {
+        const d = node.contentDocument;
+        if (d && d.body) {
+          flush();
+          let fp = node.src || node.getAttribute('src') || '';
+          try { fp = new URL(fp, location.href).pathname || fp; } catch (_) {}
+          out.push('[frame ' + fp + ']');
+          const ft = pcx_structured_text(d.body, '', false);
+          if (ft) for (const line of ft.split('\n')) if (line) out.push(line);
+          out.push('[/frame]');
+        }
+      } catch (_) {}
+      return;
+    }
     const heading = /^H([1-6])$/.exec(tag);
     if (heading) {
       flush();
@@ -179,7 +194,7 @@ const DIGEST_JS_TEMPLATE: &str = r#"(() => {
     frames.push({ src: clean(fr.src || fr.getAttribute('src'), 300), same_origin: sameOrigin, text });
     if (frames.length >= 4) break;
   }
-  const bodyText = document.body ? pcx_structured_text(document.body, '') : '';
+  const bodyText = document.body ? pcx_structured_text(document.body, '', true) : '';
   return JSON.stringify({
     title: document.title || '',
     url: location.href,
@@ -285,10 +300,11 @@ pub(crate) fn cap_digest(parsed: serde_json::Value) -> serde_json::Value {
             }));
         }
     }
+    let text = text_with_inline_frames(&str_field("text", DIGEST_MAX_TEXT_CHARS), &frames);
     serde_json::json!({
         "title": str_field("title", 300),
         "url": str_field("url", 1_000),
-        "text": str_field("text", DIGEST_MAX_TEXT_CHARS),
+        "text": text,
         "links": links,
         "forms": forms,
         "frames": frames,

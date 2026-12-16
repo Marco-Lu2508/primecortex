@@ -6,7 +6,7 @@
 //! every extracted string.
 use super::run_act::{Halt, StepOutcome, guard_navigation_url, spec_string};
 use super::wait::{WaitCondition, clamp_wait_timeout_ms, wait_for_condition};
-use super::wait_change::{WAIT_NO_CHANGE_HINT, current_wait_digest};
+use super::wait_change::WAIT_NO_CHANGE_HINT;
 use super::*;
 use super::{ActionGate, gate_click};
 
@@ -241,7 +241,7 @@ pub(crate) async fn exec_wait_for(
             "type": "wait_for", "status": "satisfied",
             "waited_ms": outcome.waited_ms, "condition": cond.describe()
         });
-        entry["digest"] = current_wait_digest(sess).await;
+        apply_wait_shape(&mut entry, sess, &current_result_shape(), false).await;
         if let Some(via) = outcome.idle_via_events {
             entry["idle_via_events"] = serde_json::json!(via);
         }
@@ -261,14 +261,13 @@ pub(crate) async fn exec_wait_for(
             "waited_ms": outcome.waited_ms, "timeout_ms": outcome.timeout_ms,
             "condition": cond.describe()
         });
-        entry["digest"] = current_wait_digest(sess).await;
+        apply_wait_shape(&mut entry, sess, &current_result_shape(), cond.change).await;
         let mut reason = format!(
             "wait_for timed out after {} ms: {}",
             outcome.timeout_ms,
             cond.describe()
         );
-        if cond.change {
-            entry["hint"] = serde_json::json!(WAIT_NO_CHANGE_HINT);
+        if entry.get("hint").and_then(|v| v.as_str()) == Some(WAIT_NO_CHANGE_HINT) {
             reason.push_str("; ");
             reason.push_str(WAIT_NO_CHANGE_HINT);
         }

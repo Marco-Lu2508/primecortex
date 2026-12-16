@@ -171,12 +171,16 @@ pub(crate) async fn exec_extract(
             )
         }
         _ => {
-            let digest = build_page_digest(sess)
-                .await
-                .unwrap_or_else(|| cap_digest(serde_json::json!({})));
+            let resolved = current_result_shape();
+            let extraction = shaped_extraction(sess, &resolved).await;
+            let entry_kind = if resolved.shape == ResultShape::Outline {
+                "outline"
+            } else {
+                "digest"
+            };
             (
-                serde_json::json!({ "kind": "digest", "digest": digest }),
-                serde_json::json!({"type": "extract", "kind": "digest"}),
+                extraction,
+                serde_json::json!({"type": "extract", "kind": entry_kind}),
             )
         }
     };

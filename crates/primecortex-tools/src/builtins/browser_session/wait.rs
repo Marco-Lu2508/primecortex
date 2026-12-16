@@ -12,9 +12,7 @@
 //! bounded (default [`WAIT_DEFAULT_TIMEOUT_MS`], max
 //! [`WAIT_MAX_TIMEOUT_MS`]); a timeout reports `satisfied: false`.
 use super::netidle::net_is_idle;
-use super::wait_change::{
-    WAIT_ALLOWED_KEYS, WAIT_NO_CHANGE_HINT, clamp_stable_ms, current_wait_digest, wait_for_change,
-};
+use super::wait_change::{WAIT_ALLOWED_KEYS, clamp_stable_ms, wait_for_change};
 use super::*;
 use async_trait::async_trait;
 
@@ -267,7 +265,11 @@ impl Tool for BrowserWaitTool {
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         // Read-only tool (W5 T38): unknown keys are ignored with
         // a warning instead of failing the call.
-        let (arguments, warnings) = normalize_browser_args_lenient(&arguments, WAIT_ALLOWED_KEYS);
+        let (arguments, mut warnings) = normalize_browser_args_lenient(&arguments, WAIT_ALLOWED_KEYS);
+        let resolved_shape = current_result_shape();
+        if let Some(warning) = &resolved_shape.warning {
+            warnings.push(warning.clone());
+        }
         let key = resolve_browser_session(ctx, &arguments)?;
         let cond = WaitCondition::from_value(&arguments)?;
         let timeout_ms =
@@ -293,12 +295,15 @@ impl Tool for BrowserWaitTool {
         if let Some(via) = outcome.idle_via_events {
             payload["idle_via_events"] = serde_json::json!(via);
         }
-        payload["digest"] = current_wait_digest(&mut sess).await;
+        apply_wait_shape(
+            &mut payload,
+            &mut sess,
+            &resolved_shape,
+            cond.change && !outcome.satisfied,
+        )
+        .await;
         if !warnings.is_empty() {
             payload["warnings"] = serde_json::json!(warnings);
-        }
-        if cond.change && !outcome.satisfied {
-            payload["hint"] = serde_json::json!(WAIT_NO_CHANGE_HINT);
         }
         Ok(ToolOutput::ok(payload))
     }

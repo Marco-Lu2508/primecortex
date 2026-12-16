@@ -250,7 +250,12 @@ pub(crate) async fn exec_open(
     if let Some(digest) = sess.cached_digest_for(&url).await {
         let mut out =
             StepOutcome::done(serde_json::json!({"type": "open", "url": url, "cached": true}));
-        out.extraction = Some(serde_json::json!({"kind": "digest", "digest": digest}));
+        let resolved = current_result_shape();
+        out.extraction = Some(if resolved.shape == ResultShape::Outline {
+            shaped_extraction(sess, &resolved).await
+        } else {
+            serde_json::json!({"kind": "digest", "digest": digest})
+        });
         return out;
     }
     if let Err(e) = sess
