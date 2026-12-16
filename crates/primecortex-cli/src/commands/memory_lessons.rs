@@ -1,19 +1,14 @@
-//! `memory lessons` listing (T35 item 6): the lessons TABLE
-//! across all scopes (id, scope, trigger, provenance,
-//! injections, helpful/harmful, probation, text), with ExpeL
-//! insights and kind=Lesson memory entries in their own
-//! sections. `--scope GLOB` filters table lessons (exact scope
-//! or structure/path match), `--json` emits machine-readable
-//! output, `--limit N` caps each section. `--force` keeps the
-//! pre-existing retention prune.
+//! `memory lessons` listing (T35): the lessons TABLE across
+//! all scopes (id, scope, trigger, provenance, injections,
+//! helpful/harmful, probation, text), ExpeL insights and
+//! kind=Lesson entries in their own sections; `--scope`,
+//! `--json`, `--limit`, `--force` prune, `--prune-invalid`.
 
 use super::*;
 
 type Lesson = primecortex_memory::Lesson;
 
-/// Provenance label for listings: `agent` (model-reported via
-/// `memory.add`), `verified` (verified-outcome writer), or
-/// `auto` (template/sub-trajectory miner).
+/// Provenance label: `agent` / `verified` / `auto`.
 pub(crate) fn provenance_label(lesson: &Lesson) -> &'static str {
     if lesson.provenance.agent_reported {
         "agent"
@@ -24,11 +19,8 @@ pub(crate) fn provenance_label(lesson: &Lesson) -> &'static str {
     }
 }
 
-/// Table lessons matching the optional scope filter, in store
-/// (id) order, capped at `limit`. A filter matches when it
-/// equals the stored scope or the stored scope matches the
-/// filter as a probe (structure fingerprints and path globs
-/// use the store's own scope semantics).
+/// Table lessons matching the scope filter (exact or store
+/// scope-match), in store order, capped at `limit`.
 pub(crate) fn table_lessons(
     store: &primecortex_memory::MemoryStore,
     scope: Option<&str>,
@@ -184,9 +176,7 @@ pub(crate) fn run_lessons(
     let limit = flags.limit.unwrap_or(20).min(100);
     let scope = flags.scope.as_deref();
     // T35: --prune-invalid deletes validator-failing rows
-    // (pre-gate stores) before listing; text mode prints the
-    // count, JSON reports the removed rows under
-    // `pruned_invalid`/`pruned_invalid_count`.
+    // before listing (count printed / reported in JSON).
     let pruned = if flags.prune_invalid {
         let removed = store
             .prune_invalid_lessons()
@@ -202,17 +192,14 @@ pub(crate) fn run_lessons(
         let mut value = lessons_value(store, scope, limit)?;
         if flags.prune_invalid {
             value["pruned_invalid_count"] = serde_json::json!(pruned.len());
-            value["pruned_invalid"] = serde_json::json!(
-                pruned
-                    .iter()
-                    .map(|l| serde_json::json!({
-                        "id": l.id,
-                        "scope": l.scope_glob,
-                        "trigger": l.trigger.as_str(),
-                        "text": l.text,
-                    }))
-                    .collect::<Vec<_>>()
-            );
+            let mut rows = Vec::new();
+            for l in &pruned {
+                rows.push(serde_json::json!({
+                    "id": l.id, "scope": l.scope_glob,
+                    "trigger": l.trigger.as_str(), "text": l.text,
+                }));
+            }
+            value["pruned_invalid"] = serde_json::json!(rows);
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
@@ -248,8 +235,6 @@ mod tests {
         );
         auto.scope_glob = "app/**".to_owned();
         store.upsert_lesson(&auto).expect("auto lesson");
-        // Pre-T35 junk row (force bypasses the write validator):
-        // listing must mark it invalid=true.
         let mut junk = Lesson::new(
             "fs.edit app/textutil.py \u{2192} ok: {\"bytes\":111,\"path\":\"app/textutil.py\"}",
             primecortex_memory::LessonProvenance::sub_trajectory("s1", "s1", 1_700_000_300),
@@ -303,14 +288,11 @@ mod tests {
         let value = lessons_value(&store, None, 20).expect("json");
         let lessons = value["lessons"].as_array().expect("lessons array");
         assert_eq!(lessons.len(), 3, "table rows: {value}");
-        assert_eq!(
-            lessons
-                .iter()
-                .filter(|l| l["invalid"].as_bool() == Some(true))
-                .count(),
-            1,
-            "exactly the junk row is invalid: {value}"
-        );
+        let invalid = lessons
+            .iter()
+            .filter(|l| l["invalid"].as_bool() == Some(true))
+            .count();
+        assert_eq!(invalid, 1, "exactly the junk row is invalid: {value}");
         assert_eq!(value["insights"].as_array().expect("insights").len(), 1);
         assert_eq!(
             value["lesson_entries"].as_array().expect("entries").len(),

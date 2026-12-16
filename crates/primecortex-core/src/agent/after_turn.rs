@@ -149,8 +149,7 @@ impl Agent {
                 if !seen.insert(lesson.id.clone()) {
                     continue;
                 }
-                // T35 read-time filter: pre-gate junk never
-                // renders (force rows included); counted once.
+                // T35 read-time filter: pre-gate junk never renders; counted once.
                 if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
                     injection_plan.push((
                         "lesson".to_owned(),
@@ -271,7 +270,6 @@ impl Agent {
             if !seen.insert(lesson.id.clone()) {
                 continue;
             }
-            // T35 read-time filter (see the scope collector).
             if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
                 injection_plan.push((
                     "lesson".to_owned(),
