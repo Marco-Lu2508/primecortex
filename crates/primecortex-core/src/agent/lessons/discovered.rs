@@ -96,11 +96,17 @@ pub(crate) use super::discovered_write::write_discovered_lessons;
 #[path = "discovered_hygiene_tests.rs"]
 mod hygiene_tests;
 #[cfg(test)]
+#[path = "learning_track_t51_tests.rs"]
+mod learning_track_t51_tests;
+#[cfg(test)]
 #[path = "discovered_quality_tests.rs"]
 mod quality_tests;
 #[cfg(test)]
 #[path = "discovered_t44_tests.rs"]
 mod t44_tests;
+#[cfg(test)]
+#[path = "discovered_t51_tests.rs"]
+mod t51_tests;
 #[cfg(test)]
 #[path = "discovered_tests.rs"]
 mod tests;

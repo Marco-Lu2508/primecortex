@@ -130,9 +130,14 @@ pub fn record_session_verdict(
         let exclude = lesson_exclude_tokens("", &lesson.scope_glob);
         let followed =
             lesson_followed_for(&lesson.text, &lesson.structure.action, &exclude, &calls);
-        let baseline = memory
-            .scope_baseline_before(lesson_id, now)?
-            .or(fallback_baseline);
+        // T51 cause 4: ONLY the without-lesson baseline counts.
+        // The `fallback_baseline` (task-p50, itself built from
+        // sessions that had lessons) is no longer consulted for
+        // harm: with <2 comparable sessions the outcome is
+        // neutral, never harmful. Kept in the signature for API
+        // stability; explicitly unused for classification.
+        let _ = fallback_baseline;
+        let baseline = memory.scope_baseline_before(lesson_id, now)?;
         let class = memory.record_lesson_verdict_outcome(
             lesson_id,
             followed,

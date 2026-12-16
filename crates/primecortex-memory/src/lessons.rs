@@ -834,7 +834,14 @@ impl MemoryStore {
             && let Some(existing_id) =
                 crate::lessons_scope::new_lesson_antijunk(self, &lesson.text, &scope_glob)?
         {
-            return Ok(existing_id);
+            // T51: a candidate re-proposal from another session
+            // merges and promotes by recurrence (never ledgered).
+            return crate::lesson_ledger::merge_candidate_recurrence(
+                self,
+                &existing_id,
+                lesson,
+                &scope_glob,
+            );
         }
         let id = if lesson.id.trim().is_empty() {
             generate_lesson_id(&lesson.text)
