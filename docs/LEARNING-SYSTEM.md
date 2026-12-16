@@ -1076,3 +1076,15 @@ the above shapes from pre-T37 stores through the same
 validator (new reasons: `meta_tool_lesson`,
 `garbled_command_item`, `output_only_path`); the serving
 collectors likewise skip such rows instead of rendering them.
+
+**Web navigation inputs (T42).** Browser page visits and link
+follows are navigation inputs for the browser chain, unlike a
+file the turn itself wrote: a visit opened by URL names its
+link from the hrefs collected on earlier pages, a follow names
+it from the click, and a multi-action `browser.run` contributes
+one step per hop. Link extraction walks `links`/`refs` arrays
+at any nesting depth (`digest.links`,
+`extraction.digest.links`) and parses structured digest text
+(markdown links, `[button: ..]`, heading/list/quote/table
+markers stripped) so T38-shaped results teach again; unnamed
+repeated visits still teach nothing.

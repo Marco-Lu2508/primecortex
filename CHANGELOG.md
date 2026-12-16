@@ -4,6 +4,13 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Web navigation lessons (W5 T42): discovered browser chains now
+read link texts from nested digest payloads (`digest.links`,
+`extraction.digest.links`) and from structured digest text
+(markdown links and heading/list/button markers stripped), and
+count every hop of a multi-action `browser.run`; T37 hygiene
+refusals (output-only, garbled, meta-tool) are unchanged.
+
 Close-safety round (W5 T40-D): launched Chromium now speaks CDP
 over `--remote-debugging-pipe` (fds 3/4) by default instead of an
 unauthenticated loopback TCP debugging port; TCP remains an
