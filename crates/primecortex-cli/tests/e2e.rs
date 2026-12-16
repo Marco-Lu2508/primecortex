@@ -1934,9 +1934,11 @@ fn daemon_start_status_stop_round_trip() {
     let text = stdout(&out);
     assert!(text.contains("daemon started"), "start line: {text}");
     // The detached child writes its pid file asynchronously; allow a
-    // short settle window (the process is real, just not instant).
+    // settle window (the process is real, just not instant). 30 s, not
+    // 5 s: on a loaded host (load avg > 10) the child's start alone
+    // exceeded 5 s and the assertion failed although the daemon worked.
     let mut pid_seen = false;
-    for _ in 0..50 {
+    for _ in 0..300 {
         if data.join("daemon.pid").exists() {
             pid_seen = true;
             break;
@@ -1986,7 +1988,8 @@ fn daemon_start_status_stop_round_trip() {
     // The recorded pid must be gone, not just unlinked (T28 F3):
     // a stop that removes the file but leaves the daemon running
     // would leak it past this test — fail loudly here instead.
-    for _ in 0..40 {
+    // 20 s settle window (load-tolerant, see the pid-file wait above).
+    for _ in 0..400 {
         if !common::pid_alive(pid) {
             break;
         }
