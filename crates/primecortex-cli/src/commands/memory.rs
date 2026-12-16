@@ -333,6 +333,19 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
     }
 }
 
+/// Reflection index argument for `reflect show <n>`: absent = 0
+/// (newest); a present value must parse as a non-negative index —
+/// junk is a usage error naming the value, never silently index 0
+/// of a different reflection (C12 audit).
+pub(crate) fn reflection_index_arg(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        None => Ok(0),
+        Some(s) => s
+            .parse::<usize>()
+            .map_err(|_| format!("invalid reflection index {s:?} (expected a non-negative integer)")),
+    }
+}
+
 /// `primecortex reflect list [--session ID] | show <n>`
 /// Episodic reflection buffer (Reflexion). `list` shows newest first;
 /// `show <n>` prints reflection n (0 = newest) in full with evidence.
@@ -370,11 +383,13 @@ pub(crate) async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let n: usize = flags
-                .positional
-                .first()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let n: usize = match reflection_index_arg(flags.positional.first().map(String::as_str)) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+            };
             let Some(r) = reflections.get(n) else {
                 eprintln!(
                     "reflection index {n} out of range ({} stored)",
@@ -544,4 +559,20 @@ pub(crate) fn playbook_lesson_candidates(
             updated_at: e.last_used_at,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod reflection_index_tests {
+    use super::reflection_index_arg;
+
+    #[test]
+    fn junk_index_is_an_error_not_index_zero() {
+        // C12 audit: `reflect show bogus` used to parse-fail into
+        // index 0 and print the newest reflection as if asked.
+        assert_eq!(reflection_index_arg(None), Ok(0));
+        assert_eq!(reflection_index_arg(Some("2")), Ok(2));
+        let err = reflection_index_arg(Some("bogus")).expect_err("junk index");
+        assert!(err.contains("bogus"), "{err}");
+        assert!(reflection_index_arg(Some("-1")).is_err());
+    }
 }

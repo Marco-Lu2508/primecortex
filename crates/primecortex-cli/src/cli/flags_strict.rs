@@ -160,7 +160,12 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
                 value.parse::<i64>().map_err(|_| bad("an integer"))?;
             }
             "--score" | "--eval-score" => {
-                value.parse::<f32>().map_err(|_| bad("a number"))?;
+                // Finite only: NaN/inf parse as f32 but every
+                // comparison against them is false (C12 audit).
+                let parsed: f32 = value.parse().map_err(|_| bad("a number"))?;
+                if !parsed.is_finite() {
+                    return Err(bad("a finite number"));
+                }
             }
             "--budget-usd" | "--price-input-per-1m" | "--price-output-per-1m" => {
                 // Money values must be finite and non-negative: `NaN`
@@ -406,6 +411,18 @@ mod strict_parse_tests {
             .expect("valid seed+budget");
         assert_eq!(f.seed, Some(42));
         assert_eq!(f.budget_usd, Some(1.5));
+    }
+
+    #[test]
+    fn score_values_must_be_finite() {
+        // C12 audit (T40-A): `--score nan` parses as f32 but every
+        // comparison against it is false; reject like the money flags.
+        for bad_value in ["nan", "inf", "-inf"] {
+            let err = parse_flags_inner(&args(&["--score", bad_value])).expect_err("score junk");
+            assert!(err.to_string().contains("--score"), "{err}");
+        }
+        let f = parse_flags_inner(&args(&["--score", "0.5"])).expect("valid score");
+        assert_eq!(f.score, Some(0.5));
     }
 
     #[test]
