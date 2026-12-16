@@ -202,3 +202,77 @@ fn every_usage_head_resolves_to_a_usage_line() {
             .contains("eval|bench")
     );
 }
+
+/// String literals in `main.rs` dispatch match arms: lines whose
+/// trimmed form starts with a quote and carries a `=>`, taking
+/// every quoted token before the arrow (`"repl" | "chat" =>`).
+fn dispatcher_literals() -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in include_str!("../main.rs").lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        let Some(pattern) = trimmed.split("=>").next() else {
+            continue;
+        };
+        let mut rest = pattern;
+        while let Some(start) = rest.find('"') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('"') else { break };
+            out.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+    }
+    out
+}
+
+/// T43: the lib's `COMMAND_PATHS` table (which the binary-level
+/// help test enumerates) cannot drift from the dispatcher: every
+/// arm literal in `main.rs` is a table top, every table top is
+/// dispatched, every non-meta top has a usage line, and every
+/// USAGE head is dispatched.
+#[test]
+fn command_paths_table_matches_the_dispatcher() {
+    use primecortex_cli::command_paths::COMMAND_PATHS;
+    let dispatched = dispatcher_literals();
+    let tops: BTreeSet<&str> = COMMAND_PATHS
+        .iter()
+        .filter_map(|path| path.first().copied())
+        .collect();
+    let missing: Vec<&String> = dispatched
+        .iter()
+        .filter(|d| !tops.contains(d.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "dispatcher literals with no COMMAND_PATHS entry: {missing:?}"
+    );
+    let phantom: Vec<&&str> = tops.iter().filter(|t| !dispatched.contains(**t)).collect();
+    assert!(
+        phantom.is_empty(),
+        "COMMAND_PATHS tops with no dispatcher arm: {phantom:?}"
+    );
+    for top in &tops {
+        if matches!(*top, "help" | "--help" | "-h") {
+            continue;
+        }
+        assert!(
+            usage_for_command(top).is_some(),
+            "no usage line for dispatcher command {top:?}"
+        );
+    }
+    for raw in USAGE.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("Env:") || line.starts_with("usage:") {
+            continue;
+        }
+        let head = line.split_whitespace().next().unwrap_or("");
+        for alt in head.split('|') {
+            assert!(
+                dispatched.contains(alt),
+                "USAGE head {alt:?} is not a dispatcher literal"
+            );
+        }
+    }
+}

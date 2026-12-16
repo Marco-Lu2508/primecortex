@@ -4,6 +4,18 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Help never runs anything (W5 T43): `--help`/`-h` anywhere before
+a `--` separator now prints the command path's usage and exits 0
+before any handler runs — no files created, no store opened, no
+server/browser/model touched. This covers nested forms that
+previously ran (`bench harness --help` ran the fake bench and
+wrote `results/results.jsonl`). The one exception is `run`
+(CLI-35): a help token after the prompt positional is prompt
+text, so `run "say hello" -h` still runs the turn, while
+`run --help` before any prompt prints usage and `run -- -h`
+passes a literal `-h` prompt. `auth`, `handoff`, `oauth`,
+`vault` and `a2a` gained the dedicated usage lines they lacked.
+
 Web navigation lessons (W5 T42): discovered browser chains now
 read link texts from nested digest payloads (`digest.links`,
 `extraction.digest.links`) and from structured digest text

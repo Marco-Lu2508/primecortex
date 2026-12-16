@@ -291,10 +291,31 @@ pub(crate) fn validate_positional_count(command: &str, flags: &Flags) -> anyhow:
     Ok(())
 }
 
+/// Whether `args` request help for `command` (T43): a `--help`
+/// or `-h` token anywhere before a `--` separator. The one
+/// exception is `run` (CLI-35): there the shared parser decides
+/// — help only when it saw a help token AND no prompt positional,
+/// so `run "say hello" -h` still runs the turn while `run
+/// --help` (before any prompt) prints usage. A help token the
+/// parser consumed as a flag value (`run --model --help`) is a
+/// usage error downstream, not help.
+fn help_requested(command: &str, args: &[String]) -> bool {
+    if command == "run" {
+        return matches!(
+            parse_flags_inner(args),
+            Ok(f) if f.common.help && f.common.positional.is_empty()
+        );
+    }
+    args.iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help" || a == "-h")
+}
+
 /// Pre-dispatch CLI gate called from `main` before the command match:
 ///
-/// - `<cmd> --help`/`-h` (before any `--`) prints that subcommand's
-///   usage line and exits 0; `help <cmd>` does the same.
+/// - `<cmd> --help`/`-h` anywhere before a `--` prints that
+///   command path's usage line and exits 0 (see
+///   [`help_requested`]); `help <path>...` does the same.
 /// - Commands in [`positional_bounds`] get a strict [`parse_flags_inner`]
 ///   pass here so invalid flags/values and wrong positional counts
 ///   exit 2 with the subcommand usage before any handler runs.
@@ -308,7 +329,7 @@ pub(crate) fn pre_dispatch(command: &str, args: &[String]) {
         && let Some(target) = args.first()
         && !target.starts_with('-')
     {
-        match super::usage::usage_for_command(target) {
+        match super::usage::usage_for_path(target, &args[1..]) {
             Some(line) => {
                 println!("usage: {line}");
                 std::process::exit(0);
@@ -320,23 +341,13 @@ pub(crate) fn pre_dispatch(command: &str, args: &[String]) {
             }
         }
     }
-    // `<cmd> --help` / `<cmd> -h` only when the help token is the
-    // FIRST subcommand arg (CLI-35): a `-h` prompt word later in the
-    // args (e.g. `run "fix the -h flag" -h`) must not hijack the
-    // command. The nested `eval bench ... --help` form keeps its
-    // historical any-before-`--` behaviour for the eval line.
-    let help_requested = match args.first().map(String::as_str) {
-        Some("--help" | "-h") => true,
-        _ => {
-            command == "eval"
-                && args
-                    .iter()
-                    .take_while(|a| a.as_str() != "--")
-                    .any(|a| a == "--help" || a == "-h")
-        }
-    };
-    if help_requested {
-        match super::usage::usage_for_command(command) {
+    // `<cmd> --help` / `-h` anywhere before a `--` separator
+    // prints that command path's usage and exits 0 before any
+    // handler runs — so no file, store, server, browser or model
+    // is touched (T43; `run` keeps the CLI-35 prompt exception
+    // in `help_requested`).
+    if help_requested(command, args) {
+        match super::usage::usage_for_path(command, args) {
             Some(line) => println!("usage: {line}"),
             None => println!("{}", super::usage::USAGE),
         }
