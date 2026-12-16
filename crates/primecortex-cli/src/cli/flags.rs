@@ -198,6 +198,7 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.cmd.session = args.get(i).cloned();
             }
+            "--continue" => flags.cmd.continue_session = true,
             "--scope" => {
                 i += 1;
                 flags.cmd.scope = args.get(i).cloned();

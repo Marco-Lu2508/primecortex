@@ -90,6 +90,8 @@ pub mod rollback;
 pub mod run;
 pub mod run_json;
 #[cfg(test)]
+mod run_session_tests;
+#[cfg(test)]
 mod run_sink_tests;
 pub mod schedule;
 pub mod sessions;

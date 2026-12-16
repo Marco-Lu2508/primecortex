@@ -179,8 +179,12 @@ pub(crate) struct CommandFlags {
     pub(crate) out: Option<String>,
     /// `--output FILE` (batch JSONL destination; `-` = stdout).
     pub(crate) output: Option<String>,
-    /// Session id for `goal` subcommands (`--session ID`).
+    /// Session id for `goal` subcommands (`--session ID`); for
+    /// `run`, the existing session to continue (W6 T49).
     pub(crate) session: Option<String>,
+    /// Continue the newest session for the cwd (`run --continue`,
+    /// W6 T49).
+    pub(crate) continue_session: bool,
     /// Latest-checkpoint rollback for `rollback` (`--latest`).
     pub(crate) latest: bool,
     /// Force flag for `memory reflect --force` (reflect even below

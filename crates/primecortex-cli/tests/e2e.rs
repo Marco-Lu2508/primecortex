@@ -127,6 +127,173 @@ fn run_persists_and_resume_continues() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+/// T49: `run --session <id>` continues the SAME session
+/// non-interactively — history carries both prompts, the text
+/// `session:` line matches the first run, and the JSON `done`
+/// line reports the same id. Unknown ids exit 2 (no silent
+/// fresh session) and an unparseable id exits 2 too.
+#[test]
+fn run_session_continues_same_session() {
+    let data = temp_data("run-session");
+    let out = run(&data, &["run", "--fake", "erste frage t49alpha"]);
+    assert!(
+        out.status.success(),
+        "first run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let first = stdout(&out);
+    let line = first
+        .lines()
+        .find(|l| l.starts_with("session: "))
+        .expect("session line in first run");
+    let session_id = line["session: ".len()..].trim().to_owned();
+    assert!(!session_id.is_empty(), "first run: {first}");
+
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--session",
+            &session_id,
+            "zweite frage t49beta",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "continued run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let second = stdout(&out);
+    assert!(
+        second.contains(&format!("session: {session_id}")),
+        "continued run must report the same session: {second}"
+    );
+
+    // One session total; history contains both user prompts.
+    let out = run(&data, &["sessions", "list"]);
+    let list = stdout(&out);
+    assert_eq!(
+        list.matches(&session_id).count(),
+        1,
+        "exactly one session row: {list}"
+    );
+    let store = SessionStore::open(data.join("primecortex.chat.db")).expect("reopen");
+    let id: uuid::Uuid = session_id.parse().expect("id parses");
+    let (_, messages) = store.load(id).expect("load continued");
+    let texts: Vec<String> = messages.iter().map(|m| m.plain_text()).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("t49alpha")),
+        "first prompt persisted: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("t49beta")),
+        "second prompt persisted: {texts:?}"
+    );
+    assert_eq!(messages.len(), 4, "two turns, same session: {texts:?}");
+
+    // JSON mode: the done line carries the same id.
+    let out = run(
+        &data,
+        &[
+            "run",
+            "--fake",
+            "--mode",
+            "json",
+            "--session",
+            &session_id,
+            "dritte frage",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "json continued run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let done = stdout(&out)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["type"] == "done")
+        .expect("json done line");
+    assert_eq!(done["session_id"], session_id, "done line: {done}");
+
+    // Unknown id: exit 2, named, and no new session is created.
+    let missing = uuid::Uuid::new_v4().to_string();
+    let out = run(&data, &["run", "--fake", "--session", &missing, "niemand"]);
+    assert_eq!(out.status.code(), Some(2), "unknown id must exit 2");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("--session"), "stderr names the flag: {err}");
+    assert!(err.contains(&missing), "stderr names the id: {err}");
+    let listed = store.list().expect("list after unknown");
+    assert_eq!(
+        listed.len(),
+        1,
+        "unknown id must not create a fresh session"
+    );
+
+    // Unparseable id: exit 2 as well.
+    let out = run(&data, &["run", "--fake", "--session", "bogus", "hi"]);
+    assert_eq!(out.status.code(), Some(2), "bogus id must exit 2");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+/// T49: `run --continue` resumes the newest session for the cwd
+/// (the child's cwd is the data dir in this harness), reports
+/// its id, and exits 2 when no session exists yet.
+#[test]
+fn run_continue_picks_newest_for_cwd() {
+    let data = temp_data("run-continue");
+
+    // No session yet: exit 2 naming --continue.
+    let out = run(&data, &["run", "--fake", "--continue", "weiter"]);
+    assert_eq!(out.status.code(), Some(2), "no session to continue");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("--continue"), "{err}");
+
+    let mut last_id = String::new();
+    for prompt in ["erstes continue-thema", "zweites continue-thema"] {
+        let out = run(&data, &["run", "--fake", prompt]);
+        assert!(
+            out.status.success(),
+            "seed run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        last_id = stdout(&out)
+            .lines()
+            .find(|l| l.starts_with("session: "))
+            .expect("session line")["session: ".len()..]
+            .trim()
+            .to_owned();
+    }
+
+    let out = run(
+        &data,
+        &["run", "--fake", "--continue", "drittes continue-thema"],
+    );
+    assert!(
+        out.status.success(),
+        "continue run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("session: {last_id}")),
+        "--continue must pick the newest session: {text}"
+    );
+    let store = SessionStore::open(data.join("primecortex.chat.db")).expect("reopen");
+    assert_eq!(
+        store.list().expect("list").len(),
+        2,
+        "continue must not fork"
+    );
+    let id: uuid::Uuid = last_id.parse().expect("id parses");
+    let (_, messages) = store.load(id).expect("load continued");
+    assert_eq!(messages.len(), 4, "newest session gained the third turn");
+
+    let _ = std::fs::remove_dir_all(&data);
+}
+
 /// sessions show/fork/export/grep/delete round-trip on a persisted session.
 #[test]
 fn sessions_fork_export_grep_delete() {

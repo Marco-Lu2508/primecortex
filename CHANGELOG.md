@@ -4,6 +4,23 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+`run --session` / `run --continue` (W6 T49): `primecortex run
+"<prompt>" --session <id>` now continues the existing session
+non-interactively — the REPL restore path loads its history,
+the prompt runs as the next turn, and the turn persists into
+the same session id (reported by the text `session:` line and
+the JSON `done` line). Previously `--session` parsed but was
+ignored, so every `run` started a fresh session. An unknown
+or unparseable id exits 2 with a named message and creates
+nothing. `run --continue` does the same for the newest
+session for the current `--cwd` in the data dir (exit 2 when
+there is none). Composes with `--autonomous`, `--fake`,
+`--data-dir` and JSON mode; compaction/token budgets and
+lesson injection treat the continued turn as a new turn of
+the same session, and `learning verdict --session <id>`
+still applies once per session — its verdict covers the
+whole continued session.
+
 Lesson attribution that moves (W6 T46): followed detection now
 matches lesson action tokens against tool calls (name +
 arguments) after injection — the CI lesson followed via
