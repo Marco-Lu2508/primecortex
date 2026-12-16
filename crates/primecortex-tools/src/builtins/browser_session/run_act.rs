@@ -245,6 +245,14 @@ pub(crate) async fn exec_open(
             Halt::Blocked(reason),
         );
     }
+    // Repeated-open guard: still on this URL, text unchanged ->
+    // cached digest, no reload/navigation.
+    if let Some(digest) = sess.cached_digest_for(&url).await {
+        let mut out =
+            StepOutcome::done(serde_json::json!({"type": "open", "url": url, "cached": true}));
+        out.extraction = Some(serde_json::json!({"kind": "digest", "digest": digest}));
+        return out;
+    }
     if let Err(e) = sess
         .cdp("Page.navigate", serde_json::json!({ "url": url }))
         .await
@@ -256,6 +264,10 @@ pub(crate) async fn exec_open(
         );
     }
     let consent = settle_after_navigation(sess).await;
+    // Populate the repeated-open cache for this URL.
+    if let Some(digest) = build_page_digest(sess).await {
+        sess.store_digest_cache(&url, digest).await;
+    }
     let mut out = StepOutcome::done(serde_json::json!({"type": "open", "url": url}));
     out.consent = consent;
     out
@@ -281,6 +293,8 @@ pub(crate) async fn exec_click(sess: &mut BrowserSession, act: &serde_json::Valu
             Halt::NeedsConfirmation(resolved.label.clone()),
         );
     }
+    // Mutating side effect: cached digests may now be stale.
+    sess.clear_digest_cache();
     if let Err(e) = human_click(sess, resolved.x, resolved.y, &resolved.label).await {
         let reason = e.to_string();
         return StepOutcome::halted(

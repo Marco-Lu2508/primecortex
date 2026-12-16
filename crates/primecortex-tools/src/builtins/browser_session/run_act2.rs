@@ -85,6 +85,8 @@ pub(crate) async fn exec_submit(sess: &mut BrowserSession, act: &serde_json::Val
             Halt::NeedsConfirmation(label),
         );
     }
+    // Mutating side effect: cached digests may now be stale.
+    sess.clear_digest_cache();
     let via_form = parsed.get("via").and_then(|v| v.as_str()) == Some("form");
     if via_form {
         return match eval_string(sess, SUBMIT_FORM_JS).await.as_deref() {
@@ -201,6 +203,8 @@ pub(crate) async fn exec_follow_link(
     ) else {
         return failed("follow_link", "link has no coordinates".into());
     };
+    // Click fallback mutates the page: cached digests may be stale.
+    sess.clear_digest_cache();
     match human_click(sess, x, y, &label).await {
         Ok(()) => {
             tokio::time::sleep(Duration::from_millis(450)).await;
@@ -228,10 +232,24 @@ pub(crate) async fn exec_wait_for(
     );
     let outcome = wait_for_condition(sess, &cond, timeout_ms).await;
     if outcome.satisfied {
-        StepOutcome::done(serde_json::json!({
+        let mut entry = serde_json::json!({
             "type": "wait_for", "status": "satisfied",
             "waited_ms": outcome.waited_ms, "condition": cond.describe()
-        }))
+        });
+        let mut out = StepOutcome::done(entry.clone());
+        if let Some(delta) = &outcome.delta {
+            entry["delta"] = serde_json::json!(delta);
+            entry["changed"] = serde_json::json!(true);
+            out.entry = entry.clone();
+            // Surface the late content for the same step when no
+            // later `extract` action overwrites it.
+            out.extraction = Some(serde_json::json!({ "kind": "text_delta", "text": delta }));
+        }
+        if let Some(via) = outcome.idle_via_events {
+            entry["idle_via_events"] = serde_json::json!(via);
+            out.entry = entry;
+        }
+        out
     } else {
         StepOutcome::halted(
             serde_json::json!({

@@ -13,6 +13,8 @@ pub(crate) struct CdpConn {
     pub(crate) out_tx: mpsc::UnboundedSender<String>,
     pub(crate) pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value>>>>>,
     pub(crate) next_id: Arc<AtomicU64>,
+    /// CDP Network in-flight tracker for honest `network_idle`.
+    pub(crate) net_track: Arc<super::netidle::NetTrack>,
     pub(crate) tasks: [tokio::task::JoinHandle<()>; 2],
 }
 
@@ -47,6 +49,8 @@ impl CdpConn {
         let allow_private_fetch_rd = Arc::clone(&allow_private_fetch);
         let allowlist_rd = Arc::clone(&private_allowlist);
         let next_id = Arc::new(AtomicU64::new(1));
+        let net_track = Arc::new(super::netidle::NetTrack::default());
+        let net_track_rd = Arc::clone(&net_track);
         let ack_next_id = Arc::clone(&next_id);
         let read_task = tokio::spawn(async move {
             let mut seq: u64 = 0;
@@ -231,8 +235,15 @@ impl CdpConn {
                             );
                         }
                     }
+                    Some("Network.requestWillBeSent") => {
+                        super::netidle::track_sent(&net_track_rd, &val)
+                    }
+                    Some("Network.loadingFinished") => {
+                        super::netidle::track_done(&net_track_rd, &val)
+                    }
                     Some("Network.loadingFailed") => {
                         if let Some(params) = val.get("params") {
+                            super::netidle::track_failed_params(&net_track_rd, params);
                             let cancelled = params
                                 .get("canceled")
                                 .and_then(|v| v.as_bool())
@@ -286,6 +297,7 @@ impl CdpConn {
             out_tx,
             pending,
             next_id,
+            net_track,
             tasks: [write_task, read_task],
         })
     }

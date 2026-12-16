@@ -4,12 +4,15 @@
 //! delayed-content pattern no longer costs one model step per poll.
 //!
 //! Conditions: visible text, a CSS selector, a URL substring, a URL
-//! change since the wait started, or network idle (document
-//! `readyState === 'complete'`). Multiple conditions must all hold.
-//! The timeout is bounded: default [`WAIT_DEFAULT_TIMEOUT_MS`],
-//! maximum [`WAIT_MAX_TIMEOUT_MS`]. The result reports honest
-//! status (`satisfied` true/false) either way; a timeout is data
-//! for the caller, not a fabricated success.
+//! change since the wait started, a visible-text *change* since the
+//! wait started (`change: true`, then stable for `stable_ms`; see
+//! `wait_change`), or honest network idle (no in-flight CDP Network
+//! request for the quiet window; `readyState` only as a labelled
+//! fallback). Multiple conditions must all hold. The timeout is
+//! bounded (default [`WAIT_DEFAULT_TIMEOUT_MS`], max
+//! [`WAIT_MAX_TIMEOUT_MS`]); a timeout reports `satisfied: false`.
+use super::netidle::net_is_idle;
+use super::wait_change::{clamp_stable_ms, wait_for_change};
 use super::*;
 use async_trait::async_trait;
 
@@ -28,12 +31,19 @@ pub(crate) struct WaitCondition {
     pub(crate) url_contains: Option<String>,
     pub(crate) url_changed: bool,
     pub(crate) network_idle: bool,
+    /// Wait for visible-text change since call start (then stable).
+    pub(crate) change: bool,
+    /// Stability / network-quiet window in ms (already clamped).
+    pub(crate) stable_ms: u64,
+    /// CSS selector whose subtree is excluded from change text.
+    pub(crate) ignore_selector: Option<String>,
 }
 
 impl WaitCondition {
     /// Parse from a JSON arguments/action object. Recognised keys:
     /// `text`, `selector`, `url_contains`, `url_changed`,
-    /// `network_idle`. At least one condition is required.
+    /// `network_idle`, `change`, `stable_ms`, `ignore_selector`.
+    /// At least one condition is required.
     pub(crate) fn from_value(args: &serde_json::Value) -> Result<Self> {
         let cond = Self {
             text: optional_string(args, "text")?.filter(|s| !s.is_empty()),
@@ -41,16 +51,20 @@ impl WaitCondition {
             url_contains: optional_string(args, "url_contains")?.filter(|s| !s.is_empty()),
             url_changed: optional_bool(args, "url_changed", false)?,
             network_idle: optional_bool(args, "network_idle", false)?,
+            change: optional_bool(args, "change", false)?,
+            stable_ms: clamp_stable_ms(optional_usize(args, "stable_ms")?.map(|v| v as u64)),
+            ignore_selector: optional_string(args, "ignore_selector")?.filter(|s| !s.is_empty()),
         };
         if cond.text.is_none()
             && cond.selector.is_none()
             && cond.url_contains.is_none()
             && !cond.url_changed
             && !cond.network_idle
+            && !cond.change
         {
             return Err(PrimeCortexError::InvalidInput(
                 "browser.wait: at least one condition is required (`text`, `selector`, \
-                 `url_contains`, `url_changed` or `network_idle`)"
+                 `url_contains`, `url_changed`, `network_idle` or `change`)"
                     .into(),
             ));
         }
@@ -75,6 +89,12 @@ impl WaitCondition {
         }
         if self.network_idle {
             parts.push("network_idle".to_owned());
+        }
+        if self.change {
+            parts.push(format!("change (stable {} ms)", self.stable_ms));
+        }
+        if let Some(sel) = &self.ignore_selector {
+            parts.push(format!("ignore {sel:?}"));
         }
         parts.join(" AND ")
     }
@@ -112,13 +132,8 @@ impl WaitCondition {
                  return location.href !== {start} ? 'true' : 'false'; }})()"
             ));
         }
-        if self.network_idle {
-            exprs.push(
-                "(() => { const pcx_wait_check = 'network_idle'; \
-                 return document.readyState === 'complete' ? 'true' : 'false'; })()"
-                    .to_owned(),
-            );
-        }
+        // `network_idle` and `change` are evaluated in Rust (CDP
+        // Network tracker / visible-text polls), not as JS checks.
         exprs
     }
 }
@@ -139,6 +154,11 @@ pub(crate) struct WaitOutcome {
     pub(crate) satisfied: bool,
     pub(crate) waited_ms: u64,
     pub(crate) timeout_ms: u64,
+    /// Bounded text delta when `change` was requested.
+    pub(crate) delta: Option<String>,
+    /// `Some(true)` = idle verdict from CDP Network events,
+    /// `Some(false)` = `readyState` fallback, `None` = not asked.
+    pub(crate) idle_via_events: Option<bool>,
 }
 
 /// Poll `cond` on the live session until it holds or `timeout_ms`
@@ -151,7 +171,22 @@ pub(crate) async fn wait_for_condition(
 ) -> WaitOutcome {
     let start_url = eval_string(sess, "location.href").await.unwrap_or_default();
     let exprs = cond.checks(&start_url);
+    if cond.change {
+        let out = wait_for_change(sess, cond, &exprs, timeout_ms).await;
+        return WaitOutcome {
+            satisfied: out.satisfied,
+            waited_ms: out.waited_ms,
+            timeout_ms: out.timeout_ms,
+            delta: Some(out.delta),
+            idle_via_events: None,
+        };
+    }
+    if cond.network_idle {
+        // Idempotent: ensures Network events feed the tracker.
+        let _ = sess.cdp("Network.enable", serde_json::json!({})).await;
+    }
     let started = std::time::Instant::now();
+    let mut idle_via_events: Option<bool> = None;
     loop {
         let mut all = true;
         for expr in &exprs {
@@ -160,12 +195,21 @@ pub(crate) async fn wait_for_condition(
                 break;
             }
         }
+        if all && cond.network_idle {
+            let ready =
+                eval_string(sess, "document.readyState").await.as_deref() == Some("complete");
+            let (idle, via) = net_is_idle(&sess.conn.net_track, cond.stable_ms, ready, now_ms());
+            idle_via_events = Some(via);
+            all = idle;
+        }
         let waited = started.elapsed().as_millis() as u64;
         if all {
             return WaitOutcome {
                 satisfied: true,
                 waited_ms: waited,
                 timeout_ms,
+                delta: None,
+                idle_via_events,
             };
         }
         if waited >= timeout_ms {
@@ -173,6 +217,8 @@ pub(crate) async fn wait_for_condition(
                 satisfied: false,
                 waited_ms: waited,
                 timeout_ms,
+                delta: None,
+                idle_via_events,
             };
         }
         let remaining = timeout_ms.saturating_sub(waited);
@@ -188,13 +234,7 @@ impl Tool for BrowserWaitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "browser.wait".to_owned(),
-            description: "Wait (bounded, in ONE call) until the current page shows given text, \
-                a visible CSS selector, a URL substring, a URL change, or network idle \
-                (document complete). Polling happens here, not in model steps: a delayed \
-                notice is one `browser.wait` plus one extraction, not a re-polling loop. \
-                Default timeout 10000 ms, maximum 30000 ms. Returns honest status: \
-                `satisfied` is false when the time ran out first. For multi-step flows \
-                prefer a single `browser.run` with a `wait_for` action."
+            description: "Wait (bounded, in ONE call) until the current page shows given text, a visible CSS selector, a URL substring, a URL change, a visible-text *change* since the wait started (`change: true`, then stable for `stable_ms` default 300 — returns the bounded new-text `delta`, ideal when the late content is unknown in advance; exclude ticking clocks with `ignore_selector`), or honest network idle (`network_idle`: no in-flight request for the `stable_ms` quiet window via CDP Network events, `readyState` only as a labelled fallback). Polling happens here, not in model steps: a delayed notice is one `browser.wait` plus one extraction, not a re-polling loop. Default timeout 10000 ms, maximum 30000 ms. Returns honest status: `satisfied` is false when the time ran out first. For multi-step flows prefer a single `browser.run` with a `wait_for` action."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -204,7 +244,10 @@ impl Tool for BrowserWaitTool {
                     "selector": {"type": "string", "description": "Wait until this CSS selector matches a visible element."},
                     "url_contains": {"type": "string", "description": "Wait until the page URL contains this substring."},
                     "url_changed": {"type": "boolean", "description": "Wait until the page URL differs from the URL at wait start."},
-                    "network_idle": {"type": "boolean", "description": "Wait until document.readyState is complete."},
+                    "change": {"type": "boolean", "description": "Wait until visible text (incl. same-origin frames) differs from wait start, then stays stable. Returns bounded `delta`."},
+                    "stable_ms": {"type": "integer", "description": "Stability / network-quiet window in ms (default 300, max 5000)."},
+                    "ignore_selector": {"type": "string", "description": "CSS selector excluded from change-text (e.g. a ticking clock)."},
+                    "network_idle": {"type": "boolean", "description": "Wait until no request is in flight for `stable_ms` (CDP Network events; readyState fallback labelled `idle_via_events:false`)."},
                     "timeout_ms": {"type": "integer", "description": "Timeout in ms (default 10000, max 30000)."}
                 },
                 "additionalProperties": false
@@ -226,13 +269,21 @@ impl Tool for BrowserWaitTool {
         let url = eval_string(&mut sess, "location.href")
             .await
             .unwrap_or_default();
-        Ok(ToolOutput::ok(serde_json::json!({
+        let mut payload = serde_json::json!({
             "session": key,
             "satisfied": outcome.satisfied,
             "waited_ms": outcome.waited_ms,
             "timeout_ms": outcome.timeout_ms,
             "condition": cond.describe(),
             "url": url,
-        })))
+        });
+        if let Some(delta) = &outcome.delta {
+            payload["delta"] = serde_json::json!(delta);
+            payload["changed"] = serde_json::json!(outcome.satisfied || !delta.is_empty());
+        }
+        if let Some(via) = outcome.idle_via_events {
+            payload["idle_via_events"] = serde_json::json!(via);
+        }
+        Ok(ToolOutput::ok(payload))
     }
 }

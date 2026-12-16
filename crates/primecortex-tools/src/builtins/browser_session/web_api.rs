@@ -235,6 +235,7 @@ pub(crate) async fn web_browser_open_with(
         last_ax_snapshot: None,
         last_consent_banner: None,
         last_screenshot_hash: None,
+        digest_cache: std::collections::HashMap::new(),
         diagnostics,
         diagnostics_seen_ts: 0,
         agent_created_tabs: std::collections::HashSet::new(),

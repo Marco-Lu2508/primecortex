@@ -129,6 +129,8 @@ pub(crate) async fn exec_fill(sess: &mut BrowserSession, act: &serde_json::Value
             Halt::Failed(reason),
         );
     };
+    // Mutating side effect: cached digests may now be stale.
+    sess.clear_digest_cache();
     let value_json = serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".into());
     let set_expr = FILL_SET_JS_TEMPLATE
         .replace("__X__", &x.to_string())

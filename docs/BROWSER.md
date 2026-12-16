@@ -1,8 +1,8 @@
 # Browser tools
 
 PrimeCortex drives Chromium over raw CDP (no Playwright/Node). The
-model-facing surface is ten `browser.*` tools. This note covers the
-efficiency tools added in W5 T31 and the guards they share with the
+model-facing surface is eleven `browser.*` tools. This note covers the
+efficiency tools added in W5 T31/T34 and the guards they share with the
 single tools.
 
 ## Tool map
@@ -14,15 +14,18 @@ single tools.
 | `browser.snapshot` | AX refs (`@e1`…) + visible text of the current page | yes (consent-reject click possible) | no |
 | `browser.cua` | Human-like batched UI actions by AX index/coords/text/selector | yes | yes |
 | `browser.run` | Ordered guarded actions in ONE call (≤ 12): `open`, `click` (text / role+name / selector), `fill`, `submit`, `wait_for`, `follow_link`, `extract` | yes | yes |
-| `browser.wait` | Bounded condition wait on the open page: `text`, `selector`, `url_contains`, `url_changed`, `network_idle`; default 10 000 ms, max 30 000 ms | no | no |
+| `browser.wait` | Bounded condition wait on the open page: `text`, `selector`, `url_contains`, `url_changed`, `network_idle`, or visible-text `change` (+ `stable_ms`, `ignore_selector`); default 10 000 ms, max 30 000 ms | no | no |
+| `browser.find` | Bounded same-origin site search (BFS over GET links, ≤ 25 pages / ≤ 3 hops); returns matches with snippets and link paths | no | no |
 | `browser.screenshot` | Page PNG to a workspace path | yes (writes file) | no |
 | `browser.eval` | Raw JS escape hatch | yes | yes |
 | `browser.close` | Close a session | yes | no |
 | `browser.fetch` | One-shot rendered fetch (stateless) | no | no |
 
-Prefer one `browser.run` call (or `browser.wait` for a single
-delayed condition) over step-by-step open → snapshot → click
-polling. `browser.run` stops at the first failure and returns
+Prefer following a digest/`follow_link` URL, one `browser.run` call
+(or `browser.wait` for a single delayed condition, `browser.find`
+for site search) over step-by-step open → snapshot → coordinate-click
+polling; `browser.cua` coordinate clicks are the fallback for canvas
+or non-DOM UIs. `browser.run` stops at the first failure and returns
 per-action status plus a bounded final extraction; later actions
 are reported `not_executed`.
 
@@ -68,19 +71,69 @@ gated submit, a private-origin open and an accept banner behave
 the same through `browser.run` as through `browser.cua` /
 `browser.open` / `browser.snapshot`.
 
+## Wait for change and honest `network_idle` (W5 T34)
+
+`browser.wait {change: true}` (and the `wait_for` action) captures
+the page's visible text (main document plus same-origin frames,
+minus any `ignore_selector` subtree, ≤ 50 000 chars) at call start
+and returns when the text differs and then stays unchanged for
+`stable_ms` (default 300, max 5 000), or when the bounded timeout
+expires. The result carries the bounded new-text `delta`
+(≤ 4 000 chars, changed lines only), so content that was unknown
+in advance arrives in the same step. A ticking clock is excluded
+with `ignore_selector`; without it, continuous change simply never
+stabilises and the wait times out honestly.
+
+`network_idle` means what it says: no request in flight and no
+CDP Network event for the `stable_ms` quiet window (the reader
+task tracks `requestWillBeSent` / `loadingFinished` /
+`loadingFailed` per connection; entries older than 30 s are
+pruned). Only when no Network event was ever seen does it fall
+back to `readyState === 'complete'`, and the result labels that
+fallback with `idle_via_events: false` (event-based idle reports
+`idle_via_events: true`).
+
+## Bounded site search (`browser.find`, W5 T34)
+
+`browser.find {query, start_url?, max_pages ≤ 25, max_depth ≤ 3}`
+breadth-first searches same-origin links from the current page
+or `start_url`: GET navigation only (never a button click, never
+a form submission, never another origin). It returns at most
+5 matches (URL, title, ±120-char snippet, link path), stops early
+at the match cap, and reports `visited`, `blocked_links` and
+`cross_origin_links`. Every start/link URL passes the same
+guard as `browser.open` (a blocked start errors identically and
+nothing is fetched; blocked links are counted and skipped) and
+the consent policy runs after each navigation without ever
+auto-accepting. Pages are rendered in the session, so JS pages
+search like static ones. The session tab returns to the start
+URL afterwards (best effort). Declared read-only:
+`mutates: false`, `requires_approval: false`.
+
+## Repeated-open digest cache (W5 T34)
+
+Re-opening the same URL while still on that page returns the
+cached bounded digest (`cached_digest: true` on `browser.open`,
+`cached: true` on a `browser.run` open action) instead of a full
+reload, provided the visible-text hash still matches. The cache
+holds at most 8 digests per session (oldest evicted first) and
+is cleared by mutating side effects (click / fill / submit
+through `browser.run`, any `browser.cua` call); a text change
+also misses by hash revalidation.
+
 ## Smart-profile prefetch
 
 Under the Smart profile the browser family is deferred behind
 `tool_search`. When a user turn contains an `http(s)://` URL, the
-turn start pre-activates `browser.open`, `browser.run`,
+turn start pre-activates `browser.open`, `browser.run`, `browser.find`,
 `browser.wait`, `browser.snapshot`, `browser.cua`,
 `browser.screenshot`, `browser.close` and `browser.fetch`, so the
 first request already advertises them and no model step is spent
 on `tool_search`. `browser.eval` and `browser.open_profile` stay
-deferred. Measured with the AUDIT snapshot
-(`desc_chars + params_chars`, 2026-12-16): the prefetched family
-costs 14 599 chars (≈ 3 650 tokens at 4 chars/token); the full
-Rich prefix is 45 235 chars over 53 builtins, so a URL turn under
-Smart still defers ≈ 30 636 chars (≈ 7 660 tokens) of schemas —
+deferred (measured 2026-12-16: adding `browser.find` costs
+1 683 serialized chars ≈ 420 tokens at 4 chars/token; the whole
+prefetched family serialized to 18 667 chars ≈ 4 670 tokens
+at the same measurement). A URL turn under
+Smart still defers the remaining builtin schemas —
 and saves one `tool_search` round-trip (a full model step) on
 every browser task. Turns without a URL activate nothing.
