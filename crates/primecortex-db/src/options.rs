@@ -122,6 +122,11 @@ pub struct Options {
     /// `0` means no per-run byte limit. Explicit `Db::compact()`
     /// always rewrites the whole log regardless of this budget.
     pub compact_max_bytes_per_run: u64,
+    /// Initial zero-written segment window (T1J; the step
+    /// doubles to `prealloc_max_bytes`). `0` = default 256 KiB.
+    pub prealloc_initial_bytes: u64,
+    /// Maximum zero-ahead window step. `0` = default 8 MiB.
+    pub prealloc_max_bytes: u64,
 }
 
 impl std::fmt::Debug for Options {
@@ -141,6 +146,8 @@ impl std::fmt::Debug for Options {
             .field("auto_compact", &self.auto_compact)
             .field("read_only", &self.read_only)
             .field("compact_max_bytes_per_run", &self.compact_max_bytes_per_run)
+            .field("prealloc_initial_bytes", &self.prealloc_initial_bytes)
+            .field("prealloc_max_bytes", &self.prealloc_max_bytes)
             .finish()
     }
 }
@@ -162,6 +169,8 @@ impl Default for Options {
             auto_compact: true,
             read_only: false,
             compact_max_bytes_per_run: 32 * 1024 * 1024,
+            prealloc_initial_bytes: 0,
+            prealloc_max_bytes: 0,
         }
     }
 }
@@ -271,6 +280,20 @@ impl Options {
     #[must_use]
     pub fn read_only(mut self, value: bool) -> Self {
         self.read_only = value;
+        self
+    }
+
+    /// Set `prealloc_initial_bytes` (`0` = default 256 KiB).
+    #[must_use]
+    pub fn prealloc_initial_bytes(mut self, value: u64) -> Self {
+        self.prealloc_initial_bytes = value;
+        self
+    }
+
+    /// Set `prealloc_max_bytes` (`0` = default 8 MiB).
+    #[must_use]
+    pub fn prealloc_max_bytes(mut self, value: u64) -> Self {
+        self.prealloc_max_bytes = value;
         self
     }
 }

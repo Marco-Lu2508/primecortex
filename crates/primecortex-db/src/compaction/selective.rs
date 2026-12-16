@@ -291,8 +291,14 @@ fn write_selected_segments(
                 cur_file = None;
             }
             if cur_file.is_none() {
-                let (name, file) =
-                    create_next_segment(dir, generation, &mut seq, shared.options.segment_bytes)?;
+                let (name, file) = create_next_segment(
+                    dir,
+                    generation,
+                    &mut seq,
+                    shared.options.segment_bytes,
+                    shared.options.prealloc_initial_bytes,
+                    shared.options.prealloc_max_bytes,
+                )?;
                 written.push(WrittenSegment {
                     name: name.clone(),
                     meta: SegmentMeta::new(name),
@@ -367,11 +373,19 @@ fn create_next_segment(
     generation: u64,
     seq: &mut u64,
     segment_bytes: u64,
+    prealloc_initial: u64,
+    prealloc_max: u64,
 ) -> Result<(String, File)> {
     loop {
         *seq += 1;
         let name = segment_name(generation, *seq);
-        match crate::segment::create_segment_file(dir, &name, segment_bytes) {
+        match crate::segment::create_segment_file(
+            dir,
+            &name,
+            segment_bytes,
+            prealloc_initial,
+            prealloc_max,
+        ) {
             Ok(file) => return Ok((name, file)),
             Err(crate::error::Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 continue;

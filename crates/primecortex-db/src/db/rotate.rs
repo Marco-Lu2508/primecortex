@@ -20,7 +20,13 @@ pub(crate) fn rotate(shared: &DbShared, created: &mut Vec<String>, current: &str
     loop {
         let name = segment_name(generation, seq);
         let path = shared.dir.join(&name);
-        match create_segment_file(&shared.dir, &name, shared.options.segment_bytes) {
+        match create_segment_file(
+            &shared.dir,
+            &name,
+            shared.options.segment_bytes,
+            shared.options.prealloc_initial_bytes,
+            shared.options.prealloc_max_bytes,
+        ) {
             Ok(file) => {
                 let mut new_manifest = inner.manifest.clone();
                 new_manifest.segments.push(name.clone());

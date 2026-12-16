@@ -86,10 +86,17 @@ fn fresh_segment_first_window_is_zero_written() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let window = 8 * 1024 * 1024u64;
+        // T1J: the initial window is 256 KiB (geometric growth
+        // to the 8 MiB cap happens only as the log grows).
+        let window = 256 * 1024u64;
         assert!(
             meta.blocks() * 512 >= window * 9 / 10,
             "first window blocks allocated: {} bytes",
+            meta.blocks() * 512
+        );
+        assert!(
+            meta.blocks() * 512 <= window + 64 * 1024,
+            "fresh segment over-allocated: {} bytes",
             meta.blocks() * 512
         );
     }

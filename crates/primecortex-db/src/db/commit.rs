@@ -278,27 +278,36 @@ fn write_and_apply(
         let mut cur_len = start_len;
         let (mut cur_file, allocated_seed) = shared.take_append_handle(&cur_seg)?;
         // Zero-written allocation high-water mark for the active
-        // segment (see `rotate::ensure_zero_ahead`). A fresh
-        // handle seeds it from the logical length (bytes already
-        // on disk are allocated by definition) plus one window
-        // claimed optimistically: segment creation zero-writes
-        // and syncs that window, and treating a legacy sparse
-        // tail as written only forfeits the optimisation until
-        // the logical end crosses the window (the region reads
-        // as zeroes either way, and `fdatasync` still syncs any
-        // allocation a frame write itself causes).
+        // segment (see `prealloc::ensure_zero_ahead`). A fresh
+        // handle seeds it by raising the initial window along the
+        // geometric mark sequence to at/past the logical length:
+        // creation zero-wrote and synced the initial window (and
+        // peer writers extended along the same sequence), while
+        // treating a legacy sparse tail as written only forfeits
+        // the optimisation until the logical end crosses the next
+        // mark (the region reads as zeroes either way, and
+        // `fdatasync` still syncs any allocation a frame write
+        // itself causes).
         let mut allocated = allocated_seed.unwrap_or_else(|| {
-            cur_len.max(crate::prealloc::prealloc_window(
+            crate::prealloc::seed_allocated(
+                cur_len,
                 shared.options.segment_bytes,
-            ))
+                shared.options.prealloc_initial_bytes,
+                shared.options.prealloc_max_bytes,
+            )
         });
         // Peer processes append under the same lock between our
-        // generations; their leaders already zeroed the windows
+        // generations; their leaders already zeroed the steps
         // they crossed, but our cached mark did not move — align
         // it past the caught-up logical end so this commit does
-        // not re-zero a peer-zeroed window under the file lock.
-        allocated =
-            crate::prealloc::align_allocated(allocated, cur_len, shared.options.segment_bytes);
+        // not re-zero a peer-zeroed step under the file lock.
+        allocated = crate::prealloc::align_allocated(
+            allocated,
+            cur_len,
+            shared.options.segment_bytes,
+            shared.options.prealloc_initial_bytes,
+            shared.options.prealloc_max_bytes,
+        );
         let hook = shared.hook();
         // Contiguous run of frame bytes in `write_buf` not yet
         // written (no-hook path batches one write per segment;
@@ -343,8 +352,12 @@ fn write_and_apply(
                     .ok_or_else(|| Error::Codec("rotation produced no segment".into()))?;
                 cur_len = 0;
                 // Creation zero-wrote and synced the new
-                // segment's first window (see `create_segment_file`).
-                allocated = crate::prealloc::prealloc_window(shared.options.segment_bytes);
+                // segment's initial window (see `create_segment_file`).
+                allocated = crate::prealloc::initial_window(
+                    shared.options.segment_bytes,
+                    shared.options.prealloc_initial_bytes,
+                    shared.options.prealloc_max_bytes,
+                );
             }
             frame.seg_name = cur_seg.clone();
             frame.frame_offset = cur_len;

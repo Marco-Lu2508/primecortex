@@ -1412,3 +1412,33 @@ slow mode in 15 samples); replay head **669.4 ms**
 Both within the +10% target. First-get rebuild cost after
 reopen: 200k entries ~26–35 ms, 1M entries ~382 ms
 (one-time, on first read).
+
+## Disk footprint (T1J adaptive zero-ahead window)
+
+T1J replaces the fixed 8 MiB creation window (T1I) with a
+256 KiB initial window; the writer doubles the extension
+step (256 KiB, 512 KiB, 1 MiB, ... ) up to the same 8 MiB cap
+as the log grows, with the same ordering (zero-write before
+the frames it covers, same generation sync) and peer-append
+alignment. Segment files stay preallocated at 64 MiB
+apparent size; only the zero-written (real) prefix shrinks
+for small stores. Measured with a footprint probe (open,
+N single puts of 20 KB values, drop, `st_blocks` x 512 per
+segment file; `auto_compact` off and no periodic snapshots
+in both arms), a998bde vs the T1J head on this host:
+
+| store | a998bde real | head real | apparent (both) |
+|---|---|---|---|
+| fresh (open + 1 small put) | 8,388,608 B | 262,144 B | 67,108,864 B |
+| ~1 MB (52 x 20 KB puts) | 8,388,608 B | 1,048,576 B | 67,108,864 B |
+| ~50 MB (2600 x 20 KB puts) | 58,720,256 B | 58,720,256 B | 67,108,864 B |
+
+At 50 MB both arms sit at the same mark (logical end plus
+one cap-sized overshoot step), as expected once the step
+reaches the cap. This is a footprint measurement, not a
+performance A/B; the orchestrator re-measures the bench on a
+quiet host. `Options::prealloc_initial_bytes` /
+`prealloc_max_bytes` (`0` = defaults) tune the window; see
+the `prealloc` module doc for the amortised extension cost
+(at most one step, at most cap bytes, per crossing commit;
+total zero-write <= logical bytes + cap per segment).
