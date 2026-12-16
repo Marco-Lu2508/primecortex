@@ -25,7 +25,14 @@ learning counter is fixed (`.cdb` path rule, all scopes,
 rows and learning-track deltas were a counting bug / noise (see
 `docs/BENCHMARKS.md`). Offline two-instance injection proof in
 `primecortex-eval/tests/harness_bench_learning.rs`; details in
-`docs/LEARNING-SYSTEM.md` §11.
+`docs/LEARNING-SYSTEM.md` §11. Review follow-up: workspace
+lessons are keyed by subject (the relative program/script path,
+served where that subject exists) with the fingerprint kept as
+a precision tag; web lessons serve at observation time on the
+first successful browser.open/browser.run result (path + title,
+never path-only at turn start); pattern-(a) lessons carry the
+changed flags including enumerated values (`--format=json`),
+and pattern-(b) templates name the full passing command.
 
 Batch output order restored (CLI-34 follow-up): `primecortex batch`
 again writes JSONL records in input order — a record is streamed

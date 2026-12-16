@@ -10,7 +10,8 @@ use primecortex_types::Message;
 
 use super::super::*;
 use super::discovered::{DiscoveredFacts, DiscoveredKind, TurnStructure};
-use super::discovered_detect::{content_text, detect_discovered, title_from_text};
+use super::discovered_detect::{content_text, detect_discovered};
+use super::discovered_shape::title_from_text;
 
 /// Deterministic "When <trigger>, <action>" template for one
 /// fact (fake/offline path; also the live path's fallback when a

@@ -71,3 +71,6 @@ pub(crate) use super::discovered_write::{template_lesson, write_discovered_lesso
 #[cfg(test)]
 #[path = "discovered_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "discovered_tests2.rs"]
+mod tests2;

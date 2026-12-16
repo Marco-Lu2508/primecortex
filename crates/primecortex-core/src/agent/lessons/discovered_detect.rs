@@ -7,7 +7,8 @@ use primecortex_types::Message;
 
 use super::super::*;
 use super::discovered_shape::{
-    changed_command_shape, changed_keys, command_shape, program_token, subject_of_program,
+    changed_command_shape, changed_keys, command_shape, is_script_check, program_token,
+    subject_of_program,
 };
 use super::subtraj::{arg_command, shell_check_programs, subtraj_check_signal};
 
@@ -71,31 +72,6 @@ pub(in crate::agent) fn content_text(content: &serde_json::Value) -> String {
     raw.chars().take(4_000).collect()
 }
 
-/// Page title in a tool-result text: `<title>…</title>` or a
-/// `"title": "…"` JSON field; empty when neither is present.
-/// Shared by the discovered writer and observation-time web
-/// lesson injection.
-pub(in crate::agent) fn title_from_text(text: &str) -> String {
-    if let Some(open) = text.to_ascii_lowercase().find("<title>") {
-        let after = &text[open + 7..];
-        if let Some(close) = after.to_ascii_lowercase().find("</title>") {
-            return after[..close].trim().chars().take(200).collect();
-        }
-    }
-    if let Some(idx) = text.find("\"title\"") {
-        let after = &text[idx + 7..];
-        if let Some(colon) = after.find(':')
-            && let Some(q1) = after[colon..].find('"')
-        {
-            let rest = &after[colon + q1 + 1..];
-            if let Some(q2) = rest.find('"') {
-                return rest[..q2].trim().chars().take(200).collect();
-            }
-        }
-    }
-    String::new()
-}
-
 /// Usage-style failure markers (T32 pattern (a)): a result that
 /// complains about missing/unknown flags is a failure even when
 /// the envelope carries no error bit.
@@ -157,27 +133,6 @@ fn turn_rows<'a>(history: &'a [Message]) -> Vec<Row<'a>> {
         }
     }
     rows
-}
-
-/// Whether a shell command is a script-style verification run
-/// (pattern (b) identity beyond the `reflect` allowlist): the
-/// program basename carries a whole `test`/`tests`/`check`
-/// segment before an optional extension (`ci/test.sh`,
-/// `run-tests.sh`, `check.py`). Deliberately narrow — an
-/// arbitrary script that merely mentions test in its name
-/// still counts only when *run as a command* here.
-fn is_script_check(command: &str) -> bool {
-    let program = command
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let stem = program.split('.').next().unwrap_or(&program);
-    stem.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|seg| matches!(seg, "test" | "tests" | "check" | "checks"))
 }
 
 /// Pattern-(b) verification identity: the reflect allowlist

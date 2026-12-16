@@ -406,7 +406,7 @@ impl Agent {
         let Some(url) = web_url_of(arguments, content) else {
             return;
         };
-        let title = super::lessons::discovered_detect::title_from_text(
+        let title = super::lessons::discovered_shape::title_from_text(
             &super::lessons::discovered_detect::content_text(content),
         );
         let scope = primecortex_memory::web_scope(&url, &title);

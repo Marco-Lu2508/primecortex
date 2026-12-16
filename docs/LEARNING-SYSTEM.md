@@ -820,6 +820,14 @@ Success shapes are built from structure only (program basename,
 long flags, a bare alphabetic subcommand word; argument *keys*
 for non-shell tools) — interpreter code such as
 `python3 -c "…"` never enters a lesson (regression-pinned).
+For pattern (a) the shape is the *changed* structure: the
+succeeding program plus the flags it added or changed, keeping
+enumerated alphabetic values (`--format=json`, `--mode=strict`;
+numeric values dropped), so the lesson carries the discovered
+procedure itself. Pattern (b)'s template (and shape) name the
+full passing command, script-style checks included
+(`./ci/test.sh --fast` counts via a test/check-segment rule on
+the program basename, beyond the reflect allowlist).
 
 **Scope — structure fingerprint, not cwd/origin**
 (`primecortex-memory::fingerprint`). Computed at turn start,
@@ -829,16 +837,26 @@ turn (`TurnStructure`):
 - workspace: `fpws:<h16>` — SHA-256 (16 hex) over the sorted
   top-level entry names plus sorted top-level executable-file
   names; the cwd itself is excluded;
+- subject: `subj:<rel>` (optionally `|<fpws:…>` precision-tagged)
+  — the relative program/script path the triggering calls ran
+  (`tool`, `ci/test.sh`). Whole-workspace fingerprints differ on
+  every instance of families whose data files rotate, so
+  workspace lessons are keyed by *subject*: served when that
+  subject exists (executable, top level or one directory deep)
+  in the new workspace; the embedded fingerprint is a precision
+  signal (exact-structure matches rank first);
 - web: `fpweb:<h16(path)>:<h16(title)>` — path pattern (scheme,
   host, port excluded; digit/long-hex segments → `{n}`) and
-  sorted title tokens. Turn start cannot know the title, so the
-  turn-start probe is path-only (`fpweb:<h16(path)>`) and
-  matches on the path component; a full probe must match both.
+  sorted title tokens. Web lessons are **not** probed at turn
+  start (path-only matching would serve one site's lesson to
+  every site starting at `/index.html`); they serve at
+  observation time instead (below), where title and path are
+  both known.
 
 Retrieval (`lessons_for_fingerprint`, queried at turn start
 alongside prompt paths) serves a lesson from instance 1 in
 instance 2's different temp dir / different port when the
-structure matches, and never on a fingerprint mismatch
+structure or subject matches, and never on a mismatch
 (LEARN-2 staleness stays meaningful: mismatch = not served).
 Fingerprint-scoped lessons are exempt from the probation
 coin-flip — the exact-structure match is their relevance gate,
@@ -846,6 +864,18 @@ and fresh sessions would otherwise withhold half at random;
 attribution and quarantine still apply after injection.
 Provenance is `sub_trajectory` (the in-turn fail→success segment
 is the evidence; `verified_outcome` stays `false`).
+
+**Web lessons at observation time.** After the first successful
+`browser.open`/`browser.run` result of a turn
+(`finish_tool_result` in `agent/approval.rs`), the page title
+and path are known mechanically from the result. Matching
+lessons (full `fpweb:` scope: path pattern **and** title
+tokens) append to that tool result as a bounded, labelled block
+(`## Lessons for this page (from prior sessions)`, ≤400 chars,
+inside the turn's lesson budget), once per turn per page
+structure, recorded in `lesson_state.rendered` with
+`sent_at_call` at append time so attribution sees them exactly
+like turn-start lessons.
 
 **Agentic path.** `memory.add` with `kind=lesson` now also
 writes the injectable lesson record into the same store the
