@@ -26,6 +26,7 @@ pub mod fake;
 pub mod gemini;
 pub mod gemini_live;
 pub mod http_client;
+pub mod idempotency;
 pub mod models_dev;
 pub mod oauth;
 pub mod openai_compatible;
