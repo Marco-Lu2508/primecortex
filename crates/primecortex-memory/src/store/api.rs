@@ -165,6 +165,14 @@ pub(crate) fn define_tables(db: &Db) -> Result<()> {
             )),
     )
     .map_err(db_err)?;
+    // Its own keyspace beside `lessons` (T44 rejected ledger).
+    db.define(TableDef::new(crate::lesson_ledger::T_LESSON_REJECTED))
+        .map_err(db_err)?;
+    // Append-only evidence slices (session store is separate; these
+    // rows ride the memory store so a lesson's evidence survives
+    // with it — see `crate::lesson_evidence`).
+    db.define(TableDef::new(crate::lesson_evidence::T_LESSON_EVIDENCE))
+        .map_err(db_err)?;
     db.define(TableDef::new(T_COUNTERS)).map_err(db_err)?;
     Ok(())
 }
@@ -188,6 +196,11 @@ pub(crate) fn put_seq_counter_tx(tx: &mut Tx<'_>, counter: &SeqCounter) -> Resul
     tx.put_json(T_COUNTERS, COUNTERS_KEY, counter)
         .map_err(db_err)
 }
+
+/// Lesson-evidence rows retained per (lesson, session) — the cap
+/// the evidence writer enforces (T44): older turns of the same
+/// session are dropped on write.
+pub(crate) const MAX_EVIDENCE_PER_LESSON_SESSION: usize = 8;
 
 /// Fetch one stored entry by id from a read view of the db.
 pub(crate) fn fetch_stored(db: &Db, id: &str) -> Result<Option<StoredMemoryEntry>> {

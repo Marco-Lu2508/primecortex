@@ -151,6 +151,27 @@ pub(super) async fn run_learning_after_turn(
         signal.task_p50_steps =
             resolve_costly_p50(costly_success_p50_override, signal.task_p50_steps);
     }
+    // T44 contrast families (b)/(c) key on the scope p50: a
+    // discovered lesson writes under the TURN's structure scope,
+    // so resolve that scope's p50 from the memory store before
+    // the write passes. Same history derivation, scope-filtered
+    // samples (sessions whose episodes touched this scope).
+    if signal.task_p50_steps.is_none()
+        && let Some(store) = &profile_store
+        && let Ok(guard) = store.lock()
+    {
+        let probe_scope = &structure.workspace_scope;
+        if !probe_scope.is_empty() {
+            let stored = guard.all_lessons().unwrap_or_default();
+            let mut samples: Vec<usize> = Vec::new();
+            for l in &stored {
+                if l.scope_glob == *probe_scope && l.injections > 0 {
+                    samples.push(l.injections as usize);
+                }
+            }
+            signal.task_p50_steps = crate::reflect::task_p50_steps(&samples);
+        }
+    }
     let costly_reasons = crate::reflect::costly_success_reasons(&signal);
     let label = if costly_reasons.is_empty() {
         signal.label()
@@ -623,6 +644,20 @@ async fn maybe_distill_pair_lesson(
     } else {
         success.id.to_string()
     };
+    // T44: ledger consult + structure for pair-distilled lessons.
+    // A pair is by construction contrast (success vs failure of the
+    // same task) — recorded as in-turn recovery evidence.
+    if let Ok(Some(prior)) = guard.ledger_lookup(
+        &primecortex_memory::rejected_text_hash(&mechanism.rule),
+        &scope_glob,
+    ) {
+        tracing::debug!(
+            scope = %scope_glob,
+            reason = %prior.reason,
+            "pair-distilled lesson dropped: present in rejected ledger"
+        );
+        return;
+    }
     let mut lesson = primecortex_memory::Lesson::new(
         mechanism.rule.clone(),
         primecortex_memory::LessonProvenance::verified(
@@ -631,9 +666,18 @@ async fn maybe_distill_pair_lesson(
             chrono::Utc::now().timestamp(),
         ),
     );
-    lesson.scope_glob = scope_glob;
+    lesson.scope_glob = scope_glob.clone();
     lesson.trigger = primecortex_memory::LessonTrigger::parse(&mechanism.trigger);
     lesson.error_signature = mechanism.error_hint.clone();
+    let mut structure = primecortex_memory::parse_when_prefix(&mechanism.rule);
+    if structure.is_empty() {
+        structure.situation = "this task's success/failure pair".to_owned();
+        structure.action = mechanism.rule.clone();
+    }
+    structure.why = "success/failure pair contrast".to_owned();
+    structure.add_contrast(primecortex_memory::CONTRAST_IN_TURN_RECOVERY);
+    lesson.structure = structure;
+    lesson.text = primecortex_memory::render_structured(&lesson.structure, &mechanism.rule);
     let _ = guard.upsert_lesson(&lesson);
 }
 

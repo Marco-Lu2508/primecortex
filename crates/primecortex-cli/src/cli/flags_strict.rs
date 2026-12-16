@@ -87,6 +87,8 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "harness",
     "context",
     "prune-invalid",
+    "candidates",
+    "rejected",
     "allow-any-sender",
     "i-understand-remote-exec",
     "i-understand-cost",

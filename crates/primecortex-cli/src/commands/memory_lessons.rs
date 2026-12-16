@@ -81,8 +81,17 @@ pub(crate) fn lessons_value(
             "unhelpful_injections": l.unhelpful_injections,
             "probation": l.probation,
             "quarantined": l.quarantined,
+            "injectable": l.injectable,
             "invalid": !primecortex_memory::lessons_quality::validate_lesson_text(&l.text).passed,
             "text": l.text,
+            "structure": serde_json::json!({
+                "situation": l.structure.situation,
+                "action": l.structure.action,
+                "why": l.structure.why,
+                "evidence": serde_json::to_value(&l.structure.evidence).unwrap_or(serde_json::Value::Null),
+                "contrast": l.structure.contrast,
+            }),
+            "evidence_rows": store.lesson_evidence(&l.id).map(|rows| rows.len()).unwrap_or(0),
         })).collect::<Vec<_>>(),
         "insights": insights.iter().map(|e| serde_json::json!({
             "id": e.id, "count": e.insight_count.unwrap_or(0), "text": e.text,
@@ -125,6 +134,9 @@ pub(crate) fn render_lessons_text(
             l.harmful,
             l.probation,
         ));
+        if !l.injectable {
+            out.push_str(" candidate=true");
+        }
         if l.quarantined {
             out.push_str(" quarantined=true");
         }
@@ -137,6 +149,22 @@ pub(crate) fn render_lessons_text(
         out.push('\n');
         for line in l.text.lines() {
             out.push_str(&format!("    {line}\n"));
+        }
+        if !l.structure.is_empty() {
+            out.push_str(&format!(
+                "    [structure] situation={} action={} why={} evidence={:?} contrast={:?}\n",
+                l.structure.situation,
+                l.structure.action,
+                l.structure.why,
+                l.structure.evidence,
+                l.structure.contrast,
+            ));
+        }
+        let evidence_rows = store
+            .lesson_evidence(&l.id)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !evidence_rows.is_empty() {
+            out.push_str(&format!("    [evidence] {} row(s)\n", evidence_rows.len()));
         }
     }
     out.push_str("insights (expeL):\n");
@@ -161,49 +189,4 @@ pub(crate) fn render_lessons_text(
     Ok(out)
 }
 
-/// `primecortex memory lessons [--scope GLOB] [--json]
-/// [--limit N] [--force] [--prune-invalid]`.
-pub(crate) fn run_lessons(
-    store: &primecortex_memory::MemoryStore,
-    flags: &Flags,
-) -> anyhow::Result<()> {
-    if flags.cmd.force {
-        match store.prune_lessons() {
-            Ok(removed) => println!("pruned {removed} lesson(s)"),
-            Err(e) => println!("prune failed: {e}"),
-        }
-    }
-    let limit = flags.cmd.limit.unwrap_or(20).min(100);
-    let scope = flags.cmd.scope.as_deref();
-    // T35: --prune-invalid deletes validator-failing rows
-    // before listing (count printed / reported in JSON).
-    let pruned = if flags.cmd.prune_invalid {
-        let removed = store
-            .prune_invalid_lessons()
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-        if !flags.bench.json {
-            println!("pruned {} invalid lesson(s)", removed.len());
-        }
-        removed
-    } else {
-        Vec::new()
-    };
-    if flags.bench.json {
-        let mut value = lessons_value(store, scope, limit)?;
-        if flags.cmd.prune_invalid {
-            value["pruned_invalid_count"] = serde_json::json!(pruned.len());
-            let mut rows = Vec::new();
-            for l in &pruned {
-                rows.push(serde_json::json!({
-                    "id": l.id, "scope": l.scope_glob,
-                    "trigger": l.trigger.as_str(), "text": l.text,
-                }));
-            }
-            value["pruned_invalid"] = serde_json::json!(rows);
-        }
-        println!("{}", serde_json::to_string_pretty(&value)?);
-    } else {
-        print!("{}", render_lessons_text(store, scope, limit)?);
-    }
-    Ok(())
-}
+pub(crate) use super::memory_lessons_views::run_lessons;

@@ -521,6 +521,20 @@ pub struct Lesson {
     /// Demotion counter (T35): over-baseline injections never followed.
     #[serde(default)]
     pub unhelpful_injections: i64,
+    /// Structured parts (T44): `situation`/`action`/`why`/evidence
+    /// beside the canonical `text`; `#[serde(default)]` keeps
+    /// pre-T44 rows deserializing as unstructured.
+    #[serde(default)]
+    pub structure: crate::lesson_structure::LessonStructure,
+    /// Contrast-gate state (T44 item 3): `true` = stored as an
+    /// injectable probation lesson, `false` = `candidate` (never
+    /// injected, listed by `memory lessons --candidates`).
+    /// Store-owned like `probation` (forced `true` on insert for
+    /// non-candidates); callers set it via writers only.
+    /// `#[serde(default = "default_true")]` keeps pre-T44 rows
+    /// injectable.
+    #[serde(default = "default_true")]
+    pub injectable: bool,
     /// Unix seconds the lesson entered the store (preserved on replace).
     pub created_at: i64,
     /// Unix seconds of last injection (insert time until first use).
@@ -549,6 +563,8 @@ impl Lesson {
             quarantined: false,
             shadow_eligible: 0,
             unhelpful_injections: 0,
+            structure: crate::lesson_structure::LessonStructure::default(),
+            injectable: true,
             created_at,
             last_used_at: created_at,
         }
@@ -601,6 +617,11 @@ impl Default for ScopeOptions {
             limit: 0,
         }
     }
+}
+
+/// Serde default for `injectable` (pre-T44 rows stay injectable).
+fn default_true() -> bool {
+    true
 }
 
 /// Counter for generated lesson ids (uniqueness within the process;
@@ -811,10 +832,30 @@ impl MemoryStore {
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
         if !lesson.force {
+            // T44 rejected ledger: a proposal matching a refused
+            // (normalised text, scope) pair is dropped silently
+            // (debug log) instead of re-running every gate — and
+            // never re-enters the store.
+            let text_hash = crate::lesson_ledger::rejected_text_hash(&lesson.text);
+            if let Some(prior) = self.ledger_lookup(&text_hash, &scope_glob)? {
+                tracing::debug!(
+                    text_hash = %text_hash,
+                    scope = %scope_glob,
+                    reason = %prior.reason,
+                    "lesson proposal dropped: present in rejected ledger"
+                );
+                return Ok(String::new());
+            }
             // T35 shared quality gate (see `lessons_quality`):
             // every non-force production writer passes here.
             let quality = crate::lessons_quality::validate_lesson_text(&lesson.text);
             if !quality.passed {
+                let _ = self.ledger_reject(
+                    &lesson.text,
+                    &scope_glob,
+                    crate::lesson_ledger::REJECT_QUALITY,
+                    &quality.reason,
+                );
                 return Err(PrimeCortexError::InvalidInput(format!(
                     "lesson refused: quality check failed ({})",
                     quality.reason
@@ -823,6 +864,12 @@ impl MemoryStore {
             let verdict =
                 check_lesson_specificity(&lesson.text, &scope_glob, error_signature.as_deref());
             if !verdict.passed {
+                let _ = self.ledger_reject(
+                    &lesson.text,
+                    &scope_glob,
+                    crate::lesson_ledger::REJECT_SPECIFICITY,
+                    &verdict.reason,
+                );
                 return Err(PrimeCortexError::InvalidInput(format!(
                     "lesson refused: specificity check failed ({})",
                     verdict.reason
@@ -865,6 +912,8 @@ impl MemoryStore {
                         quarantined: existing.quarantined,
                         shadow_eligible: existing.shadow_eligible,
                         unhelpful_injections: existing.unhelpful_injections,
+                        structure: lesson.structure.clone(),
+                        injectable: lesson.injectable,
                         created_at: existing.created_at,
                         last_used_at: new_last_used,
                     }
@@ -904,6 +953,8 @@ impl MemoryStore {
                         quarantined: false,
                         shadow_eligible: 0,
                         unhelpful_injections: 0,
+                        structure: lesson.structure.clone(),
+                        injectable: lesson.injectable,
                         created_at: created_eff,
                         last_used_at: last_used,
                     }
@@ -963,7 +1014,7 @@ impl MemoryStore {
             None => load_all_lessons(self)?,
         }
         .into_iter()
-        .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
+        .filter(|l| l.force || (!l.quarantined && !l.is_demoted() && l.is_injectable()))
         .filter(|l| l.force || scope_matches(&l.scope_glob, path))
         .filter(|l| l.force || opts.include_probation || !l.probation)
         .collect();
@@ -1022,7 +1073,9 @@ impl MemoryStore {
             None => load_all_lessons(self)?,
         };
         for lesson in pool {
-            if (lesson.quarantined || lesson.is_demoted()) && !lesson.force {
+            if (lesson.quarantined || lesson.is_demoted() || !lesson.is_injectable())
+                && !lesson.force
+            {
                 continue;
             }
             let Some(stored) = &lesson.error_signature else {

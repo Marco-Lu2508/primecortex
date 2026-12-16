@@ -4,6 +4,25 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Lessons worth keeping (T44, write side).** Lessons gain
+  optional structured parts (`situation`/`action`/`why` plus an
+  evidence pointer `{session_id, turn, first_step, last_step}`;
+  pre-existing rows load and render verbatim). Task parameters
+  generalise at write time into role slots
+  (`shop-<year from the task>.html`, `--id <id from the task>`);
+  a bare `<value>` never reaches stored text. Auto-detected
+  lessons become injectable only with contrast evidence
+  (in-turn recovery, a costly shortcut over the scope p50, or
+  recurrence across ≥2 sessions in the same scope); otherwise
+  they store as `candidate` rows (never injected,
+  `memory lessons --candidates`). Every refusal lands in a
+  rejected-lesson ledger (`memory lessons --rejected`) that all
+  writers consult, with `ledger_reject` exposed for attribution
+  demotions. The remaining junk shapes are refused: batch/meta
+  retries with generic-container keys (`browser.run`, `keys:
+  actions`), retry-only actions, and entry-page-only paths
+  (`index.html`). See `docs/LEARNING-SYSTEM.md` §14.
+
 ## 1.0.0-rc.1 — 2026-12-16
 
 First release candidate on the road to 1.0.0. The release train

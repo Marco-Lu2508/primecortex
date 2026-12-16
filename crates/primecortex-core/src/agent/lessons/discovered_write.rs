@@ -10,7 +10,7 @@ use primecortex_types::Message;
 
 use super::super::*;
 use super::discovered::{DiscoveredFacts, DiscoveredKind, TurnStructure};
-use super::discovered_detect::{content_text, detect_discovered};
+use super::discovered_detect::content_text;
 use super::discovered_shape::title_from_text;
 
 /// Deterministic "When <trigger>, <action>" template for one
@@ -128,7 +128,11 @@ fn title_from_history(history: &[Message]) -> String {
 /// fingerprint (path + title from the turn's own results);
 /// anything else scopes by the turn-start workspace fingerprint
 /// (possibly empty = global).
-fn scope_for(structure: &TurnStructure, facts: &DiscoveredFacts, history: &[Message]) -> String {
+pub(super) fn scope_for(
+    structure: &TurnStructure,
+    facts: &DiscoveredFacts,
+    history: &[Message],
+) -> String {
     if !facts.subject.is_empty() {
         let fp =
             (!structure.workspace_scope.is_empty()).then_some(structure.workspace_scope.as_str());
@@ -150,7 +154,7 @@ fn scope_for(structure: &TurnStructure, facts: &DiscoveredFacts, history: &[Mess
 /// A `fake`-slug provider never gets called (template instead,
 /// mirroring the Reflector's fake guard); any provider/parse/
 /// guard failure falls back to the deterministic template.
-async fn distill_live(
+pub(super) async fn distill_live(
     facts: &DiscoveredFacts,
     provider: Option<&Arc<dyn Provider>>,
     history: &[Message],
@@ -202,7 +206,7 @@ async fn distill_live(
 }
 
 /// Final answer text of the turn slice (the guard's value source).
-fn final_answer_of(history: &[Message]) -> String {
+pub(super) fn final_answer_of(history: &[Message]) -> String {
     let start = history
         .iter()
         .rposition(|m| m.role == Role::User)
@@ -215,86 +219,4 @@ fn final_answer_of(history: &[Message]) -> String {
         .unwrap_or_default()
 }
 
-/// Write discovered-procedure lessons for one cleanly finished
-/// turn (T32 write path): detection → template/reflector draft →
-/// guard → specificity → `upsert_lesson` under the turn-start
-/// structure fingerprint, provenance `sub_trajectory`, trigger
-/// `task_start` (so a matching next instance sees it in its
-/// FIRST request). The instrument-edit refusal mirrors the other
-/// lesson writers. Best effort throughout; returns how many
-/// patterns were stored (a dedupe hit counts as stored).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn write_discovered_lessons(
-    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
-    lesson_store_mode: LessonStoreMode,
-    provider: Option<&Arc<dyn Provider>>,
-    session_id: &str,
-    cwd: &str,
-    structure: &TurnStructure,
-    history: &[Message],
-    signal: &crate::reflect::TurnSignal,
-) -> usize {
-    if !lesson_store_mode.allows_writes()
-        || !signal.finished_cleanly
-        || signal.cancelled
-        || signal.steps_exhausted
-        || signal.loop_guard_stopped
-        || signal.quiet_stop
-    {
-        return 0;
-    }
-    let Some(store) = profile_store else {
-        return 0;
-    };
-    let facts = detect_discovered(history, cwd);
-    if facts.is_empty() {
-        return 0;
-    }
-    let mutating = episode_mutating_touched_paths(history, cwd);
-    if mutating.iter().any(|p| path_is_test_or_verifier(p))
-        && !prompt_explicitly_requests_tests(history)
-    {
-        return 0;
-    }
-    let final_answer = final_answer_of(history);
-    let now = chrono::Utc::now().timestamp();
-    let mut written = 0usize;
-    for fact in &facts {
-        let draft = distill_live(fact, provider, history).await;
-        // Guard the draft; a refused draft (secret/answer leak)
-        // falls back to the deterministic template, itself guarded.
-        let text = super::discovered_guard::guard_discovered_text(&draft, &final_answer, cwd)
-            .or_else(|| {
-                super::discovered_guard::guard_discovered_text(
-                    &template_lesson(fact),
-                    &final_answer,
-                    cwd,
-                )
-            });
-        let Some(text) = text else {
-            continue;
-        };
-        let scope_glob = scope_for(structure, fact, history);
-        let verdict =
-            primecortex_memory::lessons::check_lesson_specificity(&text, &scope_glob, None);
-        if !verdict.passed {
-            continue;
-        }
-        let mut lesson = primecortex_memory::Lesson::new(
-            text,
-            primecortex_memory::LessonProvenance::sub_trajectory(
-                session_id.to_owned(),
-                session_id.to_owned(),
-                now,
-            ),
-        );
-        lesson.scope_glob = scope_glob;
-        lesson.trigger = primecortex_memory::LessonTrigger::TaskStart;
-        if let Ok(guard) = store.lock()
-            && guard.upsert_lesson(&lesson).is_ok()
-        {
-            written += 1;
-        }
-    }
-    written
-}
+pub(crate) use super::discovered_persist::write_discovered_lessons;

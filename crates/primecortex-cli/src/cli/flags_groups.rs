@@ -182,6 +182,10 @@ pub(crate) struct CommandFlags {
     pub(crate) scope: Option<String>,
     /// Delete validator-failing lessons (`memory lessons --prune-invalid`).
     pub(crate) prune_invalid: bool,
+    /// List candidate lessons only (`memory lessons --candidates`).
+    pub(crate) candidates: bool,
+    /// List the rejected-lesson ledger (`memory lessons --rejected`).
+    pub(crate) rejected: bool,
     /// Include cwd context files in `skills audit` (`--context`:
     /// AGENTS.md/SOUL.md/CLAUDE.md when present).
     pub(crate) context: bool,

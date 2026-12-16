@@ -196,6 +196,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             }
             "--latest" => flags.cmd.latest = true,
             "--prune-invalid" => flags.cmd.prune_invalid = true,
+            "--candidates" => flags.cmd.candidates = true,
+            "--rejected" => flags.cmd.rejected = true,
             "--learning" => flags.agent.learning = true,
             "--force" => flags.cmd.force = true,
             "--external" => flags.bench.external = true,

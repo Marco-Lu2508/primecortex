@@ -64,6 +64,14 @@ fn year_open(id: &str) -> Vec<Message> {
         "digest": digest("2019 prices", YEAR, "# 2019 prices\n4815 euros", serde_json::json!([])) }),
     )
 }
+#[cfg(test)]
+pub(super) const INDEX_FOR_T44: &str = INDEX;
+
+#[cfg(test)]
+pub(super) fn archive_history_for_t44() -> Vec<Message> {
+    archive_history()
+}
+
 fn archive_history() -> Vec<Message> {
     let cat_page = serde_json::json!({ "title": "Catalogue", "url": CATALOGUE,
         "text": "# Catalogue\n- Archive", "links": [{ "text": "Archive", "href": ARCHIVE }] });
@@ -288,12 +296,29 @@ async fn archive_turn_writes_exactly_one_lesson_to_store() {
     assert_eq!(written, 1, "exactly one lesson written");
     let lessons = store.lock().expect("lock").all_lessons().expect("lessons");
     assert_eq!(lessons.len(), 1, "store holds one lesson: {lessons:?}");
+    // T44: the stored text is the STRUCTURED rendering with the
+    // instance year generalised into a role slot — "shop-2019.html"
+    // never reaches the store, and no answer value leaks.
     assert!(
         lessons[0].text.contains("'Catalogue'")
             && lessons[0].text.contains("'Archive'")
-            && lessons[0].text.contains("shop-2019.html")
-            && !lessons[0].text.contains("4815"),
+            && lessons[0].text.contains("shop-<year from the task>.html")
+            && !lessons[0].text.contains("4815")
+            && !lessons[0].text.contains("shop-2019.html"),
         "stored lesson: {}",
         lessons[0].text
+    );
+    assert!(
+        lessons[0]
+            .structure
+            .situation
+            .contains("exploring this site"),
+        "structure situation: {:?}",
+        lessons[0].structure
+    );
+    assert!(
+        lessons[0].structure.evidence.is_some(),
+        "evidence pointer recorded: {:?}",
+        lessons[0].structure
     );
 }

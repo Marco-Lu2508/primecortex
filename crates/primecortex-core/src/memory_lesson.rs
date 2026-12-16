@@ -62,7 +62,7 @@ pub(crate) fn write_lesson_record(
             .unwrap_or("task_start"),
     );
     let mut lesson = primecortex_memory::lessons::Lesson::new(
-        guarded,
+        guarded.clone(),
         primecortex_memory::lessons::LessonProvenance::agent_reported(
             ctx.session_id.clone(),
             ctx.session_id.clone(),
@@ -71,6 +71,10 @@ pub(crate) fn write_lesson_record(
     );
     lesson.scope_glob = scope_glob;
     lesson.trigger = trigger;
+    // T44: structure from the optional "When …:" prefix; the text
+    // itself is kept verbatim (agent-written lessons are exempt
+    // from the contrast gate — the agent is the evidence).
+    lesson.structure = primecortex_memory::parse_when_prefix(&guarded);
     guard.upsert_lesson(&lesson)
 }
 
