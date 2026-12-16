@@ -263,7 +263,11 @@ impl SessionStore {
                 .map_err(db_err)?;
             tx.delete_prefix(T_INJECTIONS, &session_prefix(&sid))
                 .map_err(db_err)?;
-            let reflections = tx.scan_prefix(T_REFLECTIONS, b"").map_err(db_err)?;
+            // LEARN-13: session-indexed (only this session's rows
+            // are decoded), not a whole-table scan.
+            let reflections = tx
+                .index_scan(T_REFLECTIONS, "session", sid.as_bytes())
+                .map_err(db_err)?;
             for (key, bytes) in reflections {
                 let row: super::state::StoredReflection = serde_json::from_slice(&bytes)
                     .map_err(|e| PrimeCortexError::Storage(format!("reflection decode: {e}")))?;

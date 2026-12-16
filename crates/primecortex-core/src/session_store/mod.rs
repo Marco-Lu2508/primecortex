@@ -48,6 +48,7 @@ pub use holdout::{
 };
 pub use media_policy::{MediaPolicy, strip_media_for_storage};
 pub use power::{holdout_decision, holdout_power_check};
+pub use reflections::MAX_REFLECTIONS_PER_SESSION;
 pub use report::{HoldoutReport, holdout_report};
 pub use state::{
     ActionAuditRow, INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL,

@@ -26,7 +26,14 @@ pub(crate) fn new_lesson_antijunk(
     text: &str,
     scope_glob: &str,
 ) -> Result<Option<String>> {
-    let all = load_all_lessons(store)?;
+    // LEARN-13: same-scope candidates via the scope_exact index
+    // (prefix superset; equality re-checked below); whole-store
+    // fallback when the index is unavailable.
+    let candidates = crate::lessons_index::fetch_scope_exact_candidates(store, scope_glob)?;
+    let all = match candidates {
+        Some(c) => c,
+        None => load_all_lessons(store)?,
+    };
     let normalized_new = crate::rank::normalize_text(text);
     if let Some(dup) = all.iter().find(|l| {
         l.scope_glob == scope_glob && crate::rank::normalize_text(&l.text) == normalized_new
@@ -106,7 +113,14 @@ impl MemoryStore {
             1
         }
         let now = chrono::Utc::now().timestamp();
-        let mut matched: Vec<Lesson> = load_all_lessons(self)?
+        // LEARN-13: struct+force bucket candidates only;
+        // whole-store fallback when unavailable.
+        let candidates = crate::lessons_index::fetch_fingerprint_candidates(self)?;
+        let pool = match candidates {
+            Some(c) => c,
+            None => load_all_lessons(self)?,
+        };
+        let mut matched: Vec<Lesson> = pool
             .into_iter()
             .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
             .filter(|l| {

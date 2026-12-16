@@ -20,6 +20,7 @@ pub mod ops;
 pub mod queries;
 pub mod recall;
 pub mod recall_graph;
+pub mod retention;
 pub mod state;
 pub mod upsert;
 

@@ -92,6 +92,12 @@ fn extract_ledger_effect(value: &[u8]) -> Vec<Vec<u8>> {
         .map_or_else(|_| Vec::new(), |entry| vec![entry.effect_key.into_bytes()])
 }
 
+/// `session_id` index key of one stored reflection row.
+fn extract_reflection_session(value: &[u8]) -> Vec<Vec<u8>> {
+    serde_json::from_slice::<super::state::StoredReflection>(value)
+        .map_or_else(|_| Vec::new(), |row| vec![row.session_id.into_bytes()])
+}
+
 /// Register every session table (idempotent; indexes/FTS rebuild
 /// from current values on each open).
 pub(crate) fn define_tables(db: &Db) -> Result<()> {
@@ -99,7 +105,11 @@ pub(crate) fn define_tables(db: &Db) -> Result<()> {
     db.define(TableDef::new(T_MESSAGES).with_fts(FtsDef::new(extract_message_text)))
         .map_err(db_err)?;
     db.define(TableDef::new(T_WIRE)).map_err(db_err)?;
-    db.define(TableDef::new(T_REFLECTIONS)).map_err(db_err)?;
+    db.define(
+        TableDef::new(T_REFLECTIONS)
+            .with_index(IndexDef::new("session", extract_reflection_session)),
+    )
+    .map_err(db_err)?;
     db.define(TableDef::new(T_INJECTIONS)).map_err(db_err)?;
     db.define(
         TableDef::new(T_LEDGER)

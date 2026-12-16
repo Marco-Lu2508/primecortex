@@ -12,6 +12,7 @@ pub mod fingerprint;
 pub mod graph;
 pub mod lesson_hygiene;
 pub mod lessons;
+pub mod lessons_index;
 pub mod lessons_quality;
 pub mod lessons_scope;
 pub mod playbook;
@@ -45,6 +46,10 @@ pub use rank::{
     normalize_bm25_sigmoid, normalize_text, passes_tag_filter, recency_score,
     rescore_with_entity_utility, rescore_with_graph, rrf_fuse, score_hit, score_hit_with_vector,
     sigmoid_bm25_params, tag_overlap, text_polarity, texts_contradict, utility_update,
+};
+pub use store::retention::{
+    DECAY_FLOOR, DECAY_HALF_LIFE_SECS, DECAY_MIN_AGE_SECS, MAX_ENTRIES, MAX_LESSONS,
+    MAX_POOL_ENTRIES,
 };
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};
 pub use subject::{

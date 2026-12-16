@@ -149,3 +149,65 @@ fn crash_during_delta_save_leaves_old_transcript() {
     assert_eq!(texts(&loaded), texts(&v1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One reflection row for session `sid` (LEARN-13 tests).
+fn reflection(sid: &str, text: &str, created_at: i64) -> crate::reflect::Reflection {
+    crate::reflect::Reflection {
+        session_id: sid.to_owned(),
+        trigger: crate::reflect::ReflectionTrigger::Manual,
+        text: text.to_owned(),
+        evidence_ids: vec![],
+        created_at,
+    }
+}
+
+#[test]
+fn reflection_cap_evicts_oldest_of_that_session_only() {
+    let store = SessionStore::in_memory().expect("store");
+    for i in 0..205 {
+        store
+            .add_reflection(&reflection("sess-a", &format!("a-{i}"), i))
+            .expect("add a");
+    }
+    store
+        .add_reflection(&reflection("sess-b", "b-0", 1))
+        .expect("add b");
+    store
+        .add_reflection(&reflection("sess-b", "b-1", 2))
+        .expect("add b");
+    let a = store.list_reflections("sess-a", 200).expect("list a");
+    assert_eq!(a.len(), 200, "per-session cap");
+    assert_eq!(a[0].text, "a-204", "newest first, oldest evicted");
+    assert_eq!(
+        store.list_reflections("sess-b", 200).expect("list b").len(),
+        2
+    );
+    assert_eq!(store.count_reflections().expect("count"), 202);
+}
+
+#[test]
+fn corrupt_other_session_reflection_is_never_decoded() {
+    // LEARN-13 red/green: session-scoped listing goes through
+    // the session index; a garbage row belonging to another
+    // session must not break (or be decoded by) the query.
+    // Pre-index code scanned+decoded every row and failed here.
+    let store = SessionStore::in_memory().expect("store");
+    store
+        .add_reflection(&reflection("sess-good", "good-reflection", 10))
+        .expect("add good");
+    let bad_id = store
+        .add_reflection(&reflection("sess-bad", "bad-reflection", 11))
+        .expect("add bad");
+    let key = primecortex_db::Key::new()
+        .u64(u64::try_from(bad_id).expect("id"))
+        .into_bytes();
+    store
+        .db_handle()
+        .put("reflections", &key, b"not-json-garbage")
+        .expect("corrupt put");
+    let good = store
+        .list_reflections("sess-good", 10)
+        .expect("session listing must not decode unrelated row");
+    assert_eq!(good.len(), 1);
+    assert_eq!(good[0].text, "good-reflection");
+}
