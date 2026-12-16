@@ -193,9 +193,9 @@ impl SessionStore {
     ///
     /// The database lives at `<path>.cdb/`; a legacy `PCSES01` file
     /// at `path` migrates resumably (see `migrate`), a SQLite-header
-    /// file starts fresh with its bytes preserved in a
-    /// `.pre-cortexdb.bak` backup, and corrupt legacy input fails
-    /// closed naming the backup path.
+    /// file fails closed naming its `.pre-cortexdb.bak` backup
+    /// (E4: no importer, never a silent fresh start), and corrupt
+    /// legacy input fails closed naming the backup path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         // Durability::Full for sessions: transcripts are the audit
         // trail (see module docs).

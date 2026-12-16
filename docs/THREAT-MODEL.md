@@ -212,6 +212,18 @@ with process-group kill, and capped output (30 000 chars/stream).
   removes the bulk sensitive payload class (media bytes) today, and
   the remaining transcript text is protected by directory/file modes
   and UID separation only — no encryption is claimed.
+- Directory-mode policy (E19, DB residual): CortexDB creates every
+  new file (`LOCK`, `MANIFEST`, segments, snapshots, `COMMITSEQ`,
+  hints) owner-only (`0600` on Unix) and never loosens a mode.
+  Pre-existing files and the database *directory* mode are the
+  creator's responsibility: `Db::open` does not chmod an existing
+  directory or file (changing operator-set modes on open could
+  fight deployment intent), so embedders who create the data dir
+  should use `0700`. The session/memory stores additionally tighten
+  their `.cdb` directory to `0700` on open (best-effort, Unix), as
+  above. A read-only `Db::open` (`Options::read_only`) creates and
+  modifies no file at all — no lock/seq creation, no mode changes,
+  no manifest or log repair — see `docs/CONFIG.md`.
 
 ## Out of scope / known gaps
 

@@ -96,3 +96,44 @@ cumulative provider-reported usage per turn/session and is
 checked after every model call, including guard retries and
 recoveries. `--max-context-tokens` bounds compaction context,
 not output; the two knobs are independent.
+
+## Store retention, decay cadence, and read-only opens
+
+These defaults live in code (no flag/env override today); the
+constants are named so embedders and tests can pin them.
+
+| Store | Cap | Enforcement |
+|---|---|---|
+| Lessons (`primecortex_memory::MAX_LESSONS`) | 10,000 non-force rows (+ 50 per scope glob) | Lowest-ranked rows evict inside every lesson prune — hence on every file-backed memory open. `force` lessons never evict by cap. |
+| Reflections (`MAX_REFLECTIONS_PER_SESSION`) | 200 per session | Oldest reflections of that session delete in the inserting transaction. |
+| Memory entries (`MAX_ENTRIES`) | 100,000 rows | Oldest insertion sequences evict on file-backed memory open. |
+| ExpeL pool (`MAX_POOL_ENTRIES`) | 1,000 pool entries | Oldest pool entries evict after every pool add. |
+
+- **Decay cadence.** Confidence decay (`decay_stale`, absolute
+  semantics) runs once per file-backed `MemoryStore::open`, after
+  the lesson prune: 30-day half-life, entries unused for under
+  7 days untouched, floor 0.0. Reopening inside the window is a
+  no-op (idempotent).
+- **Ledger retention.** `sessions delete <id>` retains the
+  session's tool-effect ledger rows for the audit chain (the
+  default, deliberate). `sessions purge <id> --with-ledger`
+  deletes the session and then deliberately removes its ledger
+  rows; without `--with-ledger` the purge command refuses and
+  deletes nothing.
+- **Read-only CortexDB opens.** Library embedders can open an
+  existing database with `Options::default().read_only(true)`:
+  shared lock, no file created or modified (no `LOCK`/`COMMITSEQ`
+  creation, no manifest rebuild, no torn-tail truncation, no
+  sequence reset), reads catch up with peer commits, and every
+  write (`put`/`delete`/`write`/`flush`/`snapshot`/`compact`,
+  creating a table) returns `Unsupported`. Several read-only
+  opens may coexist with one writer. File/directory modes are
+  documented in `docs/THREAT-MODEL.md` (new files `0600`; the
+  database directory mode belongs to its creator).
+- **Legacy SQLite files.** Session, memory, and schedule files
+  with a `SQLite format 3` header fail closed on open (backup
+  copy preserved at `<path>.pre-cortexdb.bak`, original left in
+  place, error names the backup): there is no SQLite importer,
+  and the stores never silently start empty over existing data.
+  Move the file aside (the backup already holds its bytes) to
+  start an empty store.
