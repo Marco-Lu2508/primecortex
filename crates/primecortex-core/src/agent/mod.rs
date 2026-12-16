@@ -233,6 +233,7 @@ mod critic_facts;
 mod critic_request;
 mod critic_run;
 mod dynamic_context;
+mod feedback_in_session;
 pub mod gate;
 mod guards;
 mod learning;
