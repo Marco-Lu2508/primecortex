@@ -41,6 +41,9 @@ pub(super) fn expel_task_slug(history: &[Message], cwd: &str) -> String {
                     .get(..prefix.len())
                     .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
                 {
+                    // SAFETY-UTF8: the `get` above proved the first
+                    // `prefix.len()` bytes end on a boundary.
+                    #[allow(clippy::string_slice)]
                     return Some(trimmed[prefix.len()..].to_owned());
                 }
             }

@@ -20,10 +20,17 @@ pub(crate) async fn open_terminal_session_handler(
     State(state): State<Arc<WebState>>,
     Json(body): Json<OpenTerminalBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let id = body
-        .id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("term-{}", &uuid::Uuid::new_v4().to_string()[..6]));
+    let id = body.id.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+        // FIXED (T50): was `&uuid[..6]` — UUID hex is ASCII, but keep
+        // the cut boundary-safe via the shared helper.
+        format!(
+            "term-{}",
+            primecortex_types::text::truncate_bytes(
+                uuid::Uuid::new_v4().to_string().as_str(),
+                6
+            )
+        )
+    });
     let info = primecortex_tools::web_open_session(
         std::path::Path::new(&state.cwd),
         &id,

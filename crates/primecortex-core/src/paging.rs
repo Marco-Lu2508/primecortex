@@ -46,7 +46,12 @@ pub enum PageStatus {
 fn content_page_id(chunk: &[Message]) -> String {
     let bytes = serde_json::to_vec(chunk).unwrap_or_default();
     let hash = crate::guardrails::sha256_hex(&bytes);
-    format!("page-{}", &hash[..12.min(hash.len())])
+    // FIXED (T50): was `&hash[..12.min(len)]` — hex is ASCII, but keep
+    // the cut boundary-safe via the shared helper.
+    format!(
+        "page-{}",
+        primecortex_types::text::truncate_bytes(&hash, 12)
+    )
 }
 
 /// One virtual-context page.
@@ -407,8 +412,11 @@ mod tests {
         for id in &ids_a {
             assert!(id.starts_with("page-"), "{id}");
             assert_eq!(id.len(), 5 + 12, "page-<12 hex>: {id}");
+            // SAFETY-UTF8: `id` is `page-<hex>` (ASCII); `strip_prefix`
+            // keeps the parse boundary-safe (no `id[5..]` slice).
+            let tail = id.strip_prefix("page-").unwrap_or("");
             assert!(
-                id[5..].chars().all(|c| c.is_ascii_hexdigit()),
+                tail.chars().all(|c| c.is_ascii_hexdigit()),
                 "hash part must be hex: {id}"
             );
         }

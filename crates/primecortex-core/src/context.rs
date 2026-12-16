@@ -372,24 +372,50 @@ pub async fn expand_at_references(
         if !boundary {
             out.push_str(head);
             out.push('@');
-            rest = &tail[1..];
+            // SAFETY-UTF8: `tail` starts at `@` (ASCII, per `find`).
+            rest = {
+                #[allow(clippy::string_slice)]
+                {
+                    &tail[1..]
+                }
+            };
             continue;
         }
-        let body_end = tail[1..]
+        // SAFETY-UTF8: `tail` starts at `@`; byte 1 is a boundary.
+        #[allow(clippy::string_slice)]
+        let after_at = &tail[1..];
+        let body_end = after_at
             .find(char::is_whitespace)
             .map(|i| i + 1)
             .unwrap_or(tail.len());
+        // SAFETY-UTF8: `body_end` is a boundary in `tail` (whitespace
+        // start or `tail.len()`).
+        #[allow(clippy::string_slice)]
         let token = &tail[..body_end];
+        // SAFETY-UTF8: `token` starts with ASCII `@`.
+        #[allow(clippy::string_slice)]
         let body = &token[1..];
         if body.is_empty() {
             out.push_str(head);
             out.push('@');
-            rest = &tail[1..];
+            // SAFETY-UTF8: `tail` starts at `@` (see above).
+            rest = {
+                #[allow(clippy::string_slice)]
+                {
+                    &tail[1..]
+                }
+            };
             continue;
         }
         out.push_str(head);
         out.push_str(&expand_one(body, cwd, fetcher).await);
-        rest = &tail[body_end..];
+        // SAFETY-UTF8: `body_end` is a boundary in `tail` (see above).
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &tail[body_end..]
+            }
+        };
     }
     out
 }

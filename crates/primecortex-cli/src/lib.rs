@@ -456,19 +456,33 @@ pub fn grep_sessions(store: &SessionStore, query: &str) -> anyhow::Result<Vec<Gr
         let title = session.title.clone().unwrap_or_default();
         for (index, message) in messages.iter().enumerate() {
             let haystack = message_search_text(message);
-            let Some(pos) = haystack.to_lowercase().find(&needle) else {
+            // FIXED (T50): `pos` came from the *lowercased* copy
+            // (`to_lowercase` changes byte lengths, e.g. `İ`/`Ä`); use
+            // the offset-preserving copy so indices index `haystack`.
+            let lower = primecortex_types::text::offset_preserving_lowercase(&haystack);
+            let Some(pos) = lower.find(&needle) else {
                 continue;
             };
-            let start = haystack[..pos].rfind('\n').map_or(0, |i| i + 1);
-            let end = haystack[pos..]
+            // SAFETY-UTF8: `pos` is a boundary of `haystack` (found in
+            // the offset-identical copy).
+            #[allow(clippy::string_slice)]
+            let before = &haystack[..pos];
+            let start = before.rfind('\n').map_or(0, |i| i + 1);
+            // SAFETY-UTF8: `pos` is a boundary (see above).
+            #[allow(clippy::string_slice)]
+            let from_pos = &haystack[pos..];
+            let end = from_pos
                 .find('\n')
                 .map_or(haystack.len(), |i| pos + i);
+            // SAFETY-UTF8: `start`/`end` are line boundaries of `haystack`.
+            #[allow(clippy::string_slice)]
+            let snippet_slice = &haystack[start..end];
             hits.push(GrepHit {
                 session_id: session.id.to_string(),
                 title: title.clone(),
                 index,
                 role: role_label(message.role),
-                snippet: haystack[start..end].trim().to_owned(),
+                snippet: snippet_slice.trim().to_owned(),
             });
         }
     }
@@ -2729,5 +2743,29 @@ mod schedule_store_tests {
             "renamed"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Panic-proof cover for audited CLI chunkers/titles:
+/// multi-byte input at every limit (0..=40) must never split a char.
+#[cfg(test)]
+mod utf8_smoke_tests {
+    use crate::telegram::types::{chunk_text as telegram_chunk, strip_bot_mention};
+    use crate::web::titles::derive_smart_title;
+
+    #[test]
+    fn audited_chunkers_survive_multibyte_text() {
+        let text = "ä♣😀中 word, e\u{301}clair … more→text here ".repeat(30);
+        for limit in 1..=40 {
+            for chunk in telegram_chunk(&text, limit) {
+                assert!(chunk.chars().count() <= limit.max(1), "limit {limit}");
+            }
+            for chunk in crate::gateways::chunk_text(&text, limit) {
+                assert!(chunk.chars().count() <= limit.max(1), "limit {limit}");
+            }
+        }
+        let _ = strip_bot_mention("@bot ä♣😀 hallo");
+        let _ = derive_smart_title("öffne mal ä♣😀 einen Bericht");
+        let _ = derive_smart_title("please ä♣😀中 write a plan");
     }
 }

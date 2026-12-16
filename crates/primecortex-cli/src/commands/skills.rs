@@ -612,7 +612,11 @@ pub(crate) fn parse_transcript_text(text: &str) -> Vec<Message> {
             let rest = rest.trim_start();
             let tag: String = rest.chars().take_while(|c| c.is_alphanumeric()).collect();
             if let Some(role) = role_of(&tag) {
-                return Some((role, &rest[tag.len()..]));
+                // SAFETY-UTF8: `tag` is a prefix built from `rest` chars;
+                // `strip_prefix` is boundary-safe (was `&rest[tag.len()..]`,
+                // which miscounts multi-byte alphanumerics).
+                let body = rest.strip_prefix(&tag).unwrap_or("");
+                return Some((role, body));
             }
             return None;
         }

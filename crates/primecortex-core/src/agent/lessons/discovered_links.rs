@@ -45,18 +45,33 @@ fn markdown_links(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(open) = rest.find('[') {
+        // SAFETY-UTF8: `open + 1` crosses the ASCII `[` found by `find`.
+        #[allow(clippy::string_slice)]
         let after = &rest[open + 1..];
         let Some(close) = after.find("](") else { break };
+        // SAFETY-UTF8: `close` is the byte index of `](` in `after` per
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         let label = &after[..close];
+        // SAFETY-UTF8: `close + 2` crosses the ASCII `](`.
+        #[allow(clippy::string_slice)]
         let href_part = &after[close + 2..];
         let Some(end) = href_part.find(')') else {
             break;
         };
+        // SAFETY-UTF8: `end` is the byte index of `)` in `href_part`.
+        #[allow(clippy::string_slice)]
         let href = href_part[..end].trim();
         if !label.trim().is_empty() && !href.is_empty() {
             out.push((label.trim().to_owned(), href.to_owned()));
         }
-        rest = &href_part[end + 1..];
+        // SAFETY-UTF8: `end + 1` crosses the ASCII `)`.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &href_part[end + 1..]
+            }
+        };
     }
     out
 }
@@ -169,11 +184,23 @@ pub(super) fn links_of(content: &serde_json::Value) -> Vec<(String, String)> {
     let raw = content_text(content);
     let lower = raw.to_ascii_lowercase();
     let mut rest = 0usize;
-    while let Some(rel) = lower[rest..].find("<a ") {
+    while let Some(rel) = {
+        // SAFETY-UTF8: `rest` only ever lands just past an ASCII `>`
+        // in `lower` (offset-identical to `raw`).
+        #[allow(clippy::string_slice)]
+        lower[rest..]
+            .find("<a ")
+    } {
         let start = rest + rel;
-        let Some(gt) = raw[start..].find('>') else {
+        // SAFETY-UTF8: `start` is a boundary in `raw` (matches found on
+        // the offset-identical ASCII-lowercase copy).
+        #[allow(clippy::string_slice)]
+        let from_start = &raw[start..];
+        let Some(gt) = from_start.find('>') else {
             break;
         };
+        // SAFETY-UTF8: `start + gt` lands on the ASCII `>` in `raw`.
+        #[allow(clippy::string_slice)]
         let tag = &raw[start..start + gt];
         let href = tag
             .split("href=")
@@ -186,9 +213,14 @@ pub(super) fn links_of(content: &serde_json::Value) -> Vec<(String, String)> {
                     .to_owned()
             })
             .unwrap_or_default();
+        // SAFETY-UTF8: `start + gt + 1` crosses the ASCII `>`.
+        #[allow(clippy::string_slice)]
         let after = &raw[start + gt + 1..];
         let text_end = after.find('<').unwrap_or(after.len());
-        push_link(&mut out, &after[..text_end], &href);
+        // SAFETY-UTF8: `text_end` is a boundary in `after` per `find`.
+        #[allow(clippy::string_slice)]
+        let link_text = &after[..text_end];
+        push_link(&mut out, link_text, &href);
         rest = start + gt + 1;
         if rest >= raw.len() {
             break;

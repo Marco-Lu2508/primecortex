@@ -420,7 +420,12 @@ impl VaultVcs {
         // Recovery snapshot of the current tree before mutating.
         self.commit(
             "rollback-recovery",
-            &format!("pre-rollback snapshot before {}", &sha[..sha.len().min(12)]),
+            &format!(
+                "pre-rollback snapshot before {}",
+                // FIXED (T50): was `&sha[..len.min(12)]` (hex is ASCII,
+                // but keep the cut boundary-safe via the helper).
+                primecortex_types::text::truncate_bytes(sha, 12)
+            ),
         )?;
         // Remove current snapshot-eligible files absent from target.
         let mut current_files = Vec::new();
@@ -448,7 +453,10 @@ impl VaultVcs {
         }
         self.commit(
             "rollback",
-            &format!("rollback to {}", &sha[..sha.len().min(12)]),
+            &format!(
+                "rollback to {}",
+                primecortex_types::text::truncate_bytes(sha, 12)
+            ),
         )
     }
 

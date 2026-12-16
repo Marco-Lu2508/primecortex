@@ -71,7 +71,7 @@ fn run_session_continues_same_session() {
         .lines()
         .find(|l| l.starts_with("session: "))
         .expect("session line in first run");
-    let session_id = line["session: ".len()..].trim().to_owned();
+    let session_id = line.strip_prefix("session: ").unwrap_or("").trim().to_owned();
     assert!(!session_id.is_empty(), "first run: {first}");
 
     let out = run(
@@ -193,7 +193,7 @@ fn run_continue_picks_newest_for_cwd() {
     let last_id = stdout(&out)
         .lines()
         .find(|l| l.starts_with("session: "))
-        .expect("session line")["session: ".len()..]
+        .expect("session line").strip_prefix("session: ").unwrap_or("")
         .trim()
         .to_owned();
     // `updated_at` has one-second granularity and both seed runs

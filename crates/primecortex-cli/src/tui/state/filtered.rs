@@ -31,9 +31,13 @@ impl TuiState {
             && !self.composer.contains('\n')
         {
             let q = self.composer.to_ascii_lowercase();
+            // FIXED (T50): `&q[1..]` sliced inside a multi-byte first
+            // char (`/ä…`); `strip_prefix('/')` is boundary-safe. `q`
+            // starts with `/` (composer gate above), so this matches.
+            let q_tail = q.strip_prefix('/').unwrap_or(&q);
             let mut items: Vec<(String, String)> = SLASH_COMMANDS
                 .iter()
-                .filter(|(cmd, _)| cmd.starts_with(&q) || cmd.contains(&q[1..]))
+                .filter(|(cmd, _)| cmd.starts_with(&q) || cmd.contains(q_tail))
                 .take(8)
                 .map(|(cmd, desc)| ((*cmd).to_owned(), (*desc).to_owned()))
                 .collect();
@@ -47,7 +51,7 @@ impl TuiState {
                     {
                         continue;
                     }
-                    if cmd.starts_with(&q) || cmd.contains(&q[1..]) {
+                    if cmd.starts_with(&q) || cmd.contains(q_tail) {
                         items.push((cmd, "user slash template".to_owned()));
                         if items.len() >= 8 {
                             break;
@@ -59,6 +63,8 @@ impl TuiState {
         }
         let before: String = self.composer.chars().take(self.cursor).collect();
         if let Some(at_pos) = before.rfind('@') {
+            // SAFETY-UTF8: `at_pos + 1` crosses the ASCII `@` per `rfind`.
+            #[allow(clippy::string_slice)]
             let token = &before[at_pos + 1..];
             if !token.contains(char::is_whitespace) {
                 let q = token

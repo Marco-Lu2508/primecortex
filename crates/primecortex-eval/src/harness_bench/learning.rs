@@ -274,12 +274,58 @@ fn pct_vs_fresh(persist: Option<f64>, fresh: Option<f64>) -> String {
 pub fn note_field(row: &BenchRow, key: &str) -> Option<String> {
     let note = row.note.as_deref()?;
     let start = note.find(key)? + key.len();
+    // SAFETY-UTF8: `start` crosses the matched `key` in `note` per `find`.
+    #[allow(clippy::string_slice)]
     let rest = &note[start..];
     let end = rest
         .find(|c: char| c == ';' || c.is_whitespace())
         .unwrap_or(rest.len());
+    // SAFETY-UTF8: `end` is a boundary in `rest` per `find` (or its length).
+    #[allow(clippy::string_slice)]
     let value = rest[..end].trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Panic-proof: multi-byte chars around the `key` marker and value.
+#[cfg(test)]
+mod utf8_smoke_tests {
+    use super::*;
+    use crate::harness_bench::schema::BenchRow;
+
+    fn test_row() -> BenchRow {
+        BenchRow {
+            schema_version: 1,
+            run_id: "r".into(),
+            bank_name: "b".into(),
+            bank_version: 1,
+            task_id: "t".into(),
+            kind: "artifact".into(),
+            harness: "h".into(),
+            arm: "persist".into(),
+            model: "m".into(),
+            provider_slug: "s".into(),
+            seed: 0,
+            passed: true,
+            score: 1.0,
+            steps: None,
+            input_tokens: None,
+            output_tokens: None,
+            wall_ms: 0,
+            cost_usd: None,
+            started_at_unix: 0,
+            git_sha: "unknown".into(),
+            host_cpu: "test".into(),
+            note: None,
+        }
+    }
+
+    #[test]
+    fn note_field_survives_multibyte_text() {
+        let mut r = test_row();
+        r.note = Some("ä♣ family=ä♣😀; instance=x".to_owned());
+        assert_eq!(note_field(&r, "family=").as_deref(), Some("ä♣😀"));
+        assert_eq!(note_field(&r, "instance=").as_deref(), Some("x"));
+    }
 }
 
 #[cfg(test)]

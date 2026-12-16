@@ -106,6 +106,9 @@ impl TuiState {
         let before: String = self.composer.chars().take(self.cursor).collect();
         let after: String = self.composer.chars().skip(self.cursor).collect();
         if let Some(at_pos) = before.rfind('@') {
+            // SAFETY-UTF8: `at_pos` is the byte index of `@` in `before`
+            // per `rfind` on the same string.
+            #[allow(clippy::string_slice)]
             let head = &before[..at_pos];
             self.composer = format!("{head}{value} {after}");
             self.cursor = format!("{head}{value} ").chars().count();

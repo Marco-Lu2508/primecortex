@@ -52,31 +52,11 @@ pub(crate) fn message_search_text(message: &Message) -> String {
 /// the first matched term (expanded to whole lines), falling back to
 /// the head of the text. The old FTS snippet capped at 16 tokens —
 /// this window is comparable in spirit (a few lines around the hit).
-/// Lowercase copy of `text` whose byte offsets are identical to `text`:
-/// a char whose lowercase form has a different UTF-8 length (e.g. `İ`,
-/// whose lowercase is two chars) is kept as is. Indices found in the copy
-/// are therefore always char boundaries of the original as well — the
-/// plain `to_lowercase()` copy broke that and made slicing `text` panic.
-fn offset_preserving_lowercase(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let mut lower = c.to_lowercase();
-        match (lower.next(), lower.next()) {
-            (Some(l), None) if l.len_utf8() == c.len_utf8() => out.push(l),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Largest char boundary of `s` that is `<= i` (clamped to `s.len()`).
-fn floor_char_boundary(s: &str, i: usize) -> usize {
-    let mut i = i.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
+/// Lowercasing and boundary rounding now live in
+/// `primecortex_types::text` (`offset_preserving_lowercase`,
+/// `floor_char_boundary`); indices found in the copy are therefore
+/// always char boundaries of the original as well.
+use primecortex_types::text::{floor_char_boundary, offset_preserving_lowercase};
 
 pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
     let lower = offset_preserving_lowercase(text);
@@ -92,16 +72,25 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
         return text.trim_end_matches('\n').chars().take(240).collect();
     };
     // Expand to whole lines around the hit.
+    // SAFETY-UTF8: `idx` is a boundary of `text` (found in the
+    // offset-preserving copy); `floor_char_boundary` keeps it so.
+    #[allow(clippy::string_slice)]
     let start = text[..floor_char_boundary(text, idx)]
         .rfind('\n')
         .map_or(0, |p| p + 1);
     // `idx + 200` can land inside a multi-byte char (e.g. `♣`, 3 bytes).
     let window_end = floor_char_boundary(text, idx + 200);
-    let mut end = text[..window_end].rfind('\n').unwrap_or(window_end);
+    // SAFETY-UTF8: `window_end` is a boundary by construction.
+    #[allow(clippy::string_slice)]
+    let head = &text[..window_end];
+    let mut end = head.rfind('\n').unwrap_or(window_end);
     if end <= start {
         end = window_end;
     }
-    let mut snippet = text[start..end].trim_end_matches('\n').to_owned();
+    // SAFETY-UTF8: `start`/`end` are boundaries (line starts / window end).
+    #[allow(clippy::string_slice)]
+    let window = &text[start..end];
+    let mut snippet = window.trim_end_matches('\n').to_owned();
     // Wrap every case-insensitive occurrence of every term in […] —
     // matches on the lowercased copy, applied to the original text so
     // casing is preserved.
@@ -113,7 +102,11 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
         }
         let mut from = 0usize;
         while from + term.len() <= lower_snippet.len() {
-            match lower_snippet[from..].find(term.as_str()) {
+            // SAFETY-UTF8: `from` only ever lands just past a matched
+            // term in `lower_snippet` (offset-identical to `snippet`).
+            #[allow(clippy::string_slice)]
+            let found = lower_snippet[from..].find(term.as_str());
+            match found {
                 Some(rel) => {
                     let s = from + rel;
                     marked.push((s, s + term.len()));
@@ -133,14 +126,21 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
                 continue; // overlapping term: keep the first wrap
             }
             if s > cursor {
+                // SAFETY-UTF8: `cursor`/`s` are boundaries (match ends in
+                // the offset-preserving copy of `snippet`).
+                #[allow(clippy::string_slice)]
                 out.push_str(&snippet[cursor..s]);
             }
             out.push('[');
+            // SAFETY-UTF8: `s`/`e` are boundaries (see above).
+            #[allow(clippy::string_slice)]
             out.push_str(&snippet[s..e]);
             out.push(']');
             cursor = e;
             prev_end = e;
         }
+        // SAFETY-UTF8: `cursor` is a boundary (see above) or 0.
+        #[allow(clippy::string_slice)]
         out.push_str(&snippet[cursor..]);
         snippet = out;
     }

@@ -466,7 +466,10 @@ fn random_code_server_issues_unknowable_code_and_caps_body() {
     let code = server.confirmation_code().to_owned();
     assert!(code.starts_with("BNCH"), "code shape: {code}");
     assert_eq!(code.len(), 12, "BNCH + 8 digits: {code}");
-    assert!(code[4..].chars().all(|c| c.is_ascii_digit()), "{code}");
+    // SAFETY-UTF8: `code` is `BNCH` + digits (ASCII); `strip_prefix`
+    // keeps the parse boundary-safe (no `code[4..]` slice).
+    let digits = code.strip_prefix("BNCH").unwrap_or("");
+    assert!(digits.chars().all(|c| c.is_ascii_digit()), "{code}");
     for seed in [0u64, 1, 7, 42] {
         assert_ne!(
             code,
@@ -482,7 +485,7 @@ fn random_code_server_issues_unknowable_code_and_caps_body() {
     assert!(
         oversize.contains("413"),
         "oversize body must 413: {}",
-        &oversize[..oversize.len().min(120)]
+        primecortex_types::text::truncate_bytes(&oversize, 120)
     );
     server.stop();
 }

@@ -244,13 +244,18 @@ pub fn strip_bot_mention(text: &str) -> String {
     if let Some(rest) = trimmed.strip_prefix('@') {
         // Mention token: up to the first whitespace.
         let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        // SAFETY-UTF8: `end` is a boundary in `rest` per `find` (or length).
+        #[allow(clippy::string_slice)]
         let mention = &rest[..end];
         if !mention.is_empty()
             && mention
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return rest[end..].trim().to_owned();
+            // SAFETY-UTF8: as above.
+            #[allow(clippy::string_slice)]
+            let tail = &rest[end..];
+            return tail.trim().to_owned();
         }
     }
     trimmed.to_owned()
@@ -325,15 +330,32 @@ pub fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
             .char_indices()
             .nth(max_chars)
             .map_or(rest.len(), |(i, _)| i);
+        // SAFETY-UTF8: `limit_byte` comes from `char_indices` on `rest`.
+        #[allow(clippy::string_slice)]
         let window = &rest[..limit_byte];
         match window.rfind(char::is_whitespace) {
             Some(pos) if pos > 0 => {
-                chunks.push(rest[..pos].to_owned());
-                rest = rest[pos..].trim_start();
+                // SAFETY-UTF8: `pos` is a boundary in `rest` per `rfind`.
+                #[allow(clippy::string_slice)]
+                let head = &rest[..pos];
+                chunks.push(head.to_owned());
+                // SAFETY-UTF8: as above.
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        rest[pos..].trim_start()
+                    }
+                };
             }
             _ => {
                 chunks.push(window.to_owned());
-                rest = &rest[limit_byte..];
+                // SAFETY-UTF8: `limit_byte` is a boundary (above).
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        &rest[limit_byte..]
+                    }
+                };
             }
         }
     }

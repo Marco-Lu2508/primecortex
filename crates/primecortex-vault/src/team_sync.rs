@@ -107,6 +107,8 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
     ];
     for &(prefix, reason) in PREFIXES {
         for (idx, _) in text.match_indices(prefix) {
+            // SAFETY-UTF8: `idx` comes from `match_indices` on `text`.
+            #[allow(clippy::string_slice)]
             let after = &text[idx + prefix.len()..];
             let token_len = after
                 .bytes()
@@ -128,6 +130,9 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
     // Generic OpenAI-style `sk-<>=20 chars>`
     for (idx, _) in text.match_indices("sk-") {
         let prev_ok = idx == 0 || !text.as_bytes()[idx - 1].is_ascii_alphanumeric();
+        // SAFETY-UTF8: `idx + 3` crosses the ASCII `sk-` matched by
+        // `match_indices` on `text`.
+        #[allow(clippy::string_slice)]
         let after = &text[idx + 3..];
         let token_len = after
             .bytes()
@@ -159,6 +164,9 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
     // Every Bearer occurrence is checked: a leading placeholder
     // (`Bearer ***`) must not mask a later real token.
     for (pos, _) in lower.match_indices("bearer ") {
+        // SAFETY-UTF8: `lower` is a byte-length-preserving ASCII
+        // lowercase copy; `pos + 7` indexes the same offsets in `text`.
+        #[allow(clippy::string_slice)]
         let rest = text[pos + 7..].trim_start();
         let tlen = rest
             .bytes()
@@ -166,6 +174,9 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
                 b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'+' | b'/' | b'=')
             })
             .count();
+        // SAFETY-UTF8: `tlen` counts ASCII token bytes from `rest`
+        // start, so `rest[..tlen]` ends on a boundary.
+        #[allow(clippy::string_slice)]
         let sample = &rest[..tlen].to_ascii_lowercase();
         let is_placeholder = sample.is_empty()
             || sample.starts_with("${")
@@ -178,8 +189,10 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
             return Some("Bearer authorization token detected");
         }
     }
-    // HTTP Basic credentials (`Authorization: Basic <base64>`).
+    // HTTP Basic credentials (`Authorization: Basic ***
     for (pos, _) in lower.match_indices("basic ") {
+        // SAFETY-UTF8: as above (`basic ` is 6 ASCII bytes).
+        #[allow(clippy::string_slice)]
         let rest = text[pos + 6..].trim_start();
         let tlen = rest
             .bytes()
@@ -187,6 +200,9 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
                 b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=' | b'-' | b'_')
             })
             .count();
+        // SAFETY-UTF8: `tlen` counts ASCII token bytes from `rest`
+        // start, so `rest[..tlen]` ends on a boundary.
+        #[allow(clippy::string_slice)]
         let sample = &rest[..tlen].to_ascii_lowercase();
         let is_placeholder = sample.is_empty()
             || sample.starts_with("${")
@@ -202,6 +218,9 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
     }
     // Credentialed URLs (`scheme://user:password@host/...`).
     for (idx, _) in text.match_indices("://") {
+        // SAFETY-UTF8: `idx + 3` crosses the ASCII `://` matched by
+        // `match_indices` on `text`.
+        #[allow(clippy::string_slice)]
         let rest = &text[idx + 3..];
         let authority: String = rest
             .chars()
@@ -251,17 +270,25 @@ pub fn scan_for_secrets(text: &str) -> Option<&'static str> {
             if let Some(kpos) = ll.find(kw) {
                 // Skip spaces and the quote characters JSON uses
                 // (`"api_key": "value"`) before the separator.
+                // SAFETY-UTF8: `ll` is a byte-length-preserving ASCII
+                // lowercase copy of `l`; indices transfer to `l`.
+                #[allow(clippy::string_slice)]
                 let after = l[kpos + kw.len()..].trim_start_matches([' ', '\t', '"', '\'', '`']);
                 let sep = after.starts_with('=') || after.starts_with(':');
                 if !sep {
                     continue;
                 }
+                // SAFETY-UTF8: `after` starts with ASCII `=`/`:`.
+                #[allow(clippy::string_slice)]
                 let raw_val = after[1..]
                     .trim_start()
                     .trim_start_matches([' ', '\t', '"', '\'', '`']);
                 let val_end = raw_val
                     .find(['"', '\'', ',', ';', '}', ']'].as_slice())
                     .unwrap_or(raw_val.len());
+                // SAFETY-UTF8: `val_end` is a boundary in `raw_val`
+                // per `find` (or its length).
+                #[allow(clippy::string_slice)]
                 let val = raw_val[..val_end]
                     .trim()
                     .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));

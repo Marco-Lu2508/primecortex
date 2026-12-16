@@ -1800,7 +1800,15 @@ fn add_schedule_job_blocking(dir: &Path, label: &str, cron: &str, prompt: &str) 
         .to_owned();
     let slug = if slug.is_empty() { "job" } else { &slug };
     let job = Job {
-        id: format!("{slug}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+        // FIXED (T50): was `&uuid[..8]` — UUID hex is ASCII, but keep
+        // the cut boundary-safe via the shared helper.
+        id: format!(
+            "{slug}-{}",
+            primecortex_types::text::truncate_bytes(
+                uuid::Uuid::new_v4().simple().to_string().as_str(),
+                8
+            )
+        ),
         label: label.to_owned(),
         expression: schedule.expression().to_owned(),
         zone: tz.name().to_owned(),

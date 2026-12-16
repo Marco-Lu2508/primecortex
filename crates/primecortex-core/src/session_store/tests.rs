@@ -2108,8 +2108,11 @@ mod migration_tests {
         // The raw stored bytes contain no fragment of the payload.
         let raw = raw_message_bytes(&store, s.id, 0);
         let raw_text = String::from_utf8_lossy(&raw);
+        // SAFETY-UTF8: the `MEDIA_PAYLOAD` constant is ASCII-only.
+        #[allow(clippy::string_slice)]
+        let fragment = &MEDIA_PAYLOAD[..32];
         assert!(
-            !raw_text.contains(&MEDIA_PAYLOAD[..32]),
+            !raw_text.contains(fragment),
             "stored bytes must not contain the media payload fragment"
         );
         assert!(raw_text.contains("media stripped"));

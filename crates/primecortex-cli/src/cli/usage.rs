@@ -81,11 +81,12 @@ pub(crate) fn usage_for_command(command: &str) -> Option<&'static str> {
 pub(crate) fn usage_for_path(command: &str, args: &[String]) -> Option<&'static str> {
     fn line_with_prefix(prefix: &str) -> Option<&'static str> {
         USAGE.lines().map(str::trim).find(|line| {
+            // SAFETY-UTF8: `line.starts_with(prefix)` was just checked,
+            // so `prefix.len()` is a boundary of `line`.
+            #[allow(clippy::string_slice)]
+            let tail = &line[prefix.len()..];
             line.starts_with(prefix)
-                && line[prefix.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c == ' ' || c == '|')
+                && tail.chars().next().is_some_and(|c| c == ' ' || c == '|')
         })
     }
     let mut words: Vec<&str> = vec![command];

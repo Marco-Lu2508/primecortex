@@ -75,6 +75,9 @@ fn flag_literals(src: &str) -> BTreeSet<String> {
                 end += 1;
             }
             if end > start && end < bytes.len() && (bytes[end] == b'"' || bytes[end] == b'=') {
+                // SAFETY-UTF8: `start`/`end` delimit an ASCII-only run
+                // (`[a-z0-9-]`) in `src` (byte scan above).
+                #[allow(clippy::string_slice)]
                 out.insert(src[start..end].to_owned());
             }
             i = end.max(i + 1);
@@ -218,10 +221,21 @@ fn dispatcher_literals() -> BTreeSet<String> {
         };
         let mut rest = pattern;
         while let Some(start) = rest.find('"') {
+            // SAFETY-UTF8: `start + 1` crosses the ASCII `"` found by `find`.
+            #[allow(clippy::string_slice)]
             let after = &rest[start + 1..];
             let Some(end) = after.find('"') else { break };
-            out.insert(after[..end].to_owned());
-            rest = &after[end + 1..];
+            // SAFETY-UTF8: `end` is the byte index of `"` in `after`.
+            #[allow(clippy::string_slice)]
+            let quoted = &after[..end];
+            out.insert(quoted.to_owned());
+            // SAFETY-UTF8: `end + 1` crosses that ASCII `"`.
+            rest = {
+                #[allow(clippy::string_slice)]
+                {
+                    &after[end + 1..]
+                }
+            };
         }
     }
     out

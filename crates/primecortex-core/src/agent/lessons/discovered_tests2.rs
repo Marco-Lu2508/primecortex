@@ -149,9 +149,12 @@ fn web_lessons_append_at_observation_time_once_with_attribution() {
     assert!(rendered.contains("Lessons for this page"), "{rendered}");
     assert!(rendered.contains(LESSON), "{rendered}");
     if let Some(idx) = rendered.find("lessons_for_this_page") {
+        // SAFETY-UTF8: `idx` is a boundary in `rendered` per `find`.
+        #[allow(clippy::string_slice)]
+        let excerpt_src = &rendered[idx..];
         eprintln!(
             "WEB_OBSERVATION_EXCERPT: {}",
-            rendered[idx..].chars().take(320).collect::<String>()
+            excerpt_src.chars().take(320).collect::<String>()
         );
     }
     assert_eq!(

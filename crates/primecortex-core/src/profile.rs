@@ -526,7 +526,11 @@ fn extract_profile_json(stripped: &str) -> Option<serde_json::Value> {
     if close <= open {
         return None;
     }
-    serde_json::from_str::<serde_json::Value>(&stripped[open..=close]).ok()
+    // SAFETY-UTF8: `open`/`close` are byte indices of ASCII brackets
+    // in `stripped` per `find`/`rfind`; inclusive end crosses `close`.
+    #[allow(clippy::string_slice)]
+    let json_slice = &stripped[open..=close];
+    serde_json::from_str::<serde_json::Value>(json_slice).ok()
 }
 
 /// Remove a surrounding markdown code fence if present.
@@ -534,6 +538,8 @@ fn strip_code_fence(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
         // Drop the optional language tag on the first line.
+        // SAFETY-UTF8: `nl + 1` crosses the ASCII `\n` found by `find`.
+        #[allow(clippy::string_slice)]
         let body = match rest.find('\n') {
             Some(nl) => &rest[nl + 1..],
             None => rest,
@@ -1530,7 +1536,7 @@ mod tests {
                 .system
                 .starts_with("You are PrimeCortex, an autonomous, tool-using assistant."),
             "universal-rho0 opening: {}",
-            &first.system[..60]
+            primecortex_types::text::truncate_bytes(&first.system, 60)
         );
         assert!(
             first.system.contains(

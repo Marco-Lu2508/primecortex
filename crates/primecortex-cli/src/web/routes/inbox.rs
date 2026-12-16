@@ -196,7 +196,18 @@ mod tests {
         assert!(
             stem.ends_with("word"),
             "preview must end at a word boundary, stem tail: {:?}",
-            &stem[stem.len().saturating_sub(12)..]
+            // SAFETY-UTF8: `stem` is ASCII-built in this test (or cut
+            // via char-aware path); floor the tail index to a boundary.
+            primecortex_types::text::truncate_bytes(
+                {
+                    #[allow(clippy::string_slice)]
+                    &stem[primecortex_types::text::floor_char_boundary(
+                        stem,
+                        stem.len().saturating_sub(12),
+                    )..]
+                },
+                12
+            )
         );
     }
 }

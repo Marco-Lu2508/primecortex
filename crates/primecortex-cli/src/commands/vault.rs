@@ -40,7 +40,9 @@ pub(crate) fn cmd_vault(args: &[String]) -> anyhow::Result<()> {
             for c in vcs.log(20) {
                 println!(
                     "{} {} ({}) — {}",
-                    &c.sha[..12.min(c.sha.len())],
+                    // FIXED (T50): was `&c.sha[..12.min(len)]` (hex is
+                    // ASCII, but keep the cut boundary-safe).
+                    primecortex_types::text::truncate_bytes(&c.sha, 12),
                     c.author,
                     c.timestamp,
                     c.message
