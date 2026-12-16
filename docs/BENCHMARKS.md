@@ -1329,3 +1329,72 @@ measure; both are reported so the trade-off is auditable.
 The point index roughly doubles steady-state heap for
 inline-heavy tables (bulk B: 375→737 MB) — that is the
 RAM price of the point_get ratios above.
+
+### Open regressions fixed + index threshold (T1I review)
+
+Orchestrator quiet-host A/B (load1 1.51–3.30) confirmed the
+Full rows and point_get 20 B, but blocked on open: snapshot
+378.1 ms median (bimodal 85/~380) vs base 87.7 ms, replay
+1046.3 ms vs 709.5 ms (+47%, ranges disjoint). Phase
+profile (probe vs bench binary, both paths):
+
+- Snapshot open itself never rebuilt the index (deferred);
+  clean-process opens measure ~95 ms before and after.
+  The bimodal slow reps in the bench process track the
+  previous rep's untimed sanity get triggering the deferred
+  rebuild (~340 MB churn with 200 B inline clones), which
+  evicts the ~230 MB snapshot file from pagecache/arenas
+  for the next timed parse (reproduced 80/440/97 ms across
+  reps; base has no rebuild churn and stays ~88 ms).
+- Replay open paid per-frame plan clones (key + ≤512 B
+  value clones) plus 1M hash inserts on top of decode +
+  ordered inserts (probe 995–1073 ms vs base-class ~710).
+- Zero-ahead on open: no writes on existing-DB open (no
+  `ensure_zero_ahead` call sites in recovery/`Db::open`;
+  segment creation zero-writing is creation-time only).
+
+Fixes: full-replay loads now mark the index pending (like
+snapshot loads) and skip plan building entirely — replay
+pays decode + ordered inserts only; the index builds once
+on first `Db::read`. The mirror atomic is synced at
+catch-up/compaction state installs. Point entries now
+duplicate only values ≤ `POINT_INLINE_MAX_BYTES` (64 B);
+larger inline values store locators (threshold table
+below). Contention path: peer leaders zero windows ahead
+as they cross them, but a cached handle's mark lags peer
+appends, so its next commit re-zeroed a peer-zeroed window
+under the file lock (once per boundary per process —
+steady-state commits inside a window never extend);
+generation-start alignment raises the mark past peer
+appended logical ends (`prealloc::align_allocated`, unit
+test + alternating-handles crossing test).
+
+Threshold measurement (counting-allocator probe, C =
+index built; point_get = 50k random-get stream):
+
+| value size | before: live B/key (C) | after: live B/key (C) | point_get before (A seeded / C reopened) | point_get after (C) |
+|---|---|---|---|---|
+| 20 B | 320.0 | 320.0 (inline ≤64) | 628 / 604 ns | 522 ns |
+| 200 B | 343.4 | 308.4 (locator) | 689 (inline clones) / 2046 (locator via snapshot refs) | 1836 ns |
+| 2048 B | 203.9 | 203.9 (locator) | 4507 / 4183 ns | 4454 ns |
+| bulk 200 B (1M) | 737.4 at reopen (built in replay) | 375.3 at reopen (= base; deferred), 537.4 after first get | 957 (A) / 1110 (C) | 9856 ns at A* / 2238 (C) |
+
+\* A after includes the one-time deferred rebuild inside the
+first timed loop; bench point_get rows reopen seeded
+datasets (already locator path via snapshot refs before
+this change), and an interleaved bench gets check after
+the fix shows 200 B head/base 0.905 (was 0.95 in the
+orchestrator run) — no bench-protocol regression. Seeded-
+handle bulk gets do pay locator reads (1110→2238 ns at
+load ~5 in-probe) — that is the deliberate trade for
+−200 B/key of duplicated values.
+
+Interleaved open A/B after the fix (own run, 5 rounds,
+15/arm, load1 min/med/max 2.01/3.07/10.84 overall;
+open-chunk load med 3.33): snapshot head **88.8 ms**
+[75.3–108.6] vs base 88.9 ms [79.3–108.7] (**0.999×**, no
+slow mode in 15 samples); replay head **669.4 ms**
+[592.5–728.3] vs base 691.9 ms [651.8–803.8] (**0.968×**).
+Both within the +10% target. First-get rebuild cost after
+reopen: 200k entries ~26–35 ms, 1M entries ~382 ms
+(one-time, on first read).

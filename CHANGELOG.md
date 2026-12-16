@@ -21,6 +21,11 @@ apply and rebuilt lazily on first read after a snapshot
 load (snapshot-open no longer pays the ~500 ms/1M-entry
 build); frame apply also takes a collect bulk-build for
 ≥250k-op ascending put runs to fresh unobserved tables.
+Review fixes: replay-open defers the index build the same
+way (was +47%), snapshot-open bimodality from rebuild
+churn is gone, and the index duplicates only values
+≤64 B (larger inline values are locators; bulk index
+cost +362 → +162 B/key).
 Full 2 KB reaches 1.78× (was 1.05×); point_get, scan, bulk
 and Normal 20 KB targets are not all proven under the
 loaded measurement host — see the T1I section of
