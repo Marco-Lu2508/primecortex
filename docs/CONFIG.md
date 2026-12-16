@@ -280,3 +280,7 @@ and `env_facts_tokens` (env `PRIMECORTEX_ENV_FACTS_TOKENS`,
 default 1200) bound injected environment facts per turn.
 One-off results are refused by the durability gate
 (`one_off_result`). See `docs/LEARNING-SYSTEM.md` §15 (T56).
+`episodes = off|auto|on` (env `PRIMECORTEX_EPISODES`, default
+`auto`), `episodes_k` (default 3) and `episodes_tokens`
+(default 1500) are resolved flag > env > routing-config >
+harness.json like the other keys; see §15 (T57).

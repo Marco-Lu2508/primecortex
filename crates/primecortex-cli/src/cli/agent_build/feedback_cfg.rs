@@ -67,6 +67,97 @@ fn feedback_from_harness_json(data: &Path) -> Option<FeedbackReflectionMode> {
     feedback_from_harness_json_value(&value)
 }
 
+/// Episodes mode from a raw value (`--episodes`, env
+/// `PRIMECORTEX_EPISODES`, routing/harness `episodes` key).
+pub(crate) fn episodes_from_value(raw: Option<&str>) -> Option<primecortex_core::EpisodesMode> {
+    primecortex_core::EpisodesMode::parse(raw)
+}
+
+/// `episodes`/`episodes_k`/`episodes_tokens` keys from routing
+/// TOML text.
+pub(crate) fn episodes_from_config_text(
+    text: &str,
+) -> (
+    Option<primecortex_core::EpisodesMode>,
+    Option<usize>,
+    Option<usize>,
+) {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return (None, None, None);
+    };
+    let mode = episodes_from_value(value.get("episodes").and_then(|v| v.as_str()));
+    let k = value
+        .get("episodes_k")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| usize::try_from(n).ok());
+    let tokens = value
+        .get("episodes_tokens")
+        .and_then(|v| v.as_integer())
+        .and_then(|n| usize::try_from(n).ok());
+    (mode, k, tokens)
+}
+
+/// `episodes*` keys from a harness.json value.
+pub(crate) fn episodes_from_harness_json_value(
+    value: &serde_json::Value,
+) -> (
+    Option<primecortex_core::EpisodesMode>,
+    Option<usize>,
+    Option<usize>,
+) {
+    let mode = episodes_from_value(value.get("episodes").and_then(|v| v.as_str()));
+    let k = value
+        .get("episodes_k")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok());
+    let tokens = value
+        .get("episodes_tokens")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| usize::try_from(n).ok());
+    (mode, k, tokens)
+}
+
+/// Apply episodes resolution to `cfg` (flag > env > routing >
+/// harness > current). Clamps k 1..=10, tokens >= 64.
+pub(crate) fn apply_episodes_resolution(
+    cfg: &mut primecortex_core::AgentConfig,
+    flags: &Flags,
+    data: Option<&Path>,
+) {
+    let (r_mode, r_k, r_tok) = match routing_source(flags) {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => episodes_from_config_text(&text),
+            Err(_) => (None, None, None),
+        },
+        None => (None, None, None),
+    };
+    let (h_mode, h_k, h_tok) = match data {
+        Some(dir) => match std::fs::read_to_string(dir.join("harness.json")) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => episodes_from_harness_json_value(&v),
+                Err(_) => (None, None, None),
+            },
+            Err(_) => (None, None, None),
+        },
+        None => (None, None, None),
+    };
+    if let Some(m) = super::review_cfg::review_pick(
+        episodes_from_value(flags.agent.episodes.as_deref()),
+        episodes_from_value(env_nonempty("PRIMECORTEX_EPISODES").as_deref()),
+        r_mode,
+        h_mode,
+    ) {
+        cfg.episodes = m;
+    }
+    if let Some(k) = super::review_cfg::review_pick(flags.agent.episodes_k, None, r_k, h_k) {
+        cfg.episodes_k = k.clamp(1, 10);
+    }
+    if let Some(t) = super::review_cfg::review_pick(flags.agent.episodes_tokens, None, r_tok, h_tok)
+    {
+        cfg.episodes_tokens = t.max(64);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

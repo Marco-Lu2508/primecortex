@@ -134,6 +134,16 @@ pub fn record_session_verdict(
             followed: Vec::new(),
         });
     }
+    // T57: one compact episode per verdict-with-feedback
+    // (pure bookkeeping, no model call; judged outcome filled
+    // in later by the reflection reporting path).
+    {
+        let (epi_cwd, epi_msgs) = match sessions.load_by_str(session_id) {
+            Ok((sess, msgs)) => (sess.cwd.clone(), msgs),
+            Err(_) => (String::new(), Vec::new()),
+        };
+        let _ = super::episodes::capture_episode(memory, &epi_cwd, session_id, &verdict, &epi_msgs);
+    }
     let mut classified: Vec<(String, LessonOutcomeClass)> = Vec::new();
     let mut followed_flags: Vec<(String, bool)> = Vec::new();
     // T54: unknown outcome touches NO utility counters (the

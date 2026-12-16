@@ -50,6 +50,12 @@ pub(crate) struct AgentFlags {
     /// Feedback-reflection mode (`--feedback-reflection off|auto|on`);
     /// raw string, parsed by `FeedbackReflectionMode::parse`.
     pub(crate) feedback_reflection: Option<String>,
+    /// Episodes mode (`--episodes off|auto|on`, W6 T57).
+    pub(crate) episodes: Option<String>,
+    /// Retrieved episodes per turn (`--episodes-k N`).
+    pub(crate) episodes_k: Option<usize>,
+    /// Episode block token budget (`--episodes-tokens N`).
+    pub(crate) episodes_tokens: Option<usize>,
     /// `run --feedback "<text>"` (T53): caller-supplied external
     /// feedback for the previous answer in a continued session.
     pub(crate) feedback: Option<String>,

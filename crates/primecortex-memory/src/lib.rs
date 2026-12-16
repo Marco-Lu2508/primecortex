@@ -7,6 +7,8 @@
 //! knowledge-graph foundation. Everything is local-first: one store file,
 //! no server, no network.
 
+pub mod episode_ops;
+pub mod episodes;
 pub mod expel;
 pub mod fingerprint;
 pub mod graph;
@@ -38,6 +40,7 @@ pub use expel::{
     INSIGHT_START_COUNT, InsightOp, apply_insight_op, extract_insight_from_pair, pool_add,
 };
 
+pub use episodes::{EPISODE_RETENTION_DEFAULT, Episode, EpisodeOutcome};
 pub use fingerprint::{
     fingerprint_hash16, fingerprint_scope_matches, is_fingerprint_scope, title_tokens,
     url_path_pattern, web_path_hash, web_path_probe, web_scope, web_title_hash, workspace_scope,

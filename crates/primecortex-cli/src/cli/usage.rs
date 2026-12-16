@@ -124,7 +124,7 @@ pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   setup|onboard [--data-dir DIR]                 (guided 4-step setup wizard: provider, GitHub, MCP presets, theme)\n\
   github status|connect [PAT]|disconnect         (connect GitHub token + Official Remote GitHub MCP)\n\
   mcp list|catalog|install|add|remove|tools|serve|resources <server> [uri] (manage MCP servers in <data-dir>/mcp.toml or expose built-ins over stdio)\n\
-  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|list|link <from-id> <relation> <to-id>|unlink <from-id> <relation> <to-id>|edges <id>|embed|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
+  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|episodes [--json] [--limit N]|list|link <from-id> <relation> <to-id>|unlink <from-id> <relation> <to-id>|edges <id>|embed|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   learning report [--data-dir DIR] [--json]   (holdout arms + report/decision + injection stats from the stores; read-only)\n\
   learning verdict --session <id> (--passed|--failed|--outcome unknown) [--steps N] [--feedback TEXT|--feedback-file PATH] [--needs-reflection] [--feedback-reflection off|auto|on] [--data-dir DIR]   (record an external outcome + feedback; attributes it and reflects once — second call is a no-op)\n\

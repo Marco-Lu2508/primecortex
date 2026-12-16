@@ -78,6 +78,7 @@ pub mod learning;
 pub(crate) mod learning_feedback;
 pub mod mcp;
 pub mod memory;
+pub mod memory_episodes;
 pub mod memory_lessons;
 #[cfg(test)]
 mod memory_lessons_t44_tests;
