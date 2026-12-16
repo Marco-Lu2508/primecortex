@@ -4,6 +4,29 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Learning actually learns from discovered procedures (W5 T32):
+clean turns now mine one lesson per pattern — a failed call
+followed by a changed-argument success of the same tool/program,
+a verification that failed then passed, or a ≥6-call exploration
+compressed to its short final path — distilled to
+"When <trigger>, <action>" form (reflector draft on live arms,
+deterministic template on fake/offline) behind hard guards (no
+secrets, no answer values, no absolute temp paths, no ports).
+Lessons are scoped by turn-start structure fingerprints
+(workspace: sorted top-level names + executable names, cwd
+excluded; web: path pattern + title tokens, port excluded) so
+instance 1's lesson serves instance 2 in a different temp dir on
+a different port, and never on a structure mismatch.
+`memory.add` (kind=lesson) writes into the turn's attached
+learning store and is eager under Smart. Store anti-junk:
+normalized-text+scope dedupe and a 50-per-scope cap. The bench
+learning counter is fixed (`.cdb` path rule, all scopes,
+`lessons+/reflections+/playbook+` deltas) — earlier `lessons+0`
+rows and learning-track deltas were a counting bug / noise (see
+`docs/BENCHMARKS.md`). Offline two-instance injection proof in
+`primecortex-eval/tests/harness_bench_learning.rs`; details in
+`docs/LEARNING-SYSTEM.md` §11.
+
 Batch output order restored (CLI-34 follow-up): `primecortex batch`
 again writes JSONL records in input order — a record is streamed
 as soon as it and all earlier-index records have completed, with

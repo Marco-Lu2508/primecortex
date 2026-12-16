@@ -93,6 +93,20 @@ instance 1 is injected into instance 2's request under persist and
 absent under fresh); live numbers need the orchestrator's live
 passes — none are claimed here.
 
+**Counting correction (T32):** the `lessons+<n>` stamps in the
+2026-12-15/16 live passes (`fcb3610`, `16218c7`) were a counting
+bug, not evidence: the counter stat'ed `<data_dir>/memory.db`
+(which never exists — the store lives at `memory.db.cdb`) and
+counted only the global scope, so it reported `lessons+0` even
+had lessons been written. Those passes' persist-vs-fresh step
+deltas (−8.9 % at p = 0.26; the `16218c7` passes) are therefore
+noise-level readings of a track whose write path also never
+fired for these task types (no verification evidence → no
+reflection → no lesson). Treat all pre-T32 learning-track deltas
+as unmeasured. The counter now reads the `.cdb` stores, counts
+lessons in all scopes, and stamps
+`lessons+<n>; reflections+<n>; playbook+<n>` deltas per row.
+
 ## Results
 
 Stand: 2026-12-10. Machine: shared Linux host (do not treat these as

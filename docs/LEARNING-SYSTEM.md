@@ -773,3 +773,112 @@ improves task outcomes is exactly what the powered proof run
 (240 pairs, within the 50 USD budget) must decide — that run is
 T18's guarded procedure, executed by the orchestrator, not by
 this change.
+
+## 11. Discovered procedures + structure fingerprints (T32)
+
+The verified-evidence chain (C1) still gates *verified* lessons,
+but browser-navigation and CLI-discovery turns carry no
+verification evidence, so they taught nothing: no reflection, no
+lesson, no p50 — the chain could not start. T32 adds a second,
+independent write path for exactly those turns
+(`agent/lessons/discovered.rs`, run from
+`run_learning_after_turn` whenever lessons may be written).
+
+**Trigger — "discovered procedure".** In a turn that finished
+cleanly (no cancel/steps-exhausted/loop-guard/quiet stop),
+mechanical detection over the turn slice finds at most one
+lesson per pattern:
+
+- **(a) failed → changed retry:** a call failed (error result,
+  non-zero exit envelope, or usage/required-flag output) and
+  the same tool/program then succeeded with different
+  arguments;
+- **(b) verification fail → pass:** an allowlisted verification
+  call (`reflect::is_verification_call`) failed and the same
+  check identity later passed;
+- **(c) long exploration, short path:** ≥6 resulted tool calls
+  before a non-empty final answer; the lesson is the compressed
+  tail chain of successful tool names, never the answer.
+
+Distillation is one reflector call (≤400 tokens) when a real
+provider is configured (never a `fake`-slug provider — the
+deterministic template serves instead, and is the fallback on
+any provider/parse failure). Form is "When <trigger>, <action>".
+Every draft passes `discovered_guard` before the store sees it:
+
+- **secrets refuse the lesson** (credential markers or a long
+  mixed alphanumeric token);
+- absolute paths reduce to the file name and the turn cwd is
+  stripped; URLs collapse to their path pattern (host/port
+  dropped, id segments → `{n}`); bare `host:port` loses the port;
+- **task answer values are stripped** — numbers/prices, quoted
+  strings, code-like tokens and mid-sentence capitalized names
+  from the final answer become `<value>`;
+- then the store's specificity gate applies as usual.
+
+Success shapes are built from structure only (program basename,
+long flags, a bare alphabetic subcommand word; argument *keys*
+for non-shell tools) — interpreter code such as
+`python3 -c "…"` never enters a lesson (regression-pinned).
+
+**Scope — structure fingerprint, not cwd/origin**
+(`primecortex-memory::fingerprint`). Computed at turn start,
+before tools can pollute the listing, and carried through the
+turn (`TurnStructure`):
+
+- workspace: `fpws:<h16>` — SHA-256 (16 hex) over the sorted
+  top-level entry names plus sorted top-level executable-file
+  names; the cwd itself is excluded;
+- web: `fpweb:<h16(path)>:<h16(title)>` — path pattern (scheme,
+  host, port excluded; digit/long-hex segments → `{n}`) and
+  sorted title tokens. Turn start cannot know the title, so the
+  turn-start probe is path-only (`fpweb:<h16(path)>`) and
+  matches on the path component; a full probe must match both.
+
+Retrieval (`lessons_for_fingerprint`, queried at turn start
+alongside prompt paths) serves a lesson from instance 1 in
+instance 2's different temp dir / different port when the
+structure matches, and never on a fingerprint mismatch
+(LEARN-2 staleness stays meaningful: mismatch = not served).
+Fingerprint-scoped lessons are exempt from the probation
+coin-flip — the exact-structure match is their relevance gate,
+and fresh sessions would otherwise withhold half at random;
+attribution and quarantine still apply after injection.
+Provenance is `sub_trajectory` (the in-turn fail→success segment
+is the evidence; `verified_outcome` stays `false`).
+
+**Agentic path.** `memory.add` with `kind=lesson` now also
+writes the injectable lesson record into the same store the
+turn attached (agent-reported provenance, guarded, optional
+`trigger`/`scope_glob`, fingerprint scope by default); on the
+bench runner the core memory tools are registered on the
+data-dir store when a learning data dir is attached. `memory.add`
+is already eager under Smart (`SMART_EAGER_TOOLS`), so it needs
+no `tool_search` detour there; Rich offers it upfront. The
+default system prompt carries one generic line advising saving
+a discovered non-obvious flag/navigation procedure this way.
+
+**Anti-junk.** The store dedupes new rows by normalized
+text + scope (returning the existing id) and caps lessons per
+scope at 50 (`MAX_LESSONS_PER_SCOPE`, inserts refused beyond
+it; replaces by id unaffected). Attribution is the existing
+three-valued rule: injected + followed + verified-failed loses
+weight and quarantines (agent-reported lessons included);
+unverified turns stay neutral.
+
+**Honest counter.** `harness_bench::learning` now opens the
+stores by the writer's path rule (`memory.db.cdb` /
+`sessions.db.cdb` on disk), counts lessons in **all scopes**
+plus reflections and playbook entries, and stamps
+`lessons+<n>; reflections+<n>; playbook+<n>` deltas per row.
+Earlier `lessons+0` rows were this bug (see
+`docs/BENCHMARKS.md` counting correction); the pre-T32
+learning-track deltas were noise.
+
+**Proof (offline).** `crates/primecortex-eval/tests/harness_bench_learning.rs`:
+a scripted `python3` fail→changed-retry turn writes exactly one
+lesson; instance 2's first request (different temp workspace,
+same seed structure, shared data dir) contains it in the
+`## Lessons (scoped)` block; a fresh-arm instance 2 does not.
+Live-model transfer (steps on instances 2..N) is *not* proven
+here — that remains the orchestrator's live acceptance run.
