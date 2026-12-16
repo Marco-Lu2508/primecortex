@@ -53,11 +53,17 @@ fn disc_bank() -> PathBuf {
         )
     };
     let prompt = "Create out.txt in the workspace containing the required word.\n";
+    let fmt_py = "import sys\n\
+                  if \"--compact\" not in sys.argv:\n    \
+                  print(\"usage: fmt.py --compact required\", file=sys.stderr)\n    \
+                  raise SystemExit(2)\n\
+                  open(\"out.txt\", \"w\").write(\"one\")\n";
     let mut files = Vec::new();
     for id in ["disc-1", "disc-2"] {
         files.push((format!("tasks/{id}/prompt.txt"), prompt));
         files.push((format!("tasks/{id}/seed/.keep"), ""));
         files.push((format!("tasks/{id}/seed/input.txt"), "seed-data"));
+        files.push((format!("tasks/{id}/seed/fmt.py"), fmt_py));
     }
     let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), *b)).collect();
     temp_bank(
@@ -71,9 +77,10 @@ fn disc_bank() -> PathBuf {
     )
 }
 
-/// Scripted discovery turn: `python3` fails (exit 1), the changed
-/// retry succeeds and writes out.txt, then a clean text finish.
-/// Records every request (debug form) like the plumbing rig.
+/// Scripted discovery turn: `python3 fmt.py` fails (usage), the
+/// `--compact` retry succeeds and writes out.txt, then a clean
+/// text finish. Records every request (debug form) like the
+/// plumbing rig.
 struct DiscoverProvider {
     seen: Arc<Mutex<Vec<String>>>,
     turn: Arc<AtomicUsize>,
@@ -104,7 +111,7 @@ impl Provider for DiscoverProvider {
                     id: "d1".to_owned(),
                     name: "shell.run".to_owned(),
                     arguments: serde_json::json!({
-                        "command": "python3 -c \"raise SystemExit(1)\""
+                        "command": "python3 fmt.py"
                     }),
                 })));
                 events.push(Ok(ProviderEvent::Done {
@@ -118,7 +125,7 @@ impl Provider for DiscoverProvider {
                     id: "d2".to_owned(),
                     name: "shell.run".to_owned(),
                     arguments: serde_json::json!({
-                        "command": "python3 -c \"open('out.txt','w').write('one')\""
+                        "command": "python3 fmt.py --compact"
                     }),
                 })));
                 events.push(Ok(ProviderEvent::Done {
