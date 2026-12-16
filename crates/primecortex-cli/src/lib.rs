@@ -945,21 +945,18 @@ fn migrate_schedule_json(db: &Db, path: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     if bytes.starts_with(b"SQLite format 3\0") {
-        eprintln!(
-            "schedule: legacy SQLite file {} not imported; bytes preserved at {} and a fresh cortexdb store started",
+        // E4: no SQLite importer exists. Fail closed like
+        // corrupt legacy input instead of silently discarding
+        // the schedule behind a fresh empty store: the backup
+        // copy above preserves the bytes and the original file
+        // stays in place for the operator to decide.
+        return Err(anyhow::anyhow!(
+            "schedule: legacy SQLite file {} is not imported (no SQLite importer); \
+             backup preserved at {}; refusing to start fresh over existing data — \
+             move the file aside to start an empty store",
             path.display(),
             backup.display()
-        );
-        write_schedule_marker(
-            db,
-            &ScheduleMarker {
-                source_header: "sqlite".to_owned(),
-                phase: "done".to_owned(),
-                counts: std::collections::BTreeMap::new(),
-            },
-        )?;
-        let _ = finish_schedule_rename(path, &backup);
-        return Ok(());
+        ));
     }
     let text = String::from_utf8(bytes.clone()).map_err(|e| {
         anyhow::anyhow!(
@@ -2536,6 +2533,22 @@ mod schedule_store_tests {
         // Idempotent second load.
         let store2 = FileJobStore::load(&path).expect("second load");
         assert_eq!(store2.list().expect("list").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schedule_sqlite_legacy_fails_closed_with_backup() {
+        // E4: a legacy SQLite schedule file fails closed naming
+        // the backup; original byte-identical in place.
+        let dir = temp_dir("sqlite-legacy");
+        let path = dir.join(SCHEDULE_FILE_NAME);
+        let legacy = b"SQLite format 3\0legacy-schedule";
+        std::fs::write(&path, legacy).expect("write legacy");
+        let err = open_schedule_db(&path).expect_err("sqlite legacy must fail closed");
+        assert!(err.to_string().contains("not imported"), "{err}");
+        let bak = PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
+        assert_eq!(std::fs::read(&bak).expect("bak"), legacy.to_vec());
+        assert_eq!(std::fs::read(&path).expect("legacy"), legacy.to_vec());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -290,10 +290,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sqlite_file_is_backed_up_and_starts_fresh() {
-        // Legacy SQLite bytes at the store path: open must back the
-        // file up to `<path>.pre-cortexdb.bak` and start fresh cleanly
-        // (never misread, never error).
+    fn legacy_sqlite_file_fails_closed_with_backup() {
+        // E4: legacy SQLite bytes at the store path fail closed:
+        // backup copy preserved, original left in place, error
+        // names the backup — never a silent fresh start over
+        // existing data. (Pre-T40-C this opened a fresh empty
+        // store and renamed the original away.)
         let dir = std::env::temp_dir().join(format!(
             "pc-session-legacy-{}-{}.db",
             std::process::id(),
@@ -301,21 +303,32 @@ mod tests {
         ));
         let legacy_bytes = b"SQLite format 3\0legacy-bytes-here";
         std::fs::write(&dir, legacy_bytes).expect("write legacy");
-        let store = SessionStore::open(&dir).expect("open fresh after backup");
-        assert!(
-            store
-                .find_by_wire_id("pc-legacy")
-                .expect("lookup")
-                .is_none(),
-            "legacy rows are not migrated into the pure-Rust store"
-        );
+        let err = match SessionStore::open(&dir) {
+            Ok(_) => panic!("sqlite legacy must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("not imported"), "{err}");
+        assert!(err.to_string().contains(".pre-cortexdb.bak"), "{err}");
         let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", dir.display()));
         assert!(bak.exists(), "legacy file backed up to {bak:?}");
         assert_eq!(
             std::fs::read(&bak).expect("read bak"),
             legacy_bytes.to_vec()
         );
-        // And the fresh store persists normally afterwards.
+        assert_eq!(
+            std::fs::read(&dir).expect("read legacy"),
+            legacy_bytes.to_vec(),
+            "original untouched on fail-closed"
+        );
+        // Retry fails closed again (no marker was written).
+        assert!(
+            SessionStore::open(&dir).is_err(),
+            "retry must fail closed too"
+        );
+        // Moving the file aside (the documented remedy) opens a
+        // fresh store that persists normally.
+        std::fs::remove_file(&dir).expect("move aside");
+        let store = SessionStore::open(&dir).expect("fresh open after moving aside");
         let s = session();
         store.save(&s, &[Message::user("hi")]).expect("save");
         assert_eq!(store.load(s.id).expect("load").1.len(), 1);
@@ -324,6 +337,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(format!("{}.cdb", dir.display()));
         }
         let _ = std::fs::remove_file(&bak);
+        let _ = std::fs::remove_file(format!("{}.pre-cortexdb.bak.1", dir.display()));
     }
 }
 
@@ -1297,30 +1311,40 @@ mod persistence_repair_tests {
         let store = SessionStore::open(&dir).expect("reopen");
         assert_eq!(store.load(s.id).expect("load").1.len(), 1);
         drop(store);
-        // A legacy SQLite file at the path is preserved byte-identical
-        // at `<path>.pre-cortexdb.bak`, the original name is freed,
-        // and the fresh store starts cleanly.
+        // A legacy SQLite file at the path fails closed (E4):
+        // preserved byte-identical at `<path>.pre-cortexdb.bak`
+        // AND left in place; no silent fresh start over it.
+        // Moving it aside (the documented operator remedy) then
+        // yields a clean fresh store.
         let legacy = std::env::temp_dir().join(format!(
             "pc-schema-legacy-{}-{}.db",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
         let legacy_cdb = std::path::PathBuf::from(format!("{}.cdb", legacy.display()));
-        let legacy_id = uuid::Uuid::new_v4();
         let legacy_bytes = b"SQLite format 3\0legacy";
         std::fs::write(&legacy, legacy_bytes).expect("write legacy");
-        let store = SessionStore::open(&legacy).expect("migrating open");
+        let err = match SessionStore::open(&legacy) {
+            Ok(_) => panic!("sqlite legacy must fail closed"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("not imported"),
+            "error names the refusal: {err}"
+        );
         let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", legacy.display()));
         assert!(bak.exists(), "legacy sqlite backed up");
         assert_eq!(
             std::fs::read(&bak).expect("read bak"),
             legacy_bytes.to_vec()
         );
-        assert!(!legacy.exists(), "legacy path freed after backup rename");
-        assert!(matches!(
-            store.load(legacy_id),
-            Err(PrimeCortexError::NotFound(_))
-        ));
+        assert_eq!(
+            std::fs::read(&legacy).expect("read legacy"),
+            legacy_bytes.to_vec(),
+            "original left in place on fail-closed"
+        );
+        std::fs::remove_file(&legacy).expect("move legacy aside");
+        let store = SessionStore::open(&legacy).expect("fresh open after moving aside");
         let s2 = repair_session();
         store
             .save(&s2, &[Message::user("hi")])
