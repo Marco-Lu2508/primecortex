@@ -273,6 +273,8 @@ pub use guards::{
 };
 use learning::*;
 pub(crate) use lessons::discovered_guard::guard_discovered_text;
+pub use lessons::episodes::{capture_episode, retrieve_episodes, store_episode};
+pub use lessons::episodes_config::EpisodesMode;
 pub use lessons::fact_durability::{DurabilityVerdict, gate_fact_durability};
 pub use lessons::feedback_config::FeedbackReflectionMode;
 pub use lessons::feedback_store::apply_feedback_reflection;
@@ -297,6 +299,7 @@ pub use observer::{
 };
 use outcome::*;
 pub use outcome::{SharedTurnObserver, TurnOutcome};
+pub use primecortex_memory::{Episode, EpisodeOutcome};
 pub use runaway::{
     DEFAULT_MAX_OUTPUT_TOKENS, DEGENERATE_CHAR_RUN, DEGENERATE_CORRECTIVE_NOTE,
     DEGENERATE_LINE_REPEATS, DEGENERATE_LINE_WINDOW, DEGENERATE_WHITESPACE_RUN,

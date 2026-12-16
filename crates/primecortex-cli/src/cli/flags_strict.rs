@@ -34,6 +34,9 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "review",
     "feedback",
     "feedback-reflection",
+    "episodes",
+    "episodes-k",
+    "episodes-tokens",
     "feedback-file",
     "review-rounds",
     "delegation-depth",
@@ -134,6 +137,8 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
             "--at"
             | "--limit"
             | "--steps"
+            | "--episodes-k"
+            | "--episodes-tokens"
             | "--max-concurrent"
             | "--self-refine"
             | "--review-rounds"

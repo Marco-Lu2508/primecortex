@@ -130,6 +130,7 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
     &["memory", "insight", "downvote"],
     &["memory", "insight", "edit"],
     &["memory", "insight", "upvote"],
+    &["memory", "episodes"],
     &["memory", "lessons"],
     &["memory", "link"],
     &["memory", "list"],

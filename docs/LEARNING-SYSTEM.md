@@ -1370,3 +1370,19 @@ Capacity: ≤5 facts per passed reflection (`feedback_max_facts`),
 ranked by relevance × confidence × recency. The reflection
 prompt now requires FACT/CORRECTION to transfer to other
 future requests and names one good and one bad pattern.
+
+### Episodic exemplars (T57)
+
+Every verdict with feedback also stores one compact episode
+(no model call): first user message (feedback prefix stripped,
+600 chars), final attempt (600), outcome + judged outcome,
+feedback (1200, often holding the corrected solution), session
+id, timestamp, workspace fingerprint — in a dedicated
+`episodes` table, idempotent per session. At turn setup the
+top-k (default 3) most similar episodes inject after the facts
+block under "Similar earlier requests in this environment, with
+their outcome and feedback:" (~1500-token budget): BM25-lite
+over request + feedback, plus a small recency term, corrected
+(failed) episodes winning ties; the current session is always
+excluded. Retention is 500 per scope, evicting oldest passed
+first. Inspect with `primecortex memory episodes`.

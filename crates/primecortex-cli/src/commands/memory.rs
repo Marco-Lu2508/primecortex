@@ -109,6 +109,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             println!("stored {id} ({})", kind_label(kind));
             Ok(())
         }
+        "episodes" => super::memory_episodes::run_episodes(&store, &flags),
         "lessons" => {
             // T35 item 6: list the lessons TABLE (all scopes)
             // with insights/lesson-kind entries in their own
@@ -326,7 +327,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown memory subcommand: {other}\nusage: primecortex memory recall \"<query>\" [--limit N] [--vector]|add [--kind …] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|list|embed|link <from> <relation> <to>|unlink <from> <relation> <to>|edges <id>"
+                "unknown memory subcommand: {other}\nusage: primecortex memory recall \"<query>\" [--limit N] [--vector]|add [--kind …] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|episodes [--json] [--limit N]|list|embed|link <from> <relation> <to>|unlink <from> <relation> <to>|edges <id>"
             );
             std::process::exit(2);
         }

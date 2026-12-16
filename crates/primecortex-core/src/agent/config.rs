@@ -197,6 +197,14 @@ pub struct AgentConfig {
     /// `--feedback-reflection`, env `PRIMECORTEX_FEEDBACK_REFLECTION`,
     /// routing-config/harness.json `feedback_reflection`.
     pub feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode,
+    /// Episodic exemplars (W6 T57): `off|auto|on`, default
+    /// `auto` (inject when episodes exist). CLI/env/config
+    /// layers mirror `feedback_reflection`.
+    pub episodes: super::lessons::episodes_config::EpisodesMode,
+    /// Retrieved episodes per turn (default 3, clamped 1..=10).
+    pub episodes_k: usize,
+    /// Episode block token budget (default 1500, min 64).
+    pub episodes_tokens: usize,
     /// Run post-turn learning (reflection/profile/ExpeL) in a spawned
     /// task instead of inline: the user never waits for the Reviewer.
     /// Default `false` (synchronous, deterministic — tests and fake
@@ -369,6 +377,9 @@ Extended tools, trust boundaries & steering:
             review: super::critic::ReviewMode::Auto,
             review_rounds: 1,
             feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode::Auto,
+            episodes: super::lessons::episodes_config::EpisodesMode::Auto,
+            episodes_k: 3,
+            episodes_tokens: 1500,
             reflect_async: false,
             reflector_reasoning_effort: String::new(),
             explicit_outcome_signal: None,
@@ -455,6 +466,12 @@ pub struct ConfigHashInputs {
     pub review_rounds: usize,
     /// Feedback-reflection mode (see `AgentConfig::feedback_reflection`).
     pub feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode,
+    /// Episodes mode + knobs (see `AgentConfig::episodes`).
+    pub episodes: super::lessons::episodes_config::EpisodesMode,
+    /// Retrieved episodes per turn.
+    pub episodes_k: usize,
+    /// Episode block token budget.
+    pub episodes_tokens: usize,
 }
 
 /// Canonical config hash (Opus Runde 3): SHA-256 (hex, via the
@@ -495,6 +512,9 @@ pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
         "review": inputs.review.as_str(),
         "review_rounds": inputs.review_rounds,
         "feedback_reflection": inputs.feedback_reflection.as_str(),
+        "episodes": inputs.episodes.as_str(),
+        "episodes_k": inputs.episodes_k,
+        "episodes_tokens": inputs.episodes_tokens,
     });
     // serde_json without `preserve_order` sorts object keys (BTreeMap),
     // so this serialization is canonical across processes.
@@ -568,6 +588,9 @@ impl AgentConfig {
             review: self.review,
             review_rounds: self.review_rounds,
             feedback_reflection: self.feedback_reflection,
+            episodes: self.episodes,
+            episodes_k: self.episodes_k,
+            episodes_tokens: self.episodes_tokens,
         })
     }
 }

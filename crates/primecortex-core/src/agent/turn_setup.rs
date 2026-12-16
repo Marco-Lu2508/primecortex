@@ -435,6 +435,23 @@ impl Agent {
                 candidates.push(InjectionCandidate::store_row("envfact", item_id, chars));
             }
         }
+        // T57 episodes after env facts (current session excluded).
+        let episodes_start = candidates.len();
+        let mut episode_entries: Vec<primecortex_memory::Episode> = Vec::new();
+        if let Some(store) = &self.cfg.profile_store
+            && let Ok(guard) = store.lock()
+        {
+            episode_entries = crate::agent::lessons::episodes::collect_and_push_episodes(
+                &mut candidates,
+                &guard,
+                &ctx.cwd,
+                &user_text,
+                &ctx.session_id,
+                self.cfg.episodes,
+                self.cfg.episodes_k,
+                self.cfg.episodes_tokens,
+            );
+        }
         // Harness prompt notes share the playbook block's budget
         // slot (they are operator/harness-authored rules, rendered
         // in the user suffix like every dynamic block) and rank
@@ -603,6 +620,11 @@ impl Agent {
                     state_recall_start + state_hit_entries.len(),
                 ),
             );
+            recall_block.push_str(&crate::agent::lessons::episodes::render_chosen_episodes(
+                &episode_entries,
+                flags,
+                episodes_start,
+            ));
             let session_chosen: Vec<_> = session_recall_snippets
                 .iter()
                 .enumerate()

@@ -77,6 +77,7 @@ pub(crate) fn attach_learning(
     // the data dir known) only fills what those layers left open.
     review_cfg::apply_review_resolution(cfg, flags, Some(data));
     feedback_cfg::apply_feedback_resolution(cfg, flags, Some(data));
+    feedback_cfg::apply_episodes_resolution(cfg, flags, Some(data));
     // Lesson store mode + frozen costly p50 (Opus Runde 3): parsed
     // BEFORE the learning opt-out so an explicit arm still lands in
     // the config (and its hash) when learning is off — with no
@@ -516,6 +517,7 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     cfg.max_output_tokens = output_cap::max_output_tokens_for_flags(flags);
     review_cfg::apply_review_resolution(&mut cfg, flags, None);
     feedback_cfg::apply_feedback_resolution(&mut cfg, flags, None);
+    feedback_cfg::apply_episodes_resolution(&mut cfg, flags, None);
     // A10/D1 (T40-A): documented budget defaults next to the T33
     // output cap (idempotent — `agent_config_for` already filled
     // them; explicit caller caps from anywhere upstream survive).

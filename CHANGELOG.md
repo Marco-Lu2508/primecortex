@@ -4,6 +4,16 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Episodic exemplars (W6 T57).** Every verdict with feedback
+  stores one compact episode (request, attempt, outcome,
+  feedback verbatim) in a workspace-scoped keyspace; turn
+  setup injects the top-3 most similar earlier episodes
+  (BM25 + recency, corrected episodes preferred, current
+  session excluded) in ~1500 tokens after the facts block.
+  Retention 500/scope (oldest passed evicted first). New
+  `memory episodes` CLI and `episodes` / `episodes_k` /
+  `episodes_tokens` config. See `docs/LEARNING-SYSTEM.md` §15.
+
 - **Facts that transfer (W6 T56).** A generic durability gate
   refuses one-off result facts/corrections (`one_off_result`
   ledger reason; mixed texts keep only the reusable clause),
