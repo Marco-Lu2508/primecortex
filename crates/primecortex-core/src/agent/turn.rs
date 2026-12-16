@@ -846,7 +846,7 @@ impl Agent {
                         signal: (turn_tool_error, user_correction),
                         recovered: (loop_guard_nudged, recovered_tool_error),
                         attribution: (&injected_memory_ids, &active_playbook_ids),
-                        lessons: (&lesson_state, &lesson_call_log),
+                        lessons: (&lesson_state, &lesson_call_log, &structure),
                         stall: (stall_would_nudge, stall_would_abort),
                         runaway: &mut rstate.runaway,
                     })

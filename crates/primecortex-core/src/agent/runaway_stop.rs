@@ -32,8 +32,12 @@ pub(super) struct RunawayArgs<'a> {
     pub(super) recovered: (bool, bool),
     /// (injected ids, playbook ids)
     pub(super) attribution: (&'a [String], &'a [String]),
-    /// (lesson state, lesson call log)
-    pub(super) lessons: (&'a LessonTurnState, &'a [String]),
+    /// (lesson state, lesson call log, turn structure)
+    pub(super) lessons: (
+        &'a LessonTurnState,
+        &'a [String],
+        &'a crate::agent::lessons::discovered::TurnStructure,
+    ),
     /// (stall_would_nudge, stall_would_abort)
     pub(super) stall: (bool, bool),
     /// Live telemetry (recoveries increment through this).
@@ -59,7 +63,7 @@ impl Agent {
             signal: (turn_tool_error, user_correction),
             recovered: (loop_guard_nudged, recovered),
             attribution: (injected_ids, playbook_ids),
-            lessons: (lesson_state, lesson_log),
+            lessons: (lesson_state, lesson_log, structure),
             stall: (stall_would_nudge, stall_would_abort),
             runaway,
         } = args;
@@ -82,6 +86,7 @@ impl Agent {
                     playbook_ids,
                     lesson_state,
                     lesson_log,
+                    structure,
                     stall_would_nudge,
                     stall_would_abort,
                     runaway,
@@ -141,6 +146,7 @@ impl Agent {
                 playbook_ids,
                 lesson_state,
                 lesson_log,
+                structure,
                 stall_would_nudge,
                 stall_would_abort,
                 runaway,
@@ -170,6 +176,7 @@ impl Agent {
         playbook_ids: &[String],
         lesson_state: &LessonTurnState,
         lesson_log: &[String],
+        structure: &crate::agent::lessons::discovered::TurnStructure,
         stall_would_nudge: bool,
         stall_would_abort: bool,
         runaway: &RunawayTelemetry,
@@ -198,6 +205,7 @@ impl Agent {
             playbook_ids,
             &lesson_state.rendered,
             lesson_log,
+            structure,
         )
         .await;
         TurnOutcome {
