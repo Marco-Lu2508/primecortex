@@ -38,6 +38,24 @@ pub(crate) async fn current_wait_digest(sess: &mut BrowserSession) -> serde_json
         .unwrap_or_else(|| cap_digest(serde_json::json!({})))
 }
 
+/// Keys recognised by `browser.wait` and by a `wait_for` action in
+/// `browser.run` (`type`/`session` ride along on the action/tool
+/// envelopes; `ms` is the legacy timeout alias).
+pub(crate) const WAIT_ALLOWED_KEYS: &[&str] = &[
+    "session",
+    "text",
+    "selector",
+    "url_contains",
+    "url_changed",
+    "network_idle",
+    "change",
+    "stable_ms",
+    "ignore_selector",
+    "timeout_ms",
+    "ms",
+    "type",
+];
+
 /// Clamp a requested stability window (default 300 ms, max 5000).
 /// An explicit `0` means "any first difference wins" and is kept.
 #[must_use]

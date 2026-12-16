@@ -162,6 +162,8 @@ pub(crate) use session::{fake_shared_lock, plant_fake_session, plant_fake_shared
 pub use session::{fake_shared_lock_for_tests, plant_fake_browser_for_tests};
 
 #[cfg(test)]
+mod argkeys_tests;
+#[cfg(test)]
 mod close_tests;
 #[cfg(test)]
 mod conn_flag_tests;
