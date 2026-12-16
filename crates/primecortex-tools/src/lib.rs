@@ -67,16 +67,16 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
-    BrowserOpenProfileTool, BrowserOpenTool, BrowserScreenshotTool, BrowserSnapshotTool,
-    CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
-    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, FsDeleteTool, FsMoveTool,
-    GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool,
-    ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
-    RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool,
-    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool,
-    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
-    WebSearchTool, WriteFileTool, register_codemode_tools, register_codemode_tools_with_gate,
-    voice_status,
+    BrowserOpenProfileTool, BrowserOpenTool, BrowserRunTool, BrowserScreenshotTool,
+    BrowserSnapshotTool, BrowserWaitTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool,
+    ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool,
+    FsDeleteTool, FsMoveTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool,
+    ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
+    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
+    ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
+    ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
+    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
+    register_codemode_tools_with_gate, voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -165,6 +165,8 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserScreenshotTool));
     registry.register(std::sync::Arc::new(BrowserEvalTool));
     registry.register(std::sync::Arc::new(BrowserCloseTool));
+    registry.register(std::sync::Arc::new(BrowserRunTool));
+    registry.register(std::sync::Arc::new(BrowserWaitTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
     // Pure-Rust Media Suite (all zero-leak deferred behind tool_search = 0 Turn-1 tokens).
@@ -208,6 +210,45 @@ pub const SMART_EAGER_TOOLS: &[&str] = &[
     "session.search",
     "tool_search",
 ];
+
+/// Browser-family tools the Smart profile pre-activates for a turn
+/// whose user text contains an `http(s)://` URL (W5 T31): the
+/// model can call them from the first request instead of spending
+/// one step on `tool_search`. `browser.eval`/`browser.open_profile`
+/// stay deferred (rare, approval-gated escapes a URL turn does not
+/// imply). Measured schema cost is documented in
+/// `docs/BROWSER.md` / `docs/TOOL-AUDIT.md`.
+pub const SMART_BROWSER_PREFETCH_TOOLS: &[&str] = &[
+    "browser.open",
+    "browser.run",
+    "browser.wait",
+    "browser.snapshot",
+    "browser.cua",
+    "browser.screenshot",
+    "browser.close",
+    "browser.fetch",
+];
+
+/// Whether `text` contains an `http://` or `https://` URL
+/// (case-insensitive scheme check; no parsing, no network).
+#[must_use]
+pub fn text_contains_http_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http://") || lower.contains("https://")
+}
+
+/// Smart prefetch: when `text` contains a URL, activate
+/// [`SMART_BROWSER_PREFETCH_TOOLS`] in `store` so the browser
+/// family is advertised from the turn's first request. Returns
+/// true when prefetch fired. A turn without a URL activates
+/// nothing (browser schemas stay zero-leak deferred).
+pub fn smart_prefetch_browser_if_url(text: &str, store: &DeferredStore) -> bool {
+    if !text_contains_http_url(text) {
+        return false;
+    }
+    let _ = store.activate_names(SMART_BROWSER_PREFETCH_TOOLS);
+    true
+}
 
 /// Build a zero-leak smart-deferred registry from `base`: only
 /// [`SMART_EAGER_TOOLS`] stay upfront; every other tool is wrapped in
@@ -472,7 +513,7 @@ mod tests {
         // Opus 1.7 audit guard (docs/TOOL-AUDIT.md): the registry is a
         // HashMap keyed by name, so a duplicate registration would
         // silently shadow the earlier tool instead of failing. Pin the
-        // audited surface: 51 unique built-in names at audit time.
+        // audited surface: 53 unique built-in names at audit time.
         // Adding or removing a built-in must update this count together
         // with docs/TOOL-AUDIT.md — and a removal additionally needs
         // eval evidence (masterplan STOP rule 1), never this test alone.
@@ -486,7 +527,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            51,
+            53,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -504,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_surface_is_the_consolidated_eight() {
+    fn browser_surface_is_the_consolidated_ten() {
         let reg = builtin_registry();
         let mut browser_names: Vec<String> = reg
             .definitions()
@@ -522,8 +563,10 @@ mod tests {
                 "browser.fetch",
                 "browser.open",
                 "browser.open_profile",
+                "browser.run",
                 "browser.screenshot",
                 "browser.snapshot",
+                "browser.wait",
             ]
         );
         // Dropped names are unknown tools now (folded into browser.cua /
@@ -577,6 +620,16 @@ mod tests {
         assert!(eval.requires_approval && eval.mutates, "eval: {eval:?}");
         let cua = def("browser.cua");
         assert!(cua.requires_approval && cua.mutates, "cua: {cua:?}");
+        let run = def("browser.run");
+        assert!(
+            run.requires_approval && run.mutates,
+            "run mirrors cua approval: {run:?}"
+        );
+        let wait = def("browser.wait");
+        assert!(
+            !wait.requires_approval && !wait.mutates,
+            "wait is pure polling: {wait:?}"
+        );
     }
 
     #[test]
@@ -717,6 +770,45 @@ mod tests {
         assert!(HarnessProfile::Smart.allows("anything.at-all"));
         assert!(!HarnessProfile::Minimal.allows("code.exec"));
         assert!(HarnessProfile::Minimal.allows("memory.recall"));
+    }
+
+    #[test]
+    fn smart_prefetch_activates_browser_family_only_for_url_turns() {
+        use crate::mcp_bridge::DeferredEntry;
+        let store = DeferredStore::new();
+        for name in SMART_BROWSER_PREFETCH_TOOLS {
+            store.register(DeferredEntry {
+                exposed_name: (*name).to_owned(),
+                upstream_name: (*name).to_owned(),
+                server_name: "builtin".to_owned(),
+                description: "fake".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+            });
+        }
+        store.register(DeferredEntry {
+            exposed_name: "browser.eval".to_owned(),
+            upstream_name: "browser.eval".to_owned(),
+            server_name: "builtin".to_owned(),
+            description: "fake".to_owned(),
+            parameters: serde_json::json!({"type": "object"}),
+        });
+        assert!(!super::text_contains_http_url("open the browser please"));
+        assert!(super::text_contains_http_url("see HTTPS://example.com/x"));
+        // No URL: nothing activates.
+        assert!(!smart_prefetch_browser_if_url(
+            "open the browser please",
+            &store
+        ));
+        assert!(!store.is_activated("browser.open"));
+        // URL turn: the family activates, eval stays deferred.
+        assert!(smart_prefetch_browser_if_url(
+            "summarise https://example.com/a",
+            &store
+        ));
+        for name in SMART_BROWSER_PREFETCH_TOOLS {
+            assert!(store.is_activated(name), "{name} prefetched");
+        }
+        assert!(!store.is_activated("browser.eval"), "eval stays deferred");
     }
 
     #[tokio::test]

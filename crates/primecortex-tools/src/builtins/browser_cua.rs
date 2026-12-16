@@ -1178,8 +1178,14 @@ impl Tool for BrowserCuaTool {
                 `{\"type\":\"screenshot\"}` ONLY when the page has a graph, function plot, diagram, or image \
                 you actually need to SEE (do NOT enable screenshots on pure-text/button pages — the AX tree already has all text and is 5x faster!). \
                 NEVER use `shell.run` to inspect browser screenshots.\n\
+                - **DECLARATIVE MULTI-STEP FLOWS:** for open→click-by-text→fill→submit→wait→extract \
+                sequences, prefer ONE `browser.run` call (text/role/selector targets, `wait_for`, \
+                bounded extraction) or `browser.wait` for delayed content, instead of \
+                step-by-step open/snapshot/click polling. `browser.open` results carry a \
+                bounded digest (text, links, forms, frames) to pick the next action from. \
+                Use `browser.cua` when you need AX-index targets, drags, uploads, or screenshots.\\n\
                 - **STAY IN THE UI:** Complete interactive tasks, forms, and workflows directly via `browser.cua` \
-                without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary minimal.\n\
+                without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary minimal.\\n\
                 - **CONFIRMATION POLICY:** Cookie/GDPR consent banners are never auto-accepted: \
                 results may carry a `consent_banner` field ({detected, buttons:[{label, kind, ref}], action?}) \
                 so you can click a button through the normal click flow. \

@@ -45,7 +45,9 @@ pub(crate) use super::browser_cdp::{
     chromium_argv, chromium_env, ephemeral_profile_dir, extract_rendered_text, free_port,
 };
 pub(crate) use super::browser_diag::{StderrCapture, discover_page_diag};
-pub(crate) use super::browser_guard::{box_from_content_quad, strip_control_chars};
+pub(crate) use super::browser_guard::{
+    ActionGate, box_from_content_quad, gate_click, not_executed_entries, strip_control_chars,
+};
 pub(crate) use super::browser_lang::browser_language;
 pub(crate) use super::browser_proxy::BrowserProxy;
 pub(crate) use super::path::{
@@ -62,18 +64,24 @@ mod consent;
 #[cfg(test)]
 mod consent_fixtures;
 mod consent_labels;
+mod digest;
 mod frames;
 mod human;
 mod input;
 mod launch;
 mod profile;
 mod render;
+mod run;
+mod run_act;
+mod run_act2;
+mod run_fill;
 mod session;
 mod tabs;
 mod tools;
 mod tools_extra;
 mod types;
 mod view;
+mod wait;
 mod web_api;
 
 pub use frames::extract_interactive_ax_refs;
@@ -82,6 +90,7 @@ pub use input::{
     web_browser_mouse, web_browser_mouse_fast, web_browser_navigate,
 };
 pub use launch::web_browser_available;
+pub use run::BrowserRunTool;
 pub use tabs::{
     web_browser_close, web_browser_close_tab, web_browser_new_tab, web_browser_switch_tab,
     web_browser_tabs,
@@ -96,6 +105,7 @@ pub use view::{
     web_browser_cursor_at, web_browser_resize, web_browser_resize_dpr,
     web_browser_subscribe_cursor, web_browser_subscribe_stream,
 };
+pub use wait::BrowserWaitTool;
 pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
 
@@ -108,6 +118,7 @@ pub(crate) use consent::{
     ConsentButtonKind, ConsentCandidate, ConsentPolicy, ConsentReport, attach_refs_by_name,
     classify_consent_label, report_from_candidates, select_reject_index,
 };
+pub(crate) use digest::{build_page_digest, cap_digest};
 pub(crate) use frames::{collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
@@ -140,5 +151,11 @@ pub use session::{fake_shared_lock_for_tests, plant_fake_browser_for_tests};
 mod close_tests;
 #[cfg(test)]
 mod conn_flag_tests;
+#[cfg(test)]
+mod run_fake;
+#[cfg(test)]
+mod run_guard_tests;
+#[cfg(test)]
+mod run_tests;
 #[cfg(test)]
 mod tests;

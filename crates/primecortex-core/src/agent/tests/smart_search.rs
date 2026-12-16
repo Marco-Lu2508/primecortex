@@ -336,3 +336,70 @@ async fn tool_search_budget_resets_after_a_non_search_call() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// W5 T31 Smart prefetch: a turn whose user text contains an
+/// `http(s)://` URL pre-activates the browser family, so the
+/// FIRST request already advertises `browser.open` with its full
+/// schema (no `tool_search` step first). A turn without a URL
+/// advertises nothing browser-shaped.
+#[tokio::test]
+async fn smart_url_turn_prefetches_browser_on_first_request() {
+    let dir = temp_dir("smart-prefetch-url");
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "s-smart-prefetch-url".into(),
+    };
+    let (provider, captured) = CapturingProvider::new(vec![None]);
+    let agent = smart_agent(provider);
+    let mut history = Vec::new();
+    let _out = agent
+        .run_turn(
+            &mut history,
+            "summarise https://example.com/page for me",
+            &ctx,
+        )
+        .await
+        .expect("turn");
+    let requests = captured.lock().expect("captured lock").clone();
+    assert!(!requests.is_empty(), "at least one model request");
+    let first = requests[0]
+        .iter()
+        .find(|d| d.name == "browser.open")
+        .expect("URL turn must advertise browser.open in its first request");
+    assert!(
+        first
+            .parameters
+            .pointer("/properties/url")
+            .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("string")),
+        "first-request browser.open must carry its full schema: {}",
+        first.parameters
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn smart_non_url_turn_does_not_prefetch_browser() {
+    let dir = temp_dir("smart-prefetch-nourl");
+    let ctx = ToolContext {
+        cwd: dir.to_string_lossy().into_owned(),
+        session_id: "s-smart-prefetch-nourl".into(),
+    };
+    let (provider, captured) = CapturingProvider::new(vec![None]);
+    let agent = smart_agent(provider);
+    let mut history = Vec::new();
+    let _out = agent
+        .run_turn(&mut history, "open the page in the browser", &ctx)
+        .await
+        .expect("turn");
+    let requests = captured.lock().expect("captured lock").clone();
+    assert!(!requests.is_empty(), "at least one model request");
+    assert!(
+        !requests[0].iter().any(|d| d.name == "browser.open"),
+        "non-URL turn must not advertise browser.open first: {:?}",
+        requests[0]
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

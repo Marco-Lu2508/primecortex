@@ -4,6 +4,34 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Browser efficiency (W5 T31): two new tools close the browser step
+gap measured against a one-call navigate+wait+extract harness.
+`browser.run` executes up to 12 guarded actions in one call
+(open, click by text/role+name/selector, fill, submit, wait_for,
+follow_link, extract) and stops at the first failure with
+per-action status plus a bounded final extraction; every guard is
+the single tools' own (private-origin/allowlist navigation,
+consent policy that never auto-accepts, the irreversible-label
+gate on click/fill/submit/follow, redaction). `browser.wait`
+polls one condition (text, selector, URL, network idle) inside a
+single call (default 10 s, max 30 s) instead of one model step
+per re-poll — a delayed notice is now one wait plus one
+extraction. `browser.open` results carry a bounded digest
+(visible text ≤ 2 000 chars, ≤ 24 deduplicated links, ≤ 6 forms
+with field names/labels/types, ≤ 4 same-origin frame texts,
+capped in JS and again in Rust) so the next link or field needs
+no snapshot step; a fake-CDP test pins the default open result
+at ≤ the previous size + 25%. Under the Smart profile, a user
+turn containing an `http(s)://` URL pre-activates the browser
+family (8 tools, 14 599 chars of schemas; still ≈ 30 636 chars
+deferred vs the 45 235-char Rich prefix over 53 builtins) so the
+first request advertises `browser.open` without a `tool_search`
+step. Fake-CDP scenarios (delayed text, 3-page link chain, form
+submit with result page, iframe and table extraction) assert one
+browser call per flow, and red/green parity tests prove guarded
+actions block identically through `browser.run` and the single
+tools. Details: `docs/BROWSER.md`.
+
 Hygiene round (T29): the 22 production `unwrap`/`expect` sites on
 integ `fcb3610` are replaced with non-panicking code — the eval
 trace recorder recovers from a poisoned lock (`PoisonError`

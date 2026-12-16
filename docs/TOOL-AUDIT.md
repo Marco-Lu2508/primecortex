@@ -83,13 +83,15 @@ Summen unten (AUDIT-Snapshot 2026-12-15).
 | Tool | Definition | mutates | requires_approval | Test-Treffer | Prod.-Pfad | Def.-Zeichen (≈Tok.) | Ampel |
 |---|---|---:|---:|---:|---|---:|---|
 | browser.close | browser_session.rs:2382 | nein | nein | 1 | ja (Rich) | 158 (≈40) | 🟢 keep |
-| browser.cua | browser_cua.rs:1119 | ja | ja | 6 | ja (Rich) | 6152 (≈1538) | 🟢 keep |
+| browser.cua | browser_cua.rs:1119 | ja | ja | 6 | ja (Rich) | 6895 (≈1724) | 🟢 keep |
 | browser.eval | browser_session.rs:2261 | ja | ja | 2 | ja (Rich) | 423 (≈106) | 🟢 keep |
 | browser.fetch | browser_cdp.rs:122 | nein | nein | 13 | ja (Rich) | 1201 (≈300) | 🟢 keep |
-| browser.open | browser_session.rs:2004 | ja | nein | 5 | ja (Rich) | 775 (≈194) | 🟢 keep |
+| browser.open | browser_session.rs:2004 | ja | nein | 5 | ja (Rich) | 1312 (≈328) | 🟢 keep |
 | browser.open_profile | browser_session.rs:2095 | ja | ja | 4 | ja (Rich) | 812 (≈203) | 🟢 keep |
+| browser.run | browser_session/run.rs | ja | ja | 30 | ja (Rich+Smart-Prefetch) | 2069 (≈517) | 🟢 keep |
 | browser.screenshot | browser_session.rs:2315 | nein | nein | 3 | ja (Rich) | 474 (≈119) | 🟢 keep |
-| browser.snapshot | browser_session.rs:2148 | nein | nein | 1 | ja (Rich) | 598 (≈150) | 🟢 keep |
+| browser.snapshot | browser_session.rs:2148 | nein | nein | 1 | ja (Rich) | 1171 (≈293) | 🟢 keep |
+| browser.wait | browser_session/wait.rs | nein | nein | 15 | ja (Rich+Smart-Prefetch) | 1226 (≈307) | 🟢 keep |
 | code.exec | code_exec.rs:344 | nein | ja | 13 | ja (Rich) | 1217 (≈305) | 🟢 keep |
 | computer.click | computer.rs:652 | ja | ja | 2 | ja (Rich) | 752 (≈188) | 🟢 keep |
 | computer.screenshot | computer.rs:478 | ja | ja | 1 | ja (Rich) | 852 (≈213) | 🟢 keep |
@@ -240,6 +242,14 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
 > Sync note (T25, 2026-12-15): `fs.delete`/`fs.move` added (51 builtins);
 > sums above updated (desc 16.601 + params 23.264 = 39.865 chars ≈ 9.966
 > tokens). The W3 T15 note below is the previous recount.
+> Sync note (W5 T31, 2026-12-16): `browser.run` (mutates, approval-gated
+> like `browser.cua`) and `browser.wait` (read-only bounded poll) added —
+> 53 builtins, pinned by `builtin_registry_names_are_unique` (53) and
+> `browser_surface_is_the_consolidated_ten`. AUDIT recount: 45.235 chars
+> total (desc+params). Guards are shared with the single tools (navigation
+> allowlist, consent policy, irreversible-label gate, redaction); see
+> `docs/BROWSER.md` for the digest budgets and the Smart URL-turn prefetch
+> (8 browser tools, 14.599 chars, still ≈30.636 chars deferred vs Rich).
 > Sync note (W3 T15, 2026-12-15): total recount done — 49 builtins, sums above
 > (desc 16.241 + params 22.670 = 38.911 chars ≈ 9.728 tokens; Minimal-10 subset
 > 6.653 chars), AUDIT snapshot at `d0491b1`. The pc16 30-count note above is

@@ -800,6 +800,19 @@ impl Agent {
         // The toolset names come from the cached definitions built
         // below (one registry snapshot per turn, spec T7B item 8) —
         // identical input to `Agent::config_hash` at this instant.
+        // Smart browser prefetch (W5 T31): a user turn containing
+        // an http(s) URL activates the browser family now, so the
+        // first request already advertises e.g. `browser.open`
+        // and no model step is spent on `tool_search` first. Turns
+        // without a URL activate nothing (zero-leak deferral kept).
+        if self.cfg.profile == HarnessProfile::Smart
+            && let Some(store) = self
+                .tools
+                .get("tool_search")
+                .and_then(|t| t.deferred_store())
+        {
+            primecortex_tools::smart_prefetch_browser_if_url(&turn_user_text, &store);
+        }
         let mut defs = self.tools.definitions();
         if paging_budget.is_some() {
             defs.extend(crate::paging::page_tool_definitions());

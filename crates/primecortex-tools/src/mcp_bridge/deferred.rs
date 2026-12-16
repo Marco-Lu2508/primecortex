@@ -191,6 +191,30 @@ impl DeferredStore {
         hits
     }
 
+    /// Activate the named tools directly (no search scoring): used
+    /// by the Smart-profile turn-start browser prefetch, where a
+    /// user turn containing an `http(s)://` URL makes the browser
+    /// family callable from the first request instead of spending
+    /// one model step on `tool_search` first. Names not held in the
+    /// store are ignored; already-active names are not double
+    /// counted. Returns how many tools were newly activated (and
+    /// bumps the generation once per fresh activation, like a
+    /// search) so cached definition snapshots refresh.
+    #[must_use]
+    pub fn activate_names(&self, names: &[&str]) -> usize {
+        let mut inner = self.lock();
+        let mut fresh = 0usize;
+        for name in names {
+            if inner.entries.contains_key(*name) && inner.activated.insert((*name).to_owned()) {
+                fresh += 1;
+            }
+        }
+        if fresh > 0 {
+            inner.generation = inner.generation.wrapping_add(fresh as u64);
+        }
+        fresh
+    }
+
     /// Activation generation: increases by the number of tools each
     /// `search_and_activate` call newly activated (0 when a search
     /// only re-matched already-active tools). Monotonic per store;
@@ -534,6 +558,20 @@ mod tests {
         assert!(hits[0].already_active);
         assert!(s.search_and_activate("unrelated", 5).is_empty());
         assert!(s.search_and_activate("  ", 5).is_empty());
+    }
+
+    #[test]
+    fn activate_names_activates_only_held_names_once() {
+        let s = store();
+        assert_eq!(s.activate_names(&["mcp.fake.echo", "mcp.fake.absent"]), 1);
+        assert!(s.is_activated("mcp.fake.echo"));
+        assert!(!s.is_activated("mcp.fake.fail"));
+        // Re-activation is a no-op (fresh count 0, generation stable).
+        let gen0 = s.generation();
+        assert_eq!(s.activate_names(&["mcp.fake.echo"]), 0);
+        assert_eq!(s.generation(), gen0);
+        assert_eq!(s.activate_names(&["mcp.fake.fail"]), 1);
+        assert!(s.generation() > gen0);
     }
 
     #[tokio::test]
