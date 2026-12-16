@@ -13,6 +13,8 @@ pub mod graph;
 pub mod lesson_hygiene;
 pub mod lessons;
 pub mod lessons_index;
+#[cfg(test)]
+mod lessons_index_tests;
 pub mod lessons_quality;
 pub mod lessons_scope;
 pub mod playbook;
