@@ -44,6 +44,11 @@ pub struct LessonUtility {
     pub helpful: i64,
     /// Times harmful (followed and (failed or steps > 1.5×baseline)).
     pub harmful: i64,
+    /// Distinct session ids that produced a Harmful outcome
+    /// (T52: demotion needs ≥2 DISTINCT sessions; in-turn records
+    /// without a session id are tracked by timestamp bucket).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harmful_sessions: Vec<String>,
     /// Times ignored (rendered, not followed).
     pub ignored: i64,
     /// Sum of (baseline − steps) over followed+passed outcomes.
@@ -113,11 +118,22 @@ pub enum LessonOutcomeClass {
     Neutral,
 }
 
-/// Classify one outcome per T46 §4 formulas.
+/// Classify one outcome per T46 §4 formulas (T52: the SINGLE
+/// harm source — every other counter path was removed).
+///
+/// `passed` distinguishes a REAL failure (`Some(false)` — the
+/// session was verdicted failed, or an explicit checker
+/// failure) from an UNVERIFIED outcome (`None` — no evidence
+/// either way: in-turn turns without verification, external
+/// verdicts never recorded). Unverified is never harmful and
+/// never helpful from efficiency alone: followed+unverified
+/// is Neutral (or Helpful when a real baseline exists and
+/// steps ≤ baseline — the pass is then established by the
+/// baseline comparison, T51 semantics).
 #[must_use]
 pub fn classify_outcome(
     followed: bool,
-    passed: bool,
+    passed: Option<bool>,
     steps: Option<i64>,
     baseline: Option<f64>,
 ) -> LessonOutcomeClass {
@@ -125,16 +141,13 @@ pub fn classify_outcome(
         return LessonOutcomeClass::Ignored;
     }
     match (passed, steps, baseline) {
-        // Followed + failed is harmful on its own (T51: the
-        // efficiency arm below needs a baseline; failure does not).
-        (false, _, _) => LessonOutcomeClass::Harmful,
-        // T51 cause 4: "steps > 1.5x baseline" harm requires a
-        // MEANINGFUL baseline (built from >=2 sessions without the
-        // lesson — the caller's `scope_baseline_before` contract,
-        // no fallback). With no baseline a pass is Helpful when
-        // cheap, Neutral otherwise — never Harmful.
-        (true, Some(s), Some(b)) if b > 0.0 => {
-            if (s as f64) > 1.5 * b {
+        // Followed + REALLY failed is harmful on its own.
+        (Some(false), _, _) => LessonOutcomeClass::Harmful,
+        // Followed + passed/verdicted efficiency arms need a
+        // MEANINGFUL baseline (>=2 without-lesson sessions —
+        // the caller's contract; no fallback).
+        (_, Some(s), Some(b)) if b > 0.0 && passed != Some(false) => {
+            if passed == Some(true) && (s as f64) > 1.5 * b {
                 LessonOutcomeClass::Harmful
             } else if (s as f64) <= b {
                 LessonOutcomeClass::Helpful
@@ -142,8 +155,7 @@ pub fn classify_outcome(
                 LessonOutcomeClass::Neutral
             }
         }
-        (true, Some(_), None) => LessonOutcomeClass::Neutral,
-        (true, _, _) => LessonOutcomeClass::Neutral,
+        _ => LessonOutcomeClass::Neutral,
     }
 }
 

@@ -134,14 +134,22 @@ impl MemoryStore {
     /// and probation (promote after ≥2 helpful; the store's
     /// 20-injection graduation rule is unchanged for in-turn
     /// attribution). Unknown lesson ids are `NotFound`.
+    ///
+    /// T52 single-source: `passed` is tri-state — `Some(true)`
+    /// verdicted pass, `Some(false)` verdicted fail, `None`
+    /// unverified (in-turn mirror without evidence). Harmful
+    /// sessions are recorded by caller-supplied `session_key`
+    /// for distinct-session demotion.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_lesson_verdict_outcome(
         &self,
         lesson_id: &str,
         followed: bool,
-        passed: bool,
+        passed: Option<bool>,
         steps: Option<i64>,
         baseline: Option<f64>,
         recorded_at: i64,
+        session_key: &str,
     ) -> Result<LessonOutcomeClass> {
         let class = classify_outcome(followed, passed, steps, baseline);
         write_tx(self.db_handle(), |tx| {
@@ -172,6 +180,11 @@ impl MemoryStore {
             util.rendered += 1;
             util.n += 1;
             util.followed += i64::from(followed);
+            // T52: the single-source recorder also owns the
+            // injection bookkeeping the legacy path used to move
+            // (injections/last_used) — once per outcome, never twice.
+            lesson.injections += 1;
+            lesson.last_used_at = chrono::Utc::now().timestamp();
             match class {
                 LessonOutcomeClass::Helpful => {
                     util.helpful += 1;
@@ -183,6 +196,11 @@ impl MemoryStore {
                 LessonOutcomeClass::Harmful => {
                     util.harmful += 1;
                     lesson.harmful += 1;
+                    if !session_key.is_empty()
+                        && !util.harmful_sessions.iter().any(|s| s == session_key)
+                    {
+                        util.harmful_sessions.push(session_key.to_owned());
+                    }
                 }
                 LessonOutcomeClass::Ignored => {
                     util.ignored += 1;
@@ -220,17 +238,26 @@ impl MemoryStore {
         })
     }
 
-    /// Whether a lesson is demoted by T46 utility rules:
-    /// ≥2 harmful, or posterior utility < 0 at n ≥ 3. Demoted
-    /// lessons are excluded by the core selector and offered to
-    /// the ledger hook by the caller.
+    /// Whether a lesson is demoted by T46 utility rules (T52
+    /// safety): harmful at least 2 FROM DISTINCT SESSIONS and
+    /// harmful above helpful; agent-written and verified lessons
+    /// additionally need posterior utility below 0 at n at
+    /// least 3. Demoted lessons are excluded by the core
+    /// selector and offered to the ledger hook by the caller
+    /// (with expiry — see `lesson_ledger`).
     pub fn lesson_utility_demoted(&self, lesson: &Lesson) -> Result<bool> {
         let util = self.lesson_utility(&lesson.id)?;
-        Ok(util.harmful >= 2
-            || (util.n >= 3
+        let distinct_harmful = i64::try_from(util.harmful_sessions.len()).unwrap_or(i64::MAX);
+        if distinct_harmful < 2 || util.harmful <= util.helpful {
+            return Ok(false);
+        }
+        if lesson.provenance.agent_reported || lesson.provenance.verified_outcome {
+            return Ok(util.n >= 3
                 && util.posterior_utility(
                     lesson.provenance.agent_reported,
                     lesson.provenance.verified_outcome,
-                ) < 0.0))
+                ) < 0.0);
+        }
+        Ok(true)
     }
 }

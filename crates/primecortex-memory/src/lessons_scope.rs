@@ -40,6 +40,11 @@ pub(crate) fn new_lesson_antijunk(
     }) {
         return Ok(Some(dup.id.clone()));
     }
+    // T52 near-duplicates merge BEFORE the cap check (a merged
+    // proposal never grows the scope).
+    if let Some(dup) = crate::lesson_merge::find_action_duplicate_in(&all, text, scope_glob) {
+        return Ok(Some(dup));
+    }
     let in_scope = all.iter().filter(|l| l.scope_glob == scope_glob).count();
     if in_scope >= MAX_LESSONS_PER_SCOPE {
         return Err(PrimeCortexError::InvalidInput(format!(

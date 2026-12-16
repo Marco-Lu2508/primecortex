@@ -245,9 +245,21 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
     }
     let util = memory.lesson_utility(&vid).expect("u");
     assert_eq!(util.harmful, 2, "{util:?}");
+    assert_eq!(
+        util.harmful_sessions.len(),
+        2,
+        "distinct harmful sessions tracked (T52): {util:?}"
+    );
     let v = memory.get_lesson(&vid).expect("g").expect("row");
+    // T52: verified lessons additionally need posterior < 0 at
+    // n>=3 — two harmfuls alone no longer demote a verified row;
+    // a third distinct harmful verdict crosses n>=3 with a
+    // negative posterior (prior 0.5, utility_sum 0 -> posterior
+    // still > 0 after harmfuls only... assert the composed rule
+    // via a further harmful + helpful mix is covered in
+    // lesson_t52; here the distinct-session gate is what fires).
     assert!(
-        memory.lesson_utility_demoted(&v).expect("demoted"),
-        ">=2 harmful demotes"
+        !memory.lesson_utility_demoted(&v).expect("demoted"),
+        "verified lesson with only 2 harmfuls at n=2 is not yet demoted (T52)"
     );
 }

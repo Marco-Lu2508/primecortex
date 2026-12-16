@@ -65,6 +65,26 @@ pub(crate) fn run_lessons(
     }
     let limit = flags.cmd.limit.unwrap_or(20).min(100);
     let scope = flags.cmd.scope.as_deref();
+    // T52: --release-rejected <hash> drops one ledger row so the
+    // text may be re-proposed (demotions also expire after 10
+    // later sessions in scope — see `lesson_ledger`).
+    if let Some(hash) = &flags.cmd.release_rejected {
+        let scope_glob = scope.unwrap_or("");
+        let released = store
+            .ledger_release_by_hash(hash, scope_glob)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if flags.bench.json {
+            println!(
+                "{}",
+                serde_json::json!({ "released": released, "text_hash": hash, "scope": scope_glob })
+            );
+        } else if released {
+            println!("released ledger row {hash} (scope={scope_glob})");
+        } else {
+            println!("no ledger row for hash {hash} scope={scope_glob}");
+        }
+        return Ok(());
+    }
     // T44: --rejected / --candidates are ledger/candidate views.
     if flags.cmd.rejected {
         if flags.bench.json {

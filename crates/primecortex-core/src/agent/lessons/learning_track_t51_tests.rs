@@ -107,7 +107,15 @@ fn ci_passes_never_harmful_without_baseline() {
     // Two following passed verdicts with falling steps, no baseline.
     for steps in [8i64, 6] {
         store
-            .record_lesson_verdict_outcome(&id, true, true, Some(steps), None, 1_700_000_200)
+            .record_lesson_verdict_outcome(
+                &id,
+                true,
+                Some(true),
+                Some(steps),
+                None,
+                1_700_000_200,
+                "ci-x",
+            )
             .expect("verdict");
     }
     let stored = store.get_lesson(&id).expect("get").expect("row");

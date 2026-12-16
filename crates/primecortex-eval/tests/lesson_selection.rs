@@ -26,6 +26,7 @@ fn util(
         followed,
         helpful,
         harmful,
+        harmful_sessions: Vec::new(),
         ignored: rendered - followed,
         utility_sum: sum,
         n,

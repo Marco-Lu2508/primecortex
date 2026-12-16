@@ -594,15 +594,20 @@ pub(in crate::agent) fn attribute_rendered_lessons(
         }
         return;
     }
-    let outcome = if signal.verified_success() {
-        primecortex_memory::InjectionOutcome::Passed
+    // T52 single-source harm: the in-turn mirror classifies via
+    // T46 `classify_outcome` with a TRI-STATE pass signal —
+    // `Some(true)` only on verified success, `Some(false)` only
+    // on an explicit checker failure, `None` (unverified) never
+    // harmful. No baseline in-turn (task-p50 mixes sessions that
+    // had the lesson); the without-lesson baseline belongs to
+    // the external verdict path. One outcome per rendered
+    // lesson per turn: this mirror is the ONLY in-turn write.
+    let passed_tri: Option<bool> = if signal.verified_success() {
+        Some(true)
     } else if signal.explicit_outcome == Some(false) {
-        // LEARN-3: only an explicit checker/eval failure is a
-        // verified failure; a merely unverified turn is neutral and
-        // must never accrue harmful or quarantine the lesson.
-        primecortex_memory::InjectionOutcome::Failed
+        Some(false)
     } else {
-        primecortex_memory::InjectionOutcome::Unknown
+        None
     };
     for lesson in rendered {
         let Some(idx) = lesson.sent_at_call else {
@@ -618,29 +623,15 @@ pub(in crate::agent) fn attribute_rendered_lessons(
             &lesson.exclude,
             later,
         ) || lesson_followed(&lesson.text, &lesson.exclude, later);
-        let _ = guard.record_injection_outcome(&lesson.id, followed, outcome);
-        // T46 mirror (T51 cause 4): NO baseline here — the
-        // task-p50 mixes sessions that had the lesson. The
-        // without-lesson baseline is used only by the external
-        // verdict path; in-turn, a failed-verified outcome still
-        // classifies harmful/ignored on outcome alone.
-        let baseline: Option<f64> = None;
         let steps_i = i64::try_from(signal.steps).ok();
         let _ = guard.record_lesson_verdict_outcome(
             &lesson.id,
             followed,
-            signal.verified_success(),
+            passed_tri,
             steps_i,
-            baseline,
+            None,
             chrono::Utc::now().timestamp(),
+            "",
         );
-        // T35 item 5: never followed + past the p50 baseline
-        // demotes after K=2 such turns (store retrieval).
-        let over_baseline = signal
-            .task_p50_steps
-            .is_some_and(|p50| p50 > 0 && signal.steps > p50);
-        if !followed && over_baseline {
-            let _ = guard.record_unhelpful_injection(&lesson.id);
-        }
     }
 }

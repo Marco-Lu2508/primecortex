@@ -145,17 +145,37 @@ fn dedupe_by_normalized_text_and_scope() {
 #[test]
 fn per_scope_cap_refuses_beyond_limit() {
     let store = MemoryStore::in_memory().expect("store");
-    for i in 0..MAX_LESSONS_PER_SCOPE {
+    // T52: seeds carry DISTINCT normalised actions (different
+    // final command WORDS — digit variants slot to the same key
+    // by design) so none merge into each other.
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra",
+        "tango", "uniform", "victor", "whiskey", "xray", "yankee", "zulu", "amber", "birch",
+        "cedar", "dune", "ember", "flint", "garnet", "harbor", "iron", "juniper", "keel", "larch",
+        "mesa", "north", "onyx", "prairie", "quartz", "ridge", "sable", "timber", "umbra", "vale",
+        "willow", "xenon",
+    ];
+    assert_eq!(words.len(), MAX_LESSONS_PER_SCOPE);
+    for (i, w) in words.iter().enumerate() {
         store
             .upsert_lesson(&lesson(
-                &format!("When case {i} appears, run `tool-{i} --mode fast` now please"),
+                &format!(
+                    "When case {i} appears, run `tool --{w} --beta --gamma` \
+                     and then `final --{w}step` now please"
+                ),
                 "cap/**",
             ))
             .unwrap_or_else(|e| panic!("insert {i}: {e}"));
     }
     let err = store
         .upsert_lesson(&lesson(
-            "When one more case appears, run `tool-overflow --mode fast` now",
+            // T52: a near-duplicate action would MERGE instead of
+            // counting against the cap — the overflow probe uses a
+            // genuinely distinct action (different command shape,
+            // with concrete mechanism tokens to pass specificity).
+            "When one more case appears, run `bakery-rotate --nightly-index` \
+             with `--rebuild` today please",
             "cap/**",
         ))
         .expect_err("overflow insert must be refused");

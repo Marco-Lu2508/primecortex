@@ -843,6 +843,19 @@ impl MemoryStore {
                 &scope_glob,
             );
         }
+        // T52 near-duplicates: same scope, same normalised
+        // action (slotted, why/evidence ignored) merge too.
+        if lesson.id.trim().is_empty()
+            && let Some(existing_id) =
+                crate::lesson_merge::find_action_duplicate(self, lesson, &scope_glob)?
+        {
+            return crate::lesson_ledger::merge_candidate_recurrence(
+                self,
+                &existing_id,
+                lesson,
+                &scope_glob,
+            );
+        }
         let id = if lesson.id.trim().is_empty() {
             generate_lesson_id(&lesson.text)
         } else {

@@ -153,19 +153,19 @@ fn harm_needs_baseline_without_the_lesson() {
     // lesson); the store-level baseline path is covered by the
     // verdict-path tests in core. Here: a None baseline (no
     // comparable sessions) must classify Neutral, never Harmful.
-    let no_base = primecortex_memory::classify_outcome(true, true, Some(9), None);
+    let no_base = primecortex_memory::classify_outcome(true, Some(true), Some(9), None);
     assert_eq!(
         no_base,
         primecortex_memory::LessonOutcomeClass::Neutral,
         "no baseline: neutral, not harmful"
     );
-    let with_base = primecortex_memory::classify_outcome(true, true, Some(9), Some(5.0));
+    let with_base = primecortex_memory::classify_outcome(true, Some(true), Some(9), Some(5.0));
     assert_eq!(
         with_base,
         primecortex_memory::LessonOutcomeClass::Harmful,
         "9 steps vs baseline 5 (1.8x): harmful with a real baseline"
     );
-    let cheap = primecortex_memory::classify_outcome(true, true, Some(4), Some(5.0));
+    let cheap = primecortex_memory::classify_outcome(true, Some(true), Some(4), Some(5.0));
     assert_eq!(cheap, primecortex_memory::LessonOutcomeClass::Helpful);
 }
 
@@ -194,7 +194,7 @@ fn one_session_never_counts_helpful_and_harmful() {
         .expect("in-turn");
     let _ = LessonUtility::default();
     store
-        .record_lesson_verdict_outcome(&id, true, true, Some(9), None, 1_700_000_401)
+        .record_lesson_verdict_outcome(&id, true, Some(true), Some(9), None, 1_700_000_401, "s1")
         .expect("verdict");
     let stored = store.get_lesson(&id).expect("get").expect("row");
     assert_eq!(stored.helpful, 1, "helpful once: {stored:?}");

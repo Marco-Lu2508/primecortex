@@ -69,6 +69,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "file",
     "daemon-heartbeat",
     "scope",
+    "release-rejected",
     "steps",
 ];
 

@@ -15,6 +15,8 @@ pub mod lesson_generalise;
 pub mod lesson_hygiene;
 pub mod lesson_junk;
 pub mod lesson_ledger;
+pub mod lesson_ledger_expiry;
+pub mod lesson_merge;
 pub mod lesson_present;
 pub mod lesson_quality_junk;
 pub mod lesson_slots;

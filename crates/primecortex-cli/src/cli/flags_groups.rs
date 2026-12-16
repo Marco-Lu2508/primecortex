@@ -198,6 +198,9 @@ pub(crate) struct CommandFlags {
     pub(crate) candidates: bool,
     /// List the rejected-lesson ledger (`memory lessons --rejected`).
     pub(crate) rejected: bool,
+    /// Release one rejected-lesson ledger row by text hash
+    /// (`memory lessons --release-rejected <hash>`, T52).
+    pub(crate) release_rejected: Option<String>,
     /// Include cwd context files in `skills audit` (`--context`:
     /// AGENTS.md/SOUL.md/CLAUDE.md when present).
     pub(crate) context: bool,
