@@ -7,24 +7,6 @@ use serde::de::DeserializeOwned;
 use super::DbShared;
 use crate::error::{Error, Result};
 
-/// Smallest byte string strictly greater than every string
-/// starting with `prefix`, or `None` when no such string exists
-/// (empty prefix or all-`0xFF`): trailing `0xFF` bytes carry into
-/// the preceding byte, exactly like an integer increment.
-fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut out = prefix.to_vec();
-    while let Some(&last) = out.last() {
-        if last == 0xFF {
-            out.pop();
-            continue;
-        }
-        let n = out.len();
-        out[n - 1] = last + 1;
-        return Some(out);
-    }
-    None
-}
-
 /// Consistent read view handed to `Db::read` closures. All methods read
 /// the state as of the closure start (after catch-up, when enabled).
 pub struct ReadView<'a> {
@@ -206,27 +188,11 @@ impl<'a> ReadView<'a> {
     fn scan_keys(&self, tid: u64, prefix: &[u8], reverse: bool) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut out = match self.inner.state.data.get(&tid) {
             Some(map) => {
-                // Successor-bound range instead of take_while on
-                // starts_with (T1I): the per-row predicate chased
-                // every key allocation to memcmp the prefix,
-                // while the range bound compares against a
-                // shorter successor (length decides most rows)
-                // and lets the iterator stop at the leaf level.
-                match prefix_successor(prefix) {
-                    Some(hi) => self.shared.materialize_scan_rows(
-                        &self.inner.state,
-                        map.range::<[u8], _>((
-                            Bound::Included(prefix),
-                            Bound::Excluded(hi.as_slice()),
-                        )),
-                    )?,
-                    None => {
-                        let range = map
-                            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
-                            .take_while(|(key, _)| key.starts_with(prefix));
-                        self.shared.materialize_scan_rows(&self.inner.state, range)?
-                    }
-                }
+                let range = map
+                    .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+                    .take_while(|(key, _)| key.starts_with(prefix));
+                self.shared
+                    .materialize_scan_rows(&self.inner.state, range)?
             }
             None => Vec::new(),
         };
@@ -234,25 +200,5 @@ impl<'a> ReadView<'a> {
             out.reverse();
         }
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::prefix_successor;
-
-    #[test]
-    fn successor_bounds_prefix() {
-        assert_eq!(prefix_successor(b""), None);
-        assert_eq!(prefix_successor(b"ab"), Some(b"ac".to_vec()));
-        assert_eq!(prefix_successor(&[0xFF]), None);
-        assert_eq!(prefix_successor(&[1, 0xFF]), Some(vec![2]));
-        assert_eq!(prefix_successor(&[1, 0xFF, 0xFF]), Some(vec![2]));
-        // Every string with the prefix sorts below it; the next
-        // prefix's first string does not.
-        let hi = prefix_successor(b"s001").unwrap();
-        assert!(b"s001".as_slice() < hi.as_slice());
-        assert!(b"s001zzz".as_slice() < hi.as_slice());
-        assert!(b"s002".as_slice() >= hi.as_slice());
     }
 }
