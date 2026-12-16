@@ -74,6 +74,7 @@ mod render;
 mod run;
 mod run_act;
 mod run_act2;
+mod run_extract;
 mod run_fill;
 mod session;
 mod tabs;
@@ -151,6 +152,8 @@ pub use session::{fake_shared_lock_for_tests, plant_fake_browser_for_tests};
 mod close_tests;
 #[cfg(test)]
 mod conn_flag_tests;
+#[cfg(test)]
+mod run_digest_tests;
 #[cfg(test)]
 mod run_fake;
 #[cfg(test)]

@@ -16,7 +16,8 @@
 //! per-action status plus a bounded final extraction; later
 //! actions are `not_executed`.
 use super::run_act::{Halt, StepOutcome, exec_click, exec_open, guard_navigation_url};
-use super::run_act2::{exec_extract, exec_follow_link, exec_submit, exec_wait_for};
+use super::run_act2::{exec_follow_link, exec_submit, exec_wait_for};
+use super::run_extract::exec_extract;
 use super::run_fill::exec_fill;
 use super::*;
 
