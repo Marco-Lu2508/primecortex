@@ -22,7 +22,7 @@ Notes:
 - The matrix uses ≥3 interleaved repeats (ABAB…) per row, one untimed
   warmup round, matched durability pairs (CortexDB `Full` ↔ SQLite
   `synchronous=FULL`, `Normal` ↔ `NORMAL` with `flush()`/checkpoint
-  inside the timed window). See `docs/BENCHMARKS.md` (T1D section) for
+  inside the timed window). See `docs/benchmarks/HISTORY.md` (T1D section) for
   the measured tables transcribed from `results/*.jsonl`.
 - `cortexdb-bench` re-execs itself as contention children
   (`CDB_BENCH_ROLE=inc`); `torture` children use `TORTURE_ROLE`.
@@ -36,5 +36,5 @@ Notes:
   raw JSONL). Raw per-sample JSONL stays out of git — reproduce
   a round with `scripts/ab.sh <base-bin> <head-bin> <out> 3`
   on release binaries built at the SHAs named in
-  `docs/BENCHMARKS.md`. `results/bench.jsonl` and
+  `docs/benchmarks/HISTORY.md`. `results/bench.jsonl` and
   `results/torture.jsonl` stay committed as-is.
