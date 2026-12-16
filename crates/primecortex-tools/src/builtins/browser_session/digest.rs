@@ -1,5 +1,7 @@
 //! Bounded page digest for `browser.open` / `browser.run` extraction:
-//! visible text, deduplicated links, form fields and same-origin
+//! structured visible text (light markdown: headings, lists,
+//! blockquotes, table rows, buttons — W5 T38), deduplicated links,
+//! form fields and same-origin
 //! iframe text in one capped payload, so the model can pick the next
 //! link or field without a separate snapshot step.
 //!
@@ -31,8 +33,110 @@ pub(crate) const DIGEST_MAX_FRAMES: usize = 4;
 /// Max text chars per same-origin frame.
 pub(crate) const DIGEST_MAX_FRAME_TEXT_CHARS: usize = 600;
 
-const DIGEST_JS: &str = r#"(() => {
+/// Page-side structured-text walker (W5 T38): renders a DOM
+/// subtree as light markdown-ish lines — `#`…`######` for
+/// h1–h6, `- ` for list items, `> ` for blockquotes,
+/// `| a | b |` for table rows, `[button: Label]` for buttons
+/// that are not links — instead of flat `innerText`, so a
+/// heading is distinguishable from a still-loading paragraph.
+/// `ignoreSel` (may be empty) excludes matching subtrees.
+pub(crate) const STRUCTURED_TEXT_FN_JS: &str = r#"const pcx_structured_text = (root, ignoreSel) => {
+  const out = [];
+  let buf = '';
+  const cleanWs = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim();
+  const flush = () => { const t = cleanWs(buf); if (t) out.push(t); buf = ''; };
+  const inlineText = (el) => cleanWs(el.innerText || el.textContent || '');
+  const isHidden = (el) => {
+    try {
+      const cs = getComputedStyle(el);
+      return cs.display === 'none' || cs.visibility === 'hidden';
+    } catch (_) { return false; }
+  };
+  const isButtonLike = (node, tag) => {
+    if (node.closest && node.closest('a[href]')) return false;
+    if (tag === 'BUTTON') return true;
+    if (tag === 'INPUT') {
+      const t = ((node.type || '') + '').toLowerCase();
+      if (t === 'button' || t === 'submit') return true;
+    }
+    const role = node.getAttribute ? ((node.getAttribute('role') || '') + '').toLowerCase() : '';
+    return role === 'button';
+  };
+  const blockTags = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'FOOTER',
+    'UL', 'OL', 'DL', 'DT', 'DD', 'PRE', 'FIGURE', 'FIGCAPTION', 'ADDRESS', 'ASIDE',
+    'NAV', 'FORM', 'FIELDSET', 'TR']);
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) { buf += node.nodeValue || ''; return; }
+    if (node.nodeType !== 1) {
+      for (const c of Array.from(node.childNodes || [])) walk(c);
+      return;
+    }
+    const tag = ((node.tagName || '') + '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
+    if (ignoreSel) {
+      try { if (node.matches && node.matches(ignoreSel)) return; } catch (_) {}
+    }
+    if (isHidden(node)) return;
+    const heading = /^H([1-6])$/.exec(tag);
+    if (heading) {
+      flush();
+      const t = inlineText(node);
+      if (t) out.push('#'.repeat(Number(heading[1])) + ' ' + t);
+      return;
+    }
+    if (tag === 'TABLE') {
+      flush();
+      for (const row of Array.from(node.rows || [])) {
+        const cells = Array.from(row.cells || [])
+          .map((c) => cleanWs(c.innerText || c.textContent || '').replace(/\|/g, '\\|'));
+        if (cells.length && cells.some((c) => c)) out.push('| ' + cells.join(' | ') + ' |');
+      }
+      return;
+    }
+    if (tag === 'LI') {
+      flush();
+      const t = inlineText(node);
+      if (t) out.push('- ' + t);
+      return;
+    }
+    if (tag === 'BLOCKQUOTE') {
+      flush();
+      const t = inlineText(node);
+      if (t) {
+        for (const line of t.split('\n')) {
+          const c = cleanWs(line);
+          if (c) out.push('> ' + c);
+        }
+      }
+      return;
+    }
+    if (isButtonLike(node, tag)) {
+      flush();
+      const label = cleanWs(
+        (node.getAttribute ? node.getAttribute('aria-label') : '') ||
+        node.innerText || node.textContent || node.value || '');
+      if (label) out.push('[button: ' + label + ']');
+      return;
+    }
+    if (tag === 'BR') { buf += ' '; return; }
+    if (blockTags.has(tag)) {
+      flush();
+      for (const c of Array.from(node.childNodes || [])) walk(c);
+      flush();
+      return;
+    }
+    for (const c of Array.from(node.childNodes || [])) walk(c);
+  };
+  walk(root);
+  flush();
+  return out.join('\n');
+};"#;
+
+const DIGEST_JS_TEMPLATE: &str = r#"(() => {
   const pcx_digest = true;
+  __STRUCTURED_FN__
+  const cpSlice = (s, n) => Array.from(s || '').slice(0, n).join('');
   const clean = (s, n) => ((s || '') + '').replace(/\s+/g, ' ').trim().slice(0, n);
   const links = [];
   const seenLinks = new Set();
@@ -69,20 +173,38 @@ const DIGEST_JS: &str = r#"(() => {
       const d = fr.contentDocument;
       if (d) {
         sameOrigin = true;
-        text = ((d.body ? d.body.innerText : '') + '').slice(0, 600);
+        text = cpSlice(d.body ? pcx_structured_text(d.body, '') : '', 600);
       }
     } catch (_) {}
     frames.push({ src: clean(fr.src || fr.getAttribute('src'), 300), same_origin: sameOrigin, text });
     if (frames.length >= 4) break;
   }
-  const bodyText = document.body ? (document.body.innerText || '') : '';
+  const bodyText = document.body ? pcx_structured_text(document.body, '') : '';
   return JSON.stringify({
     title: document.title || '',
     url: location.href,
-    text: bodyText.slice(0, 2000),
+    text: cpSlice(bodyText, 2000),
     links, forms, frames,
   });
 })()"#;
+
+/// The page digest extraction expression with the structured
+/// walker inlined.
+#[must_use]
+pub(crate) fn digest_js() -> String {
+    DIGEST_JS_TEMPLATE.replace("__STRUCTURED_FN__", STRUCTURED_TEXT_FN_JS)
+}
+
+/// One structured-text evaluation expression over the element
+/// expression `root_expr` (empty string when it matches nothing).
+#[must_use]
+pub(crate) fn structured_text_eval(root_expr: &str) -> String {
+    format!(
+        "(() => {{ {STRUCTURED_TEXT_FN_JS} \
+         const pcx_el = {root_expr}; \
+         return pcx_el ? pcx_structured_text(pcx_el, '') : ''; }})()"
+    )
+}
 
 fn take_chars(text: &str, max: usize) -> String {
     strip_control_chars(text).chars().take(max).collect()
@@ -92,7 +214,7 @@ fn take_chars(text: &str, max: usize) -> String {
 /// `None` when the page produced no parseable digest (callers omit
 /// the field instead of failing the open/extraction).
 pub(crate) async fn build_page_digest(sess: &mut BrowserSession) -> Option<serde_json::Value> {
-    let raw = eval_string(sess, DIGEST_JS).await?;
+    let raw = eval_string(sess, &digest_js()).await?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(cap_digest(parsed))
 }

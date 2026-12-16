@@ -69,32 +69,27 @@ pub(crate) fn clamp_stable_ms(requested: Option<u64>) -> u64 {
 const VISIBLE_TEXT_JS_TEMPLATE: &str = r#"(() => {
   const pcx_wait_text = true;
   const ignore = __IGNORE__;
-  const collect = (doc) => {
-    let out = '';
-    const walk = (n) => {
-      if (!n) return;
-      if (n.nodeType === 1) {
-        const tag = n.tagName || '';
-        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return;
-        if (ignore) { try { if (n.matches && n.matches(ignore)) return; } catch (_) {} }
-        try {
-          const cs = getComputedStyle(n);
-          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return;
-        } catch (_) {}
-      }
-      if (n.nodeType === 3) { out += n.nodeValue; return; }
-      if (n.childNodes) for (const c of n.childNodes) walk(c);
-      if (n.nodeType === 1) out += '\n';
-    };
-    walk(doc && doc.body ? doc.body : doc);
-    return out;
-  };
-  let text = collect(document);
+  __STRUCTURED_FN__
+  let text = document.body ? pcx_structured_text(document.body, ignore) : '';
   for (const fr of Array.from(document.querySelectorAll('iframe')).slice(0, 6)) {
-    try { if (fr.contentDocument) text += '\n' + collect(fr.contentDocument); } catch (_) {}
+    try {
+      if (fr.contentDocument && fr.contentDocument.body) {
+        text += '\n' + pcx_structured_text(fr.contentDocument.body, ignore);
+      }
+    } catch (_) {}
   }
-  return text.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, 50000);
+  return Array.from(text).slice(0, 50000).join('');
 })()"#;
+
+/// The visible-text expression for change detection, with the
+/// structured walker inlined (deltas arrive as markdown-ish
+/// lines, matching the digest rendering).
+#[must_use]
+pub(crate) fn visible_text_js(ignore_json: &str) -> String {
+    VISIBLE_TEXT_JS_TEMPLATE
+        .replace("__IGNORE__", ignore_json)
+        .replace("__STRUCTURED_FN__", STRUCTURED_TEXT_FN_JS)
+}
 
 /// Fetch the visible text used for change detection (redacted,
 /// capped at [`CHANGE_MAX_TEXT_CHARS`]).
@@ -104,7 +99,7 @@ pub(crate) async fn fetch_visible_text(
 ) -> String {
     let ignore_json = serde_json::to_string(&ignore_selector.unwrap_or_default())
         .unwrap_or_else(|_| "\"\"".into());
-    let expr = VISIBLE_TEXT_JS_TEMPLATE.replace("__IGNORE__", &ignore_json);
+    let expr = visible_text_js(&ignore_json);
     let raw = eval_string(sess, &expr).await.unwrap_or_default();
     strip_control_chars(&raw)
         .chars()

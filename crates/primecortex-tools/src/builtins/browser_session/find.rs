@@ -65,11 +65,12 @@ impl Tool for BrowserFindTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let arguments = normalize_browser_args(
-            "browser.find",
+        // Read-only tool (W5 T38): unknown keys are ignored with
+        // a warning instead of failing the call.
+        let (arguments, warnings) = normalize_browser_args_lenient(
             &arguments,
             &["session", "query", "start_url", "max_pages", "max_depth"],
-        )?;
+        );
         let query = required_string(&arguments, "query")?;
         if query.trim().is_empty() {
             return Err(PrimeCortexError::InvalidInput(
@@ -221,6 +222,9 @@ impl Tool for BrowserFindTool {
             "matches": matches,
             "untrusted_page_content": true,
         });
+        if !warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(warnings);
+        }
         if let Some(report) = &first_consent {
             payload["consent_banner"] = report.to_json();
         }

@@ -27,7 +27,8 @@ use async_trait::async_trait;
 pub(crate) const RUN_MAX_ACTIONS: usize = 12;
 
 /// Keys recognised on any `browser.run` action object (the union
-/// of the per-action fields; unknown keys halt the batch).
+/// of the per-action fields; unknown keys halt mutating actions
+/// and are ignored with a warning on read-only ones — W5 T38).
 pub(crate) const RUN_ACTION_ALLOWED_KEYS: &[&str] = &[
     "type",
     "url",
@@ -63,7 +64,7 @@ impl Tool for BrowserRunTool {
                 network_idle, or change:true = visible-text change then stable, returning \
                 the bounded text delta; bounded timeout, default 10000 ms max 30000 ms), follow a link \
                 by text, and extract (text, selector, table rows, frames, or the bounded \
-                page digest). Prefer this over step-by-step open/snapshot/click polling for \
+                markdown-structured page digest). Prefer this over step-by-step open/snapshot/click polling for \
                 multi-step flows: it stops at the first failure and reports per-action \
                 status plus the final bounded extraction. Guards are identical to the \
                 single tools: private-origin/allowlist navigation rules, the consent \
@@ -165,6 +166,7 @@ impl Tool for BrowserRunTool {
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
         let mut log: Vec<serde_json::Value> = Vec::with_capacity(actions.len());
+        let mut batch_warnings: Vec<String> = Vec::new();
         let mut last_extraction: Option<serde_json::Value> = None;
         let mut last_consent: Option<ConsentReport> = None;
         let mut halt: Option<Halt> = None;
@@ -172,18 +174,22 @@ impl Tool for BrowserRunTool {
 
         for (idx, act) in actions.iter().enumerate() {
             let kind = act.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            // Unknown action keys halt the batch (W5 T36), naming
-            // the allowed keys; malformed keys were normalised above.
-            let outcome: StepOutcome = match reject_unknown_browser_keys(
+            // Unknown action keys halt mutating actions (W5 T36).
+            // Read-only actions (`extract`, `wait_for`) are lenient
+            // (W5 T38): unknown keys are ignored, the action runs
+            // with defaults, and a warning rides on the entry and
+            // the batch result. Malformed keys were normalised above.
+            let read_only = matches!(kind, "extract" | "wait_for");
+            let mut outcome: StepOutcome = match reject_unknown_browser_keys(
                 "browser.run action",
                 act,
                 RUN_ACTION_ALLOWED_KEYS,
             ) {
-                Err(e) => StepOutcome::halted(
+                Err(e) if !read_only => StepOutcome::halted(
                     serde_json::json!({"type": kind, "status": "failed", "error": e.to_string()}),
                     Halt::Failed(e.to_string()),
                 ),
-                Ok(()) => match kind {
+                _ => match kind {
                     "open" => exec_open(&mut sess, act, &private_allowlist).await,
                     "click" => exec_click(&mut sess, act).await,
                     "fill" => exec_fill(&mut sess, act).await,
@@ -197,6 +203,12 @@ impl Tool for BrowserRunTool {
                     ),
                 },
             };
+            if read_only
+                && let Some(warning) = browser_unknown_key_warning(act, RUN_ACTION_ALLOWED_KEYS)
+            {
+                outcome.entry["warnings"] = serde_json::json!([warning.clone()]);
+                batch_warnings.push(warning);
+            }
             if let Some(consent) = &outcome.consent {
                 last_consent = Some(consent.clone());
             }
@@ -235,6 +247,9 @@ impl Tool for BrowserRunTool {
             "extraction": last_extraction,
             "untrusted_page_content": true,
         });
+        if !batch_warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(batch_warnings);
+        }
         if let Some(report) = &last_consent {
             payload["consent_banner"] = report.to_json();
         }

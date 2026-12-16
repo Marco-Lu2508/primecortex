@@ -119,6 +119,39 @@ pub(crate) fn normalize_object_keys(value: &serde_json::Value) -> serde_json::Va
     serde_json::Value::Object(out)
 }
 
+/// Unknown keys of `value` (after normalisation) vs `allowed`.
+/// Non-objects have none (the tool's own errors apply).
+#[must_use]
+pub(crate) fn unknown_browser_keys(value: &serde_json::Value, allowed: &[&str]) -> Vec<String> {
+    let Some(obj) = value.as_object() else {
+        return Vec::new();
+    };
+    obj.keys()
+        .map(|k| normalize_browser_key(k))
+        .filter(|k| !allowed.contains(&k.as_str()))
+        .collect()
+}
+
+/// The lenient warning for unknown keys (W5 T38): read-only
+/// actions/tools ignore unknown keys and run with defaults,
+/// surfacing this string in a `warnings` array.
+#[must_use]
+pub(crate) fn browser_unknown_key_warning(
+    value: &serde_json::Value,
+    allowed: &[&str],
+) -> Option<String> {
+    let unknown = unknown_browser_keys(value, allowed);
+    if unknown.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = unknown.iter().map(|k| format!("`{k}`")).collect();
+    Some(format!(
+        "ignored unknown argument(s) {}; allowed keys: {}",
+        names.join(", "),
+        allowed.join(", ")
+    ))
+}
+
 /// Reject keys outside `allowed` (after normalisation), naming the
 /// unknown keys and the allowed list. Non-objects are left for the
 /// tool's own argument errors.
@@ -127,14 +160,7 @@ pub(crate) fn reject_unknown_browser_keys(
     value: &serde_json::Value,
     allowed: &[&str],
 ) -> Result<()> {
-    let Some(obj) = value.as_object() else {
-        return Ok(());
-    };
-    let unknown: Vec<String> = obj
-        .keys()
-        .map(|k| normalize_browser_key(k))
-        .filter(|k| !allowed.contains(&k.as_str()))
-        .collect();
+    let unknown = unknown_browser_keys(value, allowed);
     if unknown.is_empty() {
         return Ok(());
     }
@@ -155,6 +181,22 @@ pub(crate) fn normalize_browser_args(
     let normalized = normalize_object_keys(arguments);
     reject_unknown_browser_keys(tool, &normalized, allowed)?;
     Ok(normalized)
+}
+
+/// Normalise a read-only browser tool's arguments leniently
+/// (W5 T38): unknown keys are ignored (the tool runs with
+/// defaults) and returned as warning strings for a `warnings`
+/// array in the result. Mutating tools keep
+/// [`normalize_browser_args`] and stay strict.
+pub(crate) fn normalize_browser_args_lenient(
+    arguments: &serde_json::Value,
+    allowed: &[&str],
+) -> (serde_json::Value, Vec<String>) {
+    let normalized = normalize_object_keys(arguments);
+    let warnings = browser_unknown_key_warning(&normalized, allowed)
+        .into_iter()
+        .collect();
+    (normalized, warnings)
 }
 
 /// The explicit `session` argument (key normalised, value trimmed),
