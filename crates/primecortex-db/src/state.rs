@@ -33,14 +33,29 @@ pub const SYSTEM_TABLE_NAME: &str = "__tables";
 /// entry when the frame's total inline bytes fit the plan cap
 /// (see [`State::build_index_plan`]); otherwise entries are
 /// derived from the post-frame ordered maps at replay time.
+/// Inline plan entries hold plain `Vec` clones (converted to
+/// the shared `Arc` only when inserted at replay): converting
+/// during plan building added per-op alloc/free churn that
+/// measurably scattered the replayed tree's heap layout and
+/// regressed scans ~2x on the bench host (T1I).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IndexPlan {
     /// Insert/refresh `key`'s entry (`None` = derive at replay).
-    Insert(u64, Vec<u8>, Option<PointEntry>),
+    Insert(u64, Vec<u8>, Option<PlanEntry>),
     /// Drop `key`'s entry.
     Remove(u64, Vec<u8>),
     /// Drop every entry whose key starts with the prefix.
     Prefix(u64, Vec<u8>),
+}
+
+/// Pre-cloned index entry carried by an [`IndexPlan::Insert`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlanEntry {
+    /// Inline value bytes (plain clone; converted to the shared
+    /// `Arc` at insert time).
+    Inline(Vec<u8>),
+    /// Segment locator for a file-backed value.
+    Loc(PointLoc),
 }
 
 /// Where a value lives.
@@ -436,10 +451,10 @@ impl State {
                                 capped = true;
                                 None
                             } else {
-                                Some(PointEntry::Inline(value.clone().into()))
+                                Some(PlanEntry::Inline(value.clone()))
                             }
                         } else {
-                            Some(PointEntry::Loc(PointLoc {
+                            Some(PlanEntry::Loc(PointLoc {
                                 segment: seg_idx,
                                 offset: frame_offset
                                     + HEADER_LEN
@@ -483,12 +498,17 @@ impl State {
         for step in plan {
             match step {
                 IndexPlan::Insert(tid, key, entry) => {
-                    let entry = entry.or_else(|| {
-                        self.data
-                            .get(&tid)
-                            .and_then(|map| map.get(&key))
-                            .map(PointEntry::from_ref)
-                    });
+                    let entry = entry
+                        .map(|planned| match planned {
+                            PlanEntry::Inline(bytes) => PointEntry::Inline(bytes.into()),
+                            PlanEntry::Loc(loc) => PointEntry::Loc(loc),
+                        })
+                        .or_else(|| {
+                            self.data
+                                .get(&tid)
+                                .and_then(|map| map.get(&key))
+                                .map(PointEntry::from_ref)
+                        });
                     if let Some(entry) = entry {
                         self.point_index.entry(tid).or_default().insert(key, entry);
                     }

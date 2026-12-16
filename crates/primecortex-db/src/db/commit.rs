@@ -464,7 +464,12 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
                     .state
                     .table_name(tid)
                     .is_none_or(|name| !inner.observed_names.contains(name));
-            let bulk_shape = unobserved
+            // Collect bulk-build only for very large frames: below
+            // this size per-op apply measured equal end-to-end
+            // (the bulk row is 1M puts) and smaller frames avoid
+            // the plan/index rebuild churn entirely (T1I).
+            let bulk_shape = ops.len() >= 250_000
+                && unobserved
                 && inner.state.data.get(&tid).is_none_or(|map| map.is_empty())
                 && ops.iter().all(|fop| {
                     fop.op.kind == crate::codec::frame::OpKind::Put
