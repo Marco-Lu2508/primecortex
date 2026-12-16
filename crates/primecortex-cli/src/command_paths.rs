@@ -113,6 +113,7 @@ pub const COMMAND_PATHS: &[&[&str]] = &[
     &["inbox", "push"],
     &["inbox", "read-all"],
     &["learning", "report"],
+    &["learning", "verdict"],
     &["mcp", "add"],
     &["mcp", "catalog"],
     &["mcp", "install"],

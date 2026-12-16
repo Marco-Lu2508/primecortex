@@ -67,6 +67,10 @@ pub(in crate::agent) type InjectionPlanRow = (String, String, i64, String, bool)
 pub(in crate::agent) struct RenderedLesson {
     pub(in crate::agent) id: String,
     pub(in crate::agent) text: String,
+    /// Structured action tokens source (T44): the lesson's
+    /// `structure.action` when present, else empty (followed
+    /// detection then reads `text`, as before).
+    pub(in crate::agent) action: String,
     pub(in crate::agent) exclude: Vec<String>,
     pub(in crate::agent) sent_at_call: Option<usize>,
 }
@@ -719,6 +723,7 @@ pub(in crate::agent) fn append_lesson_injections(
             state.rendered.push(RenderedLesson {
                 id: lesson.id,
                 text: lesson.text,
+                action: lesson.structure.action.clone(),
                 exclude,
                 sent_at_call: None,
             });

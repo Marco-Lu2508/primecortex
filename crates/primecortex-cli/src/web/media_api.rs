@@ -225,6 +225,7 @@ mod tests {
                     budget_exhausted: false,
                     persist_error: false,
                     runaway: primecortex_core::RunawayTelemetry::default(),
+                    ..Default::default()
                 })
             })
         }

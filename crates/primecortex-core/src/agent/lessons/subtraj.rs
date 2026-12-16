@@ -609,8 +609,29 @@ pub(in crate::agent) fn attribute_rendered_lessons(
             continue;
         };
         let later = &call_log[idx.min(call_log.len())..];
-        let followed = lesson_followed(&lesson.text, &lesson.exclude, later);
+        // T46: new followed proxy (tool-name + arguments channel),
+        // preferring the structured action (T44); old proxy kept as
+        // fallback for legacy call logs.
+        let followed = super::followed::lesson_followed_for(
+            &lesson.text,
+            &lesson.action,
+            &lesson.exclude,
+            later,
+        ) || lesson_followed(&lesson.text, &lesson.exclude, later);
         let _ = guard.record_injection_outcome(&lesson.id, followed, outcome);
+        // T46: mirror into the utility keyspace with the
+        // efficiency-aware classification (in-turn verified
+        // success stays a valid pass signal; baseline = task-p50).
+        let baseline = signal.task_p50_steps.filter(|p| *p > 0).map(|p| p as f64);
+        let steps_i = i64::try_from(signal.steps).ok();
+        let _ = guard.record_lesson_verdict_outcome(
+            &lesson.id,
+            followed,
+            signal.verified_success(),
+            steps_i,
+            baseline,
+            chrono::Utc::now().timestamp(),
+        );
         // T35 item 5: never followed + past the p50 baseline
         // demotes after K=2 such turns (store retrieval).
         let over_baseline = signal

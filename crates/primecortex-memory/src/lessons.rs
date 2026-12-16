@@ -521,9 +521,6 @@ pub struct Lesson {
     /// Demotion counter (T35): over-baseline injections never followed.
     #[serde(default)]
     pub unhelpful_injections: i64,
-    /// Structured parts + contrast gate (T44; see
-    /// `lesson_structure`): serde-defaults keep pre-T44 rows
-    /// unstructured and injectable.
     #[serde(default)]
     pub structure: crate::lesson_structure::LessonStructure,
     #[serde(default = "default_true")]
@@ -613,9 +610,8 @@ impl Default for ScopeOptions {
 }
 
 /// Serde default for `injectable` (pre-T44 rows stay injectable).
-fn default_true() -> bool {
-    true
-}
+#[rustfmt::skip]
+fn default_true() -> bool { true }
 
 /// Counter for generated lesson ids (uniqueness within the process;
 /// combined with a nanosecond timestamp + text hash across processes).
@@ -824,41 +820,15 @@ impl MemoryStore {
             .as_deref()
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
-        if !lesson.force {
-            // T44 ledger consult + T35 quality/specificity gates
-            // (shared with core writers; see `lesson_ledger`).
-            if let Some(dropped) =
-                crate::lesson_ledger::ledger_consult(self, &lesson.text, &scope_glob)?
-            {
-                return Ok(dropped);
-            }
-            let quality = crate::lessons_quality::validate_lesson_text(&lesson.text);
-            if !quality.passed {
-                let _ = self.ledger_reject(
-                    &lesson.text,
-                    &scope_glob,
-                    crate::lesson_ledger::REJECT_QUALITY,
-                    &quality.reason,
-                );
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "lesson refused: quality check failed ({})",
-                    quality.reason
-                )));
-            }
-            let verdict =
-                check_lesson_specificity(&lesson.text, &scope_glob, error_signature.as_deref());
-            if !verdict.passed {
-                let _ = self.ledger_reject(
-                    &lesson.text,
-                    &scope_glob,
-                    crate::lesson_ledger::REJECT_SPECIFICITY,
-                    &verdict.reason,
-                );
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "lesson refused: specificity check failed ({})",
-                    verdict.reason
-                )));
-            }
+        if !lesson.force
+            && let Some(dropped) = crate::lesson_ledger::enforce_write_gates(
+                self,
+                &lesson.text,
+                &scope_glob,
+                error_signature.as_deref(),
+            )?
+        {
+            return Ok(dropped);
         }
         if lesson.id.trim().is_empty()
             && let Some(existing_id) =

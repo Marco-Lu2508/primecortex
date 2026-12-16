@@ -2374,6 +2374,7 @@ mod tests {
                 budget_exhausted: false,
                 persist_error: false,
                 runaway: crate::agent::RunawayTelemetry::default(),
+                ..Default::default()
             }),
         );
         let snap = mgr.get("child").expect("snapshot");

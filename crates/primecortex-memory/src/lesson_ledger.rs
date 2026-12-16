@@ -209,3 +209,36 @@ pub fn ledger_consult(store: &MemoryStore, text: &str, scope_glob: &str) -> Resu
         None => Ok(None),
     }
 }
+
+/// Shared write gates for `upsert_lesson` (T44): ledger consult
+/// (silently drops ledgered proposals by returning the empty-id
+/// marker via an early `Ok`), then the T35 quality gate and the
+/// specificity gate, ledgering refusals. Returns `Ok(Some(id))`
+/// when the caller must stop (drop), `Ok(None)` to proceed.
+pub fn enforce_write_gates(
+    store: &MemoryStore,
+    text: &str,
+    scope_glob: &str,
+    error_signature: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(dropped) = ledger_consult(store, text, scope_glob)? {
+        return Ok(Some(dropped));
+    }
+    let quality = crate::lessons_quality::validate_lesson_text(text);
+    if !quality.passed {
+        let _ = store.ledger_reject(text, scope_glob, REJECT_QUALITY, &quality.reason);
+        return Err(primecortex_types::PrimeCortexError::InvalidInput(format!(
+            "lesson refused: quality check failed ({})",
+            quality.reason
+        )));
+    }
+    let verdict = crate::lessons::check_lesson_specificity(text, scope_glob, error_signature);
+    if !verdict.passed {
+        let _ = store.ledger_reject(text, scope_glob, REJECT_SPECIFICITY, &verdict.reason);
+        return Err(primecortex_types::PrimeCortexError::InvalidInput(format!(
+            "lesson refused: specificity check failed ({})",
+            verdict.reason
+        )));
+    }
+    Ok(None)
+}

@@ -106,6 +106,69 @@ unset per-call output caps resolve to 16384 tokens (see
 cap therefore also resolves to 16384; pass an explicit cap in
 the agent config to choose differently.
 
+## Independent review at completion (`review`)
+
+Before a clean final answer is accepted, a turn that changed
+the workspace may run one **fresh-context critic call**: same
+model, no tools, no history. The critic sees only the original
+task, the changed files (unified diffs against turn-start
+content, truncated to ~6k estimated tokens with the truncation
+recorded), and the executed commands with exit codes and the
+last 20 output lines. The agent's own prose, claims and
+confidence never reach it. It replies
+`{"verdict":"ok"|"issues","issues":[{"file","problem","evidence"}]}`
+with at most 3 issues; anything malformed counts as `ok`. On
+`issues`, the findings enter the agent's context as one
+system-style note and the agent gets one more round (a second
+critic→revision cycle only with `review_rounds = 2`); after
+that the answer is accepted as-is.
+
+### Keys and overrides (precedence)
+
+Highest first; the first layer with an opinion wins:
+
+| Layer | Setting | Default |
+|---|---|---|
+| CLI flag | `--review off\|auto\|on`, `--review-rounds N` | `auto`, `1` |
+| Environment | `PRIMECORTEX_REVIEW`, `PRIMECORTEX_REVIEW_ROUNDS` | — |
+| Routing config | `review = "auto"`, `review_rounds = 1` in the `--config` / `$PRIMECORTEX_CONFIG` TOML | — |
+| harness.json | `review`, `review_rounds` in `<data_dir>/harness.json` (top-level or nested `review.mode` / `review.rounds`) | — |
+| Core default | `ReviewMode::Auto`, 1 round | — |
+
+`review_rounds` is clamped to 1..=2. Unknown values on any
+layer are ignored (the next layer applies).
+
+### Exact trigger rule
+
+The critic runs at a clean final-answer acceptance only:
+
+- `off`: never.
+- `on`: whenever the turn changed the workspace (an
+  `fs.write`/`fs.edit`/`fs.delete`/`fs.move` call, or a
+  shell-like command — diffs come from turn-start snapshots of
+  every touched path).
+- `auto`: as `on`, **unless** a verification command passed
+  after the last edit (the turn's verification evidence), or
+  the change is limited to one newly created output file with
+  no other edits, no shell commands and no tool errors (the
+  pure answer-task shape).
+
+A turn that changed nothing, did not finish cleanly, or was
+cancelled never runs the critic in any mode.
+
+### Telemetry
+
+Critic tokens fold into the turn/session usage and bench
+token totals like any other model call. Every run (and skip)
+is recorded as a `review` trace event
+(`{verdict, issues, tokens, truncated, skipped_reason}`):
+eval trace records carry it in their `reviews` list,
+`primecortex run --mode json` emits a `review` line and the
+`done` line's `review` object, and session exports list the
+revision notes that intervened (`review_events` in
+transcript-json; the note itself is a system message in every
+format).
+
 ## Store retention, decay cadence, and read-only opens
 
 These defaults live in code (no flag/env override today); the

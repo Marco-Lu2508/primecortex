@@ -7,8 +7,11 @@ use super::*;
 /// Shared observer handle.
 pub type SharedTurnObserver = Arc<dyn TurnObserver>;
 
-/// Result of one user turn.
-#[derive(Debug, Clone, PartialEq)]
+/// Result of one user turn. `Default` is the pristine outcome
+/// (empty, no tools, every stop flag clear, no review) so the
+/// turn loop's many early-return literals can spell only the
+/// fields that differ via `..Default::default()`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TurnOutcome {
     /// Full assistant text produced this turn.
     pub text: String,
@@ -72,6 +75,14 @@ pub struct TurnOutcome {
     /// `degenerate_output` stop flags. Rendered into bench row
     /// notes and `primecortex run --mode json` done events by hosts.
     pub runaway: RunawayTelemetry,
+    /// Fresh-context review outcome for this turn (W6 T45): the
+    /// last critic verdict, its issues, spend and skip reason.
+    /// The pristine [`super::critic::ReviewTrace::default`] means
+    /// the critic never ran (mode `off`, no change, or the turn
+    /// did not finish cleanly). Critic tokens are already folded
+    /// into [`Self::usage`]. Boxed so outcomes stay small inside
+    /// downstream result enums.
+    pub review: Box<super::critic::ReviewTrace>,
 }
 
 impl TurnOutcome {
@@ -151,27 +162,7 @@ pub(super) async fn run_learning_after_turn(
         signal.task_p50_steps =
             resolve_costly_p50(costly_success_p50_override, signal.task_p50_steps);
     }
-    // T44 contrast families (b)/(c) key on the scope p50: a
-    // discovered lesson writes under the TURN's structure scope,
-    // so resolve that scope's p50 from the memory store before
-    // the write passes. Same history derivation, scope-filtered
-    // samples (sessions whose episodes touched this scope).
-    if signal.task_p50_steps.is_none()
-        && let Some(store) = &profile_store
-        && let Ok(guard) = store.lock()
-    {
-        let probe_scope = &structure.workspace_scope;
-        if !probe_scope.is_empty() {
-            let stored = guard.all_lessons().unwrap_or_default();
-            let mut samples: Vec<usize> = Vec::new();
-            for l in &stored {
-                if l.scope_glob == *probe_scope && l.injections > 0 {
-                    samples.push(l.injections as usize);
-                }
-            }
-            signal.task_p50_steps = crate::reflect::task_p50_steps(&samples);
-        }
-    }
+    super::outcome_pairing::resolve_scope_p50(&mut signal, &profile_store, &structure);
     let costly_reasons = crate::reflect::costly_success_reasons(&signal);
     let label = if costly_reasons.is_empty() {
         signal.label()
@@ -528,8 +519,8 @@ async fn expel_and_curate_after_turn(
         }
         // Wave 4 pair distillation: when the pool now holds both
         // sides, distill one injectable lesson from the pair
-        // (best-effort; see `maybe_distill_pair_lesson`).
-        maybe_distill_pair_lesson(
+        // (best-effort; see `outcome_pairing::maybe_distill_pair_lesson`).
+        super::outcome_pairing::maybe_distill_pair_lesson(
             store,
             pair_provider,
             session_id,
@@ -558,127 +549,6 @@ async fn expel_and_curate_after_turn(
     if let Ok(guard) = store.lock() {
         let _ = primecortex_memory::curator_cycle(&guard, &candidates);
     }
-}
-
-/// Wave 4 pair distillation (item 3b): when the ExpeL pool for
-/// `task` holds both a success and a failure entry, distill ONE
-/// injectable lesson from the pair via
-/// [`super::lessons::distill::distill_pair_lesson`] (episode-token
-/// grounded) and `upsert_lesson` it with verified provenance from
-/// the success episode. The current turn's side renders as a full
-/// episode digest; the pooled other side contributes its summary
-/// text. Pool entries carry no session id, so `trace_ref` is the
-/// success pool entry id and `source_session` is the current
-/// session only when the current turn IS the success side (else
-/// the success entry id — documented honest fallback, never a
-/// fabricated session). Best effort throughout: no provider,
-/// frozen/off mode, no complete pair, provider/parse failure or a
-/// refused upsert silently keep today's template-only behaviour.
-/// The store lock is never held across the provider await.
-#[allow(clippy::too_many_arguments)]
-async fn maybe_distill_pair_lesson(
-    store: &Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>,
-    pair_provider: Option<&Arc<dyn Provider>>,
-    session_id: &str,
-    lesson_store_mode: LessonStoreMode,
-    task: &str,
-    label: &str,
-    history: &[Message],
-    cwd: &str,
-    signal: &crate::reflect::TurnSignal,
-) {
-    let Some(provider) = pair_provider else {
-        return;
-    };
-    if !lesson_store_mode.allows_writes() {
-        return;
-    }
-    // LEARN-4: pair distillation mints VERIFIED provenance, so the
-    // success side must be THIS turn, verified. A pooled success
-    // entry from an earlier unverified turn carries no evidence
-    // flag — when the current turn is the failure side we refuse
-    // rather than laundering that entry into a verified lesson.
-    if label != "success" || !signal.verified_success() {
-        return;
-    }
-    let pair = {
-        let Ok(guard) = store.lock() else {
-            return;
-        };
-        expel_pair_entries(&guard, task)
-    };
-    let Some((success, failure)) = pair else {
-        return;
-    };
-    let current_digest = crate::reflect::render_episode_digest(history);
-    let (success_digest, failure_digest) = if label == "success" {
-        (current_digest, failure.text.clone())
-    } else {
-        (success.text.clone(), current_digest)
-    };
-    let Some(mechanism) =
-        super::lessons::distill::distill_pair_lesson(&success_digest, &failure_digest, provider)
-            .await
-    else {
-        return;
-    };
-    let touched = state_signature_for_turn(history, cwd, signal).touched_paths;
-    let scope_glob = validated_pair_scope_hint(mechanism.scope_hint.as_deref(), &touched);
-    let probe = touched
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "lesson-probe.rs".to_owned());
-    let Ok(guard) = store.lock() else {
-        return;
-    };
-    let normalized_new = primecortex_memory::normalize_text(&mechanism.rule);
-    if let Ok(existing) = guard.lessons_for_scope(&probe)
-        && existing
-            .iter()
-            .any(|l| primecortex_memory::normalize_text(&l.text) == normalized_new)
-    {
-        return; // identical pair lesson already stored for this scope
-    }
-    let source_session = if label == "success" {
-        session_id.to_owned()
-    } else {
-        success.id.to_string()
-    };
-    // T44: ledger consult + structure for pair-distilled lessons.
-    // A pair is by construction contrast (success vs failure of the
-    // same task) — recorded as in-turn recovery evidence.
-    if let Ok(Some(prior)) = guard.ledger_lookup(
-        &primecortex_memory::rejected_text_hash(&mechanism.rule),
-        &scope_glob,
-    ) {
-        tracing::debug!(
-            scope = %scope_glob,
-            reason = %prior.reason,
-            "pair-distilled lesson dropped: present in rejected ledger"
-        );
-        return;
-    }
-    let mut lesson = primecortex_memory::Lesson::new(
-        mechanism.rule.clone(),
-        primecortex_memory::LessonProvenance::verified(
-            success.id.to_string(),
-            source_session,
-            chrono::Utc::now().timestamp(),
-        ),
-    );
-    lesson.scope_glob = scope_glob.clone();
-    lesson.trigger = primecortex_memory::LessonTrigger::parse(&mechanism.trigger);
-    lesson.error_signature = mechanism.error_hint.clone();
-    let mut structure = primecortex_memory::parse_when_prefix(&mechanism.rule);
-    if structure.is_empty() {
-        structure.situation = "this task's success/failure pair".to_owned();
-        structure.action = mechanism.rule.clone();
-    }
-    structure.why = "success/failure pair contrast".to_owned();
-    structure.add_contrast(primecortex_memory::CONTRAST_IN_TURN_RECOVERY);
-    lesson.structure = structure;
-    lesson.text = primecortex_memory::render_structured(&lesson.structure, &mechanism.rule);
-    let _ = guard.upsert_lesson(&lesson);
 }
 
 /// Scope for a pair-distilled lesson (LEARN-4): the provider's

@@ -15,7 +15,11 @@ pub mod lesson_generalise;
 pub mod lesson_hygiene;
 pub mod lesson_junk;
 pub mod lesson_ledger;
+pub mod lesson_present;
+pub mod lesson_quality_junk;
 pub mod lesson_structure;
+pub mod lesson_utility;
+pub mod lesson_utility_ops;
 pub mod lessons;
 pub mod lessons_index;
 #[cfg(test)]
@@ -49,6 +53,10 @@ pub use lesson_structure::{
     CONTRAST_COSTLY_SHORTCUT, CONTRAST_IN_TURN_RECOVERY, CONTRAST_RECURRENCE, LessonEvidence,
     LessonStructure, parse_when_prefix, render_structured,
 };
+pub use lesson_utility::{
+    LessonOutcomeClass, LessonUtility, SessionVerdictRow, classify_outcome, median_steps,
+};
+pub use lesson_utility_ops::{LedgerRejectHook, VerdictApplyReport};
 pub use lessons::{
     InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
     LESSON_PRUNE_MIN_INJECTIONS, LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT,

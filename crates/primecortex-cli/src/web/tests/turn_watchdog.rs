@@ -22,6 +22,7 @@ fn outcome(text: &str) -> TurnOutcome {
         budget_exhausted: false,
         persist_error: false,
         runaway: primecortex_core::RunawayTelemetry::default(),
+        ..Default::default()
     }
 }
 

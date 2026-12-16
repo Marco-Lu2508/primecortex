@@ -190,6 +190,13 @@ impl Agent {
         // log rows keep the wider evidence cap. The store guard stays
         // alive for shadow-evidence recording (writes-allowed modes
         // only — a frozen store is never written).
+        admitted = crate::agent::lessons::selection::apply_scope_selection(
+            admitted,
+            &guard,
+            paths.first().map(String::as_str).unwrap_or(""),
+            LESSON_INJECTION_TOP_K,
+            self.cfg.lesson_store_mode.is_frozen(),
+        );
         admitted.truncate(LESSON_INJECTION_TOP_K);
         shadow.truncate(LESSON_SHADOW_LOG_CAP);
         stale.truncate(LESSON_SHADOW_LOG_CAP);
@@ -329,6 +336,13 @@ impl Agent {
         } else {
             LESSON_INJECTION_TOP_K
         };
+        admitted = crate::agent::lessons::selection::apply_error_selection(
+            admitted,
+            &guard,
+            cap,
+            raw_error,
+            self.cfg.lesson_store_mode.is_frozen(),
+        );
         admitted.truncate(cap);
         shadow.truncate(LESSON_SHADOW_LOG_CAP);
         stale.truncate(LESSON_SHADOW_LOG_CAP);

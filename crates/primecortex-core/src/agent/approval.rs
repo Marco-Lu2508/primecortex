@@ -373,9 +373,10 @@ impl Agent {
             &ctx.cwd,
             tool_latency,
         );
-        // pc16: log this call's arguments for the followed proxy
-        // (arguments only — never the tool name, see `lesson_followed`).
-        lesson_call_log.push(call.arguments.to_string());
+        // pc16: log this call for the followed proxy (T46: tool
+        // name + arguments — the name channel carries tool-name
+        // lesson actions such as `browser.run` retries).
+        lesson_call_log.push(format!("{} {}", call.name, call.arguments));
         // pc16 first-touch: an EXECUTED call touching a path injects
         // the top-k lessons for that path's scope (≤1× per scope glob
         // per turn, probation-gated) at the tail of the dynamic

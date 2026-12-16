@@ -174,6 +174,10 @@ pub(crate) fn define_tables(db: &Db) -> Result<()> {
     db.define(TableDef::new(crate::lesson_evidence::T_LESSON_EVIDENCE))
         .map_err(db_err)?;
     db.define(TableDef::new(T_COUNTERS)).map_err(db_err)?;
+    db.define(TableDef::new(crate::lesson_utility::T_LESSON_UTILITY))
+        .map_err(db_err)?;
+    db.define(TableDef::new(crate::lesson_utility::T_SESSION_VERDICTS))
+        .map_err(db_err)?;
     Ok(())
 }
 

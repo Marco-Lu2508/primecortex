@@ -181,6 +181,17 @@ pub struct AgentConfig {
     /// Hard-capped at [`MAX_SELF_REFINE_ROUNDS`]; see
     /// [`Agent::run_turn_cancellable`].
     pub self_refine_rounds: usize,
+    /// Fresh-context independent review (W6 T45): `off|auto|on`,
+    /// default `auto`; the critic sees only task + diffs +
+    /// commands, never agent prose. Trigger:
+    /// [`super::critic::review_decision`]. CLI `--review`, env
+    /// `PRIMECORTEX_REVIEW`, config/harness.json `review`.
+    pub review: super::critic::ReviewMode,
+    /// Review rounds (W6 T45): critic→revision cycles per turn,
+    /// default 1, hard-capped at
+    /// [`super::critic::MAX_REVIEW_ROUNDS`] (2). CLI
+    /// `--review-rounds`, env `PRIMECORTEX_REVIEW_ROUNDS`.
+    pub review_rounds: usize,
     /// Run post-turn learning (reflection/profile/ExpeL) in a spawned
     /// task instead of inline: the user never waits for the Reviewer.
     /// Default `false` (synchronous, deterministic — tests and fake
@@ -279,6 +290,8 @@ impl std::fmt::Debug for AgentConfig {
             .field("profile_store", &self.profile_store.is_some())
             .field("profile_nudge_interval", &self.profile_nudge_interval)
             .field("self_refine_rounds", &self.self_refine_rounds)
+            .field("review", &self.review.as_str())
+            .field("review_rounds", &self.review_rounds)
             .field("reflect_async", &self.reflect_async)
             .field(
                 "reflector_reasoning_effort",
@@ -348,6 +361,8 @@ Extended tools, trust boundaries & steering:
             profile_store: None,
             profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
             self_refine_rounds: 0,
+            review: super::critic::ReviewMode::Auto,
+            review_rounds: 1,
             reflect_async: false,
             reflector_reasoning_effort: String::new(),
             explicit_outcome_signal: None,
@@ -426,6 +441,12 @@ pub struct ConfigHashInputs {
     /// Per-call output cap ([`AgentConfig::max_output_tokens`]);
     /// `None` hashes as JSON `null`.
     pub max_output_tokens: Option<u32>,
+    /// Fresh-context review mode + rounds (W6 T45): they change
+    /// whether a traced turn pays for a critic call and may run
+    /// revision rounds, so both are canonical-preimage knobs.
+    pub review: super::critic::ReviewMode,
+    /// Review rounds (see `review`).
+    pub review_rounds: usize,
 }
 
 /// Canonical config hash (Opus Runde 3): SHA-256 (hex, via the
@@ -463,6 +484,8 @@ pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
         "budget_max_session_tokens": inputs.budget_max_session_tokens,
         "reasoning_effort": inputs.reasoning_effort,
         "max_output_tokens": inputs.max_output_tokens,
+        "review": inputs.review.as_str(),
+        "review_rounds": inputs.review_rounds,
     });
     // serde_json without `preserve_order` sorts object keys (BTreeMap),
     // so this serialization is canonical across processes.
@@ -533,6 +556,8 @@ impl AgentConfig {
             budget_max_session_tokens: self.budget.max_session_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             max_output_tokens: self.max_output_tokens,
+            review: self.review,
+            review_rounds: self.review_rounds,
         })
     }
 }

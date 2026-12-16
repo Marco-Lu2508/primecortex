@@ -26,15 +26,21 @@ pub mod sink;
 pub mod subagent;
 pub mod trust;
 
+pub use agent::critic::{
+    ChangedFile, DEFAULT_REVIEW_DIFF_TOKEN_BUDGET, ExecutedCommand, MAX_REVIEW_ISSUES,
+    MAX_REVIEW_ROUNDS, ReviewDecision, ReviewIssue, ReviewMode, ReviewTrace, TurnChangeFacts,
+    build_critic_request, parse_critic_verdict, render_revision_note, review_decision, trace_event,
+};
 pub use agent::{
     Agent, AgentBudget, AgentCallGate, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT,
     DEFAULT_HOLDOUT_SALT, DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_MAX_SESSION_TOKENS,
     DEFAULT_MAX_TURN_TOKENS, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE, MAX_DYNAMIC_CONTEXT_CHARS,
     MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE, MAX_SELF_REFINE_ROUNDS,
-    RunawayTelemetry, SharedAsyncApprover, SharedTurnObserver, TurnObserver, TurnOutcome,
-    apply_holdout_assignment, assign_holdout_arm, build_lesson_signature_map,
-    estimate_learned_context_tokens, lesson_mistake_signature, parse_holdout_pct,
-    self_refine_continues,
+    ReviewFacts, RunawayTelemetry, SessionVerdict, SessionVerdictReport, SharedAsyncApprover,
+    SharedTurnObserver, TurnObserver, TurnOutcome, apply_holdout_assignment, assign_holdout_arm,
+    build_lesson_signature_map, estimate_learned_context_tokens, lesson_mistake_signature,
+    parse_holdout_pct, record_session_verdict, select_lessons_by_utility, self_refine_continues,
+    token_overlap,
 };
 pub use agent_tools::{
     ClarifyTool, CoreToolDeps, MemoryAddTool, MemoryForgetTool, MemoryRecallTool,
