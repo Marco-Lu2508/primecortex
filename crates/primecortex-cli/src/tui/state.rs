@@ -3209,10 +3209,15 @@ pub fn messages_to_lines(messages: &[Message]) -> Vec<TranscriptLine> {
                             }
                         }
                         if !paired {
+                            // E19: never print a transient vision
+                            // blob (shared strip helper); the
+                            // 80-char cap alone would leak its head.
+                            let mut shown = content.clone();
+                            crate::strip_vision_blob_from_value(&mut shown);
                             lines.push(TranscriptLine::Tool {
                                 name: name.clone(),
                                 status: status.to_owned(),
-                                args: compact_json(content),
+                                args: compact_json(&shown),
                             });
                         }
                     }

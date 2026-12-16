@@ -30,6 +30,10 @@ pub mod telegram;
 /// Interactive terminal UI (`primecortex tui`): pure state machine,
 /// thin ratatui rendering, async runtime wiring. See `tui::state`.
 pub mod tui;
+/// Shared sink helper stripping transient base64 vision blobs
+/// before session histories are persisted (E19).
+pub mod transient_strip;
+pub use transient_strip::{strip_transient_vision_blobs, strip_vision_blob_from_value};
 /// Web surface (`primecortex web`): axum server with embedded UI,
 /// session/chat SSE API and `/v1/*` OpenAI-compatible endpoints.
 pub mod web;
