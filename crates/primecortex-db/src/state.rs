@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
 use crate::db::FastHasher;
@@ -47,8 +48,9 @@ pub(crate) enum IndexPlan {
 pub enum ValueRef {
     /// Bytes held in memory.
     Inline {
-        /// The value bytes.
-        bytes: Vec<u8>,
+        /// The value bytes, shared across ref clones (`Arc`
+        /// bump instead of a copy; the point index mirrors them).
+        bytes: Arc<[u8]>,
         /// Index into [`State::segments`].
         segment: usize,
         /// Encoded op length in the segment (live accounting).
@@ -177,13 +179,15 @@ impl PointLoc {
     }
 }
 
-/// One point-index entry: inline values are duplicated as owned
-/// bytes (point reads clone them straight back, no locks or
-/// syscalls); file-backed values store only their [`PointLoc`].
+/// One point-index entry: inline values share the ordered-map
+/// ref's bytes (`Arc` bump on mirror, clone-to-owned only when a
+/// read returns them); file-backed values store only their
+/// [`PointLoc`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointEntry {
-    /// Inline value bytes (≤ the writer's `inline_max`).
-    Inline(Vec<u8>),
+    /// Inline value bytes (≤ the writer's `inline_max`), shared
+    /// with the ordered-map ref.
+    Inline(Arc<[u8]>),
     /// Segment locator for a file-backed value.
     Loc(PointLoc),
 }
@@ -256,10 +260,11 @@ pub struct State {
     /// `data` for O(1) point lookups (T1I: a random `BTreeMap`
     /// descent over 200k keys measured ~1.1 us vs ~0.2 us for a
     /// hash probe on the bench host, which capped `point_get`
-    /// near 2x SQLite). Inline values are duplicated as owned
-    /// bytes (reads clone them directly); file-backed values
-    /// store only a copy-only [`PointLoc`] and read back through
-    /// the verified-frame path. Maintained at every `data`
+    /// near 2x SQLite). Inline values share their bytes with the
+    /// ordered-map ref (`Arc`, so mirroring copies no bytes; reads
+    /// clone them directly); file-backed values store only a
+    /// copy-only [`PointLoc`] and read back through the
+    /// verified-frame path. Maintained at every `data`
     /// mutation site (`apply_op_owned`, `apply_hint_op`,
     /// `remove_key`) and rebuilt wholesale where state maps are
     /// assembled directly (snapshot parse, hint-apply undo,
@@ -431,7 +436,7 @@ impl State {
                                 capped = true;
                                 None
                             } else {
-                                Some(PointEntry::Inline(value.clone()))
+                                Some(PointEntry::Inline(value.clone().into()))
                             }
                         } else {
                             Some(PointEntry::Loc(PointLoc {
@@ -593,7 +598,7 @@ impl State {
         let value_offset = frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
         if value.len() <= inline_max {
             ValueRef::Inline {
-                bytes: value,
+                bytes: value.into(),
                 segment,
                 record_len: loc.record_len,
                 offset: value_offset,
@@ -769,7 +774,7 @@ impl State {
     ) -> crate::error::Result<Option<Vec<u8>>> {
         match self.get_ref(table_id, key) {
             None => Ok(None),
-            Some(ValueRef::Inline { bytes, .. }) => Ok(Some(bytes.clone())),
+            Some(ValueRef::Inline { bytes, .. }) => Ok(Some((*bytes).to_vec())),
             Some(ValueRef::File {
                 segment,
                 offset,

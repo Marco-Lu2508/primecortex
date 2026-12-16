@@ -40,7 +40,7 @@ fn get_ref(data: &[u8], pos: &mut usize) -> Option<ValueRef> {
             let record_len = get_var(data, pos)?;
             let bytes = get_bytes(data, pos)?;
             Some(ValueRef::Inline {
-                bytes,
+                bytes: bytes.into(),
                 segment,
                 record_len,
                 offset: 0,

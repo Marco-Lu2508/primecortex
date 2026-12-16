@@ -206,7 +206,7 @@ fn write_new_segments(
                 .ok_or_else(|| Error::Codec("compaction put without value".into()))?;
             let new_ref = if value.len() <= shared.options.inline_max {
                 ValueRef::Inline {
-                    bytes: value.clone(),
+                    bytes: value.clone().into(),
                     segment: cur_idx,
                     record_len: loc.record_len,
                     offset: frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default(),
