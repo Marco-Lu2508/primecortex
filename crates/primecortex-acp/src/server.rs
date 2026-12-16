@@ -5452,9 +5452,11 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut reg = ToolRegistry::new();
         reg.register(Arc::new(ReadFileTool));
-        let mut cfg = AgentConfig::default();
-        cfg.budget = primecortex_core::AgentBudget::default();
-        cfg.max_output_tokens = None;
+        let cfg = AgentConfig {
+            budget: primecortex_core::AgentBudget::default(),
+            max_output_tokens: None,
+            ..AgentConfig::default()
+        };
         let server = AcpServer::new(
             Arc::new(HeavyTool {
                 seen_max: Arc::clone(&seen_max),
