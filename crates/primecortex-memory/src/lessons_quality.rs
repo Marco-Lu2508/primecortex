@@ -64,7 +64,7 @@ pub fn is_plumbing_key(key: &str) -> bool {
         "context", "target", "retry", "retries", "attempt", "attempts", "wait", "delay",
         "duration", "interval", "sleep",
     ];
-    PLUMBING.iter().any(|p| bare == *p)
+    PLUMBING.contains(&bare)
         || bare.ends_with("_id")
         || bare.ends_with("_ids")
         || bare.contains("session")
@@ -105,14 +105,11 @@ fn contains_json_object(text: &str) -> bool {
         if j >= bytes.len() || bytes[j] != '"' {
             continue;
         }
-        match bytes[j + 1..].iter().position(|&c| c == ':') {
-            Some(off) => {
-                let colon = j + 1 + off;
-                if bytes[colon..].iter().take(80).any(|&c| c == '}') {
-                    return true;
-                }
+        if let Some(off) = bytes[j + 1..].iter().position(|&c| c == ':') {
+            let colon = j + 1 + off;
+            if bytes[colon..].iter().take(80).any(|&c| c == '}') {
+                return true;
             }
-            None => {}
         }
     }
     false

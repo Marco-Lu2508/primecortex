@@ -199,11 +199,9 @@ pub fn media_policy_from_value(value: Option<&str>) -> (MediaPolicy, Option<Stri
     }
 }
 
-/// Resolve a store path inside `data_dir`: the CLI-layout name
-/// wins when present; otherwise the bench-layout name
-/// (`memory.db`/`sessions.db`) is used when it exists, so
-/// inspection reads the stores a bench run wrote instead of
-/// creating an empty CLI-layout store beside them (T35 item 6).
+/// Resolve a store path in `data_dir`: CLI layout wins when
+/// present, else the bench layout (`memory.db`/`sessions.db`)
+/// when it exists — inspection reads bench stores (T35 item 6).
 fn existing_store_path(data_dir: &Path, preferred: &str, bench_layout: &str) -> PathBuf {
     let exists = |name: &str| {
         let plain = data_dir.join(name);

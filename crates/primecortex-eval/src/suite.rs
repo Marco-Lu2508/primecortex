@@ -2499,19 +2499,12 @@ fn injection_lesson_counts(facts: &[PilotInjectionFact]) -> (usize, usize) {
     (eligible.len(), included.len())
 }
 
-/// T35: a trace-arm excerpt becomes natural-language guidance
-/// at seeding (each excerpt line's action prefix only — never
-/// its `→ ok: …` result echo), so the shared validator admits
-/// it like every other non-force writer.
+/// T35: excerpt → guidance at seeding (action prefixes only,
+/// never the `→ ok: …` result echo), for the shared validator.
 fn trace_guidance_text(excerpt: &str) -> String {
     let mut actions: Vec<String> = Vec::new();
     for line in excerpt.lines() {
-        let action = line
-            .split('\u{2192}')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
+        let action = line.split('\u{2192}').next().unwrap_or_default().trim().to_owned();
         if !action.is_empty() && !actions.contains(&action) {
             actions.push(action);
         }
