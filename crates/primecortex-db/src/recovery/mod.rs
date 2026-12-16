@@ -75,14 +75,16 @@ fn fresh_manifest(
     dir: &Path,
     generation: u64,
     hook: Option<&dyn crate::options::IoHook>,
-    segment_bytes: u64,
+    options: &crate::options::Options,
 ) -> Result<Manifest> {
     let name = segment_name(generation, 1);
     // Preallocated at full length (creation syncs size + dir entry).
     drop(crate::segment::create_segment_file(
         dir,
         &name,
-        segment_bytes,
+        options.segment_bytes,
+        options.prealloc_initial_bytes,
+        options.prealloc_max_bytes,
     )?);
     let manifest = Manifest::fresh(name);
     manifest.store(dir, hook)?;
@@ -92,11 +94,11 @@ fn fresh_manifest(
 fn rebuild_manifest_from_disk(
     dir: &Path,
     hook: Option<&dyn crate::options::IoHook>,
-    segment_bytes: u64,
+    options: &crate::options::Options,
 ) -> Result<Manifest> {
     let names = list_segment_files(dir)?;
     if names.is_empty() {
-        return fresh_manifest(dir, 1, hook, segment_bytes);
+        return fresh_manifest(dir, 1, hook, options);
     }
     let generation = crate::segment::parse_segment_name(&names[0])
         .map(|(generation, _)| generation)
@@ -199,10 +201,10 @@ fn load_inner(
             if read_only {
                 return Err(corrupt_manifest());
             }
-            rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?
+            rebuild_manifest_from_disk(dir, hook, options)?
         }
         Err(Error::Corruption { .. }) if options.repair && !read_only => {
-            rebuild_manifest_from_disk(dir, hook, options.segment_bytes)?
+            rebuild_manifest_from_disk(dir, hook, options)?
         }
         Err(other) => return Err(other),
     };
@@ -211,7 +213,7 @@ fn load_inner(
         if read_only {
             return Err(corrupt_manifest());
         }
-        manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options.segment_bytes)?;
+        manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options)?;
     }
 
     // Drop segment names whose files are missing (repair) or fail.
@@ -235,7 +237,7 @@ fn load_inner(
         if read_only {
             return Err(corrupt_manifest());
         }
-        manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options.segment_bytes)?;
+        manifest = fresh_manifest(dir, manifest.generation.max(1), hook, options)?;
     } else if keep < manifest.segments.len() {
         manifest.segments.truncate(keep);
         manifest.store(dir, hook)?;

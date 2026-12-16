@@ -64,6 +64,8 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
             dir,
             &name,
             shared.options.segment_bytes,
+            shared.options.prealloc_initial_bytes,
+            shared.options.prealloc_max_bytes,
         )?);
         candidate.register_segment(name.clone());
         created.push(name);
@@ -185,8 +187,13 @@ fn write_new_segments(
         if cur_file.is_none() {
             seq += 1;
             let name = crate::segment::segment_name(generation, seq);
-            let file =
-                crate::segment::create_segment_file(dir, &name, shared.options.segment_bytes)?;
+            let file = crate::segment::create_segment_file(
+                dir,
+                &name,
+                shared.options.segment_bytes,
+                shared.options.prealloc_initial_bytes,
+                shared.options.prealloc_max_bytes,
+            )?;
             candidate.register_segment(name.clone());
             cur_idx = created.len();
             created.push(name);

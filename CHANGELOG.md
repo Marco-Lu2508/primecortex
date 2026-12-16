@@ -25,6 +25,19 @@ Same-origin frame text is inlined into `digest.text` between
 `[frame <src-path>]` markers in `full`/`lean` (details:
 `docs/BROWSER.md` §Result shapes).
 
+CortexDB disk footprint (W5 T1J): segment creation now
+zero-writes a small 256 KiB initial window instead of the
+fixed 8 MiB window, and the commit writer extends it ahead
+of the logical end in geometric steps (doubling, capped at
+8 MiB) with the same ordering and peer-append alignment as
+before, so a fresh store costs ~256 KiB of real disk instead
+of ~8 MiB while the 64 MiB apparent preallocation and the
+on-disk format stay unchanged. The window is tunable via
+`Options::prealloc_initial_bytes` / `prealloc_max_bytes`
+(`0` = defaults). Measured fresh-store segment real size:
+8,388,608 B at a998bde vs 262,144 B at the T1J head (details:
+`docs/BENCHMARKS.md` §Disk footprint).
+
 Close-safety round (W5 T40-D): launched Chromium now speaks CDP
 over `--remote-debugging-pipe` (fds 3/4) by default instead of an
 unauthenticated loopback TCP debugging port; TCP remains an
