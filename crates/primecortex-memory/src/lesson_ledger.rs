@@ -190,3 +190,22 @@ impl MemoryStore {
         })
     }
 }
+
+/// Shared ledger consult for `upsert_lesson` and core writers:
+/// `Ok(Some(_))` = drop silently (the empty-id marker the
+/// upsert returns), `Ok(None)` = proceed. Logs at debug.
+pub fn ledger_consult(store: &MemoryStore, text: &str, scope_glob: &str) -> Result<Option<String>> {
+    let text_hash = rejected_text_hash(text);
+    match store.ledger_lookup(&text_hash, scope_glob)? {
+        Some(prior) => {
+            tracing::debug!(
+                text_hash = %text_hash,
+                scope = %scope_glob,
+                reason = %prior.reason,
+                "lesson proposal dropped: present in rejected ledger"
+            );
+            Ok(Some(String::new()))
+        }
+        None => Ok(None),
+    }
+}

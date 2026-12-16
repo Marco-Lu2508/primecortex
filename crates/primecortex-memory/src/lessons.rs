@@ -521,18 +521,11 @@ pub struct Lesson {
     /// Demotion counter (T35): over-baseline injections never followed.
     #[serde(default)]
     pub unhelpful_injections: i64,
-    /// Structured parts (T44): `situation`/`action`/`why`/evidence
-    /// beside the canonical `text`; `#[serde(default)]` keeps
-    /// pre-T44 rows deserializing as unstructured.
+    /// Structured parts + contrast gate (T44; see
+    /// `lesson_structure`): serde-defaults keep pre-T44 rows
+    /// unstructured and injectable.
     #[serde(default)]
     pub structure: crate::lesson_structure::LessonStructure,
-    /// Contrast-gate state (T44 item 3): `true` = stored as an
-    /// injectable probation lesson, `false` = `candidate` (never
-    /// injected, listed by `memory lessons --candidates`).
-    /// Store-owned like `probation` (forced `true` on insert for
-    /// non-candidates); callers set it via writers only.
-    /// `#[serde(default = "default_true")]` keeps pre-T44 rows
-    /// injectable.
     #[serde(default = "default_true")]
     pub injectable: bool,
     /// Unix seconds the lesson entered the store (preserved on replace).
@@ -832,22 +825,13 @@ impl MemoryStore {
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
         if !lesson.force {
-            // T44 rejected ledger: a proposal matching a refused
-            // (normalised text, scope) pair is dropped silently
-            // (debug log) instead of re-running every gate — and
-            // never re-enters the store.
-            let text_hash = crate::lesson_ledger::rejected_text_hash(&lesson.text);
-            if let Some(prior) = self.ledger_lookup(&text_hash, &scope_glob)? {
-                tracing::debug!(
-                    text_hash = %text_hash,
-                    scope = %scope_glob,
-                    reason = %prior.reason,
-                    "lesson proposal dropped: present in rejected ledger"
-                );
-                return Ok(String::new());
+            // T44 ledger consult + T35 quality/specificity gates
+            // (shared with core writers; see `lesson_ledger`).
+            if let Some(dropped) =
+                crate::lesson_ledger::ledger_consult(self, &lesson.text, &scope_glob)?
+            {
+                return Ok(dropped);
             }
-            // T35 shared quality gate (see `lessons_quality`):
-            // every non-force production writer passes here.
             let quality = crate::lessons_quality::validate_lesson_text(&lesson.text);
             if !quality.passed {
                 let _ = self.ledger_reject(

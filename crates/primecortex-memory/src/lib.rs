@@ -11,6 +11,7 @@ pub mod expel;
 pub mod fingerprint;
 pub mod graph;
 pub mod lesson_evidence;
+pub mod lesson_generalise;
 pub mod lesson_hygiene;
 pub mod lesson_junk;
 pub mod lesson_ledger;
@@ -36,14 +37,17 @@ pub use fingerprint::{
 };
 pub use graph::{Relation, RelationKind};
 pub use lesson_evidence::{LessonEvidenceRow, record_lesson_evidence, tool_call_hash};
+pub use lesson_generalise::{
+    collapse_path_pattern, contrast_gated, generalise_lesson_text, role_slot,
+    same_scope_recurrences,
+};
 pub use lesson_ledger::{
     REJECT_CANDIDATE, REJECT_DEMOTED, REJECT_JUNK, REJECT_PROVENANCE, REJECT_QUALITY,
     REJECT_SPECIFICITY, RejectedLesson, rejected_text_hash,
 };
 pub use lesson_structure::{
     CONTRAST_COSTLY_SHORTCUT, CONTRAST_IN_TURN_RECOVERY, CONTRAST_RECURRENCE, LessonEvidence,
-    LessonStructure, collapse_path_pattern, contrast_gated, generalise_lesson_text,
-    parse_when_prefix, render_structured, role_slot, same_scope_recurrences,
+    LessonStructure, parse_when_prefix, render_structured,
 };
 pub use lessons::{
     InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
