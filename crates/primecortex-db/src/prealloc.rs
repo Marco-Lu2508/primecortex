@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 
 use crate::db::DbShared;
-use crate::error::{Error, Result};
+use crate::error::Result;
 
 /// Maximum zero-written allocation window at the head of a newly
 /// created segment (and per ahead-step the writer maintains). The
@@ -44,7 +44,7 @@ pub(crate) fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()>
         while done < bytes.len() {
             let n = file.write_at(&bytes[done..], offset + done as u64)?;
             if n == 0 {
-                return Err(Error::Io(std::io::Error::new(
+                return Err(crate::error::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "short positioned write in segment commit",
                 )));
