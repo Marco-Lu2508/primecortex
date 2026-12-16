@@ -6,14 +6,116 @@
 
 use super::*;
 
+/// `primecortex learning verdict --session <id> (--passed|--failed)
+/// [--steps N] [--data-dir DIR]`: record one external outcome
+/// for a session and attribute it to every lesson rendered in
+/// that session (T46). Idempotent: a second call for the same
+/// session is a no-op with a message.
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn cmd_learning_verdict(args: &[String]) -> anyhow::Result<()> {
+    let passed_flag = args.iter().any(|a| a == "--passed");
+    let failed_flag = args.iter().any(|a| a == "--failed");
+    let mut session_id: Option<String> = None;
+    let mut steps: Option<i64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--session" => {
+                i += 1;
+                session_id = args.get(i).cloned();
+            }
+            "--steps" => {
+                i += 1;
+                steps = args.get(i).and_then(|v| v.parse().ok());
+                if steps.is_none() {
+                    eprintln!("error: --steps requires a non-negative integer");
+                    std::process::exit(2);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let session_id = match session_id {
+        Some(s) if !s.trim().is_empty() => s,
+        _ => {
+            eprintln!(
+                "usage: primecortex learning verdict --session <id> (--passed|--failed) [--steps N] [--data-dir DIR]"
+            );
+            std::process::exit(2);
+        }
+    };
+    if passed_flag == failed_flag {
+        eprintln!(
+            "error: pass exactly one of --passed / --failed\nusage: primecortex learning verdict --session <id> (--passed|--failed) [--steps N] [--data-dir DIR]"
+        );
+        std::process::exit(2);
+    }
+    if steps.is_some_and(|s| s < 0) {
+        eprintln!("error: --steps must be >= 0");
+        std::process::exit(2);
+    }
+    let rest: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            !matches!(
+                a.as_str(),
+                "--passed" | "--failed" | "--session" | "--steps"
+            )
+        })
+        .filter(|a| {
+            // drop the value tokens of --session/--steps
+            let idx = args
+                .iter()
+                .position(|x| std::ptr::eq(x, *a))
+                .unwrap_or(usize::MAX);
+            !(idx > 0 && matches!(args[idx - 1].as_str(), "--session" | "--steps"))
+        })
+        .cloned()
+        .collect();
+    let flags = parse_flags(&rest)?;
+    let dir = data_dir(&flags);
+    let sessions = open_session_store(&dir)?;
+    let memory = open_memory_store(&dir)?;
+    let report = primecortex_core::record_session_verdict(
+        &memory,
+        &sessions,
+        &session_id,
+        primecortex_core::SessionVerdict {
+            passed: passed_flag,
+            steps,
+        },
+        &[],
+        None,
+    )?;
+    if !report.applied {
+        println!("verdict already recorded for session {session_id} (no-op)");
+        return Ok(());
+    }
+    println!(
+        "verdict recorded for session {session_id}: passed={passed_flag} steps={} lessons={}",
+        steps.map_or_else(|| "unknown".to_owned(), |s| s.to_string()),
+        report.classified.len()
+    );
+    for (id, class) in &report.classified {
+        println!("  {id}: {class:?}");
+    }
+    Ok(())
+}
+
 /// `primecortex learning report [--data-dir DIR] [--json]`:
 /// prints holdout arm counts, the repeat-mistake report (with the
 /// pre-registered decision), and lesson-injection statistics.
 /// Read-only: opens stores without writing.
 pub(crate) async fn cmd_learning(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("");
+    if sub == "verdict" {
+        return cmd_learning_verdict(&args[1..]).await;
+    }
     if sub != "report" {
-        eprintln!("usage: primecortex learning report [--data-dir DIR] [--json]");
+        eprintln!(
+            "usage: primecortex learning report [--data-dir DIR] [--json] | verdict --session <id> (--passed|--failed) [--steps N]"
+        );
         std::process::exit(2);
     }
     let json = args.iter().any(|a| a == "--json");

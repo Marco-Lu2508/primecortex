@@ -514,6 +514,26 @@ async fn run_one(
         note_parts
             .push("approval denied: no interactive approver in this run (headless)".to_owned());
     }
+    // T46: feed the bench grade back as an external session verdict.
+    if let Some(data_dir) = &opts.data_dir {
+        let calls: Vec<String> = history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|part| match part {
+                ContentPart::ToolCall {
+                    name, arguments, ..
+                } => Some(format!("{name} {arguments}")),
+                _ => None,
+            })
+            .collect();
+        super::learning_count::feed_session_verdict(
+            data_dir,
+            &session_id,
+            row.passed,
+            row.steps,
+            &calls,
+        );
+    }
     if let Some(note) = browser_allow_note {
         note_parts.push(note);
     }

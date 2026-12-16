@@ -11,10 +11,15 @@ pub mod discovered_plumbing;
 pub mod discovered_shape;
 pub mod discovered_write;
 pub mod distill;
+pub mod followed;
+#[cfg(test)]
+mod followed_tests;
 pub mod holdout;
 pub mod inject;
 #[cfg(test)]
 mod invalid_tests;
+pub mod selection;
 pub mod signatures;
 pub mod subtraj;
+pub mod verdict;
 pub mod web_inject;

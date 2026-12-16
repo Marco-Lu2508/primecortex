@@ -40,6 +40,35 @@ pub(crate) fn store_counts(data_dir: &Path) -> StoreCounts {
     counts
 }
 
+/// T46 verdict feed (learning track): record this run's grade
+/// as an external session verdict so lesson counters move
+/// exactly as with a user reporting the outcome. Best effort;
+/// missing stores are a silent no-op.
+pub(crate) fn feed_session_verdict(
+    data_dir: &Path,
+    session_id: &str,
+    passed: bool,
+    steps: Option<u64>,
+    calls: &[String],
+) {
+    if let (Ok(memory), Ok(sessions)) = (
+        primecortex_memory::MemoryStore::open(data_dir.join("memory.db")),
+        primecortex_core::SessionStore::open(data_dir.join("sessions.db")),
+    ) {
+        let _ = primecortex_core::record_session_verdict(
+            &memory,
+            &sessions,
+            session_id,
+            primecortex_core::SessionVerdict {
+                passed,
+                steps: steps.and_then(|s| i64::try_from(s).ok()),
+            },
+            calls,
+            None,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
