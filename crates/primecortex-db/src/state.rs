@@ -6,10 +6,20 @@
 //! enough for stats and (later) compaction triggers.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
+use crate::db::FastHasher;
 use crate::segment::SegmentMeta;
+
+/// Per-table maps keyed with the fast non-cryptographic hasher
+/// (see [`FastHasher`]): table names/ids and user keys here are
+/// developer- or workload-chosen identifiers where hash-flooding
+/// only slows the caller's own operations (the maps still resolve
+/// collisions by equality), while SipHash measured as a per-op
+/// cost on apply and lookup paths (T1I).
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// Table id of the system table mapping names to ids.
 pub const SYSTEM_TABLE_ID: u64 = 0;
@@ -128,15 +138,31 @@ fn read_segment_at(
 #[derive(Debug)]
 pub struct State {
     /// Table name → id.
-    pub tables_by_name: HashMap<String, u64>,
+    pub tables_by_name: FastMap<String, u64>,
     /// Table id → name.
-    pub tables_by_id: HashMap<u64, String>,
-    /// Per-table ordered key → value-ref maps.
-    pub data: HashMap<u64, BTreeMap<Vec<u8>, ValueRef>>,
+    pub tables_by_id: FastMap<u64, String>,
+    /// Per-table ordered key → value-ref maps (scans, ranges).
+    pub data: FastMap<u64, BTreeMap<Vec<u8>, ValueRef>>,
+    /// Per-table hash point index: key → value-ref mirror of
+    /// `data` for O(1) point lookups (T1I: a random
+    /// `BTreeMap` descent over 200k keys measured ~1.1 us vs
+    /// ~0.2 us for a hash probe on the bench host, which capped
+    /// `point_get` near 2x SQLite). Maintained at every `data`
+    /// mutation site (`apply_op_owned`, `apply_hint_op`,
+    /// `remove_key`) and rebuilt wholesale where state maps are
+    /// assembled directly (snapshot parse, hint-apply undo,
+    /// compaction candidates) via [`State::rebuild_point_index`];
+    /// readers fall back to `data` on a miss, so a missing entry
+    /// can only cost time, never correctness — a stale entry
+    /// would, which is why every mutation site is enumerated in
+    /// the T1I report and covered by model-based tests.
+    /// Inline values are duplicated here (their refs clone the
+    /// bytes); file refs copy as plain data.
+    pub point_index: FastMap<u64, FastMap<Vec<u8>, ValueRef>>,
     /// Segments in replay order.
     pub segments: Vec<SegmentMeta>,
     /// Segment name → index into `segments`.
-    pub seg_index: HashMap<String, usize>,
+    pub seg_index: FastMap<String, usize>,
     /// Index of the segment `applied_offset` points into.
     pub applied_segment: usize,
     /// Byte offset just past the last applied frame.
@@ -152,11 +178,12 @@ impl State {
     #[must_use]
     pub fn new(segment_names: &[String]) -> Self {
         let mut state = Self {
-            tables_by_name: HashMap::new(),
-            tables_by_id: HashMap::new(),
-            data: HashMap::new(),
+            tables_by_name: FastMap::default(),
+            tables_by_id: FastMap::default(),
+            data: FastMap::default(),
+            point_index: FastMap::default(),
             segments: Vec::new(),
-            seg_index: HashMap::new(),
+            seg_index: FastMap::default(),
             applied_segment: 0,
             applied_offset: 0,
             last_txid: 0,
@@ -207,10 +234,52 @@ impl State {
         self.data.values().map(BTreeMap::len).sum()
     }
 
-    /// Look up one value reference.
+    /// Look up one value reference. The hash point index answers
+    /// first (exact mirror of `data`, maintained at every
+    /// mutation site); the ordered map is the fallback/body for
+    /// any key the index does not hold.
     #[must_use]
     pub fn get_ref(&self, table_id: u64, key: &[u8]) -> Option<&ValueRef> {
+        if let Some(inner) = self.point_index.get(&table_id)
+            && let Some(value_ref) = inner.get(key)
+        {
+            return Some(value_ref);
+        }
         self.data.get(&table_id)?.get(key)
+    }
+
+    /// Insert (or replace) one point-index entry, cloning the key
+    /// and ref. Paired with the `data` insert at every mutation
+    /// site (see the `point_index` field doc).
+    fn index_insert(&mut self, table_id: u64, key: &[u8], value_ref: &ValueRef) {
+        self.point_index
+            .entry(table_id)
+            .or_default()
+            .insert(key.to_vec(), value_ref.clone());
+    }
+
+    /// Drop one point-index entry (paired with `data` removal).
+    fn index_remove(&mut self, table_id: u64, key: &[u8]) {
+        if let Some(inner) = self.point_index.get_mut(&table_id) {
+            inner.remove(key);
+        }
+    }
+
+    /// Rebuild the point index wholesale from `data`. Used where
+    /// state maps are assembled directly rather than through the
+    /// apply paths (snapshot parse, hint-apply undo, compaction
+    /// candidates): rare paths where a full rebuild is cheaper
+    /// than tracking individual mutations.
+    pub(crate) fn rebuild_point_index(&mut self) {
+        self.point_index.clear();
+        for (tid, map) in &self.data {
+            let mut inner: FastMap<Vec<u8>, ValueRef> =
+                HashMap::with_capacity_and_hasher(map.len(), BuildHasherDefault::default());
+            for (key, value_ref) in map {
+                inner.insert(key.clone(), value_ref.clone());
+            }
+            self.point_index.insert(*tid, inner);
+        }
     }
 
     fn adjust_live(&mut self, segment: usize, delta: i64) {
@@ -252,6 +321,7 @@ impl State {
 
     fn remove_key(&mut self, table_id: u64, key: &[u8]) -> Option<ValueRef> {
         let old = self.data.get_mut(&table_id)?.remove(key)?;
+        self.index_remove(table_id, key);
         let (seg, len) = (old.segment(), old.record_len());
         self.adjust_live(seg, -(len as i64));
         Some(old)
@@ -308,6 +378,7 @@ impl State {
                 }
                 let new_ref =
                     Self::make_ref_owned(value, loc, seg_idx, frame_offset, frame_len, inline_max);
+                self.index_insert(op.table_id, &op.key, &new_ref);
                 let map = self.data.entry(op.table_id).or_default();
                 let replaced = map.insert(op.key, new_ref);
                 if let Some(old) = &replaced {
@@ -441,6 +512,7 @@ impl State {
                     self.register_system_entry(key, value);
                 }
                 let (seg, record_len) = (new_ref.segment(), new_ref.record_len());
+                self.index_insert(table_id, key, &new_ref);
                 let map = self.data.entry(table_id).or_default();
                 if let Some(old) = map.insert(key.to_vec(), new_ref) {
                     let (old_seg, old_len) = (old.segment(), old.record_len());

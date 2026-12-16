@@ -76,6 +76,9 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
         let _ = hint::write_hint(dir, name);
     }
     // Snapshot of the new state, then the atomic MANIFEST swap.
+    // The candidate maps were assembled directly; build its
+    // point index before install (T1I).
+    candidate.rebuild_point_index();
     let blobs = collect_blobs(inner);
     let data = build_snapshot(&candidate, new_generation, blobs);
     let snap_name = snapshot_name(new_generation, candidate.last_txid);

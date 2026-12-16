@@ -135,6 +135,7 @@ pub(crate) fn selective_locked(
     candidate.applied_segment = new_applied;
     candidate.applied_offset = inner.state.applied_offset;
     candidate.data = data;
+    candidate.rebuild_point_index();
     // Hints for every new segment (all are closed: appends continue
     // in the untouched active segment).
     for name in &created {

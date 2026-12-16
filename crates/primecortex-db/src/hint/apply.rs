@@ -274,6 +274,10 @@ pub fn apply_hint(
         if let Some(tail) = tail {
             tail.truncate(tail_start_len);
         }
+        // The undo loop restores `data` directly, bypassing the
+        // apply paths that maintain the point index: rebuild it
+        // from the restored maps (T1I).
+        state.rebuild_point_index();
     }
     result
 }
