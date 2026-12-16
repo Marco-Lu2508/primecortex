@@ -11,6 +11,7 @@ use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
 use primecortex_tools::ToolRegistry;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Scripted provider whose `slow-first` prompt finishes last on
@@ -173,4 +174,100 @@ fn reorder_buffer_slots_panic_record_at_its_index() {
     assert!(!second.outcome.completed);
     assert!(second.outcome.summary.contains("boom"));
     assert!(buffer.pop_ready().is_none());
+}
+
+/// Scripted provider for the stalled-head regression: the
+/// `blocker` prompt's `stream` waits until all five fast tasks
+/// have started (shared counter, polled with a generous 10 s
+/// timeout so the test cannot hang), then records how many fast
+/// tasks had started when it was released.
+struct BlockedHeadProvider {
+    fast_started: Arc<AtomicUsize>,
+    blocker_release_count: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Provider for BlockedHeadProvider {
+    fn slug(&self) -> &str {
+        "blocked-head-test"
+    }
+
+    fn default_model(&self) -> &str {
+        "blocked-head-test-model"
+    }
+
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> primecortex_types::Result<
+        Pin<Box<dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send>>,
+    > {
+        let haystack = serde_json::to_string(&req.messages).unwrap_or_default();
+        if haystack.contains("blocker") {
+            let started = Arc::clone(&self.fast_started);
+            let wait = async move {
+                loop {
+                    if started.load(Ordering::SeqCst) >= 5 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(10), wait).await;
+            self.blocker_release_count
+                .store(self.fast_started.load(Ordering::SeqCst), Ordering::SeqCst);
+        } else {
+            self.fast_started.fetch_add(1, Ordering::SeqCst);
+        }
+        let events = vec![
+            Ok(ProviderEvent::TextDelta("ready".to_owned())),
+            Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(1),
+                completion_tokens: Some(1),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+/// With concurrency 2 and task 0 blocked, tasks 1..=5 must still
+/// start (concurrency stays saturated behind the slow head)
+/// before task 0 completes, and the emitted order stays 0..=5.
+#[tokio::test]
+async fn blocked_head_does_not_stall_concurrency_and_output_stays_in_order() {
+    let fast_started = Arc::new(AtomicUsize::new(0));
+    let blocker_release_count = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn Provider> = Arc::new(BlockedHeadProvider {
+        fast_started: Arc::clone(&fast_started),
+        blocker_release_count: Arc::clone(&blocker_release_count),
+    });
+    let mut seen: Vec<usize> = Vec::new();
+    run_batch_tasks_streaming(
+        provider,
+        Arc::new(ToolRegistry::new()),
+        AgentConfig::default(),
+        None,
+        ".".to_owned(),
+        vec![
+            "blocker task zero".to_owned(),
+            "fast task one".to_owned(),
+            "fast task two".to_owned(),
+            "fast task three".to_owned(),
+            "fast task four".to_owned(),
+            "fast task five".to_owned(),
+        ],
+        2,
+        |record| {
+            seen.push(record.index);
+            true
+        },
+    )
+    .await;
+    assert_eq!(
+        blocker_release_count.load(Ordering::SeqCst),
+        5,
+        "all fast tasks 1..=5 started before the blocked head completed"
+    );
+    assert_eq!(seen, vec![0, 1, 2, 3, 4, 5]);
 }

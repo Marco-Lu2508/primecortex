@@ -7,9 +7,11 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 Batch output order restored (CLI-34 follow-up): `primecortex batch`
 again writes JSONL records in input order — a record is streamed
 as soon as it and all earlier-index records have completed, with
-out-of-order completions held in a reorder buffer bounded by the
-concurrency window (a panicked task's record takes its
-input-order slot, and a broken pipe still stops consumption).
+out-of-order completions held in a reorder buffer bounded by
+`max(4 * concurrency, concurrency + 64)` spawned-but-unemitted
+tasks (so a slow head does not stall running concurrency; a
+panicked task's record takes its input-order slot, and a broken
+pipe still stops consumption).
 Regression tests pin the callback order when task 1 finishes
 before task 0.
 

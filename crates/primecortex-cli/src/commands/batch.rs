@@ -359,11 +359,16 @@ fn spawn_batch_task(
 /// streaming (records are written as soon as their prefix is
 /// complete, not held to the end of the batch) while correcting
 /// CLI-34's completion order back to the documented input order.
-/// Out-of-order completions wait in a [`BatchReorderBuffer`]; at
-/// most `window` tasks are spawned-but-not-yet-emitted at any
-/// time (`window` is `concurrency`, or the task total when
-/// `concurrency` is 0 = unlimited), so buffered records are
-/// bounded by the concurrency window. The callback returns
+/// Out-of-order completions wait in a [`BatchReorderBuffer`].
+/// Two bounds apply: at most `concurrency` tasks run at any time
+/// (a completion immediately frees a running slot, even while
+/// its record waits behind a slow head), and at most
+/// `reorder_window` tasks are spawned-but-not-yet-emitted, where
+/// `reorder_window = min(total, max(4 * concurrency,
+/// concurrency + 64))` (the task total when `concurrency` is 0 =
+/// unlimited). Spawning pauses only when the running bound or
+/// the reorder window is full, so buffered records stay bounded
+/// without stalling concurrency behind a skewed head. The callback returns
 /// `false` to stop consuming (e.g. broken pipe): no further
 /// records are emitted and no further tasks are spawned.
 /// Handles are zipped with their task's index/prompt before
@@ -387,10 +392,20 @@ pub(crate) async fn run_batch_tasks_streaming<F>(
     if total == 0 {
         return;
     }
-    let window = if concurrency == 0 {
+    // Running bound: `concurrency` tasks at a time (unlimited =
+    // total when 0). Reorder bound: spawned-but-not-yet-emitted
+    // tasks at most `reorder_window`, deliberately larger than
+    // the running bound so a slow head cannot stall concurrency:
+    // completions behind the head buffer up to the window while
+    // replacements keep starting.
+    let run_limit = if concurrency == 0 { total } else { concurrency };
+    let reorder_window = if concurrency == 0 {
         total
     } else {
-        concurrency.min(total)
+        concurrency
+            .saturating_mul(4)
+            .max(concurrency.saturating_add(64))
+            .min(total)
     };
     let items: Vec<BatchTaskItem> = prompts
         .into_iter()
@@ -401,12 +416,17 @@ pub(crate) async fn run_batch_tasks_streaming<F>(
     let mut reorder = BatchReorderBuffer::new();
     let mut next_to_spawn = 0usize;
     loop {
-        // Spawn only while spawned-but-not-yet-emitted (running in
-        // `pending` plus completed-ahead in `reorder`) stays within
-        // the window; emitting a record frees its slot. This bounds
-        // the reorder buffer by the window even when an early task
-        // finishes last.
-        while next_to_spawn < total && pending.len() + reorder.buffered_len() < window {
+        // Spawn while both bounds allow: a free running slot
+        // (`pending` below `run_limit` -- any completion refills
+        // it at once, emitted or merely buffered) and room in
+        // the reorder window (`pending` plus buffered below
+        // `reorder_window`). Spawning pauses only at these
+        // bounds, which keeps the buffer bounded even when an
+        // early task finishes last.
+        while next_to_spawn < total
+            && pending.len() < run_limit
+            && pending.len() + reorder.buffered_len() < reorder_window
+        {
             let source = &items[next_to_spawn];
             spawn_batch_task(
                 &mut pending,
