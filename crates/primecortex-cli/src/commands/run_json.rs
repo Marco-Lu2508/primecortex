@@ -84,6 +84,12 @@ pub(crate) fn json_done_value(out: &TurnOutcome, session_id: &str) -> serde_json
         "finish_reason": out.stop_reason(),
         "session_id": session_id,
         "steps": out.steps,
+        // W5 T33 runaway telemetry: same counters as the bench row
+        // note, so headless consumers see cap/recovery/guard activity.
+        "max_step_output_tokens": out.runaway.max_step_output_tokens,
+        "finish_length": out.runaway.finish_length,
+        "degenerate_aborts": out.runaway.degenerate_aborts,
+        "truncation_recoveries": out.runaway.truncation_recoveries,
         "usage": {
             "input_tokens": reported.then_some(out.usage.prompt_tokens),
             "output_tokens": reported.then_some(out.usage.completion_tokens),
@@ -240,6 +246,23 @@ mod tests {
             done["usage"]["cached_input_tokens"],
             serde_json::Value::Null
         );
+    }
+
+    #[test]
+    fn json_done_carries_runaway_counters() {
+        // W5 T33: done line exposes the guard counters verbatim.
+        let mut out = outcome(Usage::default());
+        out.runaway.max_step_output_tokens = 16384;
+        out.runaway.finish_length = 2;
+        out.runaway.degenerate_aborts = 1;
+        out.runaway.truncation_recoveries = 1;
+        out.output_truncated = true;
+        let done = json_done_value(&out, "sess-7");
+        assert_eq!(done["finish_reason"], "output_truncated");
+        assert_eq!(done["max_step_output_tokens"], 16384);
+        assert_eq!(done["finish_length"], 2);
+        assert_eq!(done["degenerate_aborts"], 1);
+        assert_eq!(done["truncation_recoveries"], 1);
     }
 
     #[test]

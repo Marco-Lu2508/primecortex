@@ -51,6 +51,10 @@ pub(crate) struct Flags {
     pub(crate) config: Option<PathBuf>,
     /// Compaction token budget (`--max-context-tokens`).
     pub(crate) max_context_tokens: Option<usize>,
+    /// Per-call output cap (`--max-output-tokens N`; `0` =
+    /// provider default; else `$PRIMECORTEX_MAX_OUTPUT_TOKENS` /
+    /// routing-config `max_output_tokens` / core default 16384).
+    pub(crate) max_output_tokens: Option<u32>,
     /// Newest messages kept verbatim by compaction (`--keep-recent`).
     pub(crate) keep_recent: Option<usize>,
     /// Bounded autonomous mode (`--autonomous`): `run` then iterates
@@ -298,6 +302,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.max_context_tokens = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--max-output-tokens" => {
+                i += 1;
+                flags.max_output_tokens = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--keep-recent" => {
                 i += 1;
                 flags.keep_recent = args.get(i).and_then(|v| v.parse().ok());
@@ -496,6 +504,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.config = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--max-context-tokens=") {
                     flags.max_context_tokens = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--max-output-tokens=") {
+                    flags.max_output_tokens = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--keep-recent=") {
                     flags.keep_recent = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--max-turns=") {
