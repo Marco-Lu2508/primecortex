@@ -655,6 +655,9 @@ pub fn extract_xlsx_markdown(bytes: &[u8]) -> std::result::Result<String, String
                 let Some(c_pos) = cell_chunk.rfind("<c") else {
                     continue;
                 };
+                // SAFETY-UTF8: `c_pos` is the byte index of `<c` in
+                // `cell_chunk` per `rfind` on the same string.
+                #[allow(clippy::string_slice)]
                 let cell_xml = &cell_chunk[c_pos..];
                 let is_shared = cell_xml.contains("t=\"s\"") || cell_xml.contains("t='s'");
                 let is_inline = cell_xml.contains("t=\"inlineStr\"");
@@ -796,10 +799,15 @@ fn extract_pdf_text_ops(stream: &[u8], out: &mut Vec<String>) {
     // Extract literal strings `( ... )` and hex strings `<...>` inside `BT ... ET` blocks
     let mut rest = text.as_ref();
     while let Some(bt) = rest.find("BT") {
+        // SAFETY-UTF8: `bt + 2` crosses the ASCII `BT` matched by `find`.
+        #[allow(clippy::string_slice)]
         let after_bt = &rest[bt + 2..];
         let Some(et) = after_bt.find("ET") else {
             break;
         };
+        // SAFETY-UTF8: `et` is the byte index of `ET` in `after_bt` per
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         let block = &after_bt[..et];
         let mut line = String::new();
         let bytes = block.as_bytes();
@@ -836,7 +844,12 @@ fn extract_pdf_text_ops(stream: &[u8], out: &mut Vec<String>) {
                 while i < bytes.len() && bytes[i] != b'>' {
                     i += 1;
                 }
-                let hex = &block[start..i];
+                let hex = {
+                    // SAFETY-UTF8: `start`/`i` are ASCII-delimiter (`<`/`>`)
+                    // positions inside `block`; hex runs are ASCII.
+                    #[allow(clippy::string_slice)]
+                    &block[start..i]
+                };
                 decode_pdf_hex_string(hex, &mut line);
                 i += 1;
             } else {
@@ -847,7 +860,13 @@ fn extract_pdf_text_ops(stream: &[u8], out: &mut Vec<String>) {
         if !cleaned.is_empty() {
             out.push(cleaned.to_owned());
         }
-        rest = &after_bt[et + 2..];
+        // SAFETY-UTF8: `et + 2` crosses the ASCII `ET` found by `find`.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &after_bt[et + 2..]
+            }
+        };
     }
 }
 
@@ -888,6 +907,9 @@ fn extract_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(pos) = rest.find(&open) {
+        // SAFETY-UTF8: `pos + open.len()` crosses the ASCII `<tag`
+        // matched by `find` on the same string.
+        #[allow(clippy::string_slice)]
         let after = &rest[pos + open.len()..];
         // Ensure exact tag boundary (`>`, whitespace, or `/`)
         let next = after.as_bytes().first().copied().unwrap_or(0);
@@ -900,15 +922,33 @@ fn extract_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
         };
         if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
             // Self-closing tag `<w:t/>`
-            rest = &after[gt + 1..];
+            // SAFETY-UTF8: `gt + 1` crosses the ASCII `>` found by `find`.
+            rest = {
+                #[allow(clippy::string_slice)]
+                {
+                    &after[gt + 1..]
+                }
+            };
             continue;
         }
+        // SAFETY-UTF8: `gt + 1` crosses the ASCII `>`.
+        #[allow(clippy::string_slice)]
         let content_start = &after[gt + 1..];
         let Some(end) = content_start.find(&close) else {
             break;
         };
-        out.push(decode_xml_entities(&content_start[..end]));
-        rest = &content_start[end + close.len()..];
+        // SAFETY-UTF8: `end` is the byte index of `close` in
+        // `content_start` per `find` on the same string.
+        #[allow(clippy::string_slice)]
+        let content = &content_start[..end];
+        out.push(decode_xml_entities(content));
+        // SAFETY-UTF8: `end + close.len()` crosses the ASCII close tag.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &content_start[end + close.len()..]
+            }
+        };
     }
     out
 }
@@ -925,10 +965,15 @@ fn decode_xml_entities(s: &str) -> String {
         .replace("&apos;", "'");
     // Numeric character refs `&#123;` / `&#x1F;`
     while let Some(start) = out.find("&#") {
+        // SAFETY-UTF8: `start + 2` crosses the ASCII `&#` matched by `find`.
+        #[allow(clippy::string_slice)]
         let after = &out[start + 2..];
         let Some(semi) = after.find(';') else {
             break;
         };
+        // SAFETY-UTF8: `semi` is the byte index of `;` in `after` per
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         let code_str = &after[..semi];
         let parsed = if let Some(hex) = code_str
             .strip_prefix('x')
@@ -940,9 +985,15 @@ fn decode_xml_entities(s: &str) -> String {
         };
         if let Some(ch) = parsed.and_then(char::from_u32) {
             let mut next = String::with_capacity(out.len());
-            next.push_str(&out[..start]);
+            // SAFETY-UTF8: `start` is a boundary per `find` on `out`.
+            #[allow(clippy::string_slice)]
+            let before = &out[..start];
+            // SAFETY-UTF8: `semi + 1` crosses the ASCII `;` in `after`.
+            #[allow(clippy::string_slice)]
+            let tail = &after[semi + 1..];
+            next.push_str(before);
             next.push(ch);
-            next.push_str(&after[semi + 1..]);
+            next.push_str(tail);
             out = next;
         } else {
             break;

@@ -871,9 +871,20 @@ async fn register_dcr_against(
 
 fn split_origin_and_path(url: &str) -> Option<(&str, &str)> {
     let scheme_end = url.find("://")?;
+    // SAFETY-UTF8: `scheme_end + 3` crosses the ASCII `://` found by `find`.
+    #[allow(clippy::string_slice)]
     let rest = &url[scheme_end + 3..];
     match rest.find('/') {
-        Some(slash) => Some((&url[..scheme_end + 3 + slash], &rest[slash..])),
+        Some(slash) => {
+            // SAFETY-UTF8: `scheme_end + 3 + slash` crosses the ASCII `://`
+            // and lands on the `/` found by `find` in `rest`.
+            #[allow(clippy::string_slice)]
+            let origin = &url[..scheme_end + 3 + slash];
+            // SAFETY-UTF8: `slash` is a boundary in `rest` per `find`.
+            #[allow(clippy::string_slice)]
+            let path = &rest[slash..];
+            Some((origin, path))
+        }
         None => Some((url, "")),
     }
 }

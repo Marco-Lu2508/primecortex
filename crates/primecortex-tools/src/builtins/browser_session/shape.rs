@@ -189,10 +189,15 @@ pub(crate) fn digest_text_is_empty(digest: &serde_json::Value) -> bool {
 pub(crate) fn frame_path_of(src: &str) -> String {
     let trimmed = src.trim();
     let after_host = match trimmed.find("://") {
+        // SAFETY-UTF8: `i + 3` crosses the ASCII `://` found by `find`.
+        #[allow(clippy::string_slice)]
         Some(i) => &trimmed[i + 3..],
         None => trimmed,
     };
     let path = match after_host.find('/') {
+        // SAFETY-UTF8: `i` is the byte index of `/` in `after_host` per
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         Some(i) => &after_host[i..],
         None => after_host,
     };

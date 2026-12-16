@@ -254,11 +254,18 @@ pub(crate) fn expand_dollar_refs(value: &str) -> String {
     let mut out = String::new();
     let mut rest = value;
     while let Some(pos) = rest.find('$') {
+        // SAFETY-UTF8: `pos` is the byte index of `$` in `rest` per `find`.
+        #[allow(clippy::string_slice)]
         out.push_str(&rest[..pos]);
+        // SAFETY-UTF8: `pos + 1` crosses the ASCII `$`.
+        #[allow(clippy::string_slice)]
         let tail = &rest[pos + 1..];
         if let Some(after_brace) = tail.strip_prefix('{')
             && let Some(close) = after_brace.find('}')
         {
+            // SAFETY-UTF8: `close` is the byte index of `}` in
+            // `after_brace` per `find` on the same string.
+            #[allow(clippy::string_slice)]
             let expr = &after_brace[..close];
             let (name, default_val) = match expr.split_once(":-") {
                 Some((n, d)) => (n, Some(d)),
@@ -273,7 +280,13 @@ pub(crate) fn expand_dollar_refs(value: &str) -> String {
                     .or_else(|| default_val.map(ToOwned::to_owned))
                     .unwrap_or_default();
                 out.push_str(&resolved);
-                rest = &after_brace[close + 1..];
+                // SAFETY-UTF8: `close + 1` crosses the ASCII `}`.
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        &after_brace[close + 1..]
+                    }
+                };
                 continue;
             }
         }
@@ -287,8 +300,18 @@ pub(crate) fn expand_dollar_refs(value: &str) -> String {
             rest = tail;
             continue;
         }
-        out.push_str(&std::env::var(&tail[..name_len]).unwrap_or_default());
-        rest = &tail[name_len..];
+        // SAFETY-UTF8: `name_len` sums `len_utf8` of leading ASCII
+        // alphanumerics, so it ends on a boundary of `tail`.
+        #[allow(clippy::string_slice)]
+        let name = &tail[..name_len];
+        out.push_str(&std::env::var(name).unwrap_or_default());
+        // SAFETY-UTF8: as above.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &tail[name_len..]
+            }
+        };
     }
     out.push_str(rest);
     out

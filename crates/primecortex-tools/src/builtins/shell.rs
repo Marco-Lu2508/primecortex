@@ -264,14 +264,26 @@ where
 /// Passwordless URLs (`https://user@host/…`) are not secret-bearing.
 fn value_has_credentialed_url(value: &str) -> bool {
     let mut search = 0usize;
-    while let Some(pos) = value[search..].find("://") {
+    while let Some(pos) = {
+        // SAFETY-UTF8: `search` only ever lands just past `://` per `find`.
+        #[allow(clippy::string_slice)]
+        value[search..]
+            .find("://")
+    } {
+        // SAFETY-UTF8: `search + pos + 3` crosses the ASCII `://`.
+        #[allow(clippy::string_slice)]
         let rest = &value[search + pos + 3..];
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        // SAFETY-UTF8: `end` is a boundary in `rest` per `find`.
+        #[allow(clippy::string_slice)]
         let authority = &rest[..end];
-        if let Some(at) = authority.find('@')
-            && authority[..at].contains(':')
-        {
-            return true;
+        if let Some(at) = authority.find('@') {
+            // SAFETY-UTF8: `at` is a boundary in `authority` per `find`.
+            #[allow(clippy::string_slice)]
+            let userinfo = &authority[..at];
+            if userinfo.contains(':') {
+                return true;
+            }
         }
         search += pos + 3;
     }
@@ -372,9 +384,20 @@ pub fn is_secret_key(key: &str) -> bool {
 
 /// Whether `haystack` contains `needle` bounded by `_` or string edges.
 fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let mut search = 0usize;
-    while let Some(pos) = haystack[search..].find(needle) {
-        let start = search + pos;
+    while let Some(pos) = {
+        // FIXED (T50): `search = start + 1` can land inside a multi-byte
+        // char; floor to a boundary and keep offsets consistent.
+        let from = primecortex_types::text::floor_char_boundary(haystack, search);
+        // SAFETY-UTF8: `from` is a boundary by construction.
+        #[allow(clippy::string_slice)]
+        let hay_slice = &haystack[from..];
+        hay_slice.find(needle).map(|rel| from + rel)
+    } {
+        let start = pos;
         let end = start + needle.len();
         let before_ok = start == 0 || haystack.as_bytes().get(start - 1) == Some(&b'_');
         let after_ok = end == haystack.len() || haystack.as_bytes().get(end) == Some(&b'_');

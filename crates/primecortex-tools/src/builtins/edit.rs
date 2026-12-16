@@ -218,7 +218,10 @@ fn replace_unique_trimmed_lines(
     for i in 0..=(src_spans.len() - needle_lines.len()) {
         let all_match = (0..needle_lines.len()).all(|k| {
             let (s, e) = src_spans[i + k];
-            source[s..e].trim_end_matches(['\r', '\n']).trim() == needle_lines[k]
+            // SAFETY-UTF8: `[s, e)` is a `split_inclusive` line of `source`.
+            #[allow(clippy::string_slice)]
+            let line_slice = &source[s..e];
+            line_slice.trim_end_matches(['\r', '\n']).trim() == needle_lines[k]
         });
         if all_match {
             if match_span.is_some() {
@@ -226,6 +229,9 @@ fn replace_unique_trimmed_lines(
             }
             let start = src_spans[i].0;
             let end_raw = src_spans[i + needle_lines.len() - 1].1;
+            // SAFETY-UTF8: `[start, end_raw)` spans whole lines of
+            // `source` (see `line_byte_spans`).
+            #[allow(clippy::string_slice)]
             let end_trimmed = source[start..end_raw].trim_end_matches(['\r', '\n']).len() + start;
             let trailing = if old_string.ends_with('\n') {
                 end_raw
@@ -237,9 +243,12 @@ fn replace_unique_trimmed_lines(
     }
     let (start, end) = match_span?;
     let mut out = String::with_capacity(source.len() + new_string.len());
-    out.push_str(&source[..start]);
+    // SAFETY-UTF8: `start`/`end` are line-span boundaries of `source`.
+    #[allow(clippy::string_slice)]
+    let (before, after) = (&source[..start], &source[end..]);
+    out.push_str(before);
     out.push_str(new_string);
-    out.push_str(&source[end..]);
+    out.push_str(after);
     Some(out)
 }
 
@@ -264,12 +273,18 @@ fn count_overlapping(haystack: &str, needle: &str) -> usize {
     // INVARIANT: `start` always advances past a char boundary, so the
     // loop terminates and slices stay valid.
     while start + needle.len() <= haystack.len() {
-        let Some(pos) = haystack[start..].find(needle) else {
+        // SAFETY-UTF8: `start` is a boundary by the loop invariant.
+        #[allow(clippy::string_slice)]
+        let window = &haystack[start..];
+        let Some(pos) = window.find(needle) else {
             break;
         };
         count += 1;
         let found = start + pos;
-        let step = haystack[found..].chars().next().map_or(1, |c| c.len_utf8());
+        // SAFETY-UTF8: `found` is a boundary (match start per `find`).
+        #[allow(clippy::string_slice)]
+        let found_slice = &haystack[found..];
+        let step = found_slice.chars().next().map_or(1, |c| c.len_utf8());
         start = found + step;
     }
     count

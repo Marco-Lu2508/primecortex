@@ -86,7 +86,7 @@ mod run_act2;
 mod run_extract;
 mod run_fill;
 mod session;
-mod shape;
+pub(crate) mod shape;
 mod shape_payload;
 mod tabs;
 mod tools;

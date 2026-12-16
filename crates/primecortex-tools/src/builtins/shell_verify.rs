@@ -114,7 +114,12 @@ pub(crate) fn filtered_cargo_test_command(inner: &str, nextest_available: bool) 
             i += 1;
         } else if tok.len() > 2 && tok.starts_with("-p") {
             if package.is_none() {
-                package = Some(tok[2..].to_owned());
+                package = Some({
+                    // FIXED (T50): was `&tok[2..]` — `-pä` sliced inside
+                    // the 2-byte `ä`. `strip_prefix` is boundary-safe.
+                    let value = tok.strip_prefix("-p").unwrap_or("");
+                    value.to_owned()
+                });
             }
             i += 1;
         } else if tok == "--lib" {

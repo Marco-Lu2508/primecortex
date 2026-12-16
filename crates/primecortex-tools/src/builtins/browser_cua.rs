@@ -635,7 +635,9 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
                 let abs_y = (oy + ly).clamp(4.0, f64::from(sess.height) - 4.0) as i32;
                 let base_key = format!(
                     "if:{}:{role}:{name}",
-                    &iframe_url[..iframe_url.len().min(48)]
+                    // FIXED (T50): was `&iframe_url[..len.min(48)]` — a
+                    // 48-byte cut inside `♣`/`😀` panicked.
+                    primecortex_types::text::truncate_bytes(&iframe_url, 48)
                 );
                 let (id, stable_key) = alloc_id(base_key);
                 let node = AxTreeNode {

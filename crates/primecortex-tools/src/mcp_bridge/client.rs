@@ -1762,7 +1762,14 @@ mod probe_tests {
         assert!(
             framed.contains("[description truncated"),
             "got tail: {}",
-            &framed[framed.len().saturating_sub(60)..]
+            framed
+                .chars()
+                .rev()
+                .take(60)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<String>()
         );
         assert!(
             framed.chars().count() <= 1_200,

@@ -2346,13 +2346,25 @@ impl Tool for EnterpriseApiTool {
         // Extract `{placeholder}` path params dynamically.
         let mut rest = self.action.path_template;
         while let Some(open) = rest.find('{') {
-            if let Some(close) = rest[open + 1..].find('}') {
-                let param = &rest[open + 1..open + 1 + close];
+            // SAFETY-UTF8: `open + 1` crosses the ASCII `{` found by `find`.
+            #[allow(clippy::string_slice)]
+            let body = &rest[open + 1..];
+            if let Some(close) = body.find('}') {
+                // SAFETY-UTF8: `close` is the byte index of `}` in `body`
+                // per `find` on the same string.
+                #[allow(clippy::string_slice)]
+                let param = &body[..close];
                 props.insert(
                     param.to_owned(),
                     serde_json::json!({ "type": "string", "description": format!("Path parameter `{param}`") }),
                 );
-                rest = &rest[open + 2 + close..];
+                // SAFETY-UTF8: `close + 1` crosses the ASCII `}`.
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        &body[close + 1..]
+                    }
+                };
             } else {
                 break;
             }
@@ -2390,10 +2402,15 @@ impl Tool for EnterpriseApiTool {
         let mut path = self.action.path_template.to_owned();
         // Substitute `{param}` placeholders from arguments or plugin settings.
         while let Some(open) = path.find('{') {
-            let Some(close) = path[open + 1..].find('}') else {
+            // SAFETY-UTF8: `open + 1` crosses the ASCII `{` found by `find`.
+            #[allow(clippy::string_slice)]
+            let body = &path[open + 1..];
+            let Some(close) = body.find('}') else {
                 break;
             };
-            let key = path[open + 1..open + 1 + close].to_owned();
+            // SAFETY-UTF8: `close` is the byte index of `}` in `body`.
+            #[allow(clippy::string_slice)]
+            let key = body[..close].to_owned();
             let val = arguments
                 .get(&key)
                 .and_then(|v| v.as_str())
