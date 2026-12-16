@@ -78,6 +78,8 @@ pub mod learning;
 pub mod mcp;
 pub mod memory;
 pub mod memory_lessons;
+#[cfg(test)]
+mod memory_lessons_tests;
 pub mod plugins;
 pub mod providers;
 pub mod refine;
