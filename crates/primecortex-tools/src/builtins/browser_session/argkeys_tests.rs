@@ -3,6 +3,7 @@
 //! `WaitCondition`, `browser.wait` and `browser.run` `wait_for`,
 //! while genuinely unknown keys are still rejected with the
 //! allowed-key list.
+use super::default_session::normalize_browser_key;
 use super::run_fake::{FakeCfg, plant_run_fake, run_tool_timeout};
 use super::wait::WaitCondition;
 use super::*;

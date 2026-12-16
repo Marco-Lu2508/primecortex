@@ -31,13 +31,15 @@ async fn opened_shared_session_is_the_default_for_snapshot_wait_eval_find() {
     let _ = close_browser_session("shared").await;
     // What `browser.open {url}` (no session) creates on c5b003a:
     // the "shared" session, while the agent session id differs.
-    let mut cfg = FakeCfg::default();
-    cfg.site = vec![FakePage {
-        url: "https://example.com/start".to_owned(),
-        title: "Fake title".to_owned(),
-        text: "Hello page".to_owned(),
-        links: Vec::new(),
-    }];
+    let cfg = FakeCfg {
+        site: vec![FakePage {
+            url: "https://example.com/start".to_owned(),
+            title: "Fake title".to_owned(),
+            text: "Hello page".to_owned(),
+            links: Vec::new(),
+        }],
+        ..FakeCfg::default()
+    };
     plant_under("shared", cfg).await;
     let ctx = agent_ctx("t36-agent-opened");
 

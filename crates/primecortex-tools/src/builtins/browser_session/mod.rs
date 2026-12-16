@@ -128,8 +128,8 @@ pub(crate) use consent::{
 };
 pub(crate) use default_session::{
     clear_last_browser_sessions, forget_last_browser_session, normalize_browser_args,
-    normalize_browser_key, normalize_object_keys, reject_unknown_browser_keys,
-    remember_last_browser_session, resolve_browser_session, resolve_browser_session_or_shared,
+    normalize_object_keys, reject_unknown_browser_keys, remember_last_browser_session,
+    resolve_browser_session, resolve_browser_session_or_shared,
 };
 pub(crate) use digest::{build_page_digest, cap_digest};
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
