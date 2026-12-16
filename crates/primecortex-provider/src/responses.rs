@@ -373,15 +373,27 @@ fn parse_payload(payload: &serde_json::Value, calls: &mut CallTable) -> Vec<Resu
         "response.completed" | "response.incomplete" => {
             let response = payload.get("response");
             let usage = response.and_then(|r| r.get("usage"));
-            let finish = response
-                .and_then(|r| r.get("status"))
-                .and_then(|s| s.as_str())
-                .unwrap_or(if ty == "response.incomplete" {
-                    "incomplete"
-                } else {
-                    "stop"
-                })
-                .to_owned();
+            // W5 T33: an incomplete cut by max_output_tokens is a
+            // length finish so callers run truncation recovery;
+            // other incomplete reasons keep the passthrough label.
+            let finish = if ty == "response.incomplete"
+                && response
+                    .and_then(|r| r.pointer("/incomplete_details/reason"))
+                    .and_then(|x| x.as_str())
+                    == Some("max_output_tokens")
+            {
+                "length".to_owned()
+            } else {
+                response
+                    .and_then(|r| r.get("status"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or(if ty == "response.incomplete" {
+                        "incomplete"
+                    } else {
+                        "stop"
+                    })
+                    .to_owned()
+            };
             vec![Ok(ProviderEvent::Done {
                 finish_reason: canonical_finish_reason(&finish),
                 prompt_tokens: usage_u32(usage, "input_tokens"),
@@ -594,6 +606,17 @@ mod tests {
         assert!(matches!(
             &evts[0],
             Ok(ProviderEvent::Done { finish_reason, .. }) if finish_reason == "incomplete"
+        ));
+        // W5 T33: max_output_tokens incomplete maps to length so
+        // the agent runs truncation recovery instead of a plain stop.
+        let cut: serde_json::Value = serde_json::from_str(
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":5,"output_tokens":2}}}"#,
+        )
+        .expect("json");
+        let evts = parse_payload(&cut, &mut calls);
+        assert!(matches!(
+            &evts[0],
+            Ok(ProviderEvent::Done { finish_reason, .. }) if finish_reason == "length"
         ));
     }
 

@@ -117,6 +117,10 @@ async fn length_text_recovers_and_continues_concisely() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "recovered once");
     assert!(out.text.contains("continued concisely"), "{out:?}");
     assert!(out.finished_cleanly, "{out:?}");
+    assert!(!out.output_truncated && !out.degenerate_output, "{out:?}");
+    assert_eq!(out.runaway.finish_length, 1, "{out:?}");
+    assert_eq!(out.runaway.truncation_recoveries, 1, "{out:?}");
+    assert_eq!(out.runaway.max_step_output_tokens, 16384, "{out:?}");
     let seen = provider.captured.lock().expect("captured").clone();
     assert!(
         seen[1].1.contains("cut at 16384 tokens"),
@@ -188,6 +192,7 @@ async fn degenerate_loop_aborts_and_retries_once_with_note() {
     assert!(!out.text.contains("repeat this exact phrase"), "{out:?}");
     assert!(out.text.contains("short answer"), "{out:?}");
     assert!(out.finished_cleanly, "{out:?}");
+    assert_eq!(out.runaway.degenerate_aborts, 1, "{out:?}");
     let seen = provider.captured.lock().expect("captured").clone();
     assert!(
         seen[1].0.contains("repetitive"),
@@ -268,4 +273,61 @@ async fn legitimate_repetitive_content_passes_the_guard() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "no abort, no retry");
     assert!(out.finished_cleanly, "{out:?}");
     assert_eq!(out.text, body);
+}
+
+#[tokio::test]
+async fn default_cap_reaches_request_and_explicit_none_is_provider_default() {
+    let (agent, provider) = rig(
+        vec![text_round("ok", "stop", 1)],
+        AgentConfig::default(),
+    );
+    let mut history = Vec::new();
+    agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    let seen = provider.captured.lock().expect("captured").clone();
+    assert_eq!(seen[0].2, Some(DEFAULT_MAX_OUTPUT_TOKENS), "default cap sent");
+
+    let cfg = AgentConfig {
+        max_output_tokens: None,
+        ..AgentConfig::default()
+    };
+    let (agent, provider) = rig(vec![text_round("ok", "stop", 1)], cfg);
+    let mut history = Vec::new();
+    agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    let seen = provider.captured.lock().expect("captured").clone();
+    assert_eq!(seen[0].2, None, "explicit None = provider default");
+}
+
+#[tokio::test]
+async fn char_run_and_thinking_loop_both_abort_and_retry() {
+    // Identical-character run in the text channel.
+    let run = vec![
+        ProviderEvent::TextDelta("x".repeat(500)),
+        done("stop", 10, 900),
+    ];
+    let (agent, provider) = rig(
+        vec![run, text_round("recovered", "stop", 5)],
+        AgentConfig::default(),
+    );
+    let mut history = Vec::new();
+    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "char run retried");
+    assert_eq!(out.text, "recovered", "{out:?}");
+
+    // Repetition loop in the thinking channel.
+    let mut think = Vec::new();
+    for _ in 0..30 {
+        think.push(ProviderEvent::ThinkingDelta(
+            "I keep thinking the same looped thought here.\n".to_owned(),
+        ));
+    }
+    think.push(done("stop", 10, 900));
+    let (agent, provider) = rig(
+        vec![think, text_round("recovered", "stop", 5)],
+        AgentConfig::default(),
+    );
+    let mut history = Vec::new();
+    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "thinking loop retried");
+    assert_eq!(out.text, "recovered", "{out:?}");
+    assert_eq!(out.runaway.degenerate_aborts, 1, "{out:?}");
 }

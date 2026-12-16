@@ -832,7 +832,15 @@ impl AzureStreamState {
                     self.finish_reason_known = true;
                     self.finish_reason =
                         if v.get("type").and_then(|x| x.as_str()) == Some("response.incomplete") {
-                            crate::canonical_finish_reason("incomplete")
+                            // W5 T33: max_output_tokens cut = length.
+                            if v.pointer("/response/incomplete_details/reason")
+                                .and_then(|x| x.as_str())
+                                == Some("max_output_tokens")
+                            {
+                                crate::canonical_finish_reason("length")
+                            } else {
+                                crate::canonical_finish_reason("incomplete")
+                            }
                         } else {
                             crate::canonical_finish_reason("completed")
                         };

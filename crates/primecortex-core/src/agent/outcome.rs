@@ -66,6 +66,21 @@ pub struct TurnOutcome {
     /// of losing a successful turn to a sink error. `false` when no
     /// sink is attached or the sink accepted the turn.
     pub persist_error: bool,
+    /// Whether the turn stopped because output kept hitting the
+    /// per-call length cap after the bounded recoveries
+    /// (W5 T33). `finished_cleanly` is `false` whenever this is
+    /// `true`; `stop_reason()` returns `"output_truncated"`.
+    pub output_truncated: bool,
+    /// Whether the turn stopped because streamed output degenerated
+    /// into repetition twice in one step (W5 T33). `finished_cleanly`
+    /// is `false` whenever this is `true`; `stop_reason()` returns
+    /// `"degenerate_output"`.
+    pub degenerate_output: bool,
+    /// Runaway-output telemetry for this turn (W5 T33): max
+    /// reported step output, length finishes, degenerate aborts
+    /// and truncation recoveries. Rendered into bench row notes
+    /// and `primecortex run --mode json` done events by hosts.
+    pub runaway: RunawayTelemetry,
 }
 
 impl TurnOutcome {
@@ -76,6 +91,10 @@ impl TurnOutcome {
             "cancelled"
         } else if self.budget_exhausted {
             "budget_exhausted"
+        } else if self.output_truncated {
+            "output_truncated"
+        } else if self.degenerate_output {
+            "degenerate_output"
         } else if self.loop_guard_stopped {
             "loop_guard"
         } else if self.stall_aborted {
