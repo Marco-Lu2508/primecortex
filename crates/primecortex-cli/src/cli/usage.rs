@@ -76,7 +76,7 @@ pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   inbox list|push \"<title>\" \"<body>\" [--priority info|warn|urgent]|read-all\n\
   connectors list|search \"<q>\"|test <plugin_id>\n\
   version|--version|-V\n\
-  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
+  sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|purge <id> --with-ledger|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
   models [--provider …] [--model M]\n\
   providers list|connect <id> [--base-url URL] [--model M]|use <id> [--model M]|remove <id>   (alias: `connect <id>`)\n\
   doctor [--online] [--data-dir DIR] [--learning]\n\

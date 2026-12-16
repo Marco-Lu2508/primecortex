@@ -211,3 +211,27 @@ fn corrupt_other_session_reflection_is_never_decoded() {
     assert_eq!(good.len(), 1);
     assert_eq!(good[0].text, "good-reflection");
 }
+
+#[test]
+fn ledger_purge_removes_rows_delete_retains_them() {
+    // E5: delete retains ledger rows for audit (default);
+    // explicit purge_ledger removes them, session gone or not.
+    let store = SessionStore::in_memory().expect("store");
+    let s = session();
+    let sid = s.id.to_string();
+    store.save(&s, &[Message::user("hi")]).expect("save");
+    store
+        .ledger_begin(&sid, 1, &format!("{sid}:1:0"), "shell.run", "args")
+        .expect("begin 1");
+    store
+        .ledger_begin(&sid, 1, &format!("{sid}:1:1"), "fs.write", "args")
+        .expect("begin 2");
+    store.delete(s.id).expect("delete retains ledger");
+    // Rows survive the delete (audit default)...
+    assert_eq!(
+        store.purge_ledger(s.id).expect("purge after delete"),
+        2,
+        "both retained rows purged explicitly"
+    );
+    assert_eq!(store.purge_ledger(s.id).expect("re-purge"), 0);
+}

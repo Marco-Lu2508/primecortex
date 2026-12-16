@@ -20,6 +20,9 @@
 //! `delete` cascades meta, messages, injections, reflections and
 //! the wire mapping in one transaction; ledger rows are retained
 //! for audit (a later `ledger_verify` needs the session row again).
+//! Retention decision (E5): retained by default across session
+//! delete; `purge_ledger` (CLI: `sessions purge <id>
+//! --with-ledger`) removes them explicitly and deliberately.
 
 pub mod api;
 pub mod audit;
