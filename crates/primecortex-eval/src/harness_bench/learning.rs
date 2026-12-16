@@ -100,8 +100,7 @@ fn store_counts(data_dir: &Path) -> StoreCounts {
         counts.playbook = primecortex_memory::load_playbook(&store).map_or(0, |v| v.len() as i64);
     }
     if data_dir.join("sessions.db.cdb").exists()
-        && let Ok(sessions) =
-            primecortex_core::SessionStore::open(data_dir.join("sessions.db"))
+        && let Ok(sessions) = primecortex_core::SessionStore::open(data_dir.join("sessions.db"))
     {
         counts.reflections = sessions.count_reflections().map_or(0, |n| n as i64);
     }
@@ -360,8 +359,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         {
-            let store = primecortex_memory::MemoryStore::open(dir.join("memory.db"))
-                .expect("open store");
+            let store =
+                primecortex_memory::MemoryStore::open(dir.join("memory.db")).expect("open store");
             let mut lesson = primecortex_memory::Lesson::new(
                 "When running schema migrations, run `sqlx migrate run` for this project setup",
                 // Fresh timestamp: open-time TTL prune (90d unused)
@@ -419,7 +418,10 @@ mod tests {
         let counts = store_counts(&dir);
         assert_eq!(counts.lessons, 1, "{counts:?}");
         assert_eq!(counts.reflections, 1, "{counts:?}");
-        assert!(counts.playbook >= 1, "playbook entry must count: {counts:?}");
+        assert!(
+            counts.playbook >= 1,
+            "playbook entry must count: {counts:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

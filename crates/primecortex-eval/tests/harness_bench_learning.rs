@@ -223,7 +223,12 @@ async fn discovered_lesson_injected_into_next_instance_first_request() {
         ..Default::default()
     };
     let _ = run_bank(&task_by_id(&bank, "disc-2"), rec_persist, &opts_p).await;
-    let first_persist = seen_persist.lock().expect("lock").first().cloned().unwrap_or_default();
+    let first_persist = seen_persist
+        .lock()
+        .expect("lock")
+        .first()
+        .cloned()
+        .unwrap_or_default();
     if let Some(idx) = first_persist.find("## Lessons (scoped)") {
         let excerpt: String = first_persist[idx..].chars().take(320).collect();
         eprintln!("INSTANCE2_FIRST_REQUEST_LESSONS_EXCERPT: {excerpt}");
@@ -243,7 +248,12 @@ async fn discovered_lesson_injected_into_next_instance_first_request() {
         ..Default::default()
     };
     let _ = run_bank(&task_by_id(&bank, "disc-2"), rec_fresh, &opts_f).await;
-    let first_fresh = seen_fresh.lock().expect("lock").first().cloned().unwrap_or_default();
+    let first_fresh = seen_fresh
+        .lock()
+        .expect("lock")
+        .first()
+        .cloned()
+        .unwrap_or_default();
     assert!(
         !first_fresh.contains(&lesson_text),
         "fresh instance 2 must not contain the lesson"

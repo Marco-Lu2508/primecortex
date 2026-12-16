@@ -44,18 +44,14 @@ const SECRET_MARKERS: &[&str] = &[
 ];
 
 fn token_core(token: &str) -> (&str, &str, &str) {
-    let lead_len = token
-        .len()
+    let lead_len = token.len()
         - token
-            .trim_start_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | '[' | '<'))
+            .trim_start_matches(['"', '\'', '`', '(', '[', '<'])
             .len();
     let (lead, rest) = token.split_at(lead_len);
-    let trail_len = rest
-        .len()
+    let trail_len = rest.len()
         - rest
-            .trim_end_matches(|c: char| {
-                matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | '.' | ',' | ';' | ':')
-            })
+            .trim_end_matches(['"', '\'', '`', ')', ']', '>', '.', ',', ';', ':'])
             .len();
     let (core, trail) = rest.split_at(rest.len() - trail_len);
     (lead, core, trail)
@@ -107,8 +103,7 @@ fn answer_values(final_answer: &str) -> Vec<String> {
             let start = i;
             i += 1;
             while i < bytes.len()
-                && (bytes[i].is_ascii_digit()
-                    || matches!(bytes[i], '.' | ',' | '%'))
+                && (bytes[i].is_ascii_digit() || matches!(bytes[i], '.' | ',' | '%'))
             {
                 i += 1;
             }
@@ -138,7 +133,9 @@ fn answer_values(final_answer: &str) -> Vec<String> {
     for token in final_answer.split_whitespace() {
         let (_, core, _) = token_core(token);
         if core.len() >= 6
-            && core.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
             && core.chars().any(|c| c.is_ascii_alphabetic())
             && core.chars().any(|c| c.is_ascii_digit())
         {
@@ -191,8 +188,7 @@ pub(crate) fn guard_discovered_text(text: &str, final_answer: &str, cwd: &str) -
     let stripped_cwd = if cwd.is_empty() {
         text.to_owned()
     } else {
-        text.replace(&format!("{cwd}/"), "")
-            .replace(cwd, ".")
+        text.replace(&format!("{cwd}/"), "").replace(cwd, ".")
     };
     let values = answer_values(final_answer);
     let mut tokens: Vec<String> = Vec::new();

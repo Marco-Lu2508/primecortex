@@ -858,8 +858,7 @@ impl MemoryStore {
             let all = load_all_lessons(self)?;
             let normalized_new = crate::rank::normalize_text(&lesson.text);
             if let Some(dup) = all.iter().find(|l| {
-                l.scope_glob == scope_glob
-                    && crate::rank::normalize_text(&l.text) == normalized_new
+                l.scope_glob == scope_glob && crate::rank::normalize_text(&l.text) == normalized_new
             }) {
                 return Ok(dup.id.clone());
             }

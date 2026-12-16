@@ -1,3 +1,5 @@
+// T32 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T32 store-level proofs: fingerprint-scoped retrieval across two
 //! temp dirs, normalized-text dedupe, the per-scope cap, and
 //! agent-reported provenance (public API only).
@@ -9,10 +11,7 @@ use primecortex_memory::{MAX_LESSONS_PER_SCOPE, MemoryStore};
 const BASE: i64 = 1_700_000_000;
 
 fn lesson(text: &str, scope: &str) -> Lesson {
-    let mut lesson = Lesson::new(
-        text,
-        LessonProvenance::verified("t32", "s1", BASE),
-    );
+    let mut lesson = Lesson::new(text, LessonProvenance::verified("t32", "s1", BASE));
     lesson.scope_glob = scope.to_owned();
     lesson
 }
@@ -21,10 +20,8 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let dir = std::env::temp_dir().join(format!(
-        "pc-t32-store-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("pc-t32-store-{tag}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     dir
 }
@@ -137,10 +134,7 @@ fn per_scope_cap_refuses_beyond_limit() {
         err.to_string().contains("per-scope cap"),
         "cap error must name the rule: {err}"
     );
-    assert_eq!(
-        store.count_lessons().expect("count"),
-        MAX_LESSONS_PER_SCOPE
-    );
+    assert_eq!(store.count_lessons().expect("count"), MAX_LESSONS_PER_SCOPE);
 }
 
 #[test]
@@ -154,9 +148,7 @@ fn agent_reported_provenance_admitted_and_quarantined_on_verified_failure() {
     lesson.scope_glob = "fpws:0123456789abcdef".to_owned();
     let id = store.upsert_lesson(&lesson).expect("agent lesson stored");
     // Verified harmful attribution quarantines agent-reported too.
-    let updated = store
-        .record_injection(&id, true, false)
-        .expect("record");
+    let updated = store.record_injection(&id, true, false).expect("record");
     assert!(updated.quarantined, "agent lesson must quarantine");
     assert!(
         store

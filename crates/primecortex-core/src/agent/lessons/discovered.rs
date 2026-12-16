@@ -63,7 +63,9 @@ impl TurnStructure {
 /// First `http://`/`https://` URL token in `text`, if any.
 fn first_http_url(text: &str) -> Option<String> {
     for token in text.split_whitespace() {
-        let token = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | ';'));
+        let token = token.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '`' | '(' | ')' | '<' | '>' | ',' | ';')
+        });
         let lower = token.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             return Some(token.to_owned());
@@ -175,11 +177,7 @@ fn turn_rows<'a>(history: &'a [Message]) -> Vec<Row<'a>> {
                     arguments,
                     failed: signal == Some(false) || usage_fail,
                     succeeded: signal != Some(false) && !usage_fail,
-                    check_key: format!(
-                        "{}|{}",
-                        name.to_ascii_lowercase(),
-                        programs.join(",")
-                    ),
+                    check_key: format!("{}|{}", name.to_ascii_lowercase(), programs.join(",")),
                     fail_class: fail_class_of(*is_error, content),
                 });
             }
@@ -209,8 +207,7 @@ fn fail_class_of(is_error: bool, content: &serde_json::Value) -> &'static str {
 /// Sanitized success shape of one call (see [`DiscoveredFacts`]).
 fn success_shape(name: &str, arguments: &serde_json::Value) -> String {
     let lower = name.to_ascii_lowercase();
-    let shell_like =
-        lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.");
+    let shell_like = lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.");
     if shell_like {
         let command = arg_command(arguments);
         let mut tokens = command.split_whitespace();
@@ -263,9 +260,7 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
     let mut out: Vec<DiscoveredFacts> = Vec::new();
     // (b) verification failed then passed (same check identity).
     'verify: for (i, fail) in rows.iter().enumerate() {
-        if !fail.failed
-            || !crate::reflect::is_verification_call(fail.name, fail.arguments)
-        {
+        if !fail.failed || !crate::reflect::is_verification_call(fail.name, fail.arguments) {
             continue;
         }
         for pass in rows.iter().skip(i + 1) {
@@ -322,9 +317,10 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
             .iter()
             .rposition(|m| m.role == Role::User)
             .unwrap_or(0);
-        let answered = history[start..].iter().rev().any(|m| {
-            m.role == Role::Assistant && !m.plain_text().trim().is_empty()
-        });
+        let answered = history[start..]
+            .iter()
+            .rev()
+            .any(|m| m.role == Role::Assistant && !m.plain_text().trim().is_empty());
         if answered {
             let mut chain: Vec<String> = Vec::new();
             for row in rows.iter().filter(|r| r.succeeded) {
@@ -333,13 +329,7 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
                     chain.push(name);
                 }
             }
-            let tail: Vec<String> = chain
-                .iter()
-                .rev()
-                .take(3)
-                .rev()
-                .cloned()
-                .collect();
+            let tail: Vec<String> = chain.iter().rev().take(3).rev().cloned().collect();
             if tail.len() >= 2 {
                 out.push(DiscoveredFacts {
                     kind: DiscoveredKind::Exploration,
@@ -449,11 +439,7 @@ fn title_from_history(history: &[Message]) -> String {
 /// (path + title from the turn's own results); anything else
 /// scopes by the turn-start workspace fingerprint (possibly
 /// empty = global).
-fn scope_for(
-    structure: &TurnStructure,
-    facts: &DiscoveredFacts,
-    history: &[Message],
-) -> String {
+fn scope_for(structure: &TurnStructure, facts: &DiscoveredFacts, history: &[Message]) -> String {
     if !structure.web_path_probe.is_empty() && facts.tool.starts_with("browser.") {
         let path_hash = structure
             .web_path_probe

@@ -157,17 +157,16 @@ pub fn web_path_hash(url: &str) -> String {
 /// Hash of the sorted title tokens alone.
 #[must_use]
 pub fn web_title_hash(title: &str) -> String {
-    fingerprint_hash16(&format!("fpweb-title-v1\n{}", title_tokens(title).join(" ")))
+    fingerprint_hash16(&format!(
+        "fpweb-title-v1\n{}",
+        title_tokens(title).join(" ")
+    ))
 }
 
 /// Full web fingerprint scope (`fpweb:<path>:<title>`) for a page.
 #[must_use]
 pub fn web_scope(url: &str, title: &str) -> String {
-    format!(
-        "fpweb:{}:{}",
-        web_path_hash(url),
-        web_title_hash(title)
-    )
+    format!("fpweb:{}:{}", web_path_hash(url), web_title_hash(title))
 }
 
 /// Path-only web probe (`fpweb:<path>`) computable before any page
@@ -211,7 +210,7 @@ fn parse_fp(s: &str) -> Option<FpParts> {
         return None;
     }
     match second {
-        Some(second) if second.is_empty() => None,
+        Some("") => None,
         _ => Some(FpParts {
             kind: "fpweb",
             first: first.to_owned(),
@@ -248,10 +247,8 @@ mod tests {
         let facts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
-            "pc-t32-fp-{tag}-{}-{facts}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("pc-t32-fp-{tag}-{}-{facts}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
     }

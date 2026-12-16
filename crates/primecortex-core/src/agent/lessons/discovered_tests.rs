@@ -74,9 +74,15 @@ fn detects_failed_then_succeeded_with_changed_arguments() {
     assert_eq!(facts[0].fail_class, "non-zero exit");
     let text = template_lesson(&facts[0]);
     assert!(text.starts_with("When "), "{text}");
-    assert!(text.contains("python3") && text.contains("--compact"), "{text}");
+    assert!(
+        text.contains("python3") && text.contains("--compact"),
+        "{text}"
+    );
     let verdict = primecortex_memory::lessons::check_lesson_specificity(&text, "", None);
-    assert!(verdict.passed, "template must pass specificity: {verdict:?}");
+    assert!(
+        verdict.passed,
+        "template must pass specificity: {verdict:?}"
+    );
 }
 
 #[test]
@@ -123,7 +129,11 @@ fn detects_long_exploration_compressed_path() {
     ];
     for (i, tool) in tools.iter().enumerate() {
         let id = format!("c{i}");
-        history.push(call(&id, tool, serde_json::json!({ "url": "http://h:8123/x" })));
+        history.push(call(
+            &id,
+            tool,
+            serde_json::json!({ "url": "http://h:8123/x" }),
+        ));
         history.push(result(
             &id,
             tool,
@@ -224,7 +234,10 @@ fn guard_strips_answer_values_paths_and_ports() {
     assert!(!guarded.contains("127.0.0.1"), "host stripped: {guarded}");
     assert!(!guarded.contains("/tmp/"), "abs path stripped: {guarded}");
     assert!(guarded.contains("<value>"), "placeholder left: {guarded}");
-    assert!(guarded.contains("items/{n}"), "path pattern kept: {guarded}");
+    assert!(
+        guarded.contains("items/{n}"),
+        "path pattern kept: {guarded}"
+    );
 }
 
 #[test]

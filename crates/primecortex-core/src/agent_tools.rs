@@ -273,15 +273,14 @@ impl Tool for MemoryAddTool {
         // cap) leaves nothing behind.
         let mut lesson_id: Option<String> = None;
         if kind == MemoryKind::Lesson {
-            let guarded = crate::agent::guard_discovered_text(text, "", &ctx.cwd).ok_or_else(
-                || {
+            let guarded =
+                crate::agent::guard_discovered_text(text, "", &ctx.cwd).ok_or_else(|| {
                     PrimeCortexError::InvalidInput(
                         "memory.add lesson refused: text carries a secret or is empty after \
                          sanitizing paths/ports"
                             .into(),
                     )
-                },
-            )?;
+                })?;
             let scope_glob = arguments
                 .get("scope_glob")
                 .and_then(|v| v.as_str())
@@ -1242,16 +1241,17 @@ mod tests {
             out.content["lesson_id"].as_str().is_some(),
             "lesson id reported: {out:?}"
         );
-        let guard = mem.lock().expect("lock");
-        assert_eq!(guard.count_lessons().expect("count"), 1);
-        let lessons = guard.all_lessons().expect("lessons");
-        assert!(lessons[0].provenance.agent_reported);
-        assert!(!lessons[0].provenance.verified_outcome);
-        assert_eq!(
-            lessons[0].trigger,
-            primecortex_memory::lessons::LessonTrigger::TaskStart
-        );
-        drop(guard);
+        {
+            let guard = mem.lock().expect("lock");
+            assert_eq!(guard.count_lessons().expect("count"), 1);
+            let lessons = guard.all_lessons().expect("lessons");
+            assert!(lessons[0].provenance.agent_reported);
+            assert!(!lessons[0].provenance.verified_outcome);
+            assert_eq!(
+                lessons[0].trigger,
+                primecortex_memory::lessons::LessonTrigger::TaskStart
+            );
+        }
 
         let secret = "Ab3d".repeat(10);
         let err = tool
