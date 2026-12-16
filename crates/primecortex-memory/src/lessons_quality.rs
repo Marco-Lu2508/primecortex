@@ -202,6 +202,10 @@ pub fn validate_lesson_text(text: &str) -> LessonQualityVerdict {
     if crate::lesson_hygiene::path_lesson_names_output(text) {
         return verdict("output_only_path");
     }
+    // T44 junk rules live in `lesson_quality_junk` (size cap).
+    if let Some(reason) = crate::lesson_quality_junk::junk_verdict_reason(text) {
+        return verdict(reason);
+    }
     let words = text
         .split_whitespace()
         .filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
@@ -235,15 +239,6 @@ pub fn lesson_rank_tier(lesson: &Lesson) -> u8 {
         0
     } else {
         1
-    }
-}
-
-impl Lesson {
-    /// Whether this lesson is demoted out of retrieval (see
-    /// [`lesson_is_demoted`]).
-    #[must_use]
-    pub fn is_demoted(&self) -> bool {
-        lesson_is_demoted(self)
     }
 }
 

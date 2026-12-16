@@ -11,20 +11,19 @@ use crate::store::MemoryStore;
 use crate::store::api::{db_err, entry_key, write_tx};
 use primecortex_types::{PrimeCortexError, Result};
 
-/// Local shim for T44's `ledger_reject(...)` (not yet merged):
-/// demoted lessons are reported through this hook; until T44
-/// lands the default is a no-op that records nothing. Name kept
-/// identical so the merge is a one-line rewire.
+/// Demotion-to-ledger hook (T44 seam): `MemoryStore` implements
+/// it by writing into the rejected-lesson ledger
+/// (`lesson_ledger`), so T46 demotions stop re-proposals at
+/// every writer. The trait stays for test doubles.
 pub trait LedgerRejectHook: Send + Sync {
     /// Offer one demoted lesson to the reject ledger.
     fn ledger_reject(&self, lesson: &Lesson, reason: &str);
 }
 
-/// No-op ledger hook used until T44's ledger lands.
-pub struct NoopLedgerReject;
-
-impl LedgerRejectHook for NoopLedgerReject {
-    fn ledger_reject(&self, _lesson: &Lesson, _reason: &str) {}
+impl LedgerRejectHook for MemoryStore {
+    fn ledger_reject(&self, lesson: &Lesson, reason: &str) {
+        let _ = self.ledger_reject_lesson(lesson, crate::lesson_ledger::REJECT_DEMOTED, reason);
+    }
 }
 
 /// Result of applying one external session verdict.

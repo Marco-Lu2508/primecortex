@@ -1,4 +1,7 @@
 //! Verified sub-trajectory mining: fail -> change -> pass episodes in one turn.
+//! Writing lives in `subtraj_write` (re-exported below).
+
+pub(in crate::agent) use super::subtraj_write::write_sub_trajectory_lessons;
 
 use primecortex_types::Message;
 
@@ -247,6 +250,16 @@ pub(in crate::agent) struct SubTrajectory {
     pub(in crate::agent) scope_glob: String,
     /// Guidance naming the changing calls (T35: no result echo).
     pub(in crate::agent) text: String,
+    /// T44: structured situation phrase ("this check fails").
+    pub(in crate::agent) situation: String,
+    /// T44: structured action phrase (the changing calls).
+    pub(in crate::agent) action: String,
+    /// T44: first/last resulted-call indices of the segment.
+    pub(in crate::agent) first_step: i64,
+    /// T44: last evidence step (inclusive).
+    pub(in crate::agent) last_step: i64,
+    /// T44: call hashes of the segment's calls in turn order.
+    pub(in crate::agent) call_hashes: Vec<String>,
 }
 
 /// Mine verified sub-trajectories from one turn slice (pc27,
@@ -419,10 +432,37 @@ pub(in crate::agent) fn mine_sub_trajectories(
         .take(SUB_TRAJECTORY_EXCERPT_CHAR_CAP)
         .collect();
         if !text.trim().is_empty() {
+            // T44 evidence span: the segment's resulted calls in
+            // the slice (failure index `i` .. pass index `pass`)
+            // with their content hashes.
+            let (first_step, last_step, call_hashes) = {
+                let mut hashes: Vec<String> = Vec::new();
+                let mut first: i64 = i64::try_from(i).unwrap_or(i64::MAX);
+                let mut last: i64 = first;
+                for (idx, row) in rows.iter().enumerate().take(pass + 1) {
+                    if idx < i {
+                        continue;
+                    }
+                    if hashes.is_empty() {
+                        first = i64::try_from(idx).unwrap_or(i64::MAX);
+                    }
+                    last = i64::try_from(idx).unwrap_or(i64::MAX);
+                    hashes.push(primecortex_memory::tool_call_hash(row.name, row.arguments));
+                }
+                (first, last, hashes)
+            };
             out.push(SubTrajectory {
                 signature,
                 scope_glob: lesson_scope_from_touched(&affected),
                 text,
+                situation: "this check fails".to_owned(),
+                action: format!(
+                    "fix it via {} and re-run the same check",
+                    actions.join(", ")
+                ),
+                first_step,
+                last_step,
+                call_hashes,
             });
         }
         i = pass + 1;
@@ -491,80 +531,6 @@ pub(in crate::agent) fn subtraj_failed_check_count(history: &[Message]) -> usize
         }
     }
     count
-}
-
-/// Persist mined sub-trajectories as narrow lessons (pc27 write
-/// path): trigger `on_failure`, signature = the segment's
-/// normalized first-failure signature, scope from the segment's
-/// affected paths, text = the changing calls' excerpt. Provenance
-/// is [`LessonProvenance::sub_trajectory`] — `verified_outcome`
-/// stays `false`; the store admits the row through the sub flag
-/// (the whole-episode gate is unchanged). Episodes whose mutating
-/// calls touched test/verifier files write NOTHING (same
-/// instrument-editing refusal as [`write_distilled_lesson`]).
-/// Dedup: an identical (scope, signature, normalized text) lesson
-/// already stored is not rewritten. Best effort throughout.
-/// Returns the number of lessons actually written.
-pub(in crate::agent) fn write_sub_trajectory_lessons(
-    profile_store: Option<&Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
-    lesson_store_mode: LessonStoreMode,
-    session_id: &str,
-    cwd: &str,
-    history: &[Message],
-    segments: &[SubTrajectory],
-) -> usize {
-    if !lesson_store_mode.allows_writes() || segments.is_empty() {
-        return 0;
-    }
-    let mutating = episode_mutating_touched_paths(history, cwd);
-    if mutating.iter().any(|p| path_is_test_or_verifier(p))
-        && !prompt_explicitly_requests_tests(history)
-    {
-        return 0;
-    }
-    let Some(store) = profile_store else {
-        return 0;
-    };
-    let Ok(guard) = store.lock() else {
-        return 0;
-    };
-    let now = chrono::Utc::now().timestamp();
-    let mut written = 0usize;
-    for segment in segments {
-        // T35 item 3: shared validator gate before the write.
-        if !primecortex_memory::lessons_quality::validate_lesson_text(&segment.text).passed {
-            continue;
-        }
-        let normalized_new = primecortex_memory::normalize_text(&segment.text);
-        let duplicate = guard
-            .lessons_for_error(&segment.signature)
-            .map(|hits| {
-                hits.iter().any(|l| {
-                    l.trigger == primecortex_memory::LessonTrigger::OnFailure
-                        && l.scope_glob == segment.scope_glob
-                        && primecortex_memory::normalize_text(&l.text) == normalized_new
-                })
-            })
-            .unwrap_or(false);
-        if duplicate {
-            continue;
-        }
-        let mut lesson = primecortex_memory::Lesson::new(
-            segment.text.clone(),
-            primecortex_memory::LessonProvenance::sub_trajectory(
-                session_id.to_owned(),
-                session_id.to_owned(),
-                now,
-            ),
-        );
-        lesson.scope_glob = segment.scope_glob.clone();
-        lesson.trigger = primecortex_memory::LessonTrigger::OnFailure;
-        lesson.error_signature = Some(segment.signature.clone());
-        if guard.upsert_lesson(&lesson).is_ok() {
-            written += 1;
-        }
-    }
-    written
 }
 
 /// Lesson attribution at turn end (pc16): for every lesson REALLY
@@ -643,10 +609,15 @@ pub(in crate::agent) fn attribute_rendered_lessons(
             continue;
         };
         let later = &call_log[idx.min(call_log.len())..];
-        // T46: new followed proxy (tool-name + arguments channel);
-        // old proxy kept as fallback for legacy call logs.
-        let followed = super::followed::lesson_followed_v2(&lesson.text, &lesson.exclude, later)
-            || lesson_followed(&lesson.text, &lesson.exclude, later);
+        // T46: new followed proxy (tool-name + arguments channel),
+        // preferring the structured action (T44); old proxy kept as
+        // fallback for legacy call logs.
+        let followed = super::followed::lesson_followed_for(
+            &lesson.text,
+            &lesson.action,
+            &lesson.exclude,
+            later,
+        ) || lesson_followed(&lesson.text, &lesson.exclude, later);
         let _ = guard.record_injection_outcome(&lesson.id, followed, outcome);
         // T46: mirror into the utility keyspace with the
         // efficiency-aware classification (in-turn verified

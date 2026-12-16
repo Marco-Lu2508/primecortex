@@ -7,7 +7,7 @@
 use primecortex_memory::{LessonOutcomeClass, MemoryStore};
 use primecortex_types::{ContentPart, PrimeCortexError, Result};
 
-use super::followed::lesson_followed_v2;
+use super::followed::lesson_followed_for;
 use super::inject::lesson_exclude_tokens;
 use crate::session_store::SessionStore;
 
@@ -128,7 +128,8 @@ pub fn record_session_verdict(
             continue;
         };
         let exclude = lesson_exclude_tokens("", &lesson.scope_glob);
-        let followed = lesson_followed_v2(&lesson.text, &exclude, &calls);
+        let followed =
+            lesson_followed_for(&lesson.text, &lesson.structure.action, &exclude, &calls);
         let baseline = memory
             .scope_baseline_before(lesson_id, now)?
             .or(fallback_baseline);

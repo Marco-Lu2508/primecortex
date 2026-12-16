@@ -538,5 +538,20 @@ pub(super) fn write_distilled_lesson(
     );
     lesson.scope_glob = scope_glob;
     lesson.trigger = primecortex_memory::LessonTrigger::FirstTouch;
+    // T44: structure + contrast for costly-success distillations —
+    // the episode IS contrast (a costly success above p50).
+    let mut structure = primecortex_memory::parse_when_prefix(text);
+    if structure.is_empty() {
+        structure.situation = "this task succeeds at high cost".to_owned();
+        structure.action = text.to_owned();
+    }
+    structure.why = format!(
+        "costly success ({} steps, p50 {})",
+        signal.steps,
+        signal.task_p50_steps.unwrap_or(0)
+    );
+    structure.add_contrast(primecortex_memory::CONTRAST_COSTLY_SHORTCUT);
+    lesson.structure = structure;
+    lesson.text = primecortex_memory::render_structured(&lesson.structure, text);
     let _ = guard.upsert_lesson(&lesson);
 }

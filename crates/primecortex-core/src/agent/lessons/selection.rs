@@ -75,6 +75,10 @@ pub fn select_lessons_by_utility(
     let _ = utilities_of;
     let mut scored: Vec<(f64, &Lesson, &LessonUtility)> = Vec::with_capacity(candidates.len());
     for (lesson, util) in candidates {
+        // T44 candidates (no contrast evidence) are never selected.
+        if !lesson.is_injectable() {
+            continue;
+        }
         let score = lesson_utility_score(lesson, util, &[], failing_tool);
         scored.push((score, lesson, util));
     }
@@ -148,9 +152,10 @@ pub fn apply_scope_selection(
         if e.lesson.force {
             forced.push(e);
         } else if guard.lesson_utility_demoted(&e.lesson).unwrap_or(false) {
-            primecortex_memory::LedgerRejectHook::ledger_reject(
-                &primecortex_memory::NoopLedgerReject,
+            // T44 ledger is live: demoted lessons land there.
+            let _ = guard.ledger_reject_lesson(
                 &e.lesson,
+                primecortex_memory::REJECT_DEMOTED,
                 "utility-demoted (T46)",
             );
         } else {
@@ -201,9 +206,10 @@ pub fn apply_error_selection(
         if e.lesson.force {
             forced.push(e);
         } else if guard.lesson_utility_demoted(&e.lesson).unwrap_or(false) {
-            primecortex_memory::LedgerRejectHook::ledger_reject(
-                &primecortex_memory::NoopLedgerReject,
+            // T44 ledger is live: demoted lessons land there.
+            let _ = guard.ledger_reject_lesson(
                 &e.lesson,
+                primecortex_memory::REJECT_DEMOTED,
                 "utility-demoted (T46)",
             );
         } else {

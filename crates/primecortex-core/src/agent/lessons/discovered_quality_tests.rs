@@ -185,6 +185,7 @@ fn unhelpful_injected_lesson_is_demoted_after_two_long_turns() {
     let rendered = vec![RenderedLesson {
         id: id.clone(),
         text: text.to_owned(),
+        action: String::new(),
         exclude: Vec::new(),
         sent_at_call: Some(0),
     }];

@@ -233,7 +233,17 @@ fn guard_strips_answer_values_paths_and_ports() {
     assert!(!guarded.contains("8912"), "port stripped: {guarded}");
     assert!(!guarded.contains("127.0.0.1"), "host stripped: {guarded}");
     assert!(!guarded.contains("/tmp/"), "abs path stripped: {guarded}");
-    assert!(guarded.contains("<value>"), "placeholder left: {guarded}");
+    // T44: answer values inside prose prose tokens (the price
+    // `4213`, the name, the code) render the named role, never a
+    // bare `<value>` — a `<value>` in stored text is refused.
+    assert!(
+        guarded.contains("<n from the task>") || guarded.contains("<value from the task>"),
+        "answer values become named slots: {guarded}"
+    );
+    assert!(
+        !guarded.contains("<value>"),
+        "raw placeholder refused: {guarded}"
+    );
     assert!(
         guarded.contains("items/{n}"),
         "path pattern kept: {guarded}"

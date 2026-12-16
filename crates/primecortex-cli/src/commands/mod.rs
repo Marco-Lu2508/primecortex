@@ -79,7 +79,10 @@ pub mod mcp;
 pub mod memory;
 pub mod memory_lessons;
 #[cfg(test)]
+mod memory_lessons_t44_tests;
+#[cfg(test)]
 mod memory_lessons_tests;
+pub mod memory_lessons_views;
 #[cfg(test)]
 mod memory_reflect_tests;
 pub mod plugins;

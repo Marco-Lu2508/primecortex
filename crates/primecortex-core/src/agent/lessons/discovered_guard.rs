@@ -178,10 +178,55 @@ fn sanitize_token(token: &str) -> String {
     format!("{lead}{sanitized}{trail}")
 }
 
+pub(crate) fn guard_discovered_text_with_prompt(
+    text: &str,
+    final_answer: &str,
+    cwd: &str,
+    task_prompt: &str,
+) -> Option<String> {
+    // T44: a redacted `<value>` hop is never stored — the guard
+    // drops the hop (token) and, if the lesson still carries the
+    // placeholder, refuses it (the shared validator also refuses).
+    let without_hops: Vec<&str> = text
+        .split_whitespace()
+        .filter(|t| !t.contains("<value>"))
+        .collect();
+    let cleaned = without_hops.join(" ");
+    guard_discovered_text_inner(&cleaned, final_answer, cwd, task_prompt)
+}
+
 /// Sanitize one draft lesson (see module docs). Returns `None`
 /// when the draft carries a secret or nothing usable remains.
 #[must_use]
 pub(crate) fn guard_discovered_text(text: &str, final_answer: &str, cwd: &str) -> Option<String> {
+    guard_discovered_text_with_prompt(text, final_answer, cwd, "")
+}
+
+fn slot_answer_value(token: &str) -> String {
+    // Whole-token role slot: the token IS the value (numbers,
+    // codes, names), so the role names what was there. A digit
+    // run gets the year/n slot; anything else the value slot.
+    // Punctuation around the token is preserved.
+    let (lead, core, trail) = token_core(token);
+    if core.is_empty() {
+        return token.to_owned();
+    }
+    let slotted = if core.len() == 4 && core.bytes().all(|b| b.is_ascii_digit()) {
+        "<year from the task>".to_owned()
+    } else if core.bytes().all(|b| b.is_ascii_digit()) {
+        "<n from the task>".to_owned()
+    } else {
+        "<value from the task>".to_owned()
+    };
+    format!("{lead}{slotted}{trail}")
+}
+
+fn guard_discovered_text_inner(
+    text: &str,
+    final_answer: &str,
+    cwd: &str,
+    task_prompt: &str,
+) -> Option<String> {
     if contains_secret_like(text) {
         return None;
     }
@@ -195,12 +240,21 @@ pub(crate) fn guard_discovered_text(text: &str, final_answer: &str, cwd: &str) -
     for token in stripped_cwd.split_whitespace() {
         let sanitized = sanitize_token(token);
         let (lead, core, trail) = token_core(&sanitized);
-        if !core.is_empty() && values.iter().any(|v| v == core) {
-            tokens.push(format!("{lead}<value>{trail}"));
+        let _ = (lead, trail);
+        if !core.is_empty()
+            && values.iter().any(|v| {
+                v == core
+                    || (v.eq_ignore_ascii_case(core)
+                        && v.len() >= 4
+                        && !v.chars().all(|c| c.is_ascii_digit()))
+            })
+        {
+            tokens.push(slot_answer_value(&sanitized));
         } else {
             tokens.push(sanitized);
         }
     }
+    let _ = task_prompt;
     let joined: String = tokens.join(" ");
     let capped: String = joined.chars().take(GUARD_MAX_CHARS).collect();
     let capped = capped.trim().to_owned();

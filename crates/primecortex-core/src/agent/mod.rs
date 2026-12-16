@@ -239,6 +239,7 @@ mod learning;
 mod lessons;
 mod observer;
 mod outcome;
+pub(super) mod outcome_pairing;
 mod runaway;
 mod runaway_step;
 mod runaway_stop;

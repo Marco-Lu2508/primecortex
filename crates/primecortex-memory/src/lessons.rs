@@ -521,6 +521,10 @@ pub struct Lesson {
     /// Demotion counter (T35): over-baseline injections never followed.
     #[serde(default)]
     pub unhelpful_injections: i64,
+    #[serde(default)]
+    pub structure: crate::lesson_structure::LessonStructure,
+    #[serde(default = "default_true")]
+    pub injectable: bool,
     /// Unix seconds the lesson entered the store (preserved on replace).
     pub created_at: i64,
     /// Unix seconds of last injection (insert time until first use).
@@ -549,6 +553,8 @@ impl Lesson {
             quarantined: false,
             shadow_eligible: 0,
             unhelpful_injections: 0,
+            structure: crate::lesson_structure::LessonStructure::default(),
+            injectable: true,
             created_at,
             last_used_at: created_at,
         }
@@ -602,6 +608,10 @@ impl Default for ScopeOptions {
         }
     }
 }
+
+/// Serde default for `injectable` (pre-T44 rows stay injectable).
+#[rustfmt::skip]
+fn default_true() -> bool { true }
 
 /// Counter for generated lesson ids (uniqueness within the process;
 /// combined with a nanosecond timestamp + text hash across processes).
@@ -810,24 +820,15 @@ impl MemoryStore {
             .as_deref()
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
-        if !lesson.force {
-            // T35 shared quality gate (see `lessons_quality`):
-            // every non-force production writer passes here.
-            let quality = crate::lessons_quality::validate_lesson_text(&lesson.text);
-            if !quality.passed {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "lesson refused: quality check failed ({})",
-                    quality.reason
-                )));
-            }
-            let verdict =
-                check_lesson_specificity(&lesson.text, &scope_glob, error_signature.as_deref());
-            if !verdict.passed {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "lesson refused: specificity check failed ({})",
-                    verdict.reason
-                )));
-            }
+        if !lesson.force
+            && let Some(dropped) = crate::lesson_ledger::enforce_write_gates(
+                self,
+                &lesson.text,
+                &scope_glob,
+                error_signature.as_deref(),
+            )?
+        {
+            return Ok(dropped);
         }
         if lesson.id.trim().is_empty()
             && let Some(existing_id) =
@@ -865,6 +866,8 @@ impl MemoryStore {
                         quarantined: existing.quarantined,
                         shadow_eligible: existing.shadow_eligible,
                         unhelpful_injections: existing.unhelpful_injections,
+                        structure: lesson.structure.clone(),
+                        injectable: lesson.injectable,
                         created_at: existing.created_at,
                         last_used_at: new_last_used,
                     }
@@ -904,6 +907,8 @@ impl MemoryStore {
                         quarantined: false,
                         shadow_eligible: 0,
                         unhelpful_injections: 0,
+                        structure: lesson.structure.clone(),
+                        injectable: lesson.injectable,
                         created_at: created_eff,
                         last_used_at: last_used,
                     }
@@ -963,7 +968,7 @@ impl MemoryStore {
             None => load_all_lessons(self)?,
         }
         .into_iter()
-        .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
+        .filter(|l| l.force || (!l.quarantined && !l.is_demoted() && l.is_injectable()))
         .filter(|l| l.force || scope_matches(&l.scope_glob, path))
         .filter(|l| l.force || opts.include_probation || !l.probation)
         .collect();
@@ -1022,7 +1027,9 @@ impl MemoryStore {
             None => load_all_lessons(self)?,
         };
         for lesson in pool {
-            if (lesson.quarantined || lesson.is_demoted()) && !lesson.force {
+            if (lesson.quarantined || lesson.is_demoted() || !lesson.is_injectable())
+                && !lesson.force
+            {
                 continue;
             }
             let Some(stored) = &lesson.error_signature else {

@@ -121,8 +121,48 @@ pub fn lesson_action_tokens(text: &str, exclude: &[String]) -> Vec<String> {
 /// by the loop, or a bare arguments string) follows the lesson:
 /// any action token appears (normalised) in the call string.
 #[must_use]
+#[allow(dead_code)] // kept as the text-only fallback the T46 tests pin
 pub fn lesson_followed_v2(text: &str, exclude: &[String], later_calls: &[String]) -> bool {
     let tokens = lesson_action_tokens(text, exclude);
+    if tokens.is_empty() {
+        return false;
+    }
+    later_calls.iter().any(|call| {
+        let hay = norm_token(call);
+        let hay_tokens = tokens_of(&hay);
+        tokens.iter().any(|t| {
+            hay.contains(t.as_str())
+                || hay_tokens.iter().any(|h| {
+                    h == t || h.ends_with(&format!("/{t}")) || t.ends_with(&format!("/{h}"))
+                })
+        })
+    })
+}
+
+/// Action tokens for followed detection (T44): prefer the
+/// structured `action` field when the lesson carries one — it
+/// names only the concrete move, without situation prose that
+/// could spuriously match later calls. Falls back to the full
+/// text for unstructured lessons.
+#[must_use]
+pub fn lesson_action_tokens_for(text: &str, action: &str, exclude: &[String]) -> Vec<String> {
+    if !action.trim().is_empty() {
+        lesson_action_tokens(action, exclude)
+    } else {
+        lesson_action_tokens(text, exclude)
+    }
+}
+
+/// Whether later calls follow the lesson, preferring its
+/// structured `action` (see [`lesson_action_tokens_for`]).
+#[must_use]
+pub fn lesson_followed_for(
+    text: &str,
+    action: &str,
+    exclude: &[String],
+    later_calls: &[String],
+) -> bool {
+    let tokens = lesson_action_tokens_for(text, action, exclude);
     if tokens.is_empty() {
         return false;
     }

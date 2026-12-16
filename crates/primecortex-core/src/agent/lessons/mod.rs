@@ -7,8 +7,10 @@ pub mod discovered_guard;
 pub mod discovered_hops;
 pub mod discovered_links;
 pub mod discovered_path;
+pub mod discovered_persist;
 pub mod discovered_plumbing;
 pub mod discovered_shape;
+pub mod discovered_structure;
 pub mod discovered_write;
 pub mod distill;
 pub mod followed;
@@ -21,5 +23,9 @@ mod invalid_tests;
 pub mod selection;
 pub mod signatures;
 pub mod subtraj;
+pub mod subtraj_write;
+#[cfg(test)]
+#[path = "t44_t46_tests.rs"]
+mod t44_t46_tests;
 pub mod verdict;
 pub mod web_inject;

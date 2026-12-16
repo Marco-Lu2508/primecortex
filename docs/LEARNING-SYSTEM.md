@@ -1089,7 +1089,99 @@ at any nesting depth (`digest.links`,
 markers stripped) so T38-shaped results teach again; unnamed
 repeated visits still teach nothing.
 
-## 14. Attribution, external verdicts and utility-ranked injection (T46)
+## 14. Structured lessons, generalisation, contrast gating, rejected ledger (T44)
+
+T44 changes the *write* side of every lesson writer. The
+T35/T37/T42 refusals stay green; the new rules close the
+remaining shapes found in the 5ad468d learning stores.
+
+**Lesson anatomy.** `Lesson` gains an additive
+`structure` field (`primecortex_memory::lesson_structure`):
+`situation` (when it applies, generalised), `action` (what to
+do), `why` (one-line evidence summary), `evidence`
+(`{session_id, turn, first_step, last_step}` — indices into the
+turn's resulted-call sequence), and `contrast` (the evidence
+kinds below). `text` remains the canonical stored form and
+equals the compact rendering `When <situation>: <action>
+(<why>)` when built together; unstructured (pre-T44) rows load
+and render verbatim (`#[serde(default)]`). The discovered and
+pair-distilled writers fill the parts mechanically from their
+facts; agent-written lessons (`memory.add`) keep their text and
+parse an optional single-sentence `"When …"` prefix into
+situation/action (multi-sentence agent prose stays free text —
+never mangle-split). Evidence slices (tool-call content hashes
+in turn order, answers never copied) append to the
+`lesson_evidence` keyspace in the same transaction as the
+upsert, capped at 8 rows per (lesson, session).
+
+**Generalisation at write time.** A token that also appears in
+the current task prompt (a year, an id, a number) is a task
+parameter: inside paths/URLs/commands its digit runs become
+role slots (`shop-<year from the task>.html`,
+`--id <id from the task>`); a flag value names its flag's role.
+A path segment that differs between this lesson's evidence and
+an earlier same-scope lesson collapses to `{n}`
+(`collapse_path_pattern`). A redacted `<value>` never reaches
+stored text: the guard slots answer values by role, drops
+`<value>` hops, and the shared validator refuses any surviving
+placeholder (`redacted_value_placeholder`).
+
+**Contrast gating.** An *auto-detected* lesson (discovered,
+sub-trajectory — not agent-written, not verified, not `force`)
+becomes injectable (`probation`) only with contrast evidence:
+(a) in-turn recovery — a failing attempt followed by a success
+of the same intent (the T35/T37 detectors; sub-trajectory
+segments qualify by construction); (b) the trajectory contains
+the shortcut path and the turn was costly (steps above the
+scope p50 — the signal's task p50, resolved post-turn); or
+(c) recurrence — the same normalised lesson proposed by ≥2
+sessions in the same scope. Otherwise the row stores as a
+`candidate` (`injectable = false`): never injected, listed by
+`memory lessons --candidates`. Agent-written lessons are
+exempt (the agent is the evidence); verified pair-distilled
+lessons carry the pair contrast by construction. Candidates
+are informational rows — they are ledgered with reason
+`candidate`, never blacklisted, so a later recurrence can
+still promote the text.
+
+**Rejected ledger.** Every refused lesson (quality,
+specificity, provenance) and every candidate demotion lands in
+the `lesson_rejected` keyspace: normalised-text hash + scope +
+reason + detail + time + hit count
+(`primecortex_memory::lesson_ledger`). All writers consult it
+before storing — a matching proposal drops silently with a
+debug log line. Demotions by attribution call
+`MemoryStore::ledger_reject(text, scope, reason, detail)`
+(the seam T46 uses); `ledger_release` reopens a text for
+human review. `memory lessons --rejected` lists the ledger;
+`--candidates` lists candidate rows; the main listing shows
+`candidate=true`, the structure parts, and evidence-row counts
+(JSON mirrors them).
+
+**Junk refused.** The shared validator additionally refuses:
+retry lessons whose changed keys are only generic containers
+(`actions`, `args`, `params`, `input`, `options`, `query`) or
+whose subject is a batch/meta tool (`browser.run`,
+`browser.cua`, `memory.*`, … — `batch_or_meta_retry`);
+lessons whose action is only "retry / try again"
+(`retry_only_action`); and path lessons naming only an entry
+page (`index.html` — `entry_page_only_path`). The 5ad468d
+shapes are refused outright: `"… '<value>' (path
+`shop-2019.html`) …"`, `"… 'Catalogue' (path `index.html`) …"`,
+and `"When `browser.run` fails …, retry it with changed
+arguments (keys: actions) …"`. The good 2019/2022 shape stores
+generalised: `shop-<year from the task>.html`.
+
+**Honest limits.** Generalisation is syntactic (digit runs,
+prompt-embedded tokens, flag hints) — a task parameter spelled
+out as a word (`lamp`) is not slotted unless the prompt names
+it; segmentation of a path segment with several digit runs
+slots each run. The scope p50 for family (b) is the signal's
+task-class median where the post-turn pass resolved one, else
+the scope's stored-lesson injection median, else the 15-step
+absolute floor — the same derivation as costly successes.
+
+## 15. Attribution, external verdicts and utility-ranked injection (T46)
 
 ### Why helpful/harmful stayed 0 (evidence diagnosis)
 

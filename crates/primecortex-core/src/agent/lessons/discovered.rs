@@ -99,6 +99,9 @@ mod hygiene_tests;
 #[path = "discovered_quality_tests.rs"]
 mod quality_tests;
 #[cfg(test)]
+#[path = "discovered_t44_tests.rs"]
+mod t44_tests;
+#[cfg(test)]
 #[path = "discovered_tests.rs"]
 mod tests;
 #[cfg(test)]

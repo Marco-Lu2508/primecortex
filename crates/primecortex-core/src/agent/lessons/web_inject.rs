@@ -177,6 +177,7 @@ impl Agent {
         state.rendered.push(RenderedLesson {
             id: lesson.id.clone(),
             text: lesson.text.clone(),
+            action: lesson.structure.action.clone(),
             exclude,
             sent_at_call: Some(call_log_len),
         });

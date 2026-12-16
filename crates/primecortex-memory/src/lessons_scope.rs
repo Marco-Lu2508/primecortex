@@ -87,6 +87,16 @@ impl MemoryStore {
         Ok(load_all_lessons(self)?.len())
     }
 
+    /// Candidate lessons (T44 contrast gate): auto-detected rows
+    /// stored without contrast evidence (`injectable == false`).
+    /// Never injected; listed by `memory lessons --candidates`.
+    pub fn candidate_lessons(&self) -> Result<Vec<Lesson>> {
+        Ok(load_all_lessons(self)?
+            .into_iter()
+            .filter(|l| !l.injectable && !l.force)
+            .collect())
+    }
+
     /// Structure-scoped retrieval (T32): lessons whose `scope_glob`
     /// is a structure fingerprint (`fpws:`/`fpweb:`) or a subject
     /// scope (`subj:…`, see [`crate::subject`]) matching `probe`,
@@ -122,7 +132,7 @@ impl MemoryStore {
         };
         let mut matched: Vec<Lesson> = pool
             .into_iter()
-            .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
+            .filter(|l| l.force || (!l.quarantined && !l.is_demoted() && l.is_injectable()))
             .filter(|l| {
                 l.force
                     || (crate::subject::is_structure_scope(&l.scope_glob)
