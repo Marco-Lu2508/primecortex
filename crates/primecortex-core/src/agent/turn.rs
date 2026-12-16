@@ -175,7 +175,10 @@ impl Agent {
                     stall_would_nudge,
                     stall_would_abort,
                     budget_exhausted: false,
-                    persist_error, output_truncated: false, degenerate_output: false, runaway,
+                    persist_error,
+                    output_truncated: false,
+                    degenerate_output: false,
+                    runaway,
                 });
             }
             // Live mid-turn user steering: drain any messages queued while
@@ -430,7 +433,10 @@ impl Agent {
                             stall_would_nudge,
                             stall_would_abort,
                             budget_exhausted: false,
-                            persist_error, output_truncated: false, degenerate_output: false, runaway,
+                            persist_error,
+                            output_truncated: false,
+                            degenerate_output: false,
+                            runaway,
                         });
                     }
                 };
@@ -504,9 +510,8 @@ impl Agent {
                             }
                             turn_text.push_str(&t);
                             if let Some(keep_in_buffer) = text_guard.observe(&t) {
-                                let prefix = turn_text
-                                    .len()
-                                    .saturating_sub(text_guard.buffer_len());
+                                let prefix =
+                                    turn_text.len().saturating_sub(text_guard.buffer_len());
                                 degenerate_trip = Some(prefix + keep_in_buffer);
                                 break;
                             }
@@ -680,10 +685,8 @@ impl Agent {
                     for h in speculative_handles.drain(..).flatten() {
                         h.abort();
                     }
-                    let discarded = turn_text
-                        .get(keep..)
-                        .map_or(0, |s| s.chars().count())
-                        + thinking_chars;
+                    let discarded =
+                        turn_text.get(keep..).map_or(0, |s| s.chars().count()) + thinking_chars;
                     let estimate = estimate_aborted_tokens(discarded);
                     if estimate > 0 {
                         usage.observe(&ProviderEvent::Done {
@@ -821,7 +824,10 @@ impl Agent {
                     stall_would_nudge,
                     stall_would_abort,
                     budget_exhausted: false,
-                    persist_error, output_truncated: false, degenerate_output: false, runaway,
+                    persist_error,
+                    output_truncated: false,
+                    degenerate_output: false,
+                    runaway,
                 });
             }
 
@@ -890,7 +896,10 @@ impl Agent {
                     stall_would_nudge,
                     stall_would_abort,
                     budget_exhausted: true,
-                    persist_error, output_truncated: false, degenerate_output: false, runaway,
+                    persist_error,
+                    output_truncated: false,
+                    degenerate_output: false,
+                    runaway,
                 });
             }
 
@@ -1218,7 +1227,10 @@ impl Agent {
                     stall_would_nudge,
                     stall_would_abort,
                     budget_exhausted: refine_budget_hit,
-                    persist_error, output_truncated: false, degenerate_output: false, runaway,
+                    persist_error,
+                    output_truncated: false,
+                    degenerate_output: false,
+                    runaway,
                 });
             }
 
@@ -1693,7 +1705,10 @@ impl Agent {
                         stall_would_nudge,
                         stall_would_abort,
                         budget_exhausted: false,
-                        persist_error, output_truncated: false, degenerate_output: false, runaway,
+                        persist_error,
+                        output_truncated: false,
+                        degenerate_output: false,
+                        runaway,
                     });
                 }
                 match &prepared[idx] {
@@ -1895,7 +1910,10 @@ impl Agent {
                                 stall_would_nudge,
                                 stall_would_abort,
                                 budget_exhausted: false,
-                                persist_error, output_truncated: false, degenerate_output: false, runaway,
+                                persist_error,
+                                output_truncated: false,
+                                degenerate_output: false,
+                                runaway,
                             });
                         }
                         for (item, (output, executed, tool_latency)) in run.iter().zip(outputs) {
@@ -2041,7 +2059,10 @@ impl Agent {
                                             stall_would_nudge,
                                             stall_would_abort,
                                             budget_exhausted: false,
-                                            persist_error, output_truncated: false, degenerate_output: false, runaway,
+                                            persist_error,
+                                            output_truncated: false,
+                                            degenerate_output: false,
+                                            runaway,
                                         });
                                     }
                                     if approved {
@@ -2142,7 +2163,10 @@ impl Agent {
                                 stall_would_nudge,
                                 stall_would_abort,
                                 budget_exhausted: false,
-                                persist_error, output_truncated: false, degenerate_output: false, runaway,
+                                persist_error,
+                                output_truncated: false,
+                                degenerate_output: false,
+                                runaway,
                             });
                         }
                         self.finish_tool_result(
@@ -2253,7 +2277,10 @@ impl Agent {
                             stall_would_nudge,
                             stall_would_abort,
                             budget_exhausted: false,
-                            persist_error, output_truncated: false, degenerate_output: false, runaway,
+                            persist_error,
+                            output_truncated: false,
+                            degenerate_output: false,
+                            runaway,
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -2291,7 +2318,10 @@ impl Agent {
                             stall_would_nudge,
                             stall_would_abort,
                             budget_exhausted: false,
-                            persist_error, output_truncated: false, degenerate_output: false, runaway,
+                            persist_error,
+                            output_truncated: false,
+                            degenerate_output: false,
+                            runaway,
                         });
                     }
                 }
@@ -2394,7 +2424,10 @@ impl Agent {
                             stall_would_nudge,
                             stall_would_abort,
                             budget_exhausted: false,
-                            persist_error, output_truncated: false, degenerate_output: false, runaway,
+                            persist_error,
+                            output_truncated: false,
+                            degenerate_output: false,
+                            runaway,
                         });
                     }
                 }
@@ -2444,7 +2477,10 @@ impl Agent {
             stall_would_nudge,
             stall_would_abort,
             budget_exhausted: false,
-            persist_error, output_truncated: false, degenerate_output: false, runaway,
+            persist_error,
+            output_truncated: false,
+            degenerate_output: false,
+            runaway,
         })
     }
 }

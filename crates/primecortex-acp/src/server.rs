@@ -5223,7 +5223,10 @@ mod tests {
                 stall_would_nudge: false,
                 stall_would_abort: false,
                 budget_exhausted: false,
-                persist_error: false, output_truncated: false, degenerate_output: false, runaway: primecortex_core::RunawayTelemetry::default(),
+                persist_error: false,
+                output_truncated: false,
+                degenerate_output: false,
+                runaway: primecortex_core::RunawayTelemetry::default(),
             }
         }
         // Unit mapping: every native label lands inside the ACP enum.

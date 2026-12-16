@@ -211,7 +211,10 @@ mod tests {
             let (max, budget) =
                 anthropic_thinking(level, Some(16_384), 8192).expect("fits under default cap");
             assert_eq!(max, 16_384, "{level:?}: caller cap untouched");
-            assert!(budget < max, "{level:?}: budget {budget} must be < max {max}");
+            assert!(
+                budget < max,
+                "{level:?}: budget {budget} must be < max {max}"
+            );
         }
     }
 

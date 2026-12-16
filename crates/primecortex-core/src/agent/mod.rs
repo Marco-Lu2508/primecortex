@@ -271,9 +271,9 @@ pub use outcome::{SharedTurnObserver, TurnOutcome};
 pub use runaway::{
     DEFAULT_MAX_OUTPUT_TOKENS, DEGENERATE_CHAR_RUN, DEGENERATE_CORRECTIVE_NOTE,
     DEGENERATE_LINE_REPEATS, DEGENERATE_LINE_WINDOW, DEGENERATE_WHITESPACE_RUN,
-    DEGENERATE_WORD_NGRAM, DEGENERATE_WORD_REPEATS, DEGENERATE_WORD_WINDOW,
-    DegenerateGuard, MAX_TRUNCATION_RECOVERIES, RunawayTelemetry, estimate_aborted_tokens,
-    is_length_finish, truncated_continuation_text, truncated_tool_call_text,
+    DEGENERATE_WORD_NGRAM, DEGENERATE_WORD_REPEATS, DEGENERATE_WORD_WINDOW, DegenerateGuard,
+    MAX_TRUNCATION_RECOVERIES, RunawayTelemetry, estimate_aborted_tokens, is_length_finish,
+    truncated_continuation_text, truncated_tool_call_text,
 };
 use vision::{promote_latest_tool_vision_to_media, prune_old_tool_vision_urls};
 

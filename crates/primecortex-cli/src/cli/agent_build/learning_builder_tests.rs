@@ -337,7 +337,10 @@ fn max_output_tokens_precedence_flag_env_config_default() {
         resolve_max_output_tokens(Some(1024), Some(Some(2048)), Some(Some(4096))),
         Some(1024)
     );
-    assert_eq!(resolve_max_output_tokens(Some(0), Some(Some(2048)), None), None);
+    assert_eq!(
+        resolve_max_output_tokens(Some(0), Some(Some(2048)), None),
+        None
+    );
     assert_eq!(
         resolve_max_output_tokens(None, Some(None), Some(Some(4096))),
         None
@@ -351,8 +354,8 @@ fn max_output_tokens_precedence_flag_env_config_default() {
         Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS)
     );
     // Flag parses in both forms.
-    let flags = parse_flags(&["--max-output-tokens".to_owned(), "512".to_owned()])
-        .expect("space form");
+    let flags =
+        parse_flags(&["--max-output-tokens".to_owned(), "512".to_owned()]).expect("space form");
     assert_eq!(flags.max_output_tokens, Some(512));
     let flags = parse_flags(&["--max-output-tokens=768".to_owned()]).expect("equals form");
     assert_eq!(flags.max_output_tokens, Some(768));

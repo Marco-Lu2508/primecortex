@@ -85,11 +85,7 @@ fn rig(rounds: Vec<Round>, cfg: AgentConfig) -> (Agent, Arc<Scripted>) {
         rounds: Mutex::new(rounds.into_iter().collect()),
         ..Scripted::default()
     });
-    let agent = Agent::new(
-        Arc::clone(&provider) as Arc<dyn Provider>,
-        registry(),
-        cfg,
-    );
+    let agent = Agent::new(Arc::clone(&provider) as Arc<dyn Provider>, registry(), cfg);
     (agent, provider)
 }
 
@@ -137,7 +133,10 @@ async fn length_truncated_tool_call_never_executes() {
         done("length", 10, 16384),
     ];
     let (agent, provider) = rig(
-        vec![round1, text_round("retrying with a smaller call", "stop", 5)],
+        vec![
+            round1,
+            text_round("retrying with a smaller call", "stop", 5),
+        ],
         AgentConfig::default(),
     );
     let mut history = Vec::new();
@@ -145,10 +144,15 @@ async fn length_truncated_tool_call_never_executes() {
         .run_turn(&mut history, "go", &ctx())
         .await
         .expect("turn");
-    assert!(out.tools_run.is_empty(), "truncated call not executed: {out:?}");
+    assert!(
+        out.tools_run.is_empty(),
+        "truncated call not executed: {out:?}"
+    );
     let results = tool_results(&history);
     assert!(
-        results.iter().any(|(_, t)| t.contains("split large writes")),
+        results
+            .iter()
+            .any(|(_, t)| t.contains("split large writes")),
         "tool-style recovery message: {results:?}"
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
@@ -171,7 +175,11 @@ async fn length_exhaustion_stops_honestly_after_two_recoveries() {
         .run_turn(&mut history, "go", &ctx())
         .await
         .expect("turn");
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 3, "call + 2 recoveries");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        3,
+        "call + 2 recoveries"
+    );
     assert!(!out.finished_cleanly, "{out:?}");
     assert_eq!(out.stop_reason(), "output_truncated", "{out:?}");
     assert!(out.text.contains("cut three"), "{out:?}");
@@ -212,7 +220,11 @@ async fn degenerate_loop_twice_stops_honestly() {
         .run_turn(&mut history, "go", &ctx())
         .await
         .expect("turn");
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "abort + one retry");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        2,
+        "abort + one retry"
+    );
     assert!(!out.finished_cleanly, "{out:?}");
     assert_eq!(out.stop_reason(), "degenerate_output", "{out:?}");
     assert!(!out.text.contains("repeat this exact phrase"), "{out:?}");
@@ -252,7 +264,11 @@ async fn aborted_partial_counts_toward_turn_budget() {
 async fn legitimate_repetitive_content_passes_the_guard() {
     let mut csv = String::from("id,value,category\n");
     for i in 0..120 {
-        csv.push_str(&format!("{i},{}, {}\n", i * 7, ["alpha", "beta", "gamma"][i % 3]));
+        csv.push_str(&format!(
+            "{i},{}, {}\n",
+            i * 7,
+            ["alpha", "beta", "gamma"][i % 3]
+        ));
     }
     let mut code = String::from("```rust\n");
     for i in 0..80 {
@@ -270,21 +286,29 @@ async fn legitimate_repetitive_content_passes_the_guard() {
         .run_turn(&mut history, "go", &ctx())
         .await
         .expect("turn");
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "no abort, no retry");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "no abort, no retry"
+    );
     assert!(out.finished_cleanly, "{out:?}");
     assert_eq!(out.text, body);
 }
 
 #[tokio::test]
 async fn default_cap_reaches_request_and_explicit_none_is_provider_default() {
-    let (agent, provider) = rig(
-        vec![text_round("ok", "stop", 1)],
-        AgentConfig::default(),
-    );
+    let (agent, provider) = rig(vec![text_round("ok", "stop", 1)], AgentConfig::default());
     let mut history = Vec::new();
-    agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
     let seen = provider.captured.lock().expect("captured").clone();
-    assert_eq!(seen[0].2, Some(DEFAULT_MAX_OUTPUT_TOKENS), "default cap sent");
+    assert_eq!(
+        seen[0].2,
+        Some(DEFAULT_MAX_OUTPUT_TOKENS),
+        "default cap sent"
+    );
 
     let cfg = AgentConfig {
         max_output_tokens: None,
@@ -292,7 +316,10 @@ async fn default_cap_reaches_request_and_explicit_none_is_provider_default() {
     };
     let (agent, provider) = rig(vec![text_round("ok", "stop", 1)], cfg);
     let mut history = Vec::new();
-    agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
     let seen = provider.captured.lock().expect("captured").clone();
     assert_eq!(seen[0].2, None, "explicit None = provider default");
 }
@@ -309,7 +336,10 @@ async fn char_run_and_thinking_loop_both_abort_and_retry() {
         AgentConfig::default(),
     );
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "char run retried");
     assert_eq!(out.text, "recovered", "{out:?}");
 
@@ -326,8 +356,15 @@ async fn char_run_and_thinking_loop_both_abort_and_retry() {
         AgentConfig::default(),
     );
     let mut history = Vec::new();
-    let out = agent.run_turn(&mut history, "go", &ctx()).await.expect("turn");
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "thinking loop retried");
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        2,
+        "thinking loop retried"
+    );
     assert_eq!(out.text, "recovered", "{out:?}");
     assert_eq!(out.runaway.degenerate_aborts, 1, "{out:?}");
 }

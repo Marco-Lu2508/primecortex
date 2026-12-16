@@ -239,7 +239,9 @@ pub(crate) fn max_output_tokens_from_value(raw: Option<&str>) -> Option<Option<u
 pub(crate) fn max_output_tokens_from_config_text(text: &str) -> Option<Option<u32>> {
     let value: toml::Value = toml::from_str(text).ok()?;
     let n = value.get("max_output_tokens")?.as_integer()?;
-    u32::try_from(n).ok().map(|n| if n == 0 { None } else { Some(n) })
+    u32::try_from(n)
+        .ok()
+        .map(|n| if n == 0 { None } else { Some(n) })
 }
 
 /// Effective per-call output cap (W5 T33): `--max-output-tokens`
@@ -267,7 +269,8 @@ pub(crate) fn resolve_max_output_tokens(
 /// [`resolve_max_output_tokens`] for one invocation's flags + env +
 /// routing config (same file/env reads as the learning key).
 pub(crate) fn max_output_tokens_for_flags(flags: &Flags) -> Option<u32> {
-    let env = max_output_tokens_from_value(env_nonempty("PRIMECORTEX_MAX_OUTPUT_TOKENS").as_deref());
+    let env =
+        max_output_tokens_from_value(env_nonempty("PRIMECORTEX_MAX_OUTPUT_TOKENS").as_deref());
     let config = routing_source(flags)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| max_output_tokens_from_config_text(&text));
