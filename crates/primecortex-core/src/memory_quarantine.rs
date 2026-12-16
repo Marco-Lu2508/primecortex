@@ -65,10 +65,7 @@ pub fn memory_add_needs_quarantine(
         .get("kind")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("fact");
-    let shaping_kind = matches!(
-        kind.to_ascii_lowercase().as_str(),
-        "preference" | "lesson"
-    );
+    let shaping_kind = matches!(kind.to_ascii_lowercase().as_str(), "preference" | "lesson");
     let playbook_tagged = arguments
         .get("tags")
         .and_then(serde_json::Value::as_array)
@@ -84,17 +81,17 @@ pub fn memory_add_needs_quarantine(
 /// existing model-supplied value is overwritten).
 pub fn mark_call_quarantined(call: &mut ToolCall) {
     if let Some(obj) = call.arguments.as_object_mut() {
-        obj.insert(
-            QUARANTINE_ARG.to_owned(),
-            serde_json::Value::Bool(true),
-        );
+        obj.insert(QUARANTINE_ARG.to_owned(), serde_json::Value::Bool(true));
     }
 }
 
 /// Whether `arguments` carry the dispatcher quarantine marker.
 #[must_use]
 pub fn quarantine_requested(arguments: &serde_json::Value) -> bool {
-    arguments.get(QUARANTINE_ARG).and_then(serde_json::Value::as_bool) == Some(true)
+    arguments
+        .get(QUARANTINE_ARG)
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
 }
 
 /// Tags to add to a quarantined entry of `kind` (trigger stash for
@@ -114,9 +111,7 @@ pub fn quarantine_tags(kind: MemoryKind, arguments: &serde_json::Value) -> Vec<S
 
 /// Whether a stored entry is quarantined (the [`QUARANTINED_TAG`]).
 #[must_use]
-pub fn entry_is_quarantined(
-    entry: &primecortex_types::MemoryEntry,
-) -> bool {
+pub fn entry_is_quarantined(entry: &primecortex_types::MemoryEntry) -> bool {
     entry
         .tags
         .iter()
@@ -161,8 +156,7 @@ pub fn confirm_quarantined_entry(
         .next()
         .map(str::to_owned);
     entry.tags.retain(|t| {
-        !t.eq_ignore_ascii_case(QUARANTINED_TAG)
-            && !t.starts_with(LESSON_TRIGGER_TAG_PREFIX)
+        !t.eq_ignore_ascii_case(QUARANTINED_TAG) && !t.starts_with(LESSON_TRIGGER_TAG_PREFIX)
     });
     store.upsert(&entry)?;
     let lesson_id = if entry.kind == MemoryKind::Lesson {
@@ -222,11 +216,7 @@ impl Tool for MemoryConfirmTool {
         }
     }
 
-    async fn run(
-        &self,
-        ctx: &ToolContext,
-        arguments: serde_json::Value,
-    ) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let id = arguments
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -237,10 +227,9 @@ impl Tool for MemoryConfirmTool {
                     "memory.confirm requires `id`".into(),
                 )
             })?;
-        let guard = self
-            .store
-            .lock()
-            .map_err(|_| primecortex_types::PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        let guard = self.store.lock().map_err(|_| {
+            primecortex_types::PrimeCortexError::Storage("memory store lock poisoned".into())
+        })?;
         let outcome = confirm_quarantined_entry(&guard, ctx, id)?;
         Ok(ToolOutput::ok(serde_json::json!({
             "id": id,
@@ -251,13 +240,14 @@ impl Tool for MemoryConfirmTool {
 }
 
 /// Register the approval-gated `memory.confirm` tool.
-pub fn register_memory_confirm_tool(
-    registry: &mut ToolRegistry,
-    store: &Arc<Mutex<MemoryStore>>,
-) {
+pub fn register_memory_confirm_tool(registry: &mut ToolRegistry, store: &Arc<Mutex<MemoryStore>>) {
     registry.register(Arc::new(MemoryConfirmTool::new(Arc::clone(store))));
 }
 
 #[cfg(test)]
 #[path = "memory_quarantine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "memory_quarantine_agent_tests.rs"]
+mod agent_tests;

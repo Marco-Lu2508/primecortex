@@ -184,11 +184,7 @@ impl CallGate for AgentCallGate {
             // untrusted content cannot be re-marked (this gate returns
             // a verdict, not rewritten args), so they take the inline
             // approval path instead — a human confirms the write.
-            if crate::memory_quarantine::memory_add_needs_quarantine(
-                &def.name,
-                args,
-                &provenance,
-            ) {
+            if crate::memory_quarantine::memory_add_needs_quarantine(&def.name, args, &provenance) {
                 approval_required = true;
             }
         }

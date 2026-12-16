@@ -56,6 +56,80 @@ pub(crate) async fn eval_in_oopif_target(ws_url: &str, expression: &str) -> Opti
     None
 }
 
+/// Pipe-transport OOPIF eval: flatten-attach to the iframe target,
+/// evaluate in that session, then detach. Mirrors
+/// [`eval_in_oopif_target`] (the per-target-WebSocket form).
+pub(crate) async fn eval_in_oopif_target_pipe(
+    conn: &CdpConn,
+    target_id: &str,
+    expression: &str,
+) -> Option<String> {
+    let attach = tokio::time::timeout(
+        Duration::from_secs(3),
+        conn.call_browser(
+            "Target.attachToTarget",
+            serde_json::json!({ "targetId": target_id, "flatten": true }),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let sid = attach.get("sessionId")?.as_str()?;
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        conn.call_in_session(
+            sid,
+            "Runtime.evaluate",
+            serde_json::json!({ "expression": expression, "returnByValue": true }),
+        ),
+    )
+    .await
+    .ok()?;
+    let _ = conn
+        .call_browser(
+            "Target.detachFromTarget",
+            serde_json::json!({ "sessionId": sid }),
+        )
+        .await;
+    let res = res.ok()?;
+    res.pointer("/result/value")?
+        .as_str()
+        .map(ToOwned::to_owned)
+}
+
+/// Evaluate in an OOPIF target on whichever transport the session
+/// uses: pipe attaches by target id (resolved from `target_id`, or
+/// matched by `iframe_url` when only the URL is known), TCP
+/// connects to the target's ws URL.
+pub(crate) async fn eval_oopif_target_for(
+    sess: &BrowserSession,
+    target_id: Option<&str>,
+    ws_url: Option<&str>,
+    iframe_url: &str,
+    expression: &str,
+) -> Option<String> {
+    if sess.pipe_transport {
+        let tid = match target_id {
+            Some(tid) => tid.to_owned(),
+            None => {
+                let targets = list_oopif_targets(&sess.conn, true, 0).await;
+                targets
+                    .iter()
+                    .find(|(_, url, _)| {
+                        url == iframe_url
+                            || (!iframe_url.is_empty()
+                                && url.starts_with(&iframe_url[..iframe_url.len().min(40)]))
+                    })?
+                    .0
+                    .clone()
+            }
+        };
+        eval_in_oopif_target_pipe(&sess.conn, &tid, expression).await
+    } else {
+        eval_in_oopif_target(ws_url?, expression).await
+    }
+}
+
 /// Find the bounding rect `(left, top, width, height)` of an `<iframe>` in the main page
 /// matching the OOPIF target URL so we can convert iframe-local coords to page viewport coords.
 pub(crate) async fn find_iframe_viewport_offset(

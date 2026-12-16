@@ -160,7 +160,11 @@ pub(crate) struct VerifyPlan {
 /// but without the env (or for non-cargo-test / metacharacter
 /// commands) only the marker is consumed and the remainder runs
 /// unfiltered.
-pub(crate) fn plan_verify_command(raw: &str, filter_enabled: bool, nextest_available: bool) -> VerifyPlan {
+pub(crate) fn plan_verify_command(
+    raw: &str,
+    filter_enabled: bool,
+    nextest_available: bool,
+) -> VerifyPlan {
     match strip_verify_marker(raw) {
         Some(inner) => {
             if filter_enabled

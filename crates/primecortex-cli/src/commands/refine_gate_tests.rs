@@ -31,7 +31,9 @@ impl Provider for PromptSensitiveProvider {
     async fn stream(
         &self,
         req: CompletionRequest,
-    ) -> primecortex_types::Result<Pin<Box<dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send>>> {
+    ) -> primecortex_types::Result<
+        Pin<Box<dyn futures::Stream<Item = primecortex_types::Result<ProviderEvent>> + Send>>,
+    > {
         let done = |finish: &str| ProviderEvent::Done {
             finish_reason: finish.to_owned(),
             prompt_tokens: Some(1),
@@ -43,7 +45,10 @@ impl Provider for PromptSensitiveProvider {
                 .any(|p| matches!(p, ContentPart::ToolResult { .. }))
         });
         let events = if saw_tool_result {
-            vec![Ok(ProviderEvent::TextDelta("done".to_owned())), Ok(done("stop"))]
+            vec![
+                Ok(ProviderEvent::TextDelta("done".to_owned())),
+                Ok(done("stop")),
+            ]
         } else if req.system.contains("GATE-SABOTAGE") {
             vec![
                 Ok(ProviderEvent::TextDelta("refusing to write".to_owned())),
@@ -139,7 +144,8 @@ async fn refine_apply_refuses_edit_that_breaks_artifact_scenario() {
     let out = refiner.apply_pending(&harness).await.expect("apply");
     assert!(!out.applied, "breaking edit must be refused: {out:?}");
     assert!(
-        out.detail.contains(primecortex_core::REFINE_GATE_REJECT_REASON),
+        out.detail
+            .contains(primecortex_core::REFINE_GATE_REJECT_REASON),
         "detail must name the gate reject: {}",
         out.detail
     );

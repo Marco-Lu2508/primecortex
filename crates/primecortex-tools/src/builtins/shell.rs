@@ -278,7 +278,6 @@ fn value_has_credentialed_url(value: &str) -> bool {
     false
 }
 
-
 /// Whether an environment variable name must be scrubbed before a
 /// child inherits the environment. Covers:
 ///

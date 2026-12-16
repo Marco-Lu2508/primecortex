@@ -174,7 +174,12 @@ pub(crate) async fn launch_isolated_session(
     profile_name: Option<&str>,
     private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<ToolOutput> {
-    let port = free_port().await?;
+    let kind = preferred_cdp_transport();
+    let port = if kind.is_pipe() {
+        0
+    } else {
+        free_port().await?
+    };
     let chromium = find_chromium_binary()?;
     let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
@@ -183,7 +188,8 @@ pub(crate) async fn launch_isolated_session(
         Arc::clone(&allow_private_fetch),
         Arc::clone(&private_allowlist),
     )?;
-    let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
+    let mut argv =
+        chromium_argv_for_transport(kind, &chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if stealth {
         argv.push("--disable-blink-features=AutomationControlled".to_owned());
@@ -199,7 +205,12 @@ pub(crate) async fn launch_isolated_session(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    configure_process_group(&mut cmd);
+    let (mut pipe_parent, pipe_child_ends) = if kind.is_pipe() {
+        prepare_pipe_launch_std(&mut cmd)?
+    } else {
+        configure_process_group(&mut cmd);
+        (None, None)
+    };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -212,32 +223,8 @@ pub(crate) async fn launch_isolated_session(
             )));
         }
     };
+    drop(pipe_child_ends);
     let capture = StderrCapture::attach(&mut child);
-    let ws_url = match discover_page_diag(
-        &mut child,
-        &capture,
-        port,
-        Duration::from_secs(12),
-        "browser session",
-    )
-    .await
-    {
-        Ok(w) => w,
-        Err(e) => {
-            reap_launched_child(&mut child, &ephemeral_dir);
-            return Err(e);
-        }
-    };
-    let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok(v) => v,
-        Err(e) => {
-            reap_launched_child(&mut child, &ephemeral_dir);
-            return Err(PrimeCortexError::Tool(format!(
-                "browser session ws connect: {e}"
-            )));
-        }
-    };
-    let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
     let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
     let (frame_tx, _) = watch::channel(None);
     let (meta_tx, _) = watch::channel(BrowserPageMeta {
@@ -247,22 +234,37 @@ pub(crate) async fn launch_isolated_session(
         height: 800,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let conn = CdpConn::spawn(
-        ws,
+    let launched = match connect_launched_cdp(
+        kind,
+        &mut child,
+        &capture,
+        port,
+        Duration::from_secs(12),
+        "browser session",
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
         Arc::clone(&allow_private_fetch),
         Arc::clone(&private_allowlist),
-    );
+        pipe_parent.take(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            reap_launched_child(&mut child, &ephemeral_dir);
+            return Err(e);
+        }
+    };
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
         owner: ctx.session_id.clone(),
         last_used_ms: now_ms(),
         child,
-        conn,
-        debug_port: port,
-        active_target_id: initial_target_id,
+        conn: launched.conn,
+        debug_port: launched.debug_port,
+        pipe_transport: launched.pipe,
+        active_target_id: launched.target_id,
         ephemeral_dir,
         width: 1280,
         height: 800,

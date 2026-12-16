@@ -101,7 +101,12 @@ pub(crate) async fn web_browser_open_with(
     }
 
     let chromium = find_chromium_binary()?;
-    let port = free_port().await?;
+    let kind = preferred_cdp_transport();
+    let port = if kind.is_pipe() {
+        0
+    } else {
+        free_port().await?
+    };
     let (profile_path, ephemeral_dir) = if let Some(dir) = profile_dir {
         std::fs::create_dir_all(dir)
             .map_err(|e| PrimeCortexError::Tool(format!("browser mkdir profile: {e}")))?;
@@ -127,7 +132,8 @@ pub(crate) async fn web_browser_open_with(
         Arc::clone(&allow_private_fetch),
         Arc::clone(&private_allowlist),
     )?;
-    let mut argv = chromium_argv(&chromium_str, port, &profile_path, Some(proxy_addr));
+    let mut argv =
+        chromium_argv_for_transport(kind, &chromium_str, port, &profile_path, Some(proxy_addr));
     let tail_url = argv.pop();
     if x11_display.is_some() {
         // Real non-headless desktop Chrome on Xvfb/X11 — eliminates Chrome 159 headless SVG
@@ -159,7 +165,12 @@ pub(crate) async fn web_browser_open_with(
     if let Some(ref disp) = x11_display {
         cmd.env("DISPLAY", disp);
     }
-    configure_process_group(&mut cmd);
+    let (mut pipe_parent, pipe_child_ends) = if kind.is_pipe() {
+        prepare_pipe_launch_std(&mut cmd)?
+    } else {
+        configure_process_group(&mut cmd);
+        (None, None)
+    };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
@@ -172,34 +183,8 @@ pub(crate) async fn web_browser_open_with(
             )));
         }
     };
+    drop(pipe_child_ends);
     let capture = StderrCapture::attach(&mut child);
-
-    let ws_url = match discover_page_diag(
-        &mut child,
-        &capture,
-        port,
-        Duration::from_secs(12),
-        "live browser",
-    )
-    .await
-    {
-        Ok(w) => w,
-        Err(e) => {
-            reap_launched_child(&mut child, &ephemeral_dir);
-            return Err(e);
-        }
-    };
-    let (ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
-        Ok(v) => v,
-        Err(e) => {
-            reap_launched_child(&mut child, &ephemeral_dir);
-            return Err(PrimeCortexError::Tool(format!(
-                "live browser ws connect: {e}"
-            )));
-        }
-    };
-
-    let initial_target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
     let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
     let (frame_tx, _) = watch::channel(None);
     let (meta_tx, _) = watch::channel(BrowserPageMeta {
@@ -209,22 +194,37 @@ pub(crate) async fn web_browser_open_with(
         height: h,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let conn = CdpConn::spawn(
-        ws,
+    let launched = match connect_launched_cdp(
+        kind,
+        &mut child,
+        &capture,
+        port,
+        Duration::from_secs(12),
+        "live browser",
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
         Arc::clone(&allow_private_fetch),
         Arc::clone(&private_allowlist),
-    );
+        pipe_parent.take(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            reap_launched_child(&mut child, &ephemeral_dir);
+            return Err(e);
+        }
+    };
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
         owner: "shared".to_owned(),
         last_used_ms: now_ms(),
         child,
-        conn,
-        debug_port: port,
-        active_target_id: initial_target_id,
+        conn: launched.conn,
+        debug_port: launched.debug_port,
+        pipe_transport: launched.pipe,
+        active_target_id: launched.target_id,
         ephemeral_dir,
         width: w,
         height: h,

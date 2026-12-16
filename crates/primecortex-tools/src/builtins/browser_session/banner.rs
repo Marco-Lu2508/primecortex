@@ -246,33 +246,18 @@ async fn oopif_candidates(sess: &mut BrowserSession) -> Vec<ConsentCandidate> {
       }
       return JSON.stringify(found);
     })()"#;
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-    else {
-        return Vec::new();
-    };
-    let Ok(resp) = client
-        .get(format!("http://127.0.0.1:{}/json/list", sess.debug_port))
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    let Ok(targets) = resp.json::<Vec<serde_json::Value>>().await else {
-        return Vec::new();
-    };
+    let targets = list_oopif_targets(&sess.conn, sess.pipe_transport, sess.debug_port).await;
     let mut out = Vec::new();
-    for t in targets
-        .into_iter()
-        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("iframe"))
-        .take(6)
-    {
-        let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let iframe_url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
-        let Some(hit) = eval_in_oopif_target(ws_url, OOPIF_SCAN_JS).await else {
+    for (target_id, iframe_url, ws_url) in targets.into_iter().take(6) {
+        let Some(hit) = eval_oopif_target_for(
+            sess,
+            Some(&target_id),
+            Some(&ws_url),
+            &iframe_url,
+            OOPIF_SCAN_JS,
+        )
+        .await
+        else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&hit) else {
@@ -281,7 +266,7 @@ async fn oopif_candidates(sess: &mut BrowserSession) -> Vec<ConsentCandidate> {
         let Some(arr) = v.as_array() else {
             continue;
         };
-        let (ox, oy) = find_iframe_viewport_offset(sess, iframe_url).await;
+        let (ox, oy) = find_iframe_viewport_offset(sess, &iframe_url).await;
         for e in arr {
             let (Some(lx), Some(ly), Some(label)) =
                 (e["x"].as_f64(), e["y"].as_f64(), e["label"].as_str())

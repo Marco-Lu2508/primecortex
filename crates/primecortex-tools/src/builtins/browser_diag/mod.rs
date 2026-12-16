@@ -15,6 +15,7 @@
 
 mod capture;
 mod classify;
+mod pipe_probe;
 mod poll;
 mod probe;
 

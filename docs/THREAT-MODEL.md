@@ -92,6 +92,15 @@ where isolation is policy-only, it says so.
   user-namespace setup blocks the sandbox, where the container
   itself is the boundary); launch and `doctor` diagnostics explain
   this when Chromium dies with `No usable sandbox`.
+- **CDP transport (B6).** Launched Chromium is driven over
+  `--remote-debugging-pipe` (fds 3/4) by default — no listening
+  debugging port exists for another local process to seize and drive
+  the browser or its persistent profile. The loopback TCP debugging
+  port is an explicit operator opt-in
+  (`PRIMECORTEX_BROWSER_CDP_TRANSPORT=tcp`, also the attach-mode and
+  non-Unix transport) and reintroduces that unauthenticated-port
+  exposure for the browser's lifetime; see `docs/BROWSER.md` §CDP
+  transport.
 - **Operator opt-in for private browser targets (exact origins
   only).** The guards above refuse loopback/private targets by
   default, which also refuses the operator's own dev server

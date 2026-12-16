@@ -21,10 +21,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::browser_session::{
-    BrowserSession, attach_refs_by_name, detect_captcha_challenge, eval_in_oopif_target,
+    BrowserSession, attach_refs_by_name, detect_captcha_challenge, eval_oopif_target_for,
     eval_string, find_iframe_viewport_offset, get_owned_session, handle_consent_banner,
     human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
-    lookup_web_browser, normalize_browser_args, normalize_object_keys,
+    list_oopif_targets, lookup_web_browser, normalize_browser_args, normalize_object_keys,
     resolve_browser_session_or_shared, web_browser_close_tab, web_browser_new_tab,
     web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
 };
@@ -558,16 +558,8 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
 
     // 2. Out-Of-Process Cross-Origin <iframe> targets (OOPIFs — e.g. Sourcepoint/Quantcast CMPs,
     // embedded login/support/checkout widgets) so the agent sees AND can click their controls by ID!
-    if nodes.len() < max_nodes
-        && let Ok(client) = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-        && let Ok(resp) = client
-            .get(format!("http://127.0.0.1:{}/json/list", sess.debug_port))
-            .send()
-            .await
-        && let Ok(targets) = resp.json::<Vec<serde_json::Value>>().await
-    {
+    let oopif_targets = list_oopif_targets(&sess.conn, sess.pipe_transport, sess.debug_port).await;
+    if nodes.len() < max_nodes && !oopif_targets.is_empty() {
         const OOPIF_CONTROLS_JS: &str = r#"(() => {
           const out = [];
           const roots = [document];
@@ -607,19 +599,19 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
           return JSON.stringify(out);
         })()"#;
 
-        for t in targets
-            .into_iter()
-            .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("iframe"))
-            .take(4)
-        {
-            let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let iframe_url = t.get("url").and_then(|v| v.as_str()).unwrap_or_default();
+        for (target_id, iframe_url, ws_url) in oopif_targets.into_iter().take(4) {
             if iframe_url.is_empty() || iframe_url == "about:blank" {
                 continue;
             }
-            let Some(raw) = eval_in_oopif_target(ws_url, OOPIF_CONTROLS_JS).await else {
+            let Some(raw) = eval_oopif_target_for(
+                sess,
+                Some(&target_id),
+                Some(&ws_url),
+                &iframe_url,
+                OOPIF_CONTROLS_JS,
+            )
+            .await
+            else {
                 continue;
             };
             let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
@@ -628,7 +620,7 @@ pub async fn build_ax_snapshot(sess: &mut BrowserSession, max_nodes: usize) -> A
             if items.is_empty() {
                 continue;
             }
-            let (ox, oy) = find_iframe_viewport_offset(sess, iframe_url).await;
+            let (ox, oy) = find_iframe_viewport_offset(sess, &iframe_url).await;
             for item in items {
                 if nodes.len() >= max_nodes {
                     break;
@@ -768,7 +760,14 @@ async fn resolve_cua_target(
                       return '';
                     }})()"#
                 );
-                if let Some(raw) = eval_in_oopif_target(ws_url, &recheck).await
+                if let Some(raw) = eval_oopif_target_for(
+                    sess,
+                    None,
+                    Some(ws_url.as_str()),
+                    node.oopif_url.as_deref().unwrap_or_default(),
+                    &recheck,
+                )
+                .await
                     && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
                     && let (Some(lx), Some(ly)) = (v["x"].as_f64(), v["y"].as_f64())
                 {
