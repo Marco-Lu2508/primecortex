@@ -6,6 +6,7 @@ use super::*;
 
 /// First page target id in a `Target.getTargets` result, if any.
 #[must_use]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn first_page_target_id(targets: &serde_json::Value) -> Option<String> {
     targets
         .get("targetInfos")?

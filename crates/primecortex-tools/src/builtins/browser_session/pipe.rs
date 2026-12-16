@@ -39,6 +39,7 @@ pub(crate) const CDP_TRANSPORT_ENV: &str = "PRIMECORTEX_BROWSER_CDP_TRANSPORT";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CdpTransport {
     /// `--remote-debugging-pipe` over fds 3/4 (Unix default).
+    #[cfg_attr(not(unix), allow(dead_code))]
     Pipe,
     /// Loopback WebSocket on `--remote-debugging-port` (explicit
     /// opt-in; attach mode; non-Unix).
@@ -103,8 +104,11 @@ pub(crate) struct PipeParent {
     pub(crate) write: tokio::net::UnixStream,
 }
 
+/// Off-Unix placeholder (no pipe transport); deliberately not `Copy`
+/// so the shared `drop(..)` call sites stay meaningful on every target.
 #[cfg(not(unix))]
-pub(crate) type PipeParent = ();
+#[derive(Debug)]
+pub(crate) struct PipeParent;
 
 /// Child ends held by the parent only until spawn (then dropped so
 /// EOF propagates when the browser exits). Unit type off-Unix.
@@ -114,8 +118,10 @@ pub(crate) struct PipeChildEnds {
     from_browser: std::os::unix::net::UnixStream,
 }
 
+/// Off-Unix placeholder (no pipe transport); deliberately not `Copy`.
 #[cfg(not(unix))]
-pub(crate) type PipeChildEnds = ();
+#[derive(Debug)]
+pub(crate) struct PipeChildEnds;
 
 #[cfg(unix)]
 fn make_pipe_pairs() -> Result<(PipeParent, PipeChildEnds)> {
