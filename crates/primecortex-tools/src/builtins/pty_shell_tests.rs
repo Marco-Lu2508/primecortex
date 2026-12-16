@@ -277,10 +277,7 @@ async fn agent_can_list_read_and_write_shared_web_pty_terminal_without_stealing_
     std::fs::create_dir_all(&dir).expect("mkdir");
     let web_id = format!(
         "web-term-{}",
-        primecortex_types::text::truncate_bytes(
-            &uuid::Uuid::new_v4().to_string(),
-            6
-        )
+        primecortex_types::text::truncate_bytes(&uuid::Uuid::new_v4().to_string(), 6)
     );
 
     // 1. User opens a live terminal in the Web UI (owner = "web")

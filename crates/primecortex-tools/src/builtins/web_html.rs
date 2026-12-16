@@ -99,8 +99,7 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
         // SAFETY-UTF8: `cursor` only ever lands just past an ASCII
         // needle match in `lower` (same offsets as `input`).
         #[allow(clippy::string_slice)]
-        lower[cursor..]
-            .find(&needle_l)
+        lower[cursor..].find(&needle_l)
     } {
         let start = cursor + rel;
         // SAFETY-UTF8: `cursor`/`start` are boundaries per the note above.
@@ -156,8 +155,7 @@ fn remove_block(input: &str, open: &str, close: &str) -> String {
         // SAFETY-UTF8: `search` only ever lands just past an ASCII
         // close tag in `lower` (offset-identical to `input`).
         #[allow(clippy::string_slice)]
-        lower[search..]
-            .find(open)
+        lower[search..].find(open)
     } {
         let start = search + rel;
         // SAFETY-UTF8: `cursor`/`start`` are boundaries per above.

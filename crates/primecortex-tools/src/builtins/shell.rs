@@ -267,8 +267,7 @@ fn value_has_credentialed_url(value: &str) -> bool {
     while let Some(pos) = {
         // SAFETY-UTF8: `search` only ever lands just past `://` per `find`.
         #[allow(clippy::string_slice)]
-        value[search..]
-            .find("://")
+        value[search..].find("://")
     } {
         // SAFETY-UTF8: `search + pos + 3` crosses the ASCII `://`.
         #[allow(clippy::string_slice)]

@@ -87,10 +87,7 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
 /// Prefix of `s` of at most `max_chars` Unicode scalar values.
 #[must_use]
 pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    let end = s
-        .char_indices()
-        .nth(max_chars)
-        .map_or(s.len(), |(i, _)| i);
+    let end = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
     // SAFETY-UTF8: `end` is the start of the (n+1)-th char per
     // `char_indices` on `s` itself, or `s.len()` when `s` is shorter.
     #[allow(clippy::string_slice)]

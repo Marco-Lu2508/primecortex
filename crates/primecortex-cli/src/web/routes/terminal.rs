@@ -25,10 +25,7 @@ pub(crate) async fn open_terminal_session_handler(
         // the cut boundary-safe via the shared helper.
         format!(
             "term-{}",
-            primecortex_types::text::truncate_bytes(
-                uuid::Uuid::new_v4().to_string().as_str(),
-                6
-            )
+            primecortex_types::text::truncate_bytes(uuid::Uuid::new_v4().to_string().as_str(), 6)
         )
     });
     let info = primecortex_tools::web_open_session(

@@ -699,10 +699,7 @@ pub fn pretty_model_name(model_id: &str) -> String {
         #[allow(clippy::string_slice)]
         let tail = &bare[bare.len() - 9..];
         if tail.starts_with('-')
-            && tail
-                .chars()
-                .skip(1)
-                .all(|c| c.is_ascii_digit())
+            && tail.chars().skip(1).all(|c| c.is_ascii_digit())
             && tail.len() == 9
         {
             // SAFETY-UTF8: as above, the trailing 9 bytes are ASCII.

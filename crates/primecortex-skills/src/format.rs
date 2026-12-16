@@ -189,9 +189,12 @@ pub fn validate_skill_name(name: &str) -> Result<()> {
     // Windows device names are reserved as path components, with or
     // without an extension (`con.md` still names the device).
     let stem_upper = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
-    let tail_is_digit = {
-        // SAFETY-UTF8: `stem_upper` is `to_ascii_uppercase` output of
-        // length 4 starting with ASCII `COM`/`LPT`; byte 3 is a boundary.
+    // FIXED (T50): the old `stem_upper[3..]` block evaluated
+    // unconditionally — short names (`"a"`) panicked out-of-bounds
+    // and multi-byte stems (`"ä♣"`) split mid-char. Guard first.
+    let tail_is_digit = stem_upper.len() == 4 && {
+        // SAFETY-UTF8: `stem_upper` has length 4 and starts (checked
+        // below) with ASCII `COM`/`LPT`; byte 3 is a boundary.
         #[allow(clippy::string_slice)]
         stem_upper[3..].bytes().all(|b| b.is_ascii_digit())
     };

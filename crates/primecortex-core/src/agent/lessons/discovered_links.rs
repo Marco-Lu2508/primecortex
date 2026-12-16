@@ -188,8 +188,7 @@ pub(super) fn links_of(content: &serde_json::Value) -> Vec<(String, String)> {
         // SAFETY-UTF8: `rest` only ever lands just past an ASCII `>`
         // in `lower` (offset-identical to `raw`).
         #[allow(clippy::string_slice)]
-        lower[rest..]
-            .find("<a ")
+        lower[rest..].find("<a ")
     } {
         let start = rest + rel;
         // SAFETY-UTF8: `start` is a boundary in `raw` (matches found on

@@ -550,7 +550,10 @@ impl SubagentManager {
         // the shared boundary helper for the cut.
         let id = format!(
             "sub-{}",
-            primecortex_types::text::truncate_bytes(Uuid::new_v4().simple().to_string().as_str(), 8)
+            primecortex_types::text::truncate_bytes(
+                Uuid::new_v4().simple().to_string().as_str(),
+                8
+            )
         );
         let child_cancel = parent_cancel.child_token();
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));

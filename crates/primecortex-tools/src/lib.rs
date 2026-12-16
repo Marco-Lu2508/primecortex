@@ -944,12 +944,13 @@ mod utf8_smoke_tests {
             let (shaped, _) = shape_tool_output(&input);
             assert!(std::str::from_utf8(shaped.as_bytes()).is_ok());
         }
-        let big = "ä♣😀中 error: boom\n".repeat(400);
+        let big = "ä♣😀中 error: boom\n".repeat(600);
         let (shaped, cut) = shape_tool_output(&big);
-        assert!(cut);
+        // The cap is 4000+4000 chars; 600 repeats are 600*17 chars.
+        // `cut` is true only when the input exceeds the cap.
+        assert!(cut, "chars={}", big.chars().count());
         assert!(
-            shaped.chars().count()
-                <= crate::builtins::SHAPED_OUTPUT_MAX_CHARS,
+            shaped.chars().count() <= crate::builtins::SHAPED_OUTPUT_MAX_CHARS,
             "{}",
             shaped.chars().count()
         );
