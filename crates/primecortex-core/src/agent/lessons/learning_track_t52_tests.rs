@@ -72,6 +72,7 @@ async fn six_instances_ci_lesson_never_harmful() {
                 passed: true,
                 steps: Some(9),
                 rendered_lesson_ids: Vec::new(),
+                feedback: None,
                 recorded_at: 1_700_000_150,
             })
             .expect("baseline verdict");
@@ -81,6 +82,7 @@ async fn six_instances_ci_lesson_never_harmful() {
                 passed: true,
                 steps: Some(11),
                 rendered_lesson_ids: Vec::new(),
+                feedback: None,
                 recorded_at: 1_700_000_160,
             })
             .expect("baseline verdict 2");

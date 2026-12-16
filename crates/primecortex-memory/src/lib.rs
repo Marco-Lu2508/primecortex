@@ -53,8 +53,8 @@ pub use lesson_ledger::{
     REJECT_SPECIFICITY, RejectedLesson, rejected_text_hash,
 };
 pub use lesson_structure::{
-    CONTRAST_COSTLY_SHORTCUT, CONTRAST_IN_TURN_RECOVERY, CONTRAST_RECURRENCE, LessonEvidence,
-    LessonStructure, parse_when_prefix, render_structured,
+    CONTRAST_COSTLY_SHORTCUT, CONTRAST_EXTERNAL_FAILURE, CONTRAST_IN_TURN_RECOVERY,
+    CONTRAST_RECURRENCE, LessonEvidence, LessonStructure, parse_when_prefix, render_structured,
 };
 pub use lesson_utility::{
     LessonOutcomeClass, LessonUtility, SessionVerdictRow, classify_outcome, median_steps,

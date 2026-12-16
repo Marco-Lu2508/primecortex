@@ -47,6 +47,12 @@ pub(crate) struct AgentFlags {
     /// no opinion). Env `PRIMECORTEX_REVIEW`, routing-config /
     /// harness.json `review` keys below it.
     pub(crate) review: Option<String>,
+    /// Feedback-reflection mode (`--feedback-reflection off|auto|on`);
+    /// raw string, parsed by `FeedbackReflectionMode::parse`.
+    pub(crate) feedback_reflection: Option<String>,
+    /// `run --feedback "<text>"` (T53): caller-supplied external
+    /// feedback for the previous answer in a continued session.
+    pub(crate) feedback: Option<String>,
     /// Review rounds (`--review-rounds N`, W6 T45; clamped 1..=2).
     /// Env `PRIMECORTEX_REVIEW_ROUNDS`, config `review_rounds`.
     pub(crate) review_rounds: Option<usize>,

@@ -12,12 +12,19 @@ use super::inject::lesson_exclude_tokens;
 use crate::session_store::SessionStore;
 
 /// One external verdict: did the session pass, in how many steps?
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionVerdict {
     /// External pass/fail judgement.
     pub passed: bool,
     /// Steps consumed (`None` = unknown).
     pub steps: Option<i64>,
+    /// External feedback text (T53; capped to 4 KB at the store
+    /// boundary). `None` = the caller reported no feedback.
+    pub feedback: Option<String>,
+    /// Caller asks for a feedback-triggered reflection even
+    /// though the verdict passed (T53 trigger rule 2). Failed
+    /// verdicts reflect under `auto` without this flag.
+    pub needs_reflection: bool,
 }
 
 /// Result of [`record_session_verdict`].
@@ -112,6 +119,10 @@ pub fn record_session_verdict(
         passed: verdict.passed,
         steps: verdict.steps,
         rendered_lesson_ids: rendered_ids.clone(),
+        feedback: verdict
+            .feedback
+            .as_deref()
+            .map(|f| primecortex_types::text_utf8::truncate_bytes(f, 4096).to_owned()),
         recorded_at: now,
     };
     if !memory.put_session_verdict(&marker)? {

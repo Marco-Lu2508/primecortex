@@ -4,6 +4,20 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Learn from external feedback (W6 T53).** `learning verdict`
+  carries `--feedback`/`--feedback-file` (4 KB cap) and
+  `--needs-reflection`; a failed verdict (or an explicit flag)
+  runs one reviewer call over the transcript tail + feedback,
+  distilling at most 3 typed items — lessons through the
+  T44/T52 write gates, workspace-scoped environment facts and
+  corrections (supersede-on-contradiction, so schema drift
+  replaces old facts). Facts inject at turn setup (max 8,
+  currently-valid only) under a labelled block. `run
+  --feedback` and the `Feedback (passed=...):` message prefix
+  give the same path in-session. Config:
+  `feedback_reflection = off|auto|on` (default `auto`). See
+  `docs/LEARNING-SYSTEM.md` §15 and `docs/CONFIG.md`.
+
 - **UTF-8 boundary audit (W6 T50).** Shared helpers
   (`floor_char_boundary`, `ceil_char_boundary`, `truncate_bytes`,
   `truncate_chars`, `offset_preserving_lowercase`) now live in

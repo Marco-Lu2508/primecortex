@@ -133,6 +133,14 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.agent.self_refine = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--feedback-reflection" => {
+                i += 1;
+                flags.agent.feedback_reflection = args.get(i).cloned();
+            }
+            "--feedback" => {
+                i += 1;
+                flags.agent.feedback = args.get(i).cloned();
+            }
             "--review" => {
                 i += 1;
                 flags.agent.review = args.get(i).cloned();
@@ -213,6 +221,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             }
             "--learning" => flags.agent.learning = true,
             "--passed" | "--failed" => {}
+            "--feedback-file" => {
+                i += 1;
+            }
+            "--needs-reflection" => {}
             "--steps" => {
                 i += 1;
             }
@@ -367,6 +379,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.agent.self_refine = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--review=") {
                     flags.agent.review = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--feedback-reflection=") {
+                    flags.agent.feedback_reflection = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--feedback=") {
+                    flags.agent.feedback = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--review-rounds=") {
                     flags.agent.review_rounds = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--delegation-depth=") {

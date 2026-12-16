@@ -233,6 +233,7 @@ mod critic_facts;
 mod critic_request;
 mod critic_run;
 mod dynamic_context;
+mod feedback_in_session;
 pub mod gate;
 mod guards;
 mod learning;
@@ -272,6 +273,8 @@ pub use guards::{
 };
 use learning::*;
 pub(crate) use lessons::discovered_guard::guard_discovered_text;
+pub use lessons::feedback_config::FeedbackReflectionMode;
+pub use lessons::feedback_store::apply_feedback_reflection;
 pub use lessons::holdout::{
     DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT, apply_holdout_assignment, assign_holdout_arm,
     parse_holdout_pct,

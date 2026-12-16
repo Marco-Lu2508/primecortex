@@ -30,6 +30,7 @@ fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
             max_output_tokens: None,
             review: ReviewMode::Auto,
             review_rounds: 1,
+            feedback_reflection: FeedbackReflectionMode::Auto,
         }
     }
     let base = compute_config_hash(&inputs());

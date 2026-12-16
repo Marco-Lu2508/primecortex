@@ -365,6 +365,7 @@ impl Agent {
                     })
                     .take(5)
                     .collect();
+                crate::agent::lessons::feedback_facts::retain_valid_hits(&mut picked_hits);
             }
         }
         for hit in &picked_hits {
@@ -418,6 +419,19 @@ impl Agent {
             }
         }
         let state_recall_start = recall_start + picked_hits.len();
+        let mut envfact_entries: Vec<primecortex_types::MemoryEntry> = Vec::new();
+        if let Some(store) = &self.cfg.profile_store
+            && let Ok(guard) = store.lock()
+        {
+            envfact_entries = crate::agent::lessons::feedback_facts::collect_env_facts(
+                &guard, &ctx.cwd, &user_text, 8,
+            );
+            for (item_id, chars) in
+                crate::agent::lessons::feedback_facts::env_fact_candidates(&envfact_entries)
+            {
+                candidates.push(InjectionCandidate::store_row("envfact", item_id, chars));
+            }
+        }
         // Harness prompt notes share the playbook block's budget
         // slot (they are operator/harness-authored rules, rendered
         // in the user suffix like every dynamic block) and rank
@@ -579,6 +593,13 @@ impl Agent {
                     recall_block.push_str(&format!("- {collapsed}\n"));
                 }
             }
+            recall_block.push_str(
+                &crate::agent::lessons::feedback_facts::render_chosen_env_facts(
+                    &envfact_entries,
+                    flags,
+                    state_recall_start + state_hit_entries.len(),
+                ),
+            );
             let session_chosen: Vec<_> = session_recall_snippets
                 .iter()
                 .enumerate()
