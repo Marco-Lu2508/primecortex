@@ -130,7 +130,8 @@ pub(crate) async fn connect_launched_cdp(
         #[cfg(not(unix))]
         CdpTransport::Pipe => Err(PrimeCortexError::Tool(format!(
             "{context}: pipe transport is unavailable on this platform \
-             (set {CDP_TRANSPORT_ENV}=tcp)"
+             (set {env}=tcp)",
+            env = super::pipe::CDP_TRANSPORT_ENV
         ))),
     }
 }

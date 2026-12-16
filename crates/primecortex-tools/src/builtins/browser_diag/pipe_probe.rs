@@ -20,6 +20,23 @@ fn pipe_stderr_tail(stderr: &str) -> String {
     }
 }
 
+/// Poll `child` for an exit status for at most `grace` (10 ms steps).
+async fn exit_status_within(
+    child: &mut std::process::Child,
+    grace: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Pipe-transport doctor wait: send `Browser.getVersion` over fd 3
 /// and await its id-1 result on fd 4, polling the child's exit
 /// state so a dead-at-launch browser fails fast with the classified
@@ -67,8 +84,10 @@ pub(crate) async fn probe_pipe_version(
                 let stderr = capture.snapshot();
                 // EOF with a dead child is the exited case (same
                 // classified shape as the TCP wait), not a bare
-                // closed-pipe error.
-                if let Ok(Some(status)) = child.try_wait() {
+                // closed-pipe error. The exit status can lag the EOF
+                // by a moment (fds close before the child is
+                // reapable), so poll it briefly before classifying.
+                if let Some(status) = exit_status_within(child, Duration::from_millis(1000)).await {
                     return Err(PrimeCortexError::Tool(format!(
                         "{context}: Chromium exited ({status}) before answering over the \
                          debugging pipe. Hint: {} Stderr tail: {}",
