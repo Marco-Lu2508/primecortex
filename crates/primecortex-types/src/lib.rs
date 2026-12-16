@@ -10,6 +10,7 @@ pub mod message;
 pub mod session;
 pub mod skill;
 pub mod text;
+pub mod text_utf8;
 pub mod tool;
 
 pub use error::{PrimeCortexError, Result};

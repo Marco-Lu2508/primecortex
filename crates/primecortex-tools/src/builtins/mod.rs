@@ -61,7 +61,9 @@ pub mod todo;
 pub mod voice;
 pub(crate) mod walk;
 pub mod web;
+pub(crate) mod attachments_scan;
 pub(crate) mod web_html;
+pub(crate) mod web_html_scan;
 pub(crate) mod web_http;
 pub mod write;
 pub(crate) mod write_preview;
@@ -130,8 +132,7 @@ fn line_spans(text: &str) -> Vec<LineSpan> {
 
 /// Byte offset just after the first `n` chars starting at `from`.
 fn byte_after_chars(text: &str, from: usize, n: usize) -> usize {
-    // SAFETY-UTF8: `from` is a boundary of `text` by construction
-    // (line-span starts / 0), and `char_indices` yields boundaries.
+    // SAFETY-UTF8: boundaries by construction (see line_spans/char cuts).
     #[allow(clippy::string_slice)]
     match text[from..].char_indices().nth(n) {
         Some((i, _)) => from + i,
@@ -213,8 +214,6 @@ fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
 /// (keeps segments line-aligned); unchanged when there is no newline
 /// (single over-long line, cut mid-line by character budget).
 fn align_end_down_to_line(text: &str, start: usize, end: usize) -> usize {
-    // SAFETY-UTF8: `start`/`end` are boundaries of `text` by
-    // construction (line spans / char-budget cuts).
     #[allow(clippy::string_slice)]
     match text[start..end].rfind('\n') {
         Some(i) => start + i + 1,
@@ -226,8 +225,6 @@ fn align_end_down_to_line(text: &str, start: usize, end: usize) -> usize {
 /// `text[start..seg_end]` (keeps segments line-aligned); unchanged
 /// when the segment holds no newline (single over-long line).
 fn align_start_up_to_line(text: &str, start: usize, seg_end: usize) -> usize {
-    // SAFETY-UTF8: `start`/`seg_end` are boundaries of `text` by
-    // construction (char-budget cuts / line spans).
     #[allow(clippy::string_slice)]
     match text[start..seg_end].find('\n') {
         Some(i) => start + i + 1,
@@ -254,8 +251,6 @@ fn render_shaped(
         lines: &[LineSpan],
         total_chars: usize,
     ) {
-        // SAFETY-UTF8: gap ranges are built from line spans and
-        // char-budget cuts, so both ends are boundaries of `text`.
         #[allow(clippy::string_slice)]
         let gap_chars = text[gap.0..gap.1].chars().count();
         let gap_lines = lines
@@ -279,8 +274,6 @@ fn render_shaped(
         if i > 0 {
             push_marker(&mut out, text, (segments[i - 1].1, s), lines, total_chars);
         }
-        // SAFETY-UTF8: segment ranges come from line spans and
-        // char-budget cuts, so `s`/`e` are boundaries of `text`.
         #[allow(clippy::string_slice)]
         out.push_str(&text[s..e]);
     }
@@ -341,8 +334,6 @@ pub(crate) fn shape_tool_output(text: &str) -> (String, bool) {
     // 2. Matches: error-signal lines ± context, merged into ranges.
     let mut match_ranges: Vec<(usize, usize)> = Vec::new();
     for (i, l) in lines.iter().enumerate() {
-        // SAFETY-UTF8: `[l.start, l.end)` is a `split_inclusive` line of
-        // `text`, both ends boundaries by construction.
         #[allow(clippy::string_slice)]
         let line_text = &text[l.start..l.end];
         if line_contains_error_signal(line_text) {
@@ -362,8 +353,6 @@ pub(crate) fn shape_tool_output(text: &str) -> (String, bool) {
     'matches: for (rs, re) in match_ranges {
         let cand = (lines[rs].start, lines[re].end);
         for sub in subtract_range(cand, &segments) {
-            // SAFETY-UTF8: `sub` ranges come from line spans and
-            // char-budget cuts, so both ends are boundaries.
             #[allow(clippy::string_slice)]
             let sub_chars = text[sub.0..sub.1].chars().count();
             let remaining = SHAPED_OUTPUT_MAX_CHARS.saturating_sub(content_chars);

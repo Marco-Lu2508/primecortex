@@ -32,16 +32,6 @@ pub use transport::{
     DEFAULT_MAX_CONCURRENT_REQUESTS, DEFAULT_MAX_LINE_BYTES, DEFAULT_OUTBOUND_CAPACITY,
     TransportLimits, serve_stdio, serve_stdio_over, serve_stdio_with_limits,
 };
-
-/// Panic-proof smoke cover: the audited `pc-session-` prefix parse in
-/// the ACP server tests must keep working on the wire id shape.
 #[cfg(test)]
-mod utf8_smoke_tests {
-    #[test]
-    fn session_prefix_strip_is_boundary_safe() {
-        let sid = "pc-session-550e8400-e29b-41d4-a716-446655440000";
-        let tail = sid.strip_prefix("pc-session-").unwrap_or("");
-        assert!(tail.parse::<uuid::Uuid>().is_ok());
-        assert_eq!(sid.strip_prefix("pc-session-").unwrap_or(""), tail);
-    }
-}
+#[path = "utf8_smoke_tests.rs"]
+mod utf8_smoke_tests;
