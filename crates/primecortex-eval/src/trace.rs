@@ -120,8 +120,7 @@ pub struct TurnTraceRecord {
     /// upgraded to a fabricated hash.
     #[serde(default)]
     pub config_hash: String,
-    /// Serving provider slug (D7, from `ModelStepFacts`); `""` on
-    /// pre-field records. Pricing uses this pair, not `model`.
+    /// Serving provider slug (D7, from `ModelStepFacts`); `""` on pre-field records. Pricing uses this pair, not `model`.
     #[serde(default)]
     pub served_provider: String,
     /// Serving model id (D7); `""` likewise.
@@ -679,8 +678,7 @@ mod tests {
         // Creation count maps through too (pc28); unreported stays None.
         assert_eq!(records[0].cache_creation_tokens, Some(5));
         assert_eq!(records[0].model_latency_ms, Some(2));
-        // D7: served-by pair lands on the record (attribution sees
-        // the fallback, not the requested label).
+        // D7: served-by pair lands on the record (fallback, not requested label).
         assert_eq!(records[0].served_provider, "exp-fallback");
         assert_eq!(records[0].served_model, "exp-model");
         assert_eq!(records[0].tools.len(), 2);
