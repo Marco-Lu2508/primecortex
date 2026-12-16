@@ -219,8 +219,7 @@ mod output_cap;
 
 #[cfg(test)]
 pub(crate) use output_cap::{
-    max_output_tokens_for_flags, max_output_tokens_from_config_text, max_output_tokens_from_value,
-    resolve_max_output_tokens,
+    max_output_tokens_from_config_text, max_output_tokens_from_value, resolve_max_output_tokens,
 };
 
 /// Effective learning mode for one invocation (T9 opt-in):

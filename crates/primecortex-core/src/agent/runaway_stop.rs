@@ -155,7 +155,7 @@ impl Agent {
     #[allow(clippy::too_many_arguments)] // mirrors reflect_after_turn inputs
     async fn finish_runaway_stop(
         &self,
-        history: &mut Vec<Message>,
+        history: &mut [Message],
         ctx: &ToolContext,
         step: usize,
         text: String,
