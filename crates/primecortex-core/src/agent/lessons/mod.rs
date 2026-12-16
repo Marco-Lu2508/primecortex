@@ -3,11 +3,16 @@
 pub mod discovered;
 pub mod discovered_detect;
 pub mod discovered_guard;
+pub mod discovered_links;
+pub mod discovered_path;
+pub mod discovered_plumbing;
 pub mod discovered_shape;
 pub mod discovered_write;
 pub mod distill;
 pub mod holdout;
 pub mod inject;
+#[cfg(test)]
+mod invalid_tests;
 pub mod signatures;
 pub mod subtraj;
 pub mod web_inject;

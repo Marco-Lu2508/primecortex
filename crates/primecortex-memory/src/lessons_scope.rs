@@ -108,7 +108,7 @@ impl MemoryStore {
         let now = chrono::Utc::now().timestamp();
         let mut matched: Vec<Lesson> = load_all_lessons(self)?
             .into_iter()
-            .filter(|l| l.force || !l.quarantined)
+            .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
             .filter(|l| {
                 l.force
                     || (crate::subject::is_structure_scope(&l.scope_glob)
@@ -118,6 +118,10 @@ impl MemoryStore {
         matched.sort_by(|a, b| {
             fp_tier(a, probe)
                 .cmp(&fp_tier(b, probe))
+                .then_with(|| {
+                    crate::lessons_quality::lesson_rank_tier(a)
+                        .cmp(&crate::lessons_quality::lesson_rank_tier(b))
+                })
                 .then_with(|| {
                     b.rank_score(now)
                         .partial_cmp(&a.rank_score(now))

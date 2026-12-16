@@ -66,6 +66,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "text",
     "file",
     "daemon-heartbeat",
+    "scope",
 ];
 
 /// Boolean flag names for the strict pre-scan.
@@ -85,6 +86,7 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "autonomous",
     "harness",
     "context",
+    "prune-invalid",
     "allow-any-sender",
     "i-understand-remote-exec",
     "i-understand-cost",
@@ -361,6 +363,14 @@ mod strict_parse_tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn prune_invalid_flag_parses() {
+        let flags = parse_flags_inner(&args(&["lessons", "--prune-invalid"])).expect("parse");
+        assert!(flags.prune_invalid);
+        let flags = parse_flags_inner(&args(&["lessons"])).expect("parse");
+        assert!(!flags.prune_invalid);
     }
 
     #[test]

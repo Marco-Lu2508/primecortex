@@ -164,7 +164,7 @@ fn sanitize_token(token: &str) -> String {
     }
     let sanitized = if core.contains("://") {
         primecortex_memory::url_path_pattern(core)
-    } else if core.starts_with('/') {
+    } else if core.starts_with('/') && !core.contains('{') {
         core.rsplit('/').next().unwrap_or(core).to_owned()
     } else if let Some((host, port)) = core.rsplit_once(':')
         && host.contains('.')
@@ -205,6 +205,11 @@ pub(crate) fn guard_discovered_text(text: &str, final_answer: &str, cwd: &str) -
     let capped: String = joined.chars().take(GUARD_MAX_CHARS).collect();
     let capped = capped.trim().to_owned();
     if capped.is_empty() || contains_secret_like(&capped) {
+        return None;
+    }
+    // T35: the shared quality validator is the last gate (raw
+    // tool output, JSON echoes, tool chains, plumbing-only).
+    if !primecortex_memory::lessons_quality::validate_lesson_text(&capped).passed {
         return None;
     }
     Some(capped)

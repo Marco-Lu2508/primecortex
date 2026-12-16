@@ -90,6 +90,9 @@ fn first_http_url(text: &str) -> Option<String> {
 pub(crate) use super::discovered_write::template_lesson;
 pub(crate) use super::discovered_write::write_discovered_lessons;
 #[cfg(test)]
+#[path = "discovered_quality_tests.rs"]
+mod quality_tests;
+#[cfg(test)]
 #[path = "discovered_tests.rs"]
 mod tests;
 #[cfg(test)]

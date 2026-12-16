@@ -149,6 +149,17 @@ impl Agent {
                 if !seen.insert(lesson.id.clone()) {
                     continue;
                 }
+                // T35 read-time filter: pre-gate junk never renders; counted once.
+                if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
+                    injection_plan.push((
+                        "lesson".to_owned(),
+                        lesson.id.clone(),
+                        i64::try_from(lesson.text.chars().count() + 3).unwrap_or(i64::MAX),
+                        "store:invalid_skipped".to_owned(),
+                        false,
+                    ));
+                    continue;
+                }
                 // LEARN-2: the triggering path itself matching the
                 // scope defeats staleness (fresh-workspace transfer);
                 // genuinely gone scopes still log store:stale.
@@ -160,9 +171,11 @@ impl Agent {
                 }
                 if lesson.probation
                     && !lesson.force
+                    && !lesson.provenance.agent_reported
                     // T32: structure-scoped lessons are exempt from
                     // the probation coin-flip (exact match is the
-                    // gate; attribution still applies).
+                    // gate; attribution still applies). T35: an
+                    // agent-reported lesson is never starved by it.
                     && !primecortex_memory::is_structure_scope(&lesson.scope_glob)
                     && !lesson_probation_admitted(session_id, &lesson.id)
                 {
@@ -257,12 +270,23 @@ impl Agent {
             if !seen.insert(lesson.id.clone()) {
                 continue;
             }
+            if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
+                injection_plan.push((
+                    "lesson".to_owned(),
+                    lesson.id.clone(),
+                    i64::try_from(lesson.text.chars().count() + 3).unwrap_or(i64::MAX),
+                    "store:invalid_skipped".to_owned(),
+                    false,
+                ));
+                continue;
+            }
             if !lesson.force && lesson_scope_is_stale(&lesson.scope_glob, cwd) {
                 stale.push(lesson);
                 continue;
             }
             if lesson.probation
                 && !lesson.force
+                && !lesson.provenance.agent_reported
                 && !primecortex_memory::is_structure_scope(&lesson.scope_glob)
                 && !lesson_probation_admitted(session_id, &lesson.id)
             {

@@ -58,12 +58,17 @@ pub(crate) async fn cmd_learning(args: &[String]) -> anyhow::Result<()> {
         .count();
     let unassigned = inputs.iter().filter(|i| i.arm.is_none()).count();
 
-    // Injection stats: lesson rows across all sessions.
-    let (mut inj_included, mut inj_shadow, mut inj_total) = (0usize, 0usize, 0usize);
+    // Injection stats: the TOTAL comes from the lessons table
+    // counters the injector itself moves
+    // (`record_injection_outcome`, once per rendered lesson per
+    // turn); included/shadow split comes from the per-call
+    // session injection log. (T35 item 6: the log-only total
+    // read 0 on stores whose sessions were not holdout inputs.)
+    let inj_total = lessons_table_injection_total(&memory);
+    let (mut inj_included, mut inj_shadow) = (0usize, 0usize);
     for input in &inputs {
         if let Ok(rows) = sessions.turn_injections(&input.session_id) {
             for row in rows.iter().filter(|r| r.kind == "lesson") {
-                inj_total += 1;
                 if row.included {
                     inj_included += 1;
                 }
@@ -142,4 +147,40 @@ pub(crate) async fn cmd_learning(args: &[String]) -> anyhow::Result<()> {
     println!("  decision: {decision:?}");
     println!("injections (lessons): total={inj_total} included={inj_included} shadow={inj_shadow}");
     Ok(())
+}
+
+/// Total lesson injections from the lessons-table counters (the
+/// same source the injector writes via `record_injection_outcome`).
+/// `0` on an unreadable/empty store.
+pub(crate) fn lessons_table_injection_total(store: &primecortex_memory::MemoryStore) -> i64 {
+    store
+        .all_lessons()
+        .map(|lessons| lessons.iter().map(|l| l.injections).sum())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // T35 item 6 red/green: a store whose lessons carry
+    // injections (but with no holdout session log rows) must
+    // report total > 0 — the old log-only count read 0.
+    #[test]
+    fn table_total_counts_lesson_injections_without_session_log() {
+        let store = primecortex_memory::MemoryStore::in_memory().expect("store");
+        let mut lesson = primecortex_memory::Lesson::new(
+            "When the widget check in `crates/foo/widget.rs` fails, fix the cause \
+             first and re-run its checks until they pass again today.",
+            primecortex_memory::LessonProvenance::sub_trajectory("s1", "s1", 1_700_000_100),
+        );
+        lesson.scope_glob = "crates/foo/**".to_owned();
+        let id = store.upsert_lesson(&lesson).expect("insert");
+        for _ in 0..3 {
+            store
+                .record_injection_outcome(&id, false, primecortex_memory::InjectionOutcome::Unknown)
+                .expect("record");
+        }
+        assert_eq!(lessons_table_injection_total(&store), 3);
+    }
 }

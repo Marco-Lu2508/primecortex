@@ -2499,6 +2499,30 @@ fn injection_lesson_counts(facts: &[PilotInjectionFact]) -> (usize, usize) {
     (eligible.len(), included.len())
 }
 
+/// T35: excerpt → guidance at seeding (action prefixes only), for the shared validator.
+fn trace_guidance_text(excerpt: &str) -> String {
+    let mut actions: Vec<String> = Vec::new();
+    for line in excerpt.lines() {
+        let action = line
+            .split('\u{2192}')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if !action.is_empty() && !actions.contains(&action) {
+            actions.push(action);
+        }
+    }
+    if actions.is_empty() {
+        return excerpt.to_owned();
+    }
+    format!(
+        "When this task is attempted, follow the verified steps {} \
+         instead of exploring broadly first.",
+        actions.join(", ")
+    )
+}
+
 /// Seed `lessons` into a fresh store; per-lesson refusals become
 /// notes (the run continues against whatever actually landed).
 fn seed_lessons(
@@ -2653,6 +2677,7 @@ where
                                 Some(lesson) => {
                                     let mut seeded = lesson.clone();
                                     seeded.force = false;
+                                    seeded.text = trace_guidance_text(&seeded.text);
                                     if seeded.text.chars().count() > TRACE_EXCERPT_CHAR_CAP {
                                         seeded.text =
                                             take_chars(&seeded.text, TRACE_EXCERPT_CHAR_CAP);

@@ -11,6 +11,7 @@ pub mod expel;
 pub mod fingerprint;
 pub mod graph;
 pub mod lessons;
+pub mod lessons_quality;
 pub mod lessons_scope;
 pub mod playbook;
 pub mod rank;
@@ -30,6 +31,10 @@ pub use lessons::{
     InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
     LESSON_PRUNE_MIN_INJECTIONS, LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT,
     LESSON_TTL_SECS, Lesson, LessonProvenance, LessonTrigger, ScopeOptions,
+};
+pub use lessons_quality::{
+    LESSON_DEMOTE_AFTER_UNHELPFUL, LessonQualityVerdict, is_plumbing_key, lesson_is_demoted,
+    lesson_rank_tier, validate_lesson_text,
 };
 pub use lessons_scope::MAX_LESSONS_PER_SCOPE;
 pub use rank::{

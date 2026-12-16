@@ -59,11 +59,37 @@ pub(crate) fn template_lesson(facts: &DiscoveredFacts) -> String {
                 facts.shape.as_str()
             },
         ),
-        DiscoveredKind::Exploration => format!(
-            "When exploring this workspace takes many steps, follow the short \
-             path `{shape}` directly instead of browsing broadly first.",
-            shape = facts.shape,
-        ),
+        DiscoveredKind::Exploration => {
+            // T35 item 1 shapes (see `discovered_path`): browser
+            // `chain @ pattern`, workspace `file|cmd:shape`
+            // segments. Anything else is a legacy/manual fact and
+            // renders the old text (the write-path validator
+            // refuses tool chains, so it never stores).
+            if let Some((chain, pattern)) = facts.shape.split_once(" @ ") {
+                format!(
+                    "When exploring this site takes many steps, follow {chain} \
+                     (path `{pattern}`) directly instead of browsing broadly first."
+                )
+            } else if facts.shape.contains('|') || facts.shape.starts_with("cmd:") {
+                let items: Vec<String> = facts
+                    .shape
+                    .split('|')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("`{}`", s.trim_start_matches("cmd:")))
+                    .collect();
+                format!(
+                    "When exploring this workspace takes many steps, go directly to {} \
+                     instead of browsing broadly first.",
+                    items.join(", ")
+                )
+            } else {
+                format!(
+                    "When exploring this workspace takes many steps, follow the short \
+                     path `{shape}` directly instead of browsing broadly first.",
+                    shape = facts.shape,
+                )
+            }
+        }
     }
 }
 
@@ -135,8 +161,9 @@ async fn distill_live(
         system: "You write ONE reusable procedure lesson from a discovered path. \
                  Form: \"When <trigger condition>, <action>\". At most 400 characters. \
                  Never include task answer values (numbers, names, prices, codes), \
-                 secrets, absolute paths, host names or ports. Quote only tool names, \
-                 flag names and command shapes from the episode."
+                 secrets, absolute paths, host names or ports. Quote only navigation \
+                 link texts, path patterns, file names, flag names and command \
+                 shapes from the episode — never a chain of tool names."
             .to_owned(),
         messages: vec![Message::user(format!(
             "Discovered pattern: kind={kind:?} tool={tool} program={program} \
