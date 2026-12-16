@@ -403,6 +403,9 @@ fn raw_ipv4_url(lower_line: &str) -> Option<String> {
     for scheme in ["http://", "https://"] {
         let mut rest = lower_line;
         while let Some(pos) = rest.find(scheme) {
+            // SAFETY-UTF8: `pos + scheme.len()` crosses the ASCII scheme
+            // matched by `find` on the same string.
+            #[allow(clippy::string_slice)]
             let after = &rest[pos + scheme.len()..];
             let host: String = after
                 .chars()
@@ -411,7 +414,13 @@ fn raw_ipv4_url(lower_line: &str) -> Option<String> {
             if is_ipv4(&host) {
                 return Some(host);
             }
-            rest = &rest[pos + scheme.len()..];
+            // SAFETY-UTF8: as above.
+            rest = {
+                #[allow(clippy::string_slice)]
+                {
+                    &rest[pos + scheme.len()..]
+                }
+            };
         }
     }
     None

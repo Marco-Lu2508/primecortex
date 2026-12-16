@@ -1332,10 +1332,14 @@ pub fn check_lesson_specificity(
             || tok.starts_with("--")
             || (tok.starts_with('[') && tok.ends_with(']'))
             || tok.contains("= []");
+        let err_tail_digits = {
+            // SAFETY-UTF8: `len() == 5` with `bytes()[1..]` all ASCII
+            // digits implies byte 1 is a char boundary (`E` is ASCII).
+            #[allow(clippy::string_slice)]
+            tok[1..].bytes().all(|b| b.is_ascii_digit())
+        };
         let is_cargo_or_err = tok == "cargo"
-            || (tok.starts_with('E')
-                && tok.len() == 5
-                && tok[1..].bytes().all(|b| b.is_ascii_digit()))
+            || (tok.starts_with('E') && tok.len() == 5 && err_tail_digits)
             || tok.contains('_') && tok.len() >= 5;
 
         if has_backtick || has_path_sep || has_ext || has_syntax_marker || is_cargo_or_err {

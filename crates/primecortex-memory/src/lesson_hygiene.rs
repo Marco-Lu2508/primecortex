@@ -106,11 +106,23 @@ pub fn backticked_items(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('`') {
+        // SAFETY-UTF8: `open + 1` crosses the ASCII backtick found by
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         let after = &rest[open + 1..];
         match after.find('`') {
             Some(close) => {
+                // SAFETY-UTF8: `close` is the byte index of the closing
+                // backtick in `after` per `find` on the same string.
+                #[allow(clippy::string_slice)]
                 out.push(after[..close].trim().to_owned());
-                rest = &after[close + 1..];
+                // SAFETY-UTF8: `close + 1` crosses that ASCII backtick.
+                rest = {
+                    #[allow(clippy::string_slice)]
+                    {
+                        &after[close + 1..]
+                    }
+                };
             }
             None => break,
         }

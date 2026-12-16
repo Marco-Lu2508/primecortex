@@ -99,8 +99,14 @@ fn parse_counters(text: &str) -> (String, i32, i32) {
     let mut harmful = 0i32;
     let mut body = text.trim().to_owned();
     if let Some(open) = body.rfind("[helpful=") {
+        // SAFETY-UTF8: `open` is the byte index of `[helpful=` in `body`
+        // per `rfind` on the same string.
+        #[allow(clippy::string_slice)]
         let rest = &body[open..];
         if let Some(close) = rest.find(']') {
+            // SAFETY-UTF8: `rest[1..=close - 1]` skips the ASCII `[`
+            // and stops before the ASCII `]` found by `find`.
+            #[allow(clippy::string_slice)]
             let inside = &rest[1..=close - 1]; // without [ and ]
             for token in inside.split_whitespace() {
                 if let Some(v) = token.strip_prefix("helpful=") {
@@ -110,7 +116,20 @@ fn parse_counters(text: &str) -> (String, i32, i32) {
                     harmful = v.parse().unwrap_or(0);
                 }
             }
-            body = format!("{}{}", &body[..open], &body[open + close + 1..]);
+            // SAFETY-UTF8: `open` per `rfind` on `body`; `close + 1`
+            // crosses the ASCII `]` in `rest`.
+            #[allow(clippy::string_slice)]
+            // SAFETY-UTF8: `close` crosses the ASCII `]` found in `rest`;
+            // `open` is a boundary per `rfind` on `body`.
+            let before_open = {
+                #[allow(clippy::string_slice)]
+                &body[..open]
+            };
+            let after_close = {
+                #[allow(clippy::string_slice)]
+                &body[open + close + 1..]
+            };
+            body = format!("{before_open}{after_close}");
             body = body.trim().to_owned();
         }
     }

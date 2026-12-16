@@ -71,6 +71,8 @@ pub fn scan_skill_for_secrets(text: &str) -> Option<&'static str> {
     for &(prefix, min_len, reason) in PREFIXES {
         for (idx, _) in text.match_indices(prefix) {
             let prev_ok = idx == 0 || !text.as_bytes()[idx - 1].is_ascii_alphanumeric();
+            // SAFETY-UTF8: `idx` comes from `match_indices` on `text`.
+            #[allow(clippy::string_slice)]
             let tlen = text[idx + prefix.len()..]
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
@@ -97,6 +99,9 @@ pub fn scan_skill_for_secrets(text: &str) -> Option<&'static str> {
     }
     let lower = text.to_ascii_lowercase();
     if let Some(pos) = lower.find("bearer ") {
+        // SAFETY-UTF8: `lower` is a byte-length-preserving ASCII
+        // lowercase copy; `pos + 7` indexes the same offsets in `text`.
+        #[allow(clippy::string_slice)]
         let rest = text[pos + 7..].trim_start();
         let tlen = rest
             .bytes()
@@ -104,6 +109,9 @@ pub fn scan_skill_for_secrets(text: &str) -> Option<&'static str> {
                 b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b'_' | b'+' | b'/' | b'=')
             })
             .count();
+        // SAFETY-UTF8: `tlen` counts ASCII token bytes from `rest`
+        // start, so `rest[..tlen]` ends on a boundary.
+        #[allow(clippy::string_slice)]
         let sample = rest[..tlen].to_ascii_lowercase();
         let placeholder = sample.is_empty()
             || sample.starts_with("${")
@@ -128,10 +136,15 @@ pub fn scan_skill_for_secrets(text: &str) -> Option<&'static str> {
             "secret_key",
         ] {
             if let Some(kpos) = ll.find(kw) {
+                // SAFETY-UTF8: `ll` is a byte-length-preserving ASCII
+                // lowercase copy of `l`; indices transfer to `l`.
+                #[allow(clippy::string_slice)]
                 let after = l[kpos + kw.len()..].trim_start();
                 if !(after.starts_with('=') || after.starts_with(':')) {
                     continue;
                 }
+                // SAFETY-UTF8: `after` starts with ASCII `=`/`:`.
+                #[allow(clippy::string_slice)]
                 let val = after[1..]
                     .trim_start()
                     .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));

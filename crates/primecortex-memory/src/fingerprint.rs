@@ -90,6 +90,9 @@ pub fn url_path_pattern(url: &str) -> String {
         None => trimmed,
     };
     let path = match after_scheme.find('/') {
+        // SAFETY-UTF8: `idx` is the byte index of `/` in `after_scheme`
+        // per `find` on the same string.
+        #[allow(clippy::string_slice)]
         Some(idx) => &after_scheme[idx..],
         None => "/",
     };
