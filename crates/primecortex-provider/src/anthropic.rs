@@ -234,17 +234,22 @@ impl AnthropicProvider {
         &self,
         url: &str,
         body: &serde_json::Value,
+        idempotency_key: Option<&str>,
     ) -> std::result::Result<reqwest::Response, ProviderHttpError> {
         let client = self
             .client
             .clone_client()
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
-        let send = client
-            .post(url)
-            .header("x-api-key", &self.cfg.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(body)
-            .send();
+        // D6: one key per logical call, reused on retries (this
+        // wire documents Idempotency-Key dedupe).
+        let builder = crate::idempotency::apply_idempotency_header(
+            client
+                .post(url)
+                .header("x-api-key", &self.cfg.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION),
+            idempotency_key,
+        );
+        let send = builder.json(body).send();
         let resp = match self.cfg.retry.request_timeout {
             Some(timeout) => match tokio::time::timeout(timeout, send).await {
                 Ok(r) => r,
@@ -698,10 +703,13 @@ impl Provider for AnthropicProvider {
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = format!("{}/messages", self.cfg.base_url.trim_end_matches('/'));
         let body = self.build_body(&req)?;
+        // D6: one idempotency key per logical call, reused on retries.
+        let idempotency_key = crate::idempotency::generate_idempotency_key();
         let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
             let body = body.clone();
             let url = url.clone();
-            async move { self.post_once(&url, &body).await }
+            let idempotency_key = idempotency_key.clone();
+            async move { self.post_once(&url, &body, Some(&idempotency_key)).await }
         })
         .await?;
         Ok(events_stream(sse_frames(with_idle_timeout(

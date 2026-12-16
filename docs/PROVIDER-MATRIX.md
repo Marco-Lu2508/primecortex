@@ -162,6 +162,97 @@ question. Tests run against loopback fixtures only.
   value is config-driven (`OpenAiCompatibleConfig`/`ResponsesConfig`/
   `AnthropicProvider` config structs), not a hidden global.
 
+## Served-provider attribution, catalog pricing, idempotency (D7/D14/D6)
+
+- **Served provider (D7):** `FallbackProvider` and
+  `CredentialPoolProvider` tag every answered call with a leading
+  `ProviderEvent::ServedBy { provider, model }` naming the child
+  that actually served it. `UsageAccounting::observe` records the
+  latest tag (`served_provider()`/`served_model()`); the agent loop
+  carries it into `ModelStepFacts` and the eval trace records
+  (`TurnTraceRecord::served_provider/served_model`). Cost and
+  ledger attribution price the serving pair — a call a fallback
+  served is never attributed to the (possibly cheaper) failed
+  primary. The worker route is still appended last to every
+  `chain()` as a last resort, but when it serves, the tag says so.
+  Direct (unwrapped) providers emit no tag; consumers fall back to
+  the provider's own slug/model.
+- **Catalog pricing (D14):** no wire reports a dollar cost, so
+  `primecortex_provider::cost::estimate_cost_usd` prices reported
+  tokens from the models.dev catalog entry for the exact serving
+  `(provider, model)` (`UsageAccounting::estimate_cost_usd` does
+  the same over accumulated usage). Cache read+creation tokens
+  price at `max(input, output)` (PROV-2). **Unknown is `None`,
+  never `0`:** a missing catalog entry/price, an unreported token
+  side, or a side without a catalog price all yield `None`, so
+  spend is never under-reported by a fabricated zero. The one
+  honest `Some(0.0)` is a reported all-zero call on a catalogued
+  model.
+- **Idempotency keys (D6):** one key per logical call is generated
+  in `stream()` and reused verbatim across retries, on wires whose
+  upstream documents dedupe:
+
+  | Wire | Header |
+  |---|---|
+  | OpenAI-compatible chat, Responses, Anthropic Messages | `Idempotency-Key` |
+  | Gemini, Bedrock Converse, Vertex (all sub-wires), Azure Foundry | none (unsupported) |
+
+  Bedrock signing audit: Converse requests are SigV4-signed over a
+  fixed header set; an unsigned extra header would pass signature
+  validation but Converse has no idempotency semantics to consume
+  it, so it would fake protection — none is sent. Unsupported
+  wires send no header at all (documented in
+  `primecortex_provider::idempotency`).
+
+## Vertex token cache and OAuth refresh (D17/D16)
+
+- **Vertex (D17):** OAuth tokens are cached process-wide in
+  `VertexTokenCache`, keyed by a SHA-256 fingerprint of the
+  credential material + token URI (raw secrets are never keys).
+  Two provider instances with the same credentials fetch once;
+  different credentials never share. A per-fingerprint lock held
+  across the fetch (with cache re-check) collapses concurrent
+  fetches across instances.
+- **OAuth refresh (D16):** `refresh_oauth_token_and_store`
+  reloads the token store before every refresh round, CAS-saves
+  successes against the access token it read, and on a refresh
+  error reloads before deciding — a concurrent refresher's
+  rotated token is returned (or used for the next round) instead
+  of surfacing the loser's `invalid_grant`; a rotated refresh
+  token is never overwritten by a stale copy. `save()` is a
+  locked merge-save: on-disk entries unknown to the snapshot
+  survive, and an expired snapshot entry never overwrites a
+  different live on-disk entry.
+
+## By-design limitations (D8/D15/D18)
+
+- **D8 — Gemini no-arg calls indistinguishable:** on object-arg
+  wires (Gemini/Vertex-Gemini), an absent/null `functionCall.args`
+  maps to `{}` exactly like a legitimate no-argument call. The
+  malformed-arguments marker (`parse_tool_arguments`) applies to
+  string-arg wires where truncation is observable; on Gemini the
+  wire encoding itself uses absence for no-arg calls, so no honest
+  marker exists. By design, documented here and in `gemini.rs`.
+- **D15 — wire inference heuristics, explicit prefixes override:**
+  Vertex (`infer_for_model`) and Azure Foundry still infer the
+  wire from model/deployment names (substring rules). Arbitrary
+  deployment names can hit the wrong wire; the explicit override
+  is the prefix syntax — Azure `chat:`/`responses:`/`anthropic:`/
+  `maas:`, and Vertex's publisher/model prefixes — which always
+  wins over inference. A deployment-metadata API would be needed
+  to remove heuristics; until then, name deployments unambiguously
+  or use a prefix. Documented in `vertex.rs`/`azure_foundry.rs`.
+- **D18 — env-keyed routing is the model:** routing-config builds
+  read secrets from the route-named environment variables at build
+  time (secrets never live in the routing file). Within that
+  model: the Gemini routing build falls back to the
+  `GEMINI_API_KEY`-family env defaults when the route key is
+  empty, and the Bedrock routing build pairs a route-resolved
+  access key id with the `AWS_*` secret env — the ambient env is
+  the documented credential source for routing-built providers.
+  The catalog path is explicit instead (stored keys; Vertex ADC
+  only via `GOOGLE_APPLICATION_CREDENTIALS`). By design.
+
 ## What is NOT a provider feature
 
 - No Batch API provider, no audio/transcription provider

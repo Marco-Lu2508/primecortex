@@ -79,6 +79,16 @@ pub struct ModelStepFacts {
     /// frozen p50 override). Identical on every step of the turn;
     /// `""` only on hand-built facts that predate the field.
     pub config_hash: String,
+    /// Provider slug that actually served this step (D7): the
+    /// `ServedBy` tag when a fallback/pool wrapper emitted one,
+    /// else the agent provider's own slug. `""` only on
+    /// hand-built facts that predate the field. Cost/ledger
+    /// attribution prices THIS provider/model, never a failed
+    /// primary that shares the wrapper's slug.
+    pub served_provider: String,
+    /// Model id that actually served this step (D7), paired with
+    /// [`Self::served_provider`]; `""` on hand-built facts.
+    pub served_model: String,
 }
 
 /// Facts about one finished tool dispatch (additive per-turn trace

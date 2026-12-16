@@ -221,6 +221,7 @@ impl Agent {
                 }
                 ProviderEvent::ToolCall(_)
                 | ProviderEvent::ThoughtSignature { .. }
+                | ProviderEvent::ServedBy { .. }
                 | ProviderEvent::Done { .. }
                 | ProviderEvent::CacheUsage { .. } => {}
             }

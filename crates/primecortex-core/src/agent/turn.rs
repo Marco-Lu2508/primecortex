@@ -352,6 +352,8 @@ impl Agent {
                 step_output_tokens,
                 step_cache_read_tokens,
                 step_cache_creation_tokens,
+                step_served_provider,
+                step_served_model,
                 cancelled_mid_stream,
                 speculative_handles,
                 pre_hook_verdicts,
@@ -435,6 +437,10 @@ impl Agent {
                 let mut step_output_tokens: Option<u32> = None;
                 let mut step_cache_read_tokens: Option<u32> = None;
                 let mut step_cache_creation_tokens: Option<u32> = None;
+                // D7: served-by defaults to this provider's own
+                // slug/model; a wrapper's ServedBy tag overrides.
+                let mut step_served_provider = self.provider.slug().to_owned();
+                let mut step_served_model = self.provider.default_model().to_owned();
                 let mut cancelled_mid_stream = false;
                 let mut speculative_open = true;
                 let mut speculative_in_flight = 0usize;
@@ -613,6 +619,10 @@ impl Agent {
                             pre_hook_verdicts.push(cached_hook);
                             calls.push(call);
                         }
+                        ProviderEvent::ServedBy { provider, model } => {
+                            step_served_provider = provider;
+                            step_served_model = model;
+                        }
                         ProviderEvent::CacheUsage {
                             cache_read_input_tokens,
                             cache_creation_input_tokens,
@@ -663,6 +673,8 @@ impl Agent {
                     step_output_tokens,
                     step_cache_read_tokens,
                     step_cache_creation_tokens,
+                    step_served_provider,
+                    step_served_model,
                     cancelled_mid_stream,
                     speculative_handles,
                     pre_hook_verdicts,
@@ -697,6 +709,8 @@ impl Agent {
                     latency_ms: u64::try_from(model_call_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),
                     config_hash: turn_config_hash.clone(),
+                    served_provider: step_served_provider,
+                    served_model: step_served_model,
                 });
             }
 
