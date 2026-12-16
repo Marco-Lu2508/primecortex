@@ -2504,7 +2504,12 @@ fn injection_lesson_counts(facts: &[PilotInjectionFact]) -> (usize, usize) {
 fn trace_guidance_text(excerpt: &str) -> String {
     let mut actions: Vec<String> = Vec::new();
     for line in excerpt.lines() {
-        let action = line.split('\u{2192}').next().unwrap_or_default().trim().to_owned();
+        let action = line
+            .split('\u{2192}')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
         if !action.is_empty() && !actions.contains(&action) {
             actions.push(action);
         }

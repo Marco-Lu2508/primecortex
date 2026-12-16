@@ -294,7 +294,7 @@ fn agent_reported_lesson_renders_first_for_exact_fingerprint() {
     assert!(
         dynamic
             .find("crates/foo/widget.rs")
-            .map_or(true, |p| agent_pos < p),
+            .is_none_or(|p| agent_pos < p),
         "agent text precedes auto texts: {dynamic}"
     );
 }
