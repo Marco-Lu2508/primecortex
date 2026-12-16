@@ -42,7 +42,8 @@ pub(crate) use super::browser_allowlist::{
     AllowPrivateFetch, PrivateOriginAllowlist, allow_private_fetch_flag, resolve_browser_allowlist,
 };
 pub(crate) use super::browser_cdp::{
-    chromium_argv, chromium_env, ephemeral_profile_dir, extract_rendered_text, free_port,
+    chromium_argv, chromium_argv_pipe, chromium_env, ephemeral_profile_dir, extract_rendered_text,
+    free_port,
 };
 pub(crate) use super::browser_diag::{StderrCapture, discover_page_diag};
 pub(crate) use super::browser_guard::{
@@ -60,6 +61,7 @@ pub(crate) use crate::{Tool, ToolContext};
 mod banner;
 mod conn;
 mod conn_api;
+mod conn_reader;
 mod consent;
 #[cfg(test)]
 mod consent_fixtures;
@@ -74,6 +76,8 @@ mod human;
 mod input;
 mod launch;
 mod netidle;
+mod pipe;
+mod pipe_connect;
 mod profile;
 mod render;
 mod run;
@@ -136,13 +140,20 @@ pub(crate) use digest::{
     STRUCTURED_TEXT_FN_JS, build_page_digest, cap_digest, structured_text_eval,
 };
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
-pub(crate) use frames::{collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset};
+pub(crate) use frames::{collect_child_frames, eval_oopif_target_for, find_iframe_viewport_offset};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
 };
 pub(crate) use launch::{
     ensure_x11_display, find_chromium_binary, launch_isolated_session, reap_launched_child,
     reclaim_stale_profile_locks,
+};
+pub(crate) use pipe::{
+    CdpTransport, PipeParent, chromium_argv_for_transport, preferred_cdp_transport,
+    prepare_pipe_launch_std,
+};
+pub(crate) use pipe_connect::{
+    connect_launched_cdp, list_oopif_targets, list_page_targets_for, pipe_attach_to_target,
 };
 pub(crate) use profile::{
     browser_profile_data_dir, resolve_browser_data_dir, resolve_profile_dir, validate_profile_name,
@@ -157,7 +168,7 @@ pub use session::{
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
-pub(crate) use view::{attach_session_to_target, fetch_page_targets};
+pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 
 #[cfg(test)]
 pub(crate) use session::{fake_shared_lock, plant_fake_session, plant_fake_shared_session};

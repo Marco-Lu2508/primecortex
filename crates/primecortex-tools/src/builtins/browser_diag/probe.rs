@@ -4,9 +4,14 @@
 
 use super::capture::StderrCapture;
 use super::classify::{classify_chromium_stderr, most_relevant_stderr_line};
+#[cfg(unix)]
+use super::pipe_probe::probe_pipe_version;
 use super::poll::wait_for_version_diag;
-use crate::builtins::browser_cdp::{chromium_argv, chromium_env, ephemeral_profile_dir, free_port};
+use crate::builtins::browser_cdp::{chromium_env, ephemeral_profile_dir, free_port};
 use crate::builtins::browser_session::find_chromium_binary;
+use crate::builtins::browser_session::{
+    CdpTransport, chromium_argv_for_transport, preferred_cdp_transport, prepare_pipe_launch_std,
+};
 use crate::builtins::proc::{configure_process_group_std, kill_tree};
 use primecortex_types::{PrimeCortexError, Result};
 use std::path::{Path, PathBuf};
@@ -33,9 +38,14 @@ pub(crate) async fn probe_chromium_binary_diag(
     binary: &Path,
     budget: Duration,
 ) -> (Result<Duration>, String) {
-    let port = match free_port().await {
-        Ok(port) => port,
-        Err(e) => return (Err(e), String::new()),
+    let kind = preferred_cdp_transport();
+    let port = if kind.is_pipe() {
+        0
+    } else {
+        match free_port().await {
+            Ok(port) => port,
+            Err(e) => return (Err(e), String::new()),
+        }
     };
     let profile = ephemeral_profile_dir();
     if let Err(e) = std::fs::create_dir_all(&profile) {
@@ -47,7 +57,7 @@ pub(crate) async fn probe_chromium_binary_diag(
         );
     }
     let binary_str = binary.to_string_lossy().into_owned();
-    let argv = chromium_argv(&binary_str, port, &profile, None);
+    let argv = chromium_argv_for_transport(kind, &binary_str, port, &profile, None);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .env_clear()
@@ -55,7 +65,18 @@ pub(crate) async fn probe_chromium_binary_diag(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    configure_process_group_std(&mut cmd);
+    let (pipe_parent, pipe_child_ends) = if kind.is_pipe() {
+        match prepare_pipe_launch_std(&mut cmd) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&profile);
+                return (Err(e), String::new());
+            }
+        }
+    } else {
+        configure_process_group_std(&mut cmd);
+        (None, None)
+    };
     let mut child = {
         // A binary replaced moments ago can briefly report
         // `ExecutableFileBusy` on some filesystems; retry briefly
@@ -81,9 +102,30 @@ pub(crate) async fn probe_chromium_binary_diag(
             }
         }
     };
+    drop(pipe_child_ends);
     let capture = StderrCapture::attach(&mut child);
     let started = Instant::now();
-    let result = wait_for_version_diag(&mut child, &capture, port, budget, "doctor").await;
+    let result = match kind {
+        CdpTransport::Tcp => {
+            wait_for_version_diag(&mut child, &capture, port, budget, "doctor").await
+        }
+        #[cfg(unix)]
+        CdpTransport::Pipe => match pipe_parent {
+            Some(parent) => {
+                probe_pipe_version(&mut child, &capture, parent, budget, "doctor").await
+            }
+            None => Err(PrimeCortexError::Tool(
+                "doctor: pipe transport was not prepared for this launch".into(),
+            )),
+        },
+        #[cfg(not(unix))]
+        CdpTransport::Pipe => {
+            let _ = &pipe_parent;
+            Err(PrimeCortexError::Tool(
+                "doctor: pipe transport is unavailable on this platform".into(),
+            ))
+        }
+    };
     let elapsed = started.elapsed();
     let snapshot = capture.snapshot();
     kill_tree(child.id() as i32);

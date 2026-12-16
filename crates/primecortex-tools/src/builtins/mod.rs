@@ -56,6 +56,7 @@ pub mod pty_shell;
 pub mod repo_map;
 pub mod sandbox;
 pub mod shell;
+pub(crate) mod shell_verify;
 pub mod todo;
 pub mod voice;
 pub(crate) mod walk;

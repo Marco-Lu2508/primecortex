@@ -889,6 +889,23 @@ no `tool_search` detour there; Rich offers it upfront. The
 default system prompt carries one generic line advising saving
 a discovered non-obvious flag/navigation procedure this way.
 
+**Quarantine after untrusted content (LEARN-9).** A `memory.add`
+with kind `preference` or `lesson` (or the `playbook` tag) in a
+turn that has ingested untrusted content (web/browser/MCP
+results or reads outside the workspace — the `TurnProvenance`
+signal the lethal-trifecta gate uses) is dispatcher-marked and
+stored **quarantined**: the entry carries a `quarantined` tag,
+preferences are suppressed from injection, playbook loading
+filters it, and lessons get no injectable record yet. A planted
+standing instruction therefore never reaches a later turn.
+Release is human-owned: the approval-gated `memory.confirm`
+tool (granted through the CLI/web approval path) strips the
+flag and writes the lesson record with its original trigger.
+`memory.forget` likewise requires approval — deleting durable
+entries is never the model's unilateral call. Code Mode inner
+calls cannot be re-marked, so the call gate forces inline
+approval for the same shapes instead.
+
 **Anti-junk.** The store dedupes new rows by normalized
 text + scope (returning the existing id) and caps lessons per
 scope at 50 (`MAX_LESSONS_PER_SCOPE`, inserts refused beyond

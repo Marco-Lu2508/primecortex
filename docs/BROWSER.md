@@ -5,6 +5,31 @@ model-facing surface is eleven `browser.*` tools. This note covers the
 efficiency tools added in W5 T31/T34 and the guards they share with the
 single tools.
 
+## CDP transport: pipe by default, TCP by opt-in (B6)
+
+Every Chromium PrimeCortex launches itself (`browser.open`,
+`browser.open_profile`, the web-UI live browser, `browser.fetch`, and
+the `doctor` probe) speaks CDP over `--remote-debugging-pipe` by
+default: NUL-delimited JSON over inherited file descriptors 3/4, so
+there is **no listening debugging port** — no other local process can
+discover and drive the browser (or its persistent profile); only the
+child we spawn inherits the fd pair. Page commands ride a flattened
+session (`Target.attachToTarget`); tab operations use CDP `Target.*`
+calls.
+
+The loopback TCP port (`--remote-debugging-port`, WebSocket) is an
+explicit operator opt-in, switched at runtime with
+`PRIMECORTEX_BROWSER_CDP_TRANSPORT=tcp` (`pipe` is the default on
+Unix; any other/unset value also takes the default). TCP is also the
+transport for *attach mode* — connecting to an already-running
+browser by ws URL (per-target tab attaches and OOPIF evals under TCP,
+fake/test sessions) — and the only transport off Unix (Windows
+included; the pipe needs Unix fd inheritance). Switching to TCP
+re-exposes an unauthenticated loopback debugging port for the
+lifetime of each launched browser: use it only on hosts where a
+loopback port is acceptable, e.g. to validate a Chromium build
+against the pipe path.
+
 ## Tool map
 
 | Tool | Purpose | mutates | requires_approval |

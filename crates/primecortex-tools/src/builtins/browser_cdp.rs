@@ -2,8 +2,10 @@
 //!
 //! `browser.fetch` spawns the locally installed Chromium
 //! (`PRIMECORTEX_CHROMIUM`, a path to a Chromium/Chrome binary — no
-//! download, no bundled browser) with `--headless --remote-debugging-port`,
-//! speaks CDP over a loopback WebSocket (`tokio-tungstenite`), navigates,
+//! download, no bundled browser) and speaks CDP over the pipe
+//! transport by default (`--remote-debugging-pipe`, fds 3/4, see
+//! `browser_session::pipe`; TCP port behind
+//! `PRIMECORTEX_BROWSER_CDP_TRANSPORT=tcp`), navigates,
 //! waits for the load event, and extracts rendered text via
 //! `Runtime.evaluate` (`document.body.innerText` + `document.title`).
 //! Without the env var (or with a missing binary) it returns an honest
@@ -323,6 +325,29 @@ pub(crate) fn chromium_argv(
     }
     argv.push("about:blank".to_owned());
     argv
+}
+
+/// Pipe-transport argv: [`chromium_argv`] with the port flags
+/// replaced by `--remote-debugging-pipe` (fds 3/4; `browser_session::pipe`).
+pub(crate) fn chromium_argv_pipe(
+    binary: &str,
+    profile_dir: &Path,
+    proxy: Option<SocketAddr>,
+) -> Vec<String> {
+    chromium_argv(binary, 0, profile_dir, proxy)
+        .into_iter()
+        .filter(|a| {
+            !a.starts_with("--remote-debugging-port=")
+                && !a.starts_with("--remote-debugging-address=")
+        })
+        .flat_map(|a| {
+            if a.starts_with("--user-data-dir=") {
+                vec!["--remote-debugging-pipe".to_owned(), a]
+            } else {
+                vec![a]
+            }
+        })
+        .collect()
 }
 
 /// Parse a `PRIMECORTEX_CHROMIUM_NO_SANDBOX` value: only an explicit

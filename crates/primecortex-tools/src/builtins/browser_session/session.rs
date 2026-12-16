@@ -17,6 +17,10 @@ pub(crate) struct BrowserSession {
     pub(crate) child: Child,
     pub(crate) conn: Arc<CdpConn>,
     pub(crate) debug_port: u16,
+    /// True when launched over the CDP pipe transport (no listening
+    /// debugging port; `debug_port` is then 0 and tab operations go
+    /// through CDP `Target.*` calls instead of HTTP endpoints).
+    pub(crate) pipe_transport: bool,
     pub(crate) active_target_id: String,
     pub(crate) ephemeral_dir: Option<PathBuf>,
     pub(crate) width: u32,
@@ -487,6 +491,7 @@ pub(crate) async fn plant_fake_session(
         child,
         conn,
         debug_port: 0,
+        pipe_transport: false,
         active_target_id: "fake-target".to_owned(),
         ephemeral_dir,
         width: 1280,

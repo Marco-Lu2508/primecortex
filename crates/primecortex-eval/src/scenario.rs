@@ -622,6 +622,26 @@ impl ArtifactScenario {
         ]
     }
 
+    /// Gate-ready subset for the refine `--apply` held-out gate
+    /// (LEARN-10): the train split of [`Self::builtin_v2`] with the
+    /// deterministic fake scripts stripped, so scores come from the
+    /// configured provider acting in a fresh temp workspace and from
+    /// file-state checks — never from scripted text. A fake-scripted
+    /// scenario would score baseline == candidate by construction
+    /// (the fake ignores the candidate prompt) and could not judge
+    /// an edit.
+    #[must_use]
+    pub fn builtin_v2_for_gate() -> Vec<Self> {
+        Self::builtin_v2()
+            .into_iter()
+            .filter(|s| s.split == Split::Train)
+            .map(|mut s| {
+                s.fake_script = None;
+                s
+            })
+            .collect()
+    }
+
     /// Score = fraction of checks passed when evaluated against a
     /// finished workspace (`root`) and harness trace. Pure: reads the
     /// workspace, never the model's final text.

@@ -4,6 +4,20 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Close-safety round (W5 T40-D): launched Chromium now speaks CDP
+over `--remote-debugging-pipe` (fds 3/4) by default instead of an
+unauthenticated loopback TCP debugging port; TCP remains an
+explicit opt-in (`PRIMECORTEX_BROWSER_CDP_TRANSPORT=tcp`), the
+attach-mode transport, and the non-Unix path (details:
+`docs/BROWSER.md` §CDP transport). Durable memory writes after
+untrusted content are quarantined until human-confirmed
+(`memory.confirm`), and `memory.forget` requires approval
+(LEARN-9; `docs/LEARNING-SYSTEM.md`). The `refine --apply` gate
+now runs the `builtin_v2` artifact scenarios (file-state checks
+in fresh temp workspaces) instead of the single text-turn
+contract (LEARN-10). The shell verify machinery moved from
+`shell.rs` into `shell_verify.rs` unchanged (B17).
+
 Agent efficiency round 3 (W5 T38): digest text is now rendered
 with light markdown structure (headings `#`–`######`, `- ` list
 items, `> ` blockquotes, `| a | b |` table rows, `[button: …]`

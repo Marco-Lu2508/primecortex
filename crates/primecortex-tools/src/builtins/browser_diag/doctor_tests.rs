@@ -33,11 +33,31 @@ async fn doctor_probe_reports_sandbox_hint_fast() {
 }
 
 /// Doctor probe against a fake that serves `/json/version` on the
-/// port it was given in argv: ok with a small latency.
+/// port it was given in argv (TCP mode) or answers
+/// `Browser.getVersion` over fds 3/4 (pipe mode, the default):
+/// ok with a small latency.
 #[cfg(unix)]
 #[tokio::test]
 async fn doctor_probe_serves_version_ok() {
     let dir = fake_dir("doctor-serving");
+    std::fs::write(
+        dir.join("pipe_server.py"),
+        "import os, json\n\
+         r = os.fdopen(3, 'rb', buffering=0)\n\
+         w = os.fdopen(4, 'wb', buffering=0)\n\
+         while True:\n\
+         \x20   buf = b''\n\
+         \x20   while b'\\x00' not in buf:\n\
+         \x20       chunk = r.read(1)\n\
+         \x20       if not chunk:\n\
+         \x20           raise SystemExit(0)\n\
+         \x20       buf += chunk\n\
+         \x20   msg = json.loads(buf.rstrip(b'\\x00').decode())\n\
+         \x20   resp = {'id': msg.get('id'), 'result': {'Browser': 'FakeChromium', 'Protocol-Version': '1.3'}}\n\
+         \x20   w.write(json.dumps(resp).encode() + b'\\x00')\n\
+         \x20   w.flush()\n",
+    )
+    .expect("write pipe server");
     std::fs::write(
         dir.join("version_server.py"),
         "import sys\n\
@@ -60,7 +80,7 @@ async fn doctor_probe_serves_version_ok() {
         &dir,
         "fake-chromium",
         "#!/bin/sh\n\
-         for a in \"$@\"; do case \"$a\" in --remote-debugging-port=*) port=\"${a#--remote-debugging-port=}\";; esac; done\n\
+         for a in \"$@\"; do case \"$a\" in --remote-debugging-pipe) exec python3 \"$(dirname \"$0\")/pipe_server.py\";; --remote-debugging-port=*) port=\"${a#--remote-debugging-port=}\";; esac; done\n\
          exec python3 \"$(dirname \"$0\")/version_server.py\" \"$port\"\n",
     );
     let elapsed = probe_chromium_binary(&script, Duration::from_secs(10))

@@ -2,17 +2,21 @@
 
 use super::*;
 
-/// Real held-out gate scorer for `refine --apply`: runs the
-/// primecortex-eval builtin scenarios through the configured
-/// provider (same provider family as the reflector turn) against
-/// the baseline and candidate system prompts and averages
-/// `Scenario::score`. With `--fake` the provider ignores prompts,
-/// so baseline == candidate — the CLI labels that state honestly
-/// as a weak gate instead of dressing it up as a real pass.
+/// Real held-out gate scorer for `refine --apply` (LEARN-10): runs
+/// the `builtin_v2` artifact scenarios (train split, fake scripts
+/// stripped via [`primecortex_eval::ArtifactScenario::builtin_v2_for_gate`])
+/// through the configured provider against the baseline and
+/// candidate system prompts, in fresh temp workspaces with the real
+/// tool registry, and averages the file-state check scores. Unlike
+/// the old `Scenario::builtin()` text turn ("say ready"), an edit
+/// that breaks real task behaviour (wrong/missing files) drops the
+/// candidate score and the gate refuses it. With `--fake` the
+/// provider cannot judge edits at all, and `--apply` is refused
+/// before this scorer runs (see `refine_apply_refusal`).
 pub(crate) struct EvalGateScorer {
     pub(crate) provider: Arc<dyn Provider>,
-    pub(crate) scenarios: Vec<Scenario>,
-    pub(crate) cwd: String,
+    pub(crate) scenarios: Vec<primecortex_eval::ArtifactScenario>,
+    pub(crate) tools: Arc<ToolRegistry>,
 }
 
 #[async_trait::async_trait]
@@ -26,35 +30,19 @@ impl primecortex_core::RefineScorer for EvalGateScorer {
             return 0.0;
         }
         let system = primecortex_core::refine::gate_candidate_system_prompt(harness, edit);
-        let agent = Agent::new(
-            self.provider.clone(),
-            Arc::new(ToolRegistry::new()),
-            AgentConfig {
-                system,
-                ..AgentConfig::default()
-            },
-        );
-        let ctx = ToolContext {
-            cwd: self.cwd.clone(),
-            session_id: "refine-gate".to_owned(),
+        let cfg = AgentConfig {
+            system,
+            ..AgentConfig::default()
         };
-        let mut total = 0.0f32;
-        for scenario in &self.scenarios {
-            let mut history: Vec<Message> = Vec::new();
-            match agent
-                .run_turn(&mut history, scenario.prompt.clone(), &ctx)
-                .await
-            {
-                Ok(outcome) => {
-                    total += scenario.score(&history, &outcome.text, &outcome.tools_run);
-                }
-                Err(_) => {
-                    // A failed scenario turn scores 0 — the gate
-                    // fails closed instead of skipping evidence.
-                }
-            }
-        }
-        total / self.scenarios.len() as f32
+        let report = primecortex_eval::run_artifact_scenarios(
+            Arc::clone(&self.provider),
+            Arc::clone(&self.tools),
+            cfg,
+            &self.scenarios,
+            &primecortex_eval::ArtifactBenchOpts::default(),
+        )
+        .await;
+        report.mean_check_score
     }
 }
 
@@ -109,7 +97,7 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let gate_is_fake = provider.slug() == "fake";
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let agent = primecortex_core::reflector_agent(provider.clone(), tools);
+    let agent = primecortex_core::reflector_agent(provider.clone(), Arc::clone(&tools));
     let cwd = cwd(&flags);
     let ctx = primecortex_tools::ToolContext {
         cwd: cwd.clone(),
@@ -127,8 +115,8 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         // is prompt-insensitive (labelled below, honestly weak).
         refiner = refiner.with_gate_scorer(Arc::new(EvalGateScorer {
             provider: provider.clone(),
-            scenarios: Scenario::builtin(),
-            cwd: cwd.clone(),
+            scenarios: primecortex_eval::ArtifactScenario::builtin_v2_for_gate(),
+            tools: Arc::clone(&tools),
         }));
     }
     let focus = flags
@@ -205,6 +193,10 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "refine_gate_tests.rs"]
+mod gate_tests;
 
 #[cfg(test)]
 mod refine_refusal_tests {

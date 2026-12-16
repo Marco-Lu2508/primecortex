@@ -180,6 +180,13 @@ impl CallGate for AgentCallGate {
                     ));
                 }
             }
+            // LEARN-9: inner `memory.add` durable writes after
+            // untrusted content cannot be re-marked (this gate returns
+            // a verdict, not rewritten args), so they take the inline
+            // approval path instead — a human confirms the write.
+            if crate::memory_quarantine::memory_add_needs_quarantine(&def.name, args, &provenance) {
+                approval_required = true;
+            }
         }
         // Track provenance for later inner calls in this script.
         {

@@ -124,6 +124,15 @@ pub fn load_playbook(store: &crate::store::MemoryStore) -> Result<Vec<PlaybookEn
     let hits = store.recall_scored(&q, 100)?;
     let mut out: Vec<PlaybookEntry> = hits
         .iter()
+        // LEARN-9: quarantined entries (written after untrusted
+        // content, awaiting human confirmation) never render as
+        // playbook bullets.
+        .filter(|h| {
+            !h.entry
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("quarantined"))
+        })
         .map(|h| PlaybookEntry::parse(&h.entry.id.to_string(), &h.entry.text, h.entry.last_used_at))
         .collect();
     out.sort_by(|a, b| a.updated_at.cmp(&b.updated_at).then(a.id.cmp(&b.id)));

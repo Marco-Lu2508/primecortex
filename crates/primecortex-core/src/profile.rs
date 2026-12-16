@@ -323,7 +323,9 @@ fn transcript_keywords(transcript_tail: &str) -> String {
 /// (LEARN-6): superseded by a newer fact (tag [`SUPERSEDED_TAG`]) or
 /// expired (`expired_at` set). Superseded preferences must never
 /// render again — learning replaces, it does not accumulate
-/// contradictory standing instructions forever.
+/// contradictory standing instructions forever. Quarantined entries
+/// (LEARN-9, tag [`crate::memory_quarantine::QUARANTINED_TAG`]) are
+/// likewise suppressed until a human confirms them.
 #[must_use]
 pub fn preference_suppressed(entry: &MemoryEntry) -> bool {
     entry.expired_at.is_some()
@@ -331,6 +333,10 @@ pub fn preference_suppressed(entry: &MemoryEntry) -> bool {
             .tags
             .iter()
             .any(|t| t.eq_ignore_ascii_case(SUPERSEDED_TAG))
+        || entry
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(crate::memory_quarantine::QUARANTINED_TAG))
 }
 
 /// Char-boundary-safe cap (LEARN-6): `String::truncate` by byte

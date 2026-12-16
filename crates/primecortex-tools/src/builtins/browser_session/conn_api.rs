@@ -2,18 +2,80 @@
 use super::*;
 
 impl CdpConn {
+    /// Current flattened pipe session id, if this connection was
+    /// attached to a target over the pipe transport.
+    fn current_session_id(&self) -> Option<String> {
+        self.session_id.lock().ok().and_then(|guard| guard.clone())
+    }
+
+    /// Set (or clear, with `None`) the flattened pipe session id
+    /// that page-level [`CdpConn::call`]/[`CdpConn::fire`] ride.
+    pub(crate) fn set_session_id(&self, session_id: Option<String>) {
+        if let Ok(mut guard) = self.session_id.lock() {
+            *guard = session_id;
+        }
+    }
+
+    /// Render one CDP request, tagging it with `session` when given
+    /// (flattened pipe mode; WebSocket mode passes `None`).
+    fn build_request(
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+        session: Option<&str>,
+    ) -> String {
+        let mut req = serde_json::json!({ "id": id, "method": method, "params": params });
+        if let Some(session_id) = session {
+            req["sessionId"] = serde_json::Value::String(session_id.to_owned());
+        }
+        req.to_string()
+    }
+
     /// Fire-and-forget CDP command (used for <1ms mouse/keyboard/scroll input).
     pub(crate) fn fire(&self, method: &str, params: serde_json::Value) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = serde_json::json!({ "id": id, "method": method, "params": params });
+        let session = self.current_session_id();
+        let req = Self::build_request(id, method, params, session.as_deref());
         self.out_tx
-            .send(req.to_string())
+            .send(req)
             .map_err(|_| PrimeCortexError::Tool(format!("browser cdp closed sending {method}")))
     }
 
     /// Request/response CDP call (concurrent-safe, never blocks fire-and-forget inputs).
     pub(crate) async fn call(
         &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let session = self.current_session_id();
+        self.call_scoped(session, method, params).await
+    }
+
+    /// Browser-level CDP call (never tagged with the page session):
+    /// `Target.*`, `Browser.getVersion` over the pipe transport.
+    pub(crate) async fn call_browser(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.call_scoped(None, method, params).await
+    }
+
+    /// [`CdpConn::call`] explicitly scoped to a flattened session id
+    /// (OOPIF attaches over the pipe transport).
+    pub(crate) async fn call_in_session(
+        &self,
+        session_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.call_scoped(Some(session_id.to_owned()), method, params)
+            .await
+    }
+
+    async fn call_scoped(
+        &self,
+        session: Option<String>,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
@@ -26,8 +88,8 @@ impl CdpConn {
                 .map_err(|_| PrimeCortexError::Tool("browser cdp pending lock poisoned".into()))?;
             map.insert(id, tx);
         }
-        let req = serde_json::json!({ "id": id, "method": method, "params": params });
-        if self.out_tx.send(req.to_string()).is_err() {
+        let req = Self::build_request(id, method, params, session.as_deref());
+        if self.out_tx.send(req).is_err() {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&id);
             }

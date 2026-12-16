@@ -126,6 +126,25 @@ pub(crate) async fn attach_session_to_target(
         Arc::clone(&s.allow_private_fetch),
         Arc::clone(&s.private_allowlist),
     );
+    enable_current_target(s, target_id).await;
+    Ok(())
+}
+
+/// Pipe-transport twin of [`attach_session_to_target`]: flatten-
+/// attach to `target_id` over the existing browser-level pipe
+/// connection instead of opening a new per-target WebSocket.
+pub(crate) async fn attach_session_to_target_pipe(
+    s: &mut BrowserSession,
+    target_id: &str,
+) -> Result<()> {
+    pipe_attach_to_target(&s.conn, target_id).await?;
+    enable_current_target(s, target_id).await;
+    Ok(())
+}
+
+/// Shared post-attach setup (domains, Fetch guard, identity,
+/// stealth script, meta, screencast) for both transports.
+async fn enable_current_target(s: &mut BrowserSession, target_id: &str) {
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
     let _ = s.cdp("Page.enable", serde_json::json!({})).await;
@@ -161,7 +180,6 @@ pub(crate) async fn attach_session_to_target(
         m.height = s.height;
     });
     s.start_screencast().await;
-    Ok(())
 }
 
 pub(crate) async fn fetch_page_targets(port: u16) -> Result<Vec<(String, String, String, String)>> {
