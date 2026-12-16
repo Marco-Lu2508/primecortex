@@ -92,7 +92,6 @@ pub(crate) fn html_to_markdown(html: &str) -> String {
     collapse_lines(&decoded)
 }
 
-
 /// Whether a tag's inner text (between `<` and `>`, e.g. `/div` or
 /// `p class="x"`) names a block-level element.
 pub(crate) fn is_block_tag(inner: &str) -> bool {

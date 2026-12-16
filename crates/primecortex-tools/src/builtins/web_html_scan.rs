@@ -3,7 +3,11 @@
 //! offset-identical ASCII-lowercase copy); see SAFETY-UTF8 notes.
 
 use super::web_html::{collapse_lines, decode_entities, is_block_tag};
-pub(crate) fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+pub(crate) fn replace_ascii_case_insensitive(
+    input: &str,
+    needle: &str,
+    replacement: &str,
+) -> String {
     // `to_ascii_lowercase` preserves byte offsets exactly, so indices
     // found in `lower` are valid boundaries in `input`.
     let lower = input.to_ascii_lowercase();

@@ -70,7 +70,7 @@ mod default_session;
 mod digest;
 mod digest_cache;
 mod find;
-mod find_util;
+pub(crate) mod find_util;
 mod frames;
 mod human;
 mod input;

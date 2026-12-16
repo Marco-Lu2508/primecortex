@@ -264,16 +264,15 @@ where
 /// Passwordless URLs (`https://user@host/…`) are not secret-bearing.
 fn value_has_credentialed_url(value: &str) -> bool {
     let mut search = 0usize;
-    while let Some(pos) = {
-        // SAFETY-UTF8: `search` only ever lands just past `://` per `find`.
-        #[allow(clippy::string_slice)]
-        value[search..].find("://")
-    } {
+    // SAFETY-UTF8: `search` only ever lands just past `://` per `find`.
+    #[allow(clippy::string_slice)]
+    let find_from = |from: usize| value[from..].find("://");
+    while let Some(pos) = find_from(search) {
         // SAFETY-UTF8: `search + pos + 3` crosses the ASCII `://`.
         #[allow(clippy::string_slice)]
         let rest = &value[search + pos + 3..];
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        // SAFETY-UTF8: `end` is a boundary in `rest` per `find`.
+        // SAFETY-UTF8: `end` per `find` in `rest`.
         #[allow(clippy::string_slice)]
         let authority = &rest[..end];
         if let Some(at) = authority.find('@') {
@@ -403,7 +402,11 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        search = start + 1;
+        // Advance past the matched char, not +1 byte (see above).
+        // SAFETY-UTF8: `start` is a match boundary per `find`.
+        #[allow(clippy::string_slice)]
+        let tail = &haystack[start..];
+        search = start + tail.chars().next().map_or(1, |c| c.len_utf8());
     }
     false
 }

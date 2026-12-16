@@ -8,7 +8,6 @@
 //! markers stripped, plus the per-instance-collapsed path
 //! pattern a browser chain lesson quotes.
 
-
 /// Cap on links collected from one tool result.
 const MAX_LINKS: usize = 64;
 
@@ -172,7 +171,6 @@ pub(super) fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, Strin
         _ => {}
     }
 }
-
 
 pub(super) use super::discovered_links_html::links_of;
 

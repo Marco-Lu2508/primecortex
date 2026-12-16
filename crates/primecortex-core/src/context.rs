@@ -27,7 +27,7 @@
 //!   or failing references expand to an honest `[unresolved @…: …]`
 //!   marker instead of failing the turn.
 
-use primecortex_types::{PrimeCortexError, Result};
+use primecortex_types::Result;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -349,9 +349,11 @@ pub fn count_at_references(prompt: &str) -> usize {
         .count()
 }
 
+pub use super::context_at::expand_at_references;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use primecortex_types::PrimeCortexError;
 
     fn temp_workspace(tag: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -605,5 +607,3 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 }
-
-pub use super::context_at::expand_at_references;

@@ -57,7 +57,6 @@ pub fn truncate_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
-
 /// Whether `c` continues the previous grapheme cluster (combining
 /// marks in the common ranges, ZWJ, variation selectors, emoji
 /// skin-tone modifiers). Cheap range checks only; no Unicode tables.
@@ -170,5 +169,4 @@ mod tests {
         assert_eq!(truncate_preview("abc", 1), "…");
         assert_eq!(truncate_preview("a", 1), "a");
     }
-
 }

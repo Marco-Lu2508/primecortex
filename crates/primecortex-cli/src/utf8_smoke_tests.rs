@@ -19,3 +19,22 @@ fn audited_chunkers_survive_multibyte_text() {
     let _ = derive_smart_title("öffne mal ä♣😀 einen Bericht");
     let _ = derive_smart_title("please ä♣😀中 write a plan");
 }
+
+/// Regression (T50): `grep_sessions` indexed the original haystack
+/// with offsets from a `to_lowercase()` copy; `K` (U+212A, 3 bytes)
+/// lowercases to `k` (1 byte), shifting every later index: on
+/// 3264747 this panicked with "end byte index 2 is not a char
+/// boundary; it is inside 'K'".
+#[test]
+fn grep_snippet_with_kelvin_sign_does_not_panic() {
+    use crate::grep_sessions;
+    use primecortex_core::SessionStore;
+    use primecortex_types::{Message, Session};
+    let store = SessionStore::in_memory().expect("open store");
+    let session = Session::new_draft("fake", "fake-model", "/tmp");
+    let msg = Message::user("\u{212a} Wert ende");
+    store.save(&session, &[msg]).expect("save");
+    let hits = grep_sessions(&store, "wert").expect("grep");
+    assert_eq!(hits.len(), 1, "hits: {hits:?}");
+    assert!(hits[0].snippet.contains("Wert"), "{}", hits[0].snippet);
+}

@@ -921,3 +921,13 @@ async fn run_capped_timeout_kills_and_returns_partial() {
     assert_eq!(capped.exit_code(), None);
     assert_eq!(capped.stdout, b"before-sleep");
 }
+
+/// Regression (T50): `contains_word` advanced `search = start + 1`,
+/// which lands inside a multi-byte char when the needle starts at
+/// one (`xäxä` / needle `ä`): on 3264747 this panicked with
+/// "start byte index 2 is not a char boundary; it is inside 'ä'".
+#[test]
+fn contains_word_offset_inside_multibyte_does_not_panic() {
+    assert!(!contains_word("xäxä", "ä"));
+    assert!(contains_word("_KEY_", "KEY"));
+}

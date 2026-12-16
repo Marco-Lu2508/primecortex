@@ -10,7 +10,7 @@
 //!   ZIP Central Directory / Local Header parsing + `miniz_oxide` DEFLATE + XML extraction.
 //! - Produces an explicit, honest notice for unsupported audio/video instead of silently dropping it.
 
-use super::attachments_scan::{decode_xml_entities, extract_pdf_text_ops, extract_xml_tag_texts};
+use super::attachments_scan::{extract_pdf_text_ops, extract_xml_tag_texts};
 use miniz_oxide::inflate::{
     TINFLStatus, decompress_to_vec_with_limit, decompress_to_vec_zlib_with_limit,
 };

@@ -202,4 +202,3 @@ pub(crate) fn decode_xml_entities(s: &str) -> String {
     }
     out
 }
-

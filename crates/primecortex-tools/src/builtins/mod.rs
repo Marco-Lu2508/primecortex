@@ -22,6 +22,7 @@
 //! `DISPLAY` + `xdotool` exist, honest `Unsupported` otherwise).
 
 pub mod attachments;
+pub(crate) mod attachments_scan;
 pub(crate) mod browser_allowlist;
 pub(crate) mod browser_allowlist_registry;
 pub(crate) mod browser_cdp;
@@ -61,7 +62,6 @@ pub mod todo;
 pub mod voice;
 pub(crate) mod walk;
 pub mod web;
-pub(crate) mod attachments_scan;
 pub(crate) mod web_html;
 pub(crate) mod web_html_scan;
 pub(crate) mod web_http;

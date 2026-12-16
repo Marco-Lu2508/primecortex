@@ -31,3 +31,16 @@ fn audited_scanners_survive_multibyte_text() {
     let _ = filtered_cargo_test_command("cargo test -p ä♣", false);
     let _ = expand_dollar_refs("ä♣ ${PCX_NOPE:-dä} $PCX_NOPE2 →…");
 }
+
+/// Regression tests for the T50 panic fixes (each was red on
+/// 3264747 with a char-boundary panic; see commit body).
+#[test]
+fn find_snippet_end_inside_multibyte_does_not_panic() {
+    use crate::builtins::browser_session::find_util::make_snippet;
+    for pad in 0..6 {
+        let t = format!("{} needle {}", "x".repeat(pad), "♣".repeat(60));
+        assert!(make_snippet(&t, "needle").is_some(), "pad {pad}");
+    }
+    let emoji = format!("needle {}", "😀".repeat(60));
+    assert!(make_snippet(&emoji, "needle").is_some());
+}

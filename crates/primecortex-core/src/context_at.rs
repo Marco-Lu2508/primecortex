@@ -2,7 +2,7 @@
 
 use super::context::{
     MAX_AT_DIR_ENTRIES, MAX_AT_FILE_CHARS, MAX_AT_URL_CHARS, MAX_GIT_DIFF_CHARS, UrlFetcher,
-    read_capped_text, read_prefix_text,
+    read_prefix_text,
 };
 use primecortex_types::{PrimeCortexError, Result};
 use std::io::Read as _;
@@ -226,4 +226,3 @@ fn truncate_chars(text: &str, max: usize) -> String {
     let kept: String = text.chars().take(max).collect();
     format!("{kept}\n[... truncated {omitted} characters ...]")
 }
-
