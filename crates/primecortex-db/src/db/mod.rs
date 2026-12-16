@@ -297,6 +297,12 @@ pub struct DbShared {
     /// Whether the seen pair is meaningful (sequence file present
     /// and a sync completed since open).
     pub seq_seen_valid: AtomicBool,
+    /// Mirror of `state.point_index_pending` for the read fast
+    /// path: while true, `Db::read` takes the write lock once to
+    /// rebuild the deferred snapshot-load point index (T1I).
+    /// Only ever cleared under the state write lock after
+    /// checking the state flag (a stale `true` costs one check).
+    pub point_index_pending: AtomicBool,
     /// Cached append handle for the active segment, reused across
     /// commit generations (name-checked on take: a rotation or
     /// rollback that changed the active segment reopens instead
@@ -889,6 +895,7 @@ impl Db {
             (outcome, seen)
         };
         let stamp = manifest_stamp_of(&dir);
+        let point_index_pending = outcome.state.point_index_pending;
         let restore_head = if outcome.snapshot_size > 0 {
             Some(outcome.state.last_txid)
         } else {
@@ -940,6 +947,7 @@ impl Db {
             seq_seen_epoch: AtomicU64::new(seq_seen.map_or(0, |(epoch, _)| epoch)),
             seq_seen_seq: AtomicU64::new(seq_seen.map_or(0, |(_, seq)| seq)),
             seq_seen_valid: AtomicBool::new(seq_seen.is_some()),
+            point_index_pending: AtomicBool::new(point_index_pending),
             writer_file: Mutex::new(None),
             seg_readers: Mutex::new(Vec::new()),
             seg_reader_slots: AtomicUsize::new(0),

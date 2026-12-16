@@ -283,6 +283,15 @@ pub struct State {
     /// would, which is why every mutation site is enumerated in
     /// the T1I report and covered by model-based tests.
     pub point_index: FastMap<u64, FastMap<Vec<u8>, PointEntry>>,
+    /// True while `point_index` is stale-empty because the state
+    /// was assembled wholesale without maintaining it (snapshot
+    /// load, T1I): index maintenance paths skip their work and
+    /// point reads fall back to `data` until the index is rebuilt
+    /// from `data` (lazily, on the first read through `Db::read`
+    /// — snapshot-open latency measured ~500ms of index building
+    /// on 1M entries, which the open path should not pay). Cleared
+    /// only by [`State::rebuild_point_index`].
+    pub(crate) point_index_pending: bool,
     /// Segments in replay order.
     pub segments: Vec<SegmentMeta>,
     /// Segment name → index into `segments`.
@@ -306,6 +315,7 @@ impl State {
             tables_by_id: FastMap::default(),
             data: FastMap::default(),
             point_index: FastMap::default(),
+            point_index_pending: false,
             segments: Vec::new(),
             seg_index: FastMap::default(),
             applied_segment: 0,
@@ -376,6 +386,9 @@ impl State {
     /// and mirroring the ref. Paired with the `data` insert at
     /// every mutation site (see the `point_index` field doc).
     fn index_insert(&mut self, table_id: u64, key: &[u8], value_ref: &ValueRef) {
+        if self.point_index_pending {
+            return;
+        }
         self.point_index
             .entry(table_id)
             .or_default()
@@ -384,6 +397,9 @@ impl State {
 
     /// Drop one point-index entry (paired with `data` removal).
     fn index_remove(&mut self, table_id: u64, key: &[u8]) {
+        if self.point_index_pending {
+            return;
+        }
         if let Some(inner) = self.point_index.get_mut(&table_id) {
             inner.remove(key);
         }
@@ -404,6 +420,7 @@ impl State {
             }
             self.point_index.insert(*tid, inner);
         }
+        self.point_index_pending = false;
     }
 
     /// Collect the point-index updates for one frame's ops, in
@@ -484,6 +501,9 @@ impl State {
     /// clear any intermediate entry — replaying the plan in op
     /// order converges to the post-frame index exactly.
     pub(crate) fn apply_index_plan(&mut self, plan: Vec<IndexPlan>) {
+        if self.point_index_pending {
+            return;
+        }
         for step in plan {
             match step {
                 IndexPlan::Insert(tid, key, entry) => {
@@ -575,6 +595,9 @@ impl State {
     /// (Re)build one table's point-index inner map from its
     /// ordered map, with exact capacity (bulk collect path).
     pub(crate) fn index_from_map(&mut self, tid: u64) {
+        if self.point_index_pending {
+            return;
+        }
         if let Some(map) = self.data.get(&tid) {
             let inner: FastMap<Vec<u8>, PointEntry> = map
                 .iter()

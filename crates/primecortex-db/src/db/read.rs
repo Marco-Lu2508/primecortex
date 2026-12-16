@@ -287,6 +287,23 @@ impl Db {
         F: FnOnce(&ReadView<'_>) -> Result<T>,
     {
         self.shared.catch_up()?;
+        // Deferred snapshot-load point index (T1I): rebuild once
+        // under the write lock on the first read after a snapshot
+        // load, instead of charging it to `Db::open`. The atomic
+        // check is the fast path for every later read.
+        if self
+            .shared
+            .point_index_pending
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let mut inner = self.shared.lock_state_write();
+            if inner.state.point_index_pending {
+                inner.state.rebuild_point_index();
+            }
+            self.shared
+                .point_index_pending
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         let inner = self.shared.lock_state_read();
         self.shared.ensure_segment_readers(&inner.state);
         f(&ReadView::new(&self.shared, &inner))

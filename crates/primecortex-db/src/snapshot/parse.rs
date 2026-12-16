@@ -280,9 +280,11 @@ pub(crate) fn parse_and_build(data: &[u8], manifest_segments: &[String]) -> Opti
         let map: BTreeMap<Vec<u8>, ValueRef> = buffer.into_iter().collect();
         state.data.insert(finished, map);
     }
-    // Wholesale assembly above bypasses the apply paths: build
-    // the point index once from the finished maps (T1I).
-    state.rebuild_point_index();
+    // Wholesale assembly above bypasses the apply paths: defer
+    // the point-index build to the first read (T1I; building it
+    // here charged ~500ms to snapshot-open on 1M entries).
+    // Maintenance paths skip while pending; `Db::read` rebuilds.
+    state.point_index_pending = true;
     let blob_count = get_var(body, &mut pos)?;
     let mut maintainer_blobs = Vec::new();
     for _ in 0..blob_count {
