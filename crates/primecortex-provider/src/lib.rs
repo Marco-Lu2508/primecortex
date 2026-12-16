@@ -18,6 +18,7 @@ pub mod anthropic;
 pub mod azure_foundry;
 pub mod bedrock;
 pub mod catalog;
+pub mod cost;
 pub mod effort;
 pub mod embeddings;
 pub mod env_template;
@@ -32,6 +33,7 @@ pub mod probe;
 pub mod responses;
 pub mod retry;
 pub mod routing;
+pub mod served;
 pub mod sse;
 pub mod vertex;
 pub mod wire_error;
@@ -89,6 +91,16 @@ pub enum ProviderEvent {
         cache_read_input_tokens: Option<u32>,
         /// Input tokens written into the prompt cache, when reported.
         cache_creation_input_tokens: Option<u32>,
+    },
+    /// Which provider/model actually served this call (D7): emitted
+    /// first by fallback/pool wrappers for the answering child, so
+    /// attribution follows the serving model, never the failed
+    /// primary. Unwrapped providers emit none; `observe` records it.
+    ServedBy {
+        /// Serving provider slug.
+        provider: String,
+        /// Serving model id.
+        model: String,
     },
 }
 
@@ -359,9 +371,11 @@ impl Usage {
 /// fold their token counts and `CacheUsage` events their cache counts
 /// into [`UsageAccounting::usage`]. All other events are ignored by
 /// design (they carry no usage).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct UsageAccounting {
     usage: Usage,
+    served_provider: Option<String>,
+    served_model: Option<String>,
 }
 
 impl UsageAccounting {
@@ -377,6 +391,8 @@ impl UsageAccounting {
                 cache_creation_input_tokens: 0,
                 cache_turns_reported: 0,
             },
+            served_provider: None,
+            served_model: None,
         }
     }
 
@@ -397,6 +413,10 @@ impl UsageAccounting {
                 self.usage
                     .add_cache(*cache_read_input_tokens, *cache_creation_input_tokens);
             }
+            ProviderEvent::ServedBy { provider, model } => {
+                self.served_provider = Some(provider.clone());
+                self.served_model = Some(model.clone());
+            }
             ProviderEvent::TextDelta(_)
             | ProviderEvent::ThinkingDelta(_)
             | ProviderEvent::ThoughtSignature { .. }
@@ -413,6 +433,8 @@ impl UsageAccounting {
     /// Reset to zero.
     pub fn reset(&mut self) {
         self.usage = Usage::default();
+        self.served_provider = None;
+        self.served_model = None;
     }
 }
 

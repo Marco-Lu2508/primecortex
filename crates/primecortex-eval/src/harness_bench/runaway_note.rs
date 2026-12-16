@@ -55,6 +55,8 @@ mod tests {
             tools: Vec::new(),
             finish_reason: finish_reason.into(),
             config_hash: String::new(),
+            served_provider: String::new(),
+            served_model: String::new(),
         }
     }
 

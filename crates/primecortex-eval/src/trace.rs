@@ -120,6 +120,13 @@ pub struct TurnTraceRecord {
     /// upgraded to a fabricated hash.
     #[serde(default)]
     pub config_hash: String,
+    /// Serving provider slug (D7, from `ModelStepFacts`); `""` on
+    /// pre-field records. Pricing uses this pair, not `model`.
+    #[serde(default)]
+    pub served_provider: String,
+    /// Serving model id (D7); `""` likewise.
+    #[serde(default)]
+    pub served_model: String,
 }
 
 impl TurnTraceRecord {
@@ -342,6 +349,8 @@ struct PendingStep {
     finish_reason: String,
     latency_ms: u64,
     config_hash: String,
+    served_provider: String,
+    served_model: String,
     tools: Vec<ToolTraceFact>,
 }
 
@@ -430,6 +439,8 @@ impl TraceRecorder {
                 } else {
                     pending.config_hash
                 },
+                served_provider: pending.served_provider,
+                served_model: pending.served_model,
             });
         }
     }
@@ -467,6 +478,8 @@ impl TurnObserver for TraceRecorder {
             finish_reason: facts.finish_reason.clone(),
             latency_ms: facts.latency_ms,
             config_hash: facts.config_hash.clone(),
+            served_provider: facts.served_provider.clone(),
+            served_model: facts.served_model.clone(),
             tools: Vec::new(),
         });
     }
@@ -515,6 +528,8 @@ mod tests {
             }],
             finish_reason: "tool_calls".to_owned(),
             config_hash: "cfg-hash-sample".to_owned(),
+            served_provider: "fake-provider".to_owned(),
+            served_model: "fake-model".to_owned(),
         }
     }
 
@@ -584,6 +599,8 @@ mod tests {
             latency_ms: 1,
             config_hash: String::new(),
             cache_creation_tokens: None,
+            served_provider: String::new(),
+            served_model: String::new(),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "fs.read".to_owned(),
@@ -612,6 +629,8 @@ mod tests {
             latency_ms: 2,
             config_hash: "turn-cfg-hash".to_owned(),
             cache_creation_tokens: Some(5),
+            served_provider: "exp-fallback".to_owned(),
+            served_model: "exp-model".to_owned(),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "fs.read".to_owned(),
@@ -638,6 +657,8 @@ mod tests {
             latency_ms: 1,
             config_hash: "turn-cfg-hash".to_owned(),
             cache_creation_tokens: None,
+            served_provider: String::new(),
+            served_model: String::new(),
         });
         recorder.on_tool_call_timed(&ToolCallFacts {
             name: "shell.run".to_owned(),
@@ -658,6 +679,10 @@ mod tests {
         // Creation count maps through too (pc28); unreported stays None.
         assert_eq!(records[0].cache_creation_tokens, Some(5));
         assert_eq!(records[0].model_latency_ms, Some(2));
+        // D7: served-by pair lands on the record (attribution sees
+        // the fallback, not the requested label).
+        assert_eq!(records[0].served_provider, "exp-fallback");
+        assert_eq!(records[0].served_model, "exp-model");
         assert_eq!(records[0].tools.len(), 2);
         assert_eq!(records[0].tools[1].name, "fs.write");
         assert!(records[0].tools[1].is_error);
@@ -707,6 +732,8 @@ mod tests {
             latency_ms: 1,
             config_hash: hash.to_owned(),
             cache_creation_tokens: None,
+            served_provider: String::new(),
+            served_model: String::new(),
         };
         // Empty facts hash -> recorder fallback.
         let rec = TraceRecorder::new("s", 0, "m").with_config_hash("fallback-hash");

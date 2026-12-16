@@ -486,9 +486,26 @@ async fn run_one(
     // prices) leaves cost unknown (None) instead of silently
     // pricing the missing side at 0 (Marco billing rule).
     if opts.arm == "live" {
-        let prices = opts
-            .prices
-            .or_else(|| super::guard::model_price_per_1m(&row.model));
+        // D7: price the model that SERVED the steps, not the
+        // requested label. One distinct served model → its table
+        // price (else caller prices); several distinct served
+        // models across steps → no single price pair can price
+        // the aggregate honestly, so cost stays unknown.
+        // No served tags (pre-D7 records) → previous behaviour.
+        let mut served: Vec<&str> = Vec::new();
+        for r in &records {
+            let m = r.served_model.trim();
+            if !m.is_empty() && !served.contains(&m) {
+                served.push(m);
+            }
+        }
+        let prices = match served.as_slice() {
+            [] => opts
+                .prices
+                .or_else(|| super::guard::model_price_per_1m(&row.model)),
+            [one] => super::guard::model_price_per_1m(one).or(opts.prices),
+            _ => None,
+        };
         if let Some((pi, po)) = prices {
             row.cost_usd = live_cost_usd(&records, pi, po);
         }
@@ -593,6 +610,8 @@ mod tests {
             tools: Vec::new(),
             finish_reason: "stop".into(),
             config_hash: String::new(),
+            served_provider: String::new(),
+            served_model: String::new(),
         }
     }
 

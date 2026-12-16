@@ -63,6 +63,8 @@ fn trace(session_id: &str, step: u64, tools: &[&str]) -> TurnTraceRecord {
         tools: tools.iter().map(|n| tool(n)).collect(),
         finish_reason: "tool_calls".to_owned(),
         config_hash: "cfg".to_owned(),
+        served_provider: String::new(),
+        served_model: String::new(),
     }
 }
 

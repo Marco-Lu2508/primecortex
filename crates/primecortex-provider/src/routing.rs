@@ -639,7 +639,13 @@ impl Provider for FallbackProvider {
         let mut hops: Vec<String> = Vec::new();
         for provider in &self.chain {
             match provider.stream(req.clone()).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    return Ok(crate::served::prepend_served_by(
+                        stream,
+                        provider.slug(),
+                        provider.default_model(),
+                    ));
+                }
                 Err(err) => {
                     let transient = crate::retry::is_retryable(&err);
                     hops.push(format!("{}: {err}", provider.slug()));
@@ -763,7 +769,13 @@ impl Provider for CredentialPoolProvider {
         let mut hops: Vec<String> = Vec::new();
         for (idx, provider) in self.chain.iter().enumerate() {
             match provider.stream(req.clone()).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    return Ok(crate::served::prepend_served_by(
+                        stream,
+                        provider.slug(),
+                        provider.default_model(),
+                    ));
+                }
                 Err(err) => {
                     // Position only (key #n) — never the key value.
                     hops.push(format!("key{}: {err}", idx + 1));

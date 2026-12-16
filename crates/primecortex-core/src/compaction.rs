@@ -899,6 +899,7 @@ async fn summarize_with(
             ProviderEvent::ThinkingDelta(_)
             | ProviderEvent::ToolCall(_)
             | ProviderEvent::ThoughtSignature { .. }
+            | ProviderEvent::ServedBy { .. }
             | ProviderEvent::CacheUsage { .. } => {}
         }
     }
