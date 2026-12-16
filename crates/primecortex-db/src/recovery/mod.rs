@@ -139,7 +139,18 @@ fn segment_bad_before(dir: &Path, name: &str, upto: u64) -> bool {
 
 /// Load and replay the database in `dir`, creating it when absent.
 pub fn load(dir: &Path, options: &Options, cleanup_orphans: bool) -> Result<LoadOutcome> {
-    load_inner(dir, options, cleanup_orphans, None, false)
+    load_inner(dir, options, cleanup_orphans, None, false, false)
+}
+
+/// Read-only initial open (E20): like a lock-free reload
+/// (read-only load mode, no cleanup, repair disabled) but the
+/// last segment scans to its logical end. Safe because the caller
+/// holds the shared `LOCK` for the whole load: no writer generation
+/// is in flight (a writer needs the exclusive lock), so a torn
+/// tail is a crashed writer's leftover — replay stops there
+/// without truncating, and every committed frame is included.
+pub(crate) fn load_readonly_open(dir: &Path, options: &Options) -> Result<LoadOutcome> {
+    load_inner(dir, options, false, None, true, true)
 }
 
 /// Like [`load`], but when the manifest's last segment is the
@@ -161,7 +172,7 @@ pub(crate) fn load_bounded(
     head: Option<(usize, u64)>,
     read_only: bool,
 ) -> Result<LoadOutcome> {
-    load_inner(dir, options, cleanup_orphans, head, read_only)
+    load_inner(dir, options, cleanup_orphans, head, read_only, false)
 }
 
 fn load_inner(
@@ -170,6 +181,7 @@ fn load_inner(
     cleanup_orphans: bool,
     head: Option<(usize, u64)>,
     read_only: bool,
+    scan_last_to_end: bool,
 ) -> Result<LoadOutcome> {
     if !read_only {
         std::fs::create_dir_all(dir)?;
@@ -360,7 +372,7 @@ fn load_inner(
         // picks them up once a head is published.
         let upto = head
             .and_then(|(seg, len)| (seg == idx && is_last && len >= from).then_some(len))
-            .or_else(|| (read_only && is_last).then_some(from));
+            .or_else(|| (read_only && is_last && !scan_last_to_end).then_some(from));
         drop_from = replay_scanned(
             &mut state,
             &mut repaired_bytes,

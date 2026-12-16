@@ -12,6 +12,9 @@ impl Db {
     /// Sync the active segment (and directory) to disk. This is the
     /// durability point for `Durability::Normal` handles.
     pub fn flush(&self) -> Result<()> {
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         let _admin = self.shared.lock_admin();
         let _gate = self.shared.lock_gate();
         let _file_lock = ExclusiveLock::acquire(&self.shared.lock_file)?;
@@ -87,6 +90,9 @@ impl Db {
     /// plus maintainer blobs) and record it in the MANIFEST.
     /// Open replays only frames after the snapshot.
     pub fn snapshot(&self) -> Result<()> {
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         crate::compaction::snapshot_db(self)
     }
 
@@ -95,6 +101,9 @@ impl Db {
     /// MANIFEST atomically, then delete the old segments (failed
     /// deletions are retried later via the trash list).
     pub fn compact(&self) -> Result<()> {
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         crate::compaction::compact_db(self)
     }
 }

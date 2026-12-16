@@ -11,6 +11,7 @@ pub mod apply;
 pub mod bulk_apply;
 pub mod catch_up;
 pub mod commit;
+pub mod open_ro;
 pub mod read;
 pub mod read_batch;
 pub mod rotate;
@@ -857,6 +858,11 @@ impl Db {
     /// Recovery runs under the exclusive `LOCK` file lock so a torn tail
     /// is truncated only while no peer writer is mid-append.
     pub fn open(dir: impl AsRef<Path>, options: Options) -> Result<Db> {
+        // E20: read-only opens share the lock and mutate nothing
+        // (see `open_ro`); the directory must already exist.
+        if options.read_only {
+            return Self::open_read_only(dir, options);
+        }
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
         let mut lock_opts = std::fs::OpenOptions::new();

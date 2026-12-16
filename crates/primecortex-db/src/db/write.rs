@@ -97,6 +97,13 @@ impl Db {
     where
         F: FnOnce(&mut Tx<'_>) -> Result<T>,
     {
+        // E20: a read-only handle never enters a writer tenure
+        // (registration paths special-case it in `define`); the
+        // Tx-level guards are the second line for closures built
+        // through other entry points.
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         let shared = &self.shared;
         let (sender, receiver) = mpsc::channel::<std::result::Result<(), String>>();
         // Hard-watermark throttle: bounded sleep before encoding,
@@ -360,7 +367,23 @@ impl Db {
     pub fn define(&self, def: TableDef) -> Result<()> {
         validate_table_name(&def.name)?;
         let name = def.name.clone();
-        self.write(|tx| tx.ensure_table(&name).map(|_| ()))?;
+        if self.shared.options.read_only {
+            // E20: registration on a read-only handle never
+            // creates the table (and must not take the writer
+            // tenure just to resolve an existing one).
+            self.shared.catch_up()?;
+            let exists = {
+                let inner = self.shared.lock_state_read();
+                inner.state.table_id(&name).is_some()
+            };
+            if !exists {
+                return Err(Error::Unsupported(format!(
+                    "read-only handle cannot create table {name}"
+                )));
+            }
+        } else {
+            self.write(|tx| tx.ensure_table(&name).map(|_| ()))?;
+        }
         let shared = &self.shared;
         let mut group = shared.lock_group();
         let mut inner = shared.lock_state_write();
