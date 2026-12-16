@@ -125,7 +125,14 @@ pub fn classify_outcome(
         return LessonOutcomeClass::Ignored;
     }
     match (passed, steps, baseline) {
+        // Followed + failed is harmful on its own (T51: the
+        // efficiency arm below needs a baseline; failure does not).
         (false, _, _) => LessonOutcomeClass::Harmful,
+        // T51 cause 4: "steps > 1.5x baseline" harm requires a
+        // MEANINGFUL baseline (built from >=2 sessions without the
+        // lesson — the caller's `scope_baseline_before` contract,
+        // no fallback). With no baseline a pass is Helpful when
+        // cheap, Neutral otherwise — never Harmful.
         (true, Some(s), Some(b)) if b > 0.0 => {
             if (s as f64) > 1.5 * b {
                 LessonOutcomeClass::Harmful
@@ -135,6 +142,7 @@ pub fn classify_outcome(
                 LessonOutcomeClass::Neutral
             }
         }
+        (true, Some(_), None) => LessonOutcomeClass::Neutral,
         (true, _, _) => LessonOutcomeClass::Neutral,
     }
 }

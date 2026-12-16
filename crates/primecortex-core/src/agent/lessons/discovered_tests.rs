@@ -233,12 +233,17 @@ fn guard_strips_answer_values_paths_and_ports() {
     assert!(!guarded.contains("8912"), "port stripped: {guarded}");
     assert!(!guarded.contains("127.0.0.1"), "host stripped: {guarded}");
     assert!(!guarded.contains("/tmp/"), "abs path stripped: {guarded}");
-    // T44: answer values inside prose prose tokens (the price
-    // `4213`, the name, the code) render the named role, never a
-    // bare `<value>` — a `<value>` in stored text is refused.
+    // T51: only TYPED parameters slot (the price -> year slot);
+    // ordinary words (the customer name) drop, codes drop with
+    // their frame kept — and NO untyped `<value from the task>`
+    // may survive into stored text at all.
     assert!(
-        guarded.contains("<n from the task>") || guarded.contains("<value from the task>"),
-        "answer values become named slots: {guarded}"
+        guarded.contains("<year from the task>"),
+        "price becomes the typed year slot: {guarded}"
+    );
+    assert!(
+        !guarded.contains("<value from the task>"),
+        "untyped slot must never be stored (T51): {guarded}"
     );
     assert!(
         !guarded.contains("<value>"),

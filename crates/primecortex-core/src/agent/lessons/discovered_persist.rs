@@ -189,18 +189,18 @@ pub(crate) async fn write_discovered_lessons(
                         recorded_at: now,
                     });
                 }
-                if !lesson.injectable {
-                    let _ = guard.ledger_reject(
-                        &lesson.text,
-                        &scope_glob,
-                        primecortex_memory::REJECT_CANDIDATE,
-                        "no contrast evidence (in-turn recovery / costly shortcut / recurrence)",
-                    );
-                }
+                // T51 cause 1: a candidate is NOT a rejection —
+                // no ledger row. Re-proposals merge by recurrence
+                // in the store (see `upsert_lesson` candidate arm)
+                // and promote when a second session arrives.
                 written += 1;
             }
             Ok(_) => {} // ledger-empty id: dropped silently above
-            Err(_) => {}
+            Err(e) => {
+                if std::env::var("PC_GUARD_PROBE").is_ok() {
+                    eprintln!("PERSIST_UPSERT_ERR: {e} :: text={:?}", lesson.text);
+                }
+            }
         }
     }
     written

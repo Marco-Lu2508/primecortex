@@ -242,3 +242,50 @@ pub fn enforce_write_gates(
     }
     Ok(None)
 }
+
+/// Merge a candidate re-proposal into its existing row (T51
+/// cause 1): when the stored row is a candidate and the new
+/// proposal comes from a DIFFERENT session, union the contrast
+/// kinds, add recurrence, and promote to injectable — all in
+/// one transaction, keeping the original row id/counters.
+/// Same-session re-proposals and rows already injectable are
+/// plain dedupe hits (id returned unchanged).
+pub fn merge_candidate_recurrence(
+    store: &MemoryStore,
+    existing_id: &str,
+    incoming: &Lesson,
+    scope_glob: &str,
+) -> Result<String> {
+    let prior = store.get_lesson(existing_id)?.ok_or_else(|| {
+        primecortex_types::PrimeCortexError::NotFound(format!("lesson not found: {existing_id}"))
+    })?;
+    if prior.injectable || prior.provenance.source_session == incoming.provenance.source_session {
+        return Ok(existing_id.to_owned());
+    }
+    write_tx(store.db_handle(), |tx| {
+        let key = crate::store::api::entry_key(existing_id);
+        let Some(bytes) = tx.get(crate::store::api::T_LESSONS, &key).map_err(db_err)? else {
+            return Ok(existing_id.to_owned());
+        };
+        let mut row: Lesson = serde_json::from_slice(&bytes).map_err(|e| {
+            primecortex_types::PrimeCortexError::Storage(format!("lesson decode: {e}"))
+        })?;
+        row.structure
+            .contrast
+            .extend(incoming.structure.contrast.iter().cloned());
+        row.structure.add_contrast(CONTRAST_RECURRENCE_REF);
+        if row.structure.evidence.is_none() {
+            row.structure.evidence = incoming.structure.evidence.clone();
+        }
+        row.injectable = true;
+        row.scope_glob = scope_glob.to_owned();
+        tx.put_json(crate::store::api::T_LESSONS, &key, &row)
+            .map_err(db_err)?;
+        Ok(existing_id.to_owned())
+    })
+}
+
+/// Recurrence contrast kind constant (mirrors
+/// `lesson_structure::CONTRAST_RECURRENCE` without an import cycle
+/// through the public re-export layer).
+pub const CONTRAST_RECURRENCE_REF: &str = "recurrence";

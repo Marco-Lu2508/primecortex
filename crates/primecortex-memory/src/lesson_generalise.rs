@@ -3,6 +3,7 @@
 //! become named slots, path segments collapse across writers,
 //! and the recurrence scan the contrast gate consults.
 
+use crate::lesson_slots::is_task_parameter;
 use crate::lessons::Lesson;
 use crate::rank::normalize_text;
 use primecortex_types::Result;
@@ -30,27 +31,6 @@ pub fn role_slot(token: &str, flag_hint: Option<&str>) -> String {
         return "<n from the task>".to_owned();
     }
     "<value from the task>".to_owned()
-}
-
-/// Whether `core` (punctuation-stripped) is a task parameter:
-/// a digit run, or a token embedded (word-boundary-ish) in
-/// `task_prompt`. Deliberately conservative — a token that is
-/// merely common English is never a parameter.
-fn is_task_parameter(token: &str, task_prompt: &str, path_like: bool) -> bool {
-    let core = token.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | ')' | ',' | ';'));
-    if core.len() >= 2 && core.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
-    }
-    if task_prompt.contains(core) {
-        return true;
-    }
-    // Path segment carrying a digit run (shop-2019.html): only
-    // inside path/URL/command tokens — bare words never qualify.
-    path_like
-        && core.len() > 4
-        && core
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|seg| seg.len() >= 2 && seg.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether a whitespace token is a path/URL/command token worth
