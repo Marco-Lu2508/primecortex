@@ -344,7 +344,7 @@ impl Agent {
             let mut stream_attempt: u32 = 0;
             let (
                 turn_text,
-                calls,
+                mut calls,
                 thought_signatures,
                 finish_reason,
                 saw_done,
@@ -1138,6 +1138,11 @@ impl Agent {
             // Phase 1: serial gate evaluation in batch order.
             let mut prepared: Vec<Prepared> = Vec::with_capacity(calls.len());
             let mut tentative_provenance = provenance;
+            // LEARN-9: `memory.add` calls that must be quarantined
+            // (durable kinds after untrusted content, judged against
+            // the tentative provenance at their batch position).
+            // Marked on `calls` after Phase 1, before Phase 2 runs.
+            let mut quarantine_calls: Vec<usize> = Vec::new();
             for (call_idx, call) in calls.iter().enumerate() {
                 // State-retrieval query input: paths this turn's tool
                 // arguments have touched so far (on-error point (b)
@@ -1385,6 +1390,17 @@ impl Agent {
                         crate::guardrails::TrifectaAction::Confirm => {}
                     }
                 }
+                // LEARN-9 quarantine marking (applied after Phase 1):
+                // a preference/lesson/playbook `memory.add` in a turn
+                // that has ingested untrusted content is stored
+                // flagged and inert, never injected until confirmed.
+                if crate::memory_quarantine::memory_add_needs_quarantine(
+                    &call.name,
+                    &call.arguments,
+                    &tentative_provenance,
+                ) {
+                    quarantine_calls.push(call_idx);
+                }
                 // Tentative provenance note for LATER calls of this
                 // batch (name+args only — see Phase-1 note above).
                 if decision != GuardrailDecision::Deny {
@@ -1472,6 +1488,12 @@ impl Agent {
                         });
                     }
                 }
+            }
+
+            // LEARN-9: apply quarantine marks collected in Phase 1
+            // before any Phase-2 dispatch runs the marked calls.
+            for idx in &quarantine_calls {
+                crate::memory_quarantine::mark_call_quarantined(&mut calls[*idx]);
             }
 
             // Phase 2: execute in ORIGINAL batch order. Parallel runs

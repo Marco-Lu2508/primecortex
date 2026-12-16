@@ -14,6 +14,7 @@ pub mod guardrails;
 pub mod harness;
 pub mod hooks;
 mod memory_lesson;
+pub mod memory_quarantine;
 pub mod paging;
 pub mod profile;
 pub mod redact;

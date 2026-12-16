@@ -53,6 +53,7 @@ pub fn register_core_agent_tools(registry: &mut ToolRegistry, deps: &CoreToolDep
         registry.register(Arc::new(MemoryForgetTool {
             store: Arc::clone(mem),
         }));
+        crate::memory_quarantine::register_memory_confirm_tool(registry, mem);
         registry.register(Arc::new(MemoryLinkTool {
             store: Arc::clone(mem),
         }));
@@ -184,7 +185,10 @@ impl Tool for MemoryAddTool {
                  cross-session memory (automatically deduplicated). With kind=lesson the text \
                  is also stored as an injectable lesson (set `trigger`; default scope is the \
                  current workspace structure): save a reusable procedure here after discovering \
-                 a non-obvious tool flag or navigation path. Never store secrets or keys."
+                 a non-obvious tool flag or navigation path. Never store secrets or keys. \
+                 A preference/lesson/playbook write in a turn that ingested untrusted \
+                 content is stored quarantined (flagged, never injected) until a human \
+                 confirms it via memory.confirm."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -259,12 +263,30 @@ impl Tool for MemoryAddTool {
 
         let mut entry = MemoryEntry::new(kind, text.to_owned());
         entry.tags = tags;
+        // LEARN-9 quarantine (dispatcher-marked after untrusted
+        // content): store flagged and inert — no lesson record for
+        // lessons until a human confirms via `memory.confirm`.
+        let quarantine = crate::memory_quarantine::quarantine_requested(&arguments);
+        if quarantine {
+            if kind == MemoryKind::Lesson
+                && crate::agent::guard_discovered_text(text, "", &ctx.cwd).is_none()
+            {
+                return Err(PrimeCortexError::InvalidInput(
+                    "memory.add lesson refused: text carries a secret or is empty after \
+                     sanitizing paths/ports"
+                        .into(),
+                ));
+            }
+            entry
+                .tags
+                .extend(crate::memory_quarantine::quarantine_tags(kind, &arguments));
+        }
         let guard = self
             .store
             .lock()
             .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
         let mut lesson_id: Option<String> = None;
-        if kind == MemoryKind::Lesson {
+        if kind == MemoryKind::Lesson && !quarantine {
             lesson_id = Some(crate::memory_lesson::write_lesson_record(
                 &guard, ctx, &arguments, text,
             )?);
@@ -274,6 +296,9 @@ impl Tool for MemoryAddTool {
             "id": id.to_string(),
             "stored": true,
         });
+        if quarantine {
+            out["quarantined"] = serde_json::Value::Bool(true);
+        }
         if let Some(lesson_id) = lesson_id {
             out["lesson_id"] = serde_json::Value::String(lesson_id);
         }
@@ -291,7 +316,7 @@ impl Tool for MemoryForgetTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "memory.forget".to_owned(),
-            description: "Delete a stale or wrong memory entry by its `id`.".to_owned(),
+            description: "Delete a stale or wrong memory entry by its `id`. Requires approval (human-confirmed deletion of durable entries).".to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -300,7 +325,7 @@ impl Tool for MemoryForgetTool {
                 "required": ["id"],
                 "additionalProperties": false
             }),
-            requires_approval: false,
+            requires_approval: true,
             mutates: true,
         }
     }
