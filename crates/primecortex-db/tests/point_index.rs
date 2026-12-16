@@ -165,3 +165,55 @@ fn point_index_mirrors_model_across_assembly_paths() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Regression (T1I bulk gate): a maintainer registered by name
+/// BEFORE the table exists must still be notified for every put
+/// of a >=250k ascending first-frame bulk write (the frame that
+/// creates the table). The collect fast-path gate reads the
+/// registration op's name in the frame lead; if it ever took the
+/// collect path here, `on_put` would see zero calls.
+#[test]
+fn bulk_gate_respects_pre_registered_maintainer() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64 as Counter;
+
+    use primecortex_db::Maintainer;
+
+    struct Counting {
+        puts: Arc<Counter>,
+    }
+    impl Maintainer for Counting {
+        fn on_put(&self, _table: &str, _key: &[u8], _old: Option<&[u8]>, _new: &[u8]) {
+            self.puts.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_delete(&self, _table: &str, _key: &[u8], _old: &[u8]) {}
+        fn rebuild(
+            &self,
+            _table: &str,
+            _iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>,
+        ) {
+        }
+    }
+
+    let dir: &Path = &temp_dir("bulk-gate");
+    let db = Db::open(dir, Options::default().durability(Durability::Normal)).unwrap();
+    let counter = Arc::new(Counter::new(0));
+    db.add_maintainer(
+        "bulk",
+        Arc::new(Counting {
+            puts: Arc::clone(&counter),
+        }),
+    )
+    .unwrap();
+    let n = 250_000u64;
+    db.write(|tx| {
+        for i in 0..n {
+            tx.put("bulk", format!("k{i:08}").as_bytes(), b"0123456789")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(counter.load(Ordering::Relaxed), n);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
