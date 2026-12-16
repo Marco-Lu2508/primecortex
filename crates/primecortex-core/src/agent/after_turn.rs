@@ -125,7 +125,15 @@ impl Agent {
         let mut stale: Vec<primecortex_memory::Lesson> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for path in paths {
-            let Ok(ranked) = guard.lessons_for_scope(path) else {
+            // T32: a fingerprint probe queries ONLY fingerprint-
+            // scoped lessons (never globals), so turn-start fp
+            // injection cannot change path/global lesson behaviour.
+            let ranked = if primecortex_memory::is_structure_scope(path) {
+                guard.lessons_for_fingerprint(path)
+            } else {
+                guard.lessons_for_scope(path)
+            };
+            let Ok(ranked) = ranked else {
                 continue;
             };
             for lesson in ranked {
@@ -152,6 +160,10 @@ impl Agent {
                 }
                 if lesson.probation
                     && !lesson.force
+                    // T32: structure-scoped lessons are exempt from
+                    // the probation coin-flip (exact match is the
+                    // gate; attribution still applies).
+                    && !primecortex_memory::is_structure_scope(&lesson.scope_glob)
                     && !lesson_probation_admitted(session_id, &lesson.id)
                 {
                     shadow.push(lesson);
@@ -251,6 +263,7 @@ impl Agent {
             }
             if lesson.probation
                 && !lesson.force
+                && !primecortex_memory::is_structure_scope(&lesson.scope_glob)
                 && !lesson_probation_admitted(session_id, &lesson.id)
             {
                 shadow.push(lesson);
@@ -337,6 +350,7 @@ impl Agent {
         active_playbook_ids: &[String],
         rendered_lessons: &[RenderedLesson],
         lesson_call_log: &[String],
+        structure: &crate::agent::lessons::discovered::TurnStructure,
     ) {
         if signal.cancelled {
             return;
@@ -366,6 +380,7 @@ impl Agent {
         let lesson_call_log = lesson_call_log.to_vec();
         let lesson_store_mode = self.cfg.lesson_store_mode;
         let costly_success_p50_override = self.cfg.costly_success_p50_override;
+        let structure = structure.clone();
         // pc27: tool-definition `mutates` bits for the miner's
         // changing-call classification (built once per turn here,
         // moved into the learning pass; definitions are static
@@ -397,6 +412,7 @@ impl Agent {
                     lesson_store_mode,
                     costly_success_p50_override,
                     tool_defs_mutates,
+                    structure,
                 );
                 if std::panic::AssertUnwindSafe(fut)
                     .catch_unwind()
@@ -429,6 +445,7 @@ impl Agent {
             lesson_store_mode,
             costly_success_p50_override,
             tool_defs_mutates,
+            structure,
         )
         .await;
     }

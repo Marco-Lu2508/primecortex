@@ -408,6 +408,11 @@ pub struct LessonProvenance {
     /// deserializing as `false`.
     #[serde(default)]
     pub sub_trajectory: bool,
+    /// True iff the model saved this lesson via `memory.add`
+    /// (T32): admitted by the store through this flag instead of
+    /// verified evidence. Serde-default `false` for old rows.
+    #[serde(default)]
+    pub agent_reported: bool,
 }
 
 impl LessonProvenance {
@@ -424,6 +429,7 @@ impl LessonProvenance {
             created_at,
             verified_outcome: true,
             sub_trajectory: false,
+            agent_reported: false,
         }
     }
 
@@ -444,6 +450,7 @@ impl LessonProvenance {
             created_at,
             verified_outcome: false,
             sub_trajectory: true,
+            agent_reported: false,
         }
     }
 }
@@ -610,7 +617,7 @@ fn generate_lesson_id(text: &str) -> String {
 }
 
 /// All stored lessons (id order), after the freshness check.
-fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
+pub(crate) fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
     let rows = store
         .db_handle()
         .scan_prefix(T_LESSONS, b"")
@@ -688,6 +695,12 @@ fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
 /// exact same scope semantics the store retrieves with.
 #[must_use]
 pub fn scope_matches(scope_glob: &str, path: &str) -> bool {
+    // T32 structure fingerprints/subjects: an `fpws:`/`fpweb:` or
+    // `subj:` pattern (or probe) matches only via the structure
+    // predicate — never as a filename/segment glob.
+    if crate::subject::is_structure_scope(scope_glob) || crate::subject::is_structure_scope(path) {
+        return crate::subject::structure_scope_matches(scope_glob, path);
+    }
     let pattern = normalize_path(scope_glob);
     if pattern.is_empty() {
         return true;
@@ -770,7 +783,10 @@ impl MemoryStore {
     /// normalization stores as `None`). Zero timestamps default to the
     /// provenance instant / now. The whole write is one transaction.
     pub fn upsert_lesson(&self, lesson: &Lesson) -> Result<String> {
-        if !lesson.provenance.verified_outcome && !lesson.provenance.sub_trajectory {
+        if !lesson.provenance.verified_outcome
+            && !lesson.provenance.sub_trajectory
+            && !lesson.provenance.agent_reported
+        {
             return Err(PrimeCortexError::InvalidInput(format!(
                 "lesson refused: provenance is not verified_outcome \
                  (trace_ref={:?}, source_session={:?}); \
@@ -799,6 +815,12 @@ impl MemoryStore {
                     verdict.reason
                 )));
             }
+        }
+        if lesson.id.trim().is_empty()
+            && let Some(existing_id) =
+                crate::lessons_scope::new_lesson_antijunk(self, &lesson.text, &scope_glob)?
+        {
+            return Ok(existing_id);
         }
         let id = if lesson.id.trim().is_empty() {
             generate_lesson_id(&lesson.text)
@@ -1075,7 +1097,7 @@ impl MemoryStore {
             current.harmful += i64::from(followed && outcome == InjectionOutcome::Failed);
             if followed
                 && outcome == InjectionOutcome::Failed
-                && current.provenance.verified_outcome
+                && (current.provenance.verified_outcome || current.provenance.agent_reported)
             {
                 current.quarantined = true;
             }

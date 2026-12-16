@@ -52,6 +52,8 @@ pub(super) struct TurnSetup {
     /// the loop refreshes this only when the deferred-activation
     /// fingerprint changes mid-turn (`tool_search` activations).
     pub(super) tool_defs: Arc<Vec<primecortex_types::ToolDefinition>>,
+    /// Turn-start structure identity (T32 probes + writer scope).
+    pub(super) structure: crate::agent::lessons::discovered::TurnStructure,
 }
 
 impl Agent {
@@ -703,6 +705,22 @@ impl Agent {
                 &mut injection_plan,
             );
         }
+        // T32 structure point (turn start): fingerprint/subject
+        // lessons ride the first request (see TurnStructure::probes).
+        let structure =
+            crate::agent::lessons::discovered::TurnStructure::at_turn_start(&ctx.cwd, &user_text);
+        let fp_probes = structure.probes(&ctx.cwd);
+        if !fp_probes.is_empty() {
+            self.inject_lessons_for_scope(
+                &ctx.session_id,
+                &fp_probes,
+                &[primecortex_memory::LessonTrigger::TaskStart],
+                &ctx.cwd,
+                &mut lesson_state,
+                &mut dynamic_context,
+                &mut injection_plan,
+            );
+        }
         self.session_start_once(&ctx.session_id).await;
         let turn_start_dynamic_len = dynamic_context.len();
         let sent_annex_offset = turn_start_dynamic_len;
@@ -864,6 +882,7 @@ impl Agent {
             last_provider_touch,
             turn_config_hash,
             tool_defs,
+            structure,
         }
     }
 }

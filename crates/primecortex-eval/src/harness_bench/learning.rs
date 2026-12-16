@@ -13,8 +13,10 @@
 //!   ablation — same tasks, no carry-over).
 //!
 //! Rows are relabelled `arm=persist|fresh` and their notes stamp
-//! `family=…; instance=…; lessons+<n>` (global-scope lesson-count
-//! delta in that data dir's memory store during the instance).
+//! `family=…; instance=…; lessons+<n>; reflections+<n>; playbook+<n>`
+//! (all-scope store-count deltas during the instance — T32 honest
+//! counter; earlier waves reported `lessons+0` unconditionally,
+//! see `docs/BENCHMARKS.md`).
 //! [`render_learning_summary`] reports, per family and arm,
 //! instance 1 vs instances 2..N means for steps/tokens/pass; the
 //! learning effect is the persist arm's step/token reduction on
@@ -23,11 +25,11 @@
 //! the plumbing, the live track exercises real post-turn learning.
 
 use super::bank::{HarnessBank, HarnessTask};
+use super::learning_count::store_counts;
 use super::runner::{RunBankOpts, run_bank};
 use super::schema::BenchRow;
 use primecortex_provider::Provider;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -74,21 +76,6 @@ pub fn learning_families(bank: &HarnessBank) -> Vec<String> {
     families
 }
 
-/// Global-scope lesson count in `<data_dir>/memory.db` (0 when the
-/// store does not exist yet or cannot be opened). Scoped lessons
-/// are counted by snapshot-hash change in the row-note delta only
-/// via this global count — see module docs.
-fn global_lesson_count(data_dir: &Path) -> i64 {
-    let db = data_dir.join("memory.db");
-    if !db.exists() {
-        return 0;
-    }
-    match primecortex_memory::MemoryStore::open(&db) {
-        Ok(store) => store.lessons_for_scope("").map_or(0, |v| v.len() as i64),
-        Err(_) => 0,
-    }
-}
-
 /// Run the learning track: every family × both arms, instances in
 /// order. Non-family tasks are skipped (the normal `run_bank`
 /// path covers them). Scratch data dirs are removed afterwards;
@@ -120,7 +107,7 @@ pub async fn run_bank_learning(
                         .join("fresh")
                         .join(format!("instance-{}", task.instance)),
                 };
-                let before = global_lesson_count(&data_dir);
+                let before = store_counts(&data_dir);
                 let single = HarnessBank {
                     version: bank.version,
                     name: bank.name.clone(),
@@ -133,13 +120,16 @@ pub async fn run_bank_learning(
                 one_opts.runs = opts.runs.max(1);
                 one_opts.data_dir = Some(data_dir.clone());
                 let mut produced = run_bank(&single, Arc::clone(&provider), &one_opts).await;
-                let after = global_lesson_count(&data_dir);
-                let delta = after - before;
+                let after = store_counts(&data_dir);
+                let delta = after.lessons - before.lessons;
+                let reflections_delta = after.reflections - before.reflections;
+                let playbook_delta = after.playbook - before.playbook;
                 for row in &mut produced {
                     let mode = row.arm.clone();
                     row.arm = arm.as_str().to_owned();
                     let stamp = format!(
-                        "family={family}; instance={}; arm_mode={mode}; lessons+{delta}; runs={}",
+                        "family={family}; instance={}; arm_mode={mode}; lessons+{delta}; \
+                         reflections+{reflections_delta}; playbook+{playbook_delta}; runs={}",
                         task.instance, one_opts.runs
                     );
                     row.note = Some(match &row.note {

@@ -1,0 +1,211 @@
+//! Anti-junk guards for discovered-procedure lessons (T32):
+//! a draft lesson (template or reflector-drafted) is sanitized
+//! before it may enter the lesson store.
+//!
+//! Rules, in order:
+//! 1. **Secrets refuse the lesson outright** — credential-shaped
+//!    markers (`password`, `api_key`, `secret`, `authorization:`,
+//!    `bearer `, private-key headers) or a long mixed
+//!    alphanumeric token (≥32 chars, letters + digits, no path
+//!    separators) anywhere in the draft → `None`.
+//! 2. **Absolute paths are reduced to the file name** and the
+//!    turn's cwd prefix is stripped, so temp-dir roots never
+//!    survive.
+//! 3. **URLs collapse to their path pattern** (scheme, host and
+//!    port excluded, per-instance id segments → `{n}`) and bare
+//!    `host:port` tokens lose the port.
+//! 4. **Task answer values are stripped**: numbers, prices,
+//!    quoted strings, code-like tokens and mid-sentence
+//!    capitalized names taken from the turn's final answer are
+//!    replaced by `<value>` wherever the draft contains them as
+//!    whole tokens.
+//!
+//! The deterministic templates in `discovered.rs` are built from
+//! sanitized shapes (program/flag/tool names only), so the guard
+//! is a belt-and-suspenders pass there; for reflector drafts it
+//! is the enforcement point.
+
+/// Hard cap applied by the guard (chars).
+pub(crate) const GUARD_MAX_CHARS: usize = 600;
+
+const SECRET_MARKERS: &[&str] = &[
+    "password",
+    "passwd",
+    "api_key",
+    "api-key",
+    "apikey",
+    "client_secret",
+    "private key",
+    "authorization:",
+    "bearer ",
+    "begin rsa",
+    "begin openssh",
+    "begin ec ",
+];
+
+fn token_core(token: &str) -> (&str, &str, &str) {
+    let lead_len = token.len()
+        - token
+            .trim_start_matches(['"', '\'', '`', '(', '[', '<'])
+            .len();
+    let (lead, rest) = token.split_at(lead_len);
+    let trail_len = rest.len()
+        - rest
+            .trim_end_matches(['"', '\'', '`', ')', ']', '>', '.', ',', ';', ':'])
+            .len();
+    let (core, trail) = rest.split_at(rest.len() - trail_len);
+    (lead, core, trail)
+}
+
+/// Whether `text` carries a secret-shaped marker or token.
+#[must_use]
+pub(crate) fn contains_secret_like(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if SECRET_MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    if lower.contains("sk-") && lower.split_whitespace().any(|t| t.len() >= 20) {
+        return true;
+    }
+    for token in text.split_whitespace() {
+        let (_, core, _) = token_core(token);
+        if core.len() >= 32
+            && !core.contains('/')
+            && core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '='))
+            && core.chars().any(|c| c.is_ascii_alphabetic())
+            && core.chars().any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Answer values of the final answer that must never appear in a
+/// stored lesson: numbers/prices (≥2 chars), quoted strings,
+/// code-like tokens (letters + digits, ≥6 chars) and capitalized
+/// mid-sentence names.
+fn answer_values(final_answer: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |v: &str, out: &mut Vec<String>| {
+        let v = v.trim();
+        if !v.is_empty() && !out.iter().any(|x| x == v) {
+            out.push(v.to_owned());
+        }
+    };
+    // Numbers and prices: digit runs with internal `.`/`,`/`%`.
+    let bytes: Vec<char> = final_answer.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() || bytes[i] == '$' || bytes[i] == '€' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || matches!(bytes[i], '.' | ',' | '%'))
+            {
+                i += 1;
+            }
+            let raw: String = bytes[start..i].iter().collect();
+            let cleaned = raw.trim_matches(|c| matches!(c, '.' | ',' | '%'));
+            if cleaned.chars().filter(|c| c.is_ascii_digit()).count() >= 2 {
+                push(cleaned, &mut out);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // Quoted strings.
+    let mut rest = final_answer;
+    while let Some(open) = rest.find('"') {
+        let after = &rest[open + 1..];
+        match after.find('"') {
+            Some(close) if (3..=40).contains(&close) => {
+                push(&after[..close], &mut out);
+                rest = &after[close + 1..];
+            }
+            _ => break,
+        }
+    }
+    // Code-like tokens and mid-sentence capitalized names.
+    let mut prev_ends_sentence = true;
+    for token in final_answer.split_whitespace() {
+        let (_, core, _) = token_core(token);
+        if core.len() >= 6
+            && core
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && core.chars().any(|c| c.is_ascii_alphabetic())
+            && core.chars().any(|c| c.is_ascii_digit())
+        {
+            push(core, &mut out);
+        }
+        let mut chars = core.chars();
+        if let Some(first) = chars.next()
+            && first.is_uppercase()
+            && chars.next().is_some_and(|c| c.is_lowercase())
+            && core.len() >= 4
+            && core.chars().all(|c| c.is_alphabetic())
+            && !prev_ends_sentence
+        {
+            push(core, &mut out);
+        }
+        prev_ends_sentence = token.ends_with('.') || token.ends_with('!') || token.ends_with('?');
+    }
+    out.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    out
+}
+
+fn sanitize_token(token: &str) -> String {
+    let (lead, core, trail) = token_core(token);
+    if core.is_empty() {
+        return token.to_owned();
+    }
+    let sanitized = if core.contains("://") {
+        primecortex_memory::url_path_pattern(core)
+    } else if core.starts_with('/') {
+        core.rsplit('/').next().unwrap_or(core).to_owned()
+    } else if let Some((host, port)) = core.rsplit_once(':')
+        && host.contains('.')
+        && (2..=5).contains(&port.len())
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        host.to_owned()
+    } else {
+        core.to_owned()
+    };
+    format!("{lead}{sanitized}{trail}")
+}
+
+/// Sanitize one draft lesson (see module docs). Returns `None`
+/// when the draft carries a secret or nothing usable remains.
+#[must_use]
+pub(crate) fn guard_discovered_text(text: &str, final_answer: &str, cwd: &str) -> Option<String> {
+    if contains_secret_like(text) {
+        return None;
+    }
+    let stripped_cwd = if cwd.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(&format!("{cwd}/"), "").replace(cwd, ".")
+    };
+    let values = answer_values(final_answer);
+    let mut tokens: Vec<String> = Vec::new();
+    for token in stripped_cwd.split_whitespace() {
+        let sanitized = sanitize_token(token);
+        let (lead, core, trail) = token_core(&sanitized);
+        if !core.is_empty() && values.iter().any(|v| v == core) {
+            tokens.push(format!("{lead}<value>{trail}"));
+        } else {
+            tokens.push(sanitized);
+        }
+    }
+    let joined: String = tokens.join(" ");
+    let capped: String = joined.chars().take(GUARD_MAX_CHARS).collect();
+    let capped = capped.trim().to_owned();
+    if capped.is_empty() || contains_secret_like(&capped) {
+        return None;
+    }
+    Some(capped)
+}

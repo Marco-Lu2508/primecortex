@@ -181,13 +181,18 @@ impl Tool for MemoryAddTool {
         ToolDefinition {
             name: "memory.add".to_owned(),
             description: "Persist a durable fact, user preference, procedure, or lesson into \
-                 cross-session memory (automatically deduplicated). Never store secrets or keys."
+                 cross-session memory (automatically deduplicated). With kind=lesson the text \
+                 is also stored as an injectable lesson (set `trigger`; default scope is the \
+                 current workspace structure): save a reusable procedure here after discovering \
+                 a non-obvious tool flag or navigation path. Never store secrets or keys."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "text": {"type": "string", "description": "Concise, self-contained memory text."},
+                    "text": {"type": "string", "description": "Concise, self-contained memory text. For kind=lesson, write the reusable procedure as \"When <trigger condition>, <action>\"."},
                     "kind": {"type": "string", "enum": ["fact", "preference", "lesson", "procedure"], "description": "Memory kind (default: fact)."},
+                    "trigger": {"type": "string", "enum": ["task_start", "first_touch", "on_failure"], "description": "Lesson retrieval trigger (kind=lesson only; default task_start)."},
+                    "scope_glob": {"type": "string", "description": "Optional lesson scope glob (kind=lesson only; default: current workspace structure fingerprint)."},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional tags."}
                 },
                 "required": ["text"],
@@ -198,7 +203,7 @@ impl Tool for MemoryAddTool {
         }
     }
 
-    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let text = arguments
             .get("text")
             .and_then(|v| v.as_str())
@@ -258,11 +263,21 @@ impl Tool for MemoryAddTool {
             .store
             .lock()
             .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
+        let mut lesson_id: Option<String> = None;
+        if kind == MemoryKind::Lesson {
+            lesson_id = Some(crate::memory_lesson::write_lesson_record(
+                &guard, ctx, &arguments, text,
+            )?);
+        }
         let id = guard.upsert(&entry)?;
-        Ok(ToolOutput::ok(serde_json::json!({
+        let mut out = serde_json::json!({
             "id": id.to_string(),
             "stored": true,
-        })))
+        });
+        if let Some(lesson_id) = lesson_id {
+            out["lesson_id"] = serde_json::Value::String(lesson_id);
+        }
+        Ok(ToolOutput::ok(out))
     }
 }
 

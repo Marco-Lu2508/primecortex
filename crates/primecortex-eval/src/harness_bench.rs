@@ -16,6 +16,7 @@ pub mod bank_check;
 pub mod bank_validate;
 pub mod guard;
 pub mod learning;
+pub(crate) mod learning_count;
 pub mod routes;
 pub mod runaway_note;
 pub mod runner;

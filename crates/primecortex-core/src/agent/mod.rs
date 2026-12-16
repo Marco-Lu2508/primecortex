@@ -251,6 +251,7 @@ pub use guards::{
     tool_search_budget_abort_text, tool_search_budget_text,
 };
 use learning::*;
+pub(crate) use lessons::discovered_guard::guard_discovered_text;
 pub use lessons::holdout::{
     DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT, apply_holdout_assignment, assign_holdout_arm,
     parse_holdout_pct,

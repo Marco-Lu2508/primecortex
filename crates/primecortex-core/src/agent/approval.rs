@@ -441,7 +441,7 @@ impl Agent {
         // redacted regardless (fail-closed default in the notifier).
         // CORE-5: the hook runs on a blocking thread raced with the
         // turn cancel token, never on a runtime worker.
-        let final_content = if run_post {
+        let mut final_content = if run_post {
             let final_content = self
                 .hooks
                 .post_tool_use_blocking(call.clone(), content.clone(), is_error, cancel)
@@ -478,6 +478,20 @@ impl Agent {
         } else {
             content
         };
+        // T32 observation-time web lessons: the first successful
+        // browser.open/browser.run result knows the page title and
+        // path, so matching lessons append to this result once per
+        // turn per page structure (see after_turn).
+        if executed && !is_error {
+            self.inject_web_lessons_for_browser_result(
+                &call.name,
+                &call.arguments,
+                &mut final_content,
+                lesson_state,
+                injection_plan,
+                lesson_call_log.len(),
+            );
+        }
         history.push(Message {
             role: Role::Tool,
             content: vec![ContentPart::ToolResult {
