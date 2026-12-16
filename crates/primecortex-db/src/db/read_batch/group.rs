@@ -2,8 +2,8 @@
 //! one read and CRC verification per distinct frame per batch.
 
 use std::collections::HashSet;
-use std::hash::BuildHasherDefault;
 use std::fs::File;
+use std::hash::BuildHasherDefault;
 
 use super::super::FastHasher;
 

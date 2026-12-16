@@ -7,14 +7,14 @@
 //! times and measurably regressed inline scans).
 
 use std::collections::{HashMap, HashSet};
-use std::hash::BuildHasherDefault;
 use std::fs::File;
+use std::hash::BuildHasherDefault;
 
 mod group;
 use group::BatchGroup;
 
-use super::FastHasher;
 use super::DbShared;
+use super::FastHasher;
 use crate::error::{Error, Result};
 use crate::state::{State, ValueRef};
 

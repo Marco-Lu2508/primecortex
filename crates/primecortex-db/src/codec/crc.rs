@@ -59,17 +59,17 @@ fn hw_crc_available() -> bool {
 /// (Castagnoli, reflected), matching the table implementation.
 #[cfg(target_arch = "x86_64")]
 fn update_hw(crc: &mut u32, data: &[u8]) {
-    use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
     let mut state = u64::from(*crc);
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap_or_default());
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         // SAFETY: `update` only reaches here after
         // `hw_crc_available()` detected SSE4.2 at runtime; the
         // intrinsics used are exactly the SSE4.2 CRC32 pair.
         state = unsafe { _mm_crc32_u64(state, word) };
     }
-    for &byte in chunks.remainder() {
+    for &byte in remainder {
         // SAFETY: same runtime SSE4.2 detection as above.
         state = u64::from(unsafe { _mm_crc32_u8(state as u32, byte) });
     }

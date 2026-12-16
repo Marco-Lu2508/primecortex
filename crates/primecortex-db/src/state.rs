@@ -553,14 +553,8 @@ impl State {
             .map(|(op, loc)| {
                 live += loc.record_len;
                 let value = op.value.unwrap_or_default();
-                let value_ref = Self::make_ref_owned(
-                    value,
-                    &loc,
-                    seg_idx,
-                    frame_offset,
-                    frame_len,
-                    inline_max,
-                );
+                let value_ref =
+                    Self::make_ref_owned(value, &loc, seg_idx, frame_offset, frame_len, inline_max);
                 (op.key, value_ref)
             })
             .collect();
@@ -697,6 +691,7 @@ impl State {
         self.apply_op_owned_inner(op, loc, seg_idx, frame_offset, frame_len, inline_max, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_op_owned_inner(
         &mut self,
         op: Op,

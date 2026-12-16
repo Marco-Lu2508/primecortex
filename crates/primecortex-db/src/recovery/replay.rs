@@ -195,7 +195,14 @@ pub(super) fn replay_scanned(
                 let new_value = op.value.clone();
                 tail.push(state.capture_op(dir, op.table_id, op.kind, &op.key, new_value)?);
             }
-            state.apply_op_owned_deferred(op, &loc, idx, frame_offset, frame_len, options.inline_max);
+            state.apply_op_owned_deferred(
+                op,
+                &loc,
+                idx,
+                frame_offset,
+                frame_len,
+                options.inline_max,
+            );
         }
         state.apply_index_plan(plan);
         state.last_txid = state.last_txid.max(txid);

@@ -17,10 +17,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "pcx5-db-pointidx-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("pcx5-db-pointidx-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -69,8 +67,10 @@ fn verify(db: &Db, model: &Model) {
             }
         }
         let scanned = db.scan_prefix(table, b"").unwrap();
-        let expected_scan: Vec<(Vec<u8>, Vec<u8>)> =
-            entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let expected_scan: Vec<(Vec<u8>, Vec<u8>)> = entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         assert_eq!(scanned, expected_scan, "scan {table}");
     }
 }

@@ -13,10 +13,8 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "pcx5-db-prealloc-{tag}-{}-{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("pcx5-db-prealloc-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -141,10 +139,7 @@ fn lost_zero_ahead_tail_reopens_after_power_loss_simulation() {
     }
     for seg in segment_files(&dir) {
         let end = logical_end(&seg);
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&seg)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
         file.set_len(end).unwrap();
     }
     let db = Db::open(&dir, opts(8192)).unwrap();

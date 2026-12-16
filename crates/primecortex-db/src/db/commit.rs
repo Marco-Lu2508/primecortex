@@ -341,12 +341,7 @@ fn write_and_apply(
             }
             frame.seg_name = cur_seg.clone();
             frame.frame_offset = cur_len;
-            ensure_zero_ahead(
-                shared,
-                &mut cur_file,
-                &mut allocated,
-                cur_len + bytes_len,
-            )?;
+            ensure_zero_ahead(shared, &mut cur_file, &mut allocated, cur_len + bytes_len)?;
             if let Some(hook) = hook {
                 if let Some(lo) = run_lo.take() {
                     write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
@@ -458,8 +453,7 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
         }
         let mut plan = plan;
         if let Some(first_pair) = first {
-            let mut rest: Vec<(FrameOp, OpLoc)> =
-                std::iter::once(first_pair).chain(iter).collect();
+            let mut rest: Vec<(FrameOp, OpLoc)> = std::iter::once(first_pair).chain(iter).collect();
             let tid = rest[0].0.op.table_id;
             let unobserved = !inner.observed_tables.contains(&tid)
                 && inner

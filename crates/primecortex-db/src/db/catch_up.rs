@@ -443,7 +443,15 @@ fn apply_peer_frame(
                 }
             }
         };
-        super::apply::apply_one_owned_deferred(shared, inner, fop, loc, seg_idx, frame_offset, frame_len);
+        super::apply::apply_one_owned_deferred(
+            shared,
+            inner,
+            fop,
+            loc,
+            seg_idx,
+            frame_offset,
+            frame_len,
+        );
     }
     inner.state.apply_index_plan(plan);
     Ok(())

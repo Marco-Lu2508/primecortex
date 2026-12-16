@@ -280,7 +280,9 @@ pub struct DbShared {
     /// straight to their bytes (a frame must not be re-CRC'd per
     /// value — group frames can hold thousands). Cleared when the
     /// segment layout changes (compaction swap, reload).
-    pub verified_frames: Mutex<std::collections::HashSet<(usize, u64, u64), std::hash::BuildHasherDefault<FastHasher>>>,
+    pub verified_frames: Mutex<
+        std::collections::HashSet<(usize, u64, u64), std::hash::BuildHasherDefault<FastHasher>>,
+    >,
     /// `LOCK` file handle for inter-process locking.
     pub lock_file: File,
     /// Shared commit-sequence mapping (`COMMITSEQ`), when the
