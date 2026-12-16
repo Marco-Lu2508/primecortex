@@ -30,7 +30,6 @@ use super::runner::{RunBankOpts, run_bank};
 use super::schema::BenchRow;
 use primecortex_provider::Provider;
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
