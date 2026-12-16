@@ -18,10 +18,9 @@
 //! whole-episode gates are untouched. A turn that does not finish
 //! cleanly mines nothing here.
 
-use primecortex_types::Message;
-
-use super::super::*;
-pub(crate) use super::discovered_detect::{DiscoveredFacts, DiscoveredKind, detect_discovered};
+#[cfg(test)]
+pub(crate) use super::discovered_detect::detect_discovered;
+pub(crate) use super::discovered_detect::{DiscoveredFacts, DiscoveredKind};
 
 /// Structure identity of the turn, captured at turn start: the
 /// workspace fingerprint scope (`fpws:…`, empty when the cwd
@@ -67,7 +66,9 @@ fn first_http_url(text: &str) -> Option<String> {
     None
 }
 
-pub(crate) use super::discovered_write::{template_lesson, write_discovered_lessons};
+#[cfg(test)]
+pub(crate) use super::discovered_write::template_lesson;
+pub(crate) use super::discovered_write::write_discovered_lessons;
 #[cfg(test)]
 #[path = "discovered_tests.rs"]
 mod tests;

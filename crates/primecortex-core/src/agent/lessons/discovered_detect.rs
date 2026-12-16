@@ -7,8 +7,8 @@ use primecortex_types::Message;
 
 use super::super::*;
 use super::discovered_shape::{
-    changed_command_shape, changed_keys, command_shape, is_script_check, program_token,
-    subject_of_program,
+    changed_command_shape, changed_keys, is_script_check, program_token, subject_of_program,
+    success_shape,
 };
 use super::subtraj::{arg_command, shell_check_programs, subtraj_check_signal};
 
@@ -182,7 +182,7 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
                     kind: DiscoveredKind::VerifyRetry,
                     tool: fail.name.to_owned(),
                     program: token.clone(),
-                    shape: command_shape(&ok_command),
+                    shape: success_shape(pass.name, pass.arguments),
                     subject: subject_of_program(&token, cwd),
                     fail_class: fail.fail_class.to_owned(),
                 });

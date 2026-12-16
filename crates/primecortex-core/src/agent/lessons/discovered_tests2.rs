@@ -4,6 +4,7 @@
 use super::super::discovered_guard::guard_discovered_text;
 use super::tests::{answer, call, result, shell_fail, shell_ok};
 use super::*;
+use crate::agent::*;
 
 #[test]
 fn failed_retry_lesson_keeps_changed_flag_with_enum_value() {
@@ -99,7 +100,6 @@ fn web_lessons_append_at_observation_time_once_with_attribution() {
     // lesson lands in rendered state (attribution input).
     use crate::agent::lessons::inject::{InjectionPlanRow, LessonTurnState};
     use crate::agent::{Agent, AgentConfig};
-    use primecortex_provider::Provider as _;
     use primecortex_provider::fake::FakeProvider;
     use std::sync::Mutex;
 

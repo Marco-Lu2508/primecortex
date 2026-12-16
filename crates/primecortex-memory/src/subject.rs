@@ -92,12 +92,12 @@ pub fn workspace_subjects(dir: &Path) -> Vec<String> {
         let path = entry.path();
         if is_exec_file(&path) {
             out.push(name);
-        } else if path.is_dir() {
-            if let Ok(inner) = std::fs::read_dir(&path) {
-                for sub in inner.flatten() {
-                    if is_exec_file(&sub.path()) {
-                        out.push(format!("{}/{}", name, sub.file_name().to_string_lossy()));
-                    }
+        } else if path.is_dir()
+            && let Ok(inner) = std::fs::read_dir(&path)
+        {
+            for sub in inner.flatten() {
+                if is_exec_file(&sub.path()) {
+                    out.push(format!("{}/{}", name, sub.file_name().to_string_lossy()));
                 }
             }
         }

@@ -4,6 +4,7 @@
 
 use super::super::discovered_guard::{contains_secret_like, guard_discovered_text};
 use super::*;
+use crate::agent::*;
 
 pub(super) fn call(id: &str, name: &str, args: serde_json::Value) -> Message {
     Message {
