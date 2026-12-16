@@ -101,6 +101,11 @@ pub struct SessionVerdictRow {
     pub steps: Option<i64>,
     /// Lesson ids rendered in this session (included rows).
     pub rendered_lesson_ids: Vec<String>,
+    /// External feedback text (T53, capped at write; `None` when
+    /// the caller reported no feedback). Serde-default `None`
+    /// keeps pre-T53 rows readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
     /// Unix seconds the verdict was recorded.
     pub recorded_at: i64,
 }

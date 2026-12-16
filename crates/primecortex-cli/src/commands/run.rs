@@ -254,6 +254,14 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
         std::process::exit(2);
     }
     let prompt = flags.common.positional.join("\n");
+    // T53: `run --feedback "<text>"` prepends the documented
+    // feedback block; the post-turn pass verdicits + reflects.
+    let prompt = match &flags.agent.feedback {
+        Some(text) if !text.trim().is_empty() => {
+            format!("Feedback (passed=false): {}\n{}", text.trim(), prompt)
+        }
+        _ => prompt,
+    };
     // CORE-19: do NOT pre-expand `@`-references here. `prepare_turn`
     // expands exactly once (with the agent's fetcher, CORE-18);
     // pre-expanding rescanned fetched/file content as new references

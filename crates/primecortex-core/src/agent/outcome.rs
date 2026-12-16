@@ -163,6 +163,48 @@ pub(super) async fn run_learning_after_turn(
             resolve_costly_p50(costly_success_p50_override, signal.task_p50_steps);
     }
     super::outcome_pairing::resolve_scope_p50(&mut signal, &profile_store, &structure);
+    // T53 in-session feedback: a leading `Feedback (...)` block
+    // on this turn's user message routes through the same
+    // verdict + reflection path as `learning verdict`, at the
+    // end of this turn (reviewer call outside the store lock,
+    // writes inside a short lock — T53 two-phase helpers).
+    if let Some(verdict) = crate::agent::lessons::feedback_prefix::in_session_verdict(&history)
+        && let (Some(sessions), Some(store)) = (&reflections_store, &profile_store)
+    {
+        if let Ok(guard) = store.lock() {
+            let _ = crate::agent::lessons::verdict::record_session_verdict(
+                &guard,
+                sessions,
+                &session_id,
+                verdict.clone(),
+                &[],
+                None,
+            );
+        }
+        if let Some(provider_ref) = &reflector_provider {
+            let reviewed = crate::agent::lessons::feedback_store::run_feedback_reviewer(
+                sessions,
+                &session_id,
+                &verdict,
+                &history,
+                crate::agent::lessons::feedback_config::FeedbackReflectionMode::Auto,
+                Some(Arc::clone(provider_ref)),
+                true,
+            )
+            .await;
+            if let Some((items, tokens)) = reviewed
+                && let Ok(guard) = store.lock()
+            {
+                let _ = crate::agent::lessons::feedback_store::store_feedback_items(
+                    &guard,
+                    &session_id,
+                    &cwd,
+                    &items,
+                    tokens,
+                );
+            }
+        }
+    }
     let costly_reasons = crate::reflect::costly_success_reasons(&signal);
     let label = if costly_reasons.is_empty() {
         signal.label()

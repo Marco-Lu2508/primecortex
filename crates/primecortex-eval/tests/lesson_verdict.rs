@@ -54,6 +54,7 @@ fn verdict_moves_helpful_and_is_idempotent() {
                 passed: true,
                 steps: Some(steps),
                 rendered_lesson_ids: Vec::new(),
+                feedback: None,
                 recorded_at: 1_700_000_000 + steps,
             })
             .expect("baseline verdict");
@@ -69,6 +70,8 @@ fn verdict_moves_helpful_and_is_idempotent() {
         SessionVerdict {
             passed: true,
             steps: Some(6),
+            feedback: None,
+            needs_reflection: false,
         },
         &calls,
         None,
@@ -101,6 +104,8 @@ fn verdict_moves_helpful_and_is_idempotent() {
         SessionVerdict {
             passed: true,
             steps: Some(6),
+            feedback: None,
+            needs_reflection: false,
         },
         &calls,
         None,
@@ -130,6 +135,7 @@ fn ignored_and_harmful_classification() {
                 passed: true,
                 steps: Some(steps),
                 rendered_lesson_ids: Vec::new(),
+                feedback: None,
                 recorded_at: 1_700_000_100 + steps,
             })
             .expect("baseline");
@@ -142,6 +148,8 @@ fn ignored_and_harmful_classification() {
         SessionVerdict {
             passed: false,
             steps: Some(20),
+            feedback: None,
+            needs_reflection: false,
         },
         &[],
         None,
@@ -163,6 +171,8 @@ fn ignored_and_harmful_classification() {
         SessionVerdict {
             passed: true,
             steps: Some(20),
+            feedback: None,
+            needs_reflection: false,
         },
         &slow_calls,
         None,
@@ -191,6 +201,7 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
                 passed: true,
                 steps: Some(steps),
                 rendered_lesson_ids: Vec::new(),
+                feedback: None,
                 recorded_at: 1_699_999_900 + steps,
             })
             .expect("baseline verdict");
@@ -209,6 +220,8 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
             SessionVerdict {
                 passed: true,
                 steps: Some(5),
+                feedback: None,
+                needs_reflection: false,
             },
             &calls,
             Some(10.0),
@@ -237,6 +250,8 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
             SessionVerdict {
                 passed: false,
                 steps: Some(9),
+                feedback: None,
+                needs_reflection: false,
             },
             &calls,
             None,

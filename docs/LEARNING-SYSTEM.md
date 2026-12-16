@@ -1257,3 +1257,52 @@ Promotion: probation → active after ≥2 helpful. Demotion:
 excluded from selection and offered to the ledger hook —
 `LedgerRejectHook::ledger_reject`, a no-op shim until T44's
 ledger lands).
+
+## 15. Learn from external feedback (T53)
+
+External feedback (a grade, a correction, the right answer)
+now triggers learning. `learning verdict` carries it:
+
+```
+primecortex learning verdict --session <id> (--passed|--failed)
+  [--steps N] [--feedback TEXT | --feedback-file PATH]
+  [--needs-reflection] [--feedback-reflection off|auto|on]
+```
+
+Feedback is stored on the session's verdict record (4 KB cap,
+UTF-8-safe truncation). Trigger rule (explicit flags only, no
+keyword guessing): `--failed` under `auto`; `--passed` only
+with `--needs-reflection`; `on` reflects whenever feedback is
+present; `off` never. Config `feedback_reflection` resolves
+flag > `PRIMECORTEX_FEEDBACK_REFLECTION` env > routing-config
+key > harness.json key > `auto` (the same ladder as `review`).
+
+One reviewer call (same model, transcript tail + feedback)
+distils at most 3 typed items — `LESSON:` (situation/action/why,
+injectable: an external failure verdict is contrast evidence),
+`FACT:` (durable workspace/environment statement, stored as
+kind `fact` scoped by the workspace fingerprint tag
+`envfact:<fpws>`, evidence = source session id), and
+`CORRECTION:` ("X is wrong, Y is right", stored as a fact with
+importance 9). Lessons pass the T44 junk/generalisation gates
+and the store's specificity/ledger/T52 dedupe on write; facts
+pass the secret pre-check. The reflection is idempotent per
+session (the verdict row is the marker), token-accounted, and
+traced on stderr (`feedback reflection session=... tokens_in=...
+tokens_out=...`). Fake providers persist nothing.
+
+At turn setup, up to 8 currently-valid workspace facts rank by
+the existing recall (BM25 + importance + recency) and inject
+under "Known facts about this environment (from earlier
+sessions):", token-capped by the shared learned-context
+budget. A correction supersedes same-scope facts about the
+same subject through the store's `supersedes` edges (closing
+their bi-temporal validity windows), so schema drift replaces
+old facts instead of competing with them; superseded rows
+never ride any injection slot.
+
+In-session form (generic, caller-owned): a continued session
+(`run --session <id>`) whose user message opens with
+`Feedback (passed=false steps=9): <text>` — or `run --feedback
+"<text>"`, which prepends that block — runs the same
+verdict + reflection path at the end of that turn.

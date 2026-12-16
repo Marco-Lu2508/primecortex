@@ -217,6 +217,7 @@ async fn t46_runner_verdict_moves_helpful_after_four_instances() {
                     passed: true,
                     steps: Some(steps),
                     rendered_lesson_ids: Vec::new(),
+                    feedback: None,
                     recorded_at: 1_699_000_000 + steps,
                 })
                 .expect("baseline verdict");

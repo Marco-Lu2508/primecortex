@@ -62,6 +62,8 @@ pub(crate) fn feed_session_verdict(
             primecortex_core::SessionVerdict {
                 passed,
                 steps: steps.and_then(|s| i64::try_from(s).ok()),
+                feedback: None,
+                needs_reflection: false,
             },
             calls,
             None,

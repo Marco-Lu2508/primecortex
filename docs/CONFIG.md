@@ -238,3 +238,17 @@ constants are named so embedders and tests can pin them.
   and the stores never silently start empty over existing data.
   Move the file aside (the backup already holds its bytes) to
   start an empty store.
+
+## Feedback-triggered reflection (`feedback_reflection`)
+
+External verdict feedback (`learning verdict --feedback`,
+`run --feedback`, or the documented `Feedback (passed=...
+steps=...):` prefix on a continued session) may run one
+reviewer call distilling at most 3 typed items (lesson /
+environment fact / correction) into the stores. Precedence
+(highest first): `--feedback-reflection off|auto|on` flag >
+`PRIMECORTEX_FEEDBACK_REFLECTION` env > routing-config
+`feedback_reflection = "auto|on|off"` > harness.json
+`feedback_reflection` (top-level or nested `mode`) > core
+default `auto` (reflect on failed verdicts; passed verdicts
+need `--needs-reflection`). See `docs/LEARNING-SYSTEM.md` §15.

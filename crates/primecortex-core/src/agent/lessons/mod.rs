@@ -15,6 +15,13 @@ pub mod discovered_shape;
 pub mod discovered_structure;
 pub mod discovered_write;
 pub mod distill;
+pub mod feedback_config;
+pub mod feedback_facts;
+pub mod feedback_prefix;
+pub mod feedback_reflect;
+#[cfg(test)]
+mod feedback_reflect_tests;
+pub mod feedback_store;
 pub mod followed;
 #[cfg(test)]
 mod followed_tests;

@@ -1,0 +1,141 @@
+//! T53 verdict-triggered feedback reflection: ONE reviewer call
+//! on the transcript tail + external feedback, producing at
+//! most 3 typed items (lesson / environment fact / correction)
+//! written through the T44 junk/generalisation gates, T52
+//! dedupe (via `upsert_lesson`) and the store's supersession
+//! mechanism. Idempotent per session (the verdict row is the
+//! marker). Token accounting + a trace line cover the call.
+
+use primecortex_types::ContentPart;
+
+/// System prompt of the single reviewer call (T53).
+pub const FEEDBACK_REFLECTION_SYSTEM: &str = "You distil durable knowledge from external feedback on a finished session. \
+Output at most 3 lines, each starting with exactly one tag: LESSON:, FACT: or CORRECTION:. \
+LESSON: one reusable procedure as situation/action/why (\"When ..: .. (..)\"). \
+FACT: a durable statement about this workspace or environment (schema, naming, units, conventions, traps). \
+CORRECTION: \"X is wrong, Y is right\" for a claim the feedback refutes. \
+State concrete names, columns, files or values. Never vague advice, never JSON, never tool output echoes. \
+If nothing durable follows, output NOTHING.";
+
+/// User template of the reviewer call (T53; `{tail}`/`{feedback}`).
+pub const FEEDBACK_REFLECTION_USER: &str = "External verdict: {outcome}\nExternal feedback:\n{feedback}\n\nSession transcript tail:\n{tail}";
+
+/// One parsed reviewer item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackItem {
+    /// Typed kind.
+    pub kind: FeedbackItemKind,
+    /// Item text (tag stripped, capped).
+    pub text: String,
+}
+
+/// Typed kinds a feedback reflection may emit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedbackItemKind {
+    /// Reusable procedure (situation/action/why).
+    Lesson,
+    /// Durable workspace/environment statement.
+    Fact,
+    /// \"X is wrong, Y is right\" correction.
+    Correction,
+}
+
+/// Outcome of [`apply_feedback_reflection`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeedbackReflectionReport {
+    /// True when the reviewer call ran.
+    pub ran: bool,
+    /// Items actually stored (lessons + facts + corrections).
+    pub items_written: usize,
+    /// Stored lesson id, when a lesson item landed.
+    pub lesson_id: Option<String>,
+    /// Stored fact entry ids (facts + corrections).
+    pub fact_ids: Vec<String>,
+    /// Reviewer tokens (`(input, output)`), best effort.
+    pub tokens: (u64, u64),
+}
+
+/// Parse the reviewer's tagged reply into ≤3 typed items.
+/// Untagged/junk lines are dropped; over-quota lines truncate.
+#[must_use]
+pub fn parse_feedback_items(reply: &str) -> Vec<FeedbackItem> {
+    let mut out: Vec<FeedbackItem> = Vec::new();
+    for line in reply.lines() {
+        if out.len() >= 3 {
+            break;
+        }
+        let trimmed = line.trim();
+        let (kind, body) = if let Some(b) = trimmed.strip_prefix("LESSON:") {
+            (FeedbackItemKind::Lesson, b)
+        } else if let Some(b) = trimmed.strip_prefix("FACT:") {
+            (FeedbackItemKind::Fact, b)
+        } else if let Some(b) = trimmed.strip_prefix("CORRECTION:") {
+            (FeedbackItemKind::Correction, b)
+        } else {
+            continue;
+        };
+        let text: String = body.trim().chars().take(600).collect();
+        if is_junk_item(&text) {
+            continue;
+        }
+        out.push(FeedbackItem {
+            kind,
+            text: text.trim().to_owned(),
+        });
+    }
+    out
+}
+
+/// Shared junk refusal for one item: empty, raw JSON/tool echoes
+/// and boilerplate (the T44 validator's cheap pre-checks; the
+/// full validator still runs on writes).
+fn is_junk_item(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() || t.len() < 12 {
+        return true;
+    }
+    if t.starts_with('{') || t.starts_with('[') || t.contains("\u{2192} ok:") {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    [
+        "read carefully",
+        "verify before finishing",
+        "be careful",
+        "be thorough",
+        "check your work",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+/// Transcript tail for the reviewer prompt (last 6 messages,
+/// each capped char-safely).
+pub(crate) fn transcript_tail(messages: &[primecortex_types::Message]) -> String {
+    let start = messages.len().saturating_sub(6);
+    let mut out = String::new();
+    for message in &messages[start..] {
+        for part in &message.content {
+            match part {
+                ContentPart::Text { text } => {
+                    let capped: String = text.chars().take(500).collect();
+                    if !capped.trim().is_empty() {
+                        out.push_str(&capped);
+                        out.push('\n');
+                    }
+                }
+                ContentPart::ToolCall {
+                    name, arguments, ..
+                } => {
+                    out.push_str(&format!("[call] {name} {arguments}\n"));
+                }
+                ContentPart::ToolResult { content, .. } => {
+                    let capped: String = content.to_string().chars().take(300).collect();
+                    out.push_str(&format!("[result] {capped}\n"));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}

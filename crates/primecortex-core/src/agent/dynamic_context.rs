@@ -133,6 +133,18 @@ pub(super) struct InjectionCandidate {
     pub(super) chars: usize,
 }
 
+impl InjectionCandidate {
+    /// Store-provenance candidate row (the common shape).
+    pub(super) fn store_row(kind: &'static str, item_id: String, chars: usize) -> Self {
+        Self {
+            kind,
+            item_id,
+            provenance: crate::session_store::INJECTION_PROVENANCE_STORE,
+            chars,
+        }
+    }
+}
+
 /// Greedy atomic allocation of `budget` chars over candidates in
 /// priority order: an item is included iff its estimated chars fit
 /// the remaining budget (a later, smaller, lower-priority item may

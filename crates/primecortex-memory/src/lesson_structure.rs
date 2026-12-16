@@ -42,6 +42,10 @@ pub const CONTRAST_COSTLY_SHORTCUT: &str = "costly_shortcut";
 /// The same normalised lesson was proposed by ≥2 sessions in the
 /// same scope.
 pub const CONTRAST_RECURRENCE: &str = "recurrence";
+/// External feedback verdict (T53): the caller graded the
+/// session failed (or flagged reflection), which is contrast
+/// evidence for a reflection-distilled lesson.
+pub const CONTRAST_EXTERNAL_FAILURE: &str = "external_failure";
 
 /// Structured parts of one lesson, held beside the canonical
 /// `text` (see module docs): `text` is always the full rendered

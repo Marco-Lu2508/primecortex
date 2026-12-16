@@ -40,14 +40,14 @@ pub(crate) async fn cmd_learning_verdict(args: &[String]) -> anyhow::Result<()> 
         Some(s) if !s.trim().is_empty() => s,
         _ => {
             eprintln!(
-                "usage: primecortex learning verdict --session <id> (--passed|--failed) [--steps N] [--data-dir DIR]"
+                "usage: primecortex learning verdict --session <id> (--passed|--failed) [--steps N] [--feedback TEXT|--feedback-file PATH] [--needs-reflection] [--data-dir DIR]"
             );
             std::process::exit(2);
         }
     };
     if passed_flag == failed_flag {
         eprintln!(
-            "error: pass exactly one of --passed / --failed\nusage: primecortex learning verdict --session <id> (--passed|--failed) [--steps N] [--data-dir DIR]"
+            "error: pass exactly one of --passed / --failed\nusage: primecortex learning verdict --session <id> (--passed|--failed) [--steps N] [--feedback TEXT|--feedback-file PATH] [--needs-reflection] [--data-dir DIR]"
         );
         std::process::exit(2);
     }
@@ -55,42 +55,73 @@ pub(crate) async fn cmd_learning_verdict(args: &[String]) -> anyhow::Result<()> 
         eprintln!("error: --steps must be >= 0");
         std::process::exit(2);
     }
-    let rest: Vec<String> = args
-        .iter()
-        .filter(|a| {
-            !matches!(
-                a.as_str(),
-                "--passed" | "--failed" | "--session" | "--steps"
-            )
-        })
-        .filter(|a| {
-            // drop the value tokens of --session/--steps
-            let idx = args
-                .iter()
-                .position(|x| std::ptr::eq(x, *a))
-                .unwrap_or(usize::MAX);
-            !(idx > 0 && matches!(args[idx - 1].as_str(), "--session" | "--steps"))
-        })
-        .cloned()
-        .collect();
+    let (feedback, needs_reflection) =
+        match super::learning_feedback::extract_verdict_feedback(args) {
+            Ok(found) => found,
+            Err(message) => {
+                eprintln!("error: {message}");
+                std::process::exit(2);
+            }
+        };
+    let rest = super::learning_feedback::strip_verdict_feedback_args(args);
     let flags = parse_flags(&rest)?;
     let dir = data_dir(&flags);
     let sessions = open_session_store(&dir)?;
     let memory = open_memory_store(&dir)?;
+    let verdict = primecortex_core::SessionVerdict {
+        passed: passed_flag,
+        steps,
+        feedback: feedback.clone(),
+        needs_reflection,
+    };
     let report = primecortex_core::record_session_verdict(
         &memory,
         &sessions,
         &session_id,
-        primecortex_core::SessionVerdict {
-            passed: passed_flag,
-            steps,
-        },
+        verdict.clone(),
         &[],
         None,
     )?;
     if !report.applied {
         println!("verdict already recorded for session {session_id} (no-op)");
         return Ok(());
+    }
+    // T53: one reviewer call on transcript tail + feedback
+    // (mode-resolved like agent turns: flag > env > config).
+    let has_fb = feedback.as_deref().is_some_and(|f| !f.trim().is_empty());
+    let mode = {
+        let mut probe = primecortex_core::AgentConfig::default();
+        crate::cli::agent_build::apply_feedback_resolution_pub(&mut probe, &flags, Some(&dir));
+        probe.feedback_reflection
+    };
+    if mode.triggers(passed_flag, needs_reflection, has_fb) {
+        let reviewer = pick_provider_for_review(&flags);
+        let cwd_now = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match primecortex_core::apply_feedback_reflection(
+            &memory,
+            &sessions,
+            &session_id,
+            &verdict,
+            &[],
+            &cwd_now,
+            mode,
+            Some(reviewer),
+            true,
+        )
+        .await
+        {
+            Ok(fr) if fr.ran => println!(
+                "feedback reflection: items={} lesson={:?} facts={} tokens={:?}",
+                fr.items_written,
+                fr.lesson_id,
+                fr.fact_ids.len(),
+                fr.tokens
+            ),
+            Ok(_) => println!("feedback reflection: skipped"),
+            Err(e) => eprintln!("feedback reflection failed (verdict stands): {e}"),
+        }
     }
     println!(
         "verdict recorded for session {session_id}: passed={passed_flag} steps={} lessons={}",

@@ -192,6 +192,11 @@ pub struct AgentConfig {
     /// [`super::critic::MAX_REVIEW_ROUNDS`] (2). CLI
     /// `--review-rounds`, env `PRIMECORTEX_REVIEW_ROUNDS`.
     pub review_rounds: usize,
+    /// Feedback-triggered reflection (W6 T53): `off|auto|on`,
+    /// default `auto` (reflect on failed verdicts). CLI
+    /// `--feedback-reflection`, env `PRIMECORTEX_FEEDBACK_REFLECTION`,
+    /// routing-config/harness.json `feedback_reflection`.
+    pub feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode,
     /// Run post-turn learning (reflection/profile/ExpeL) in a spawned
     /// task instead of inline: the user never waits for the Reviewer.
     /// Default `false` (synchronous, deterministic — tests and fake
@@ -363,6 +368,7 @@ Extended tools, trust boundaries & steering:
             self_refine_rounds: 0,
             review: super::critic::ReviewMode::Auto,
             review_rounds: 1,
+            feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode::Auto,
             reflect_async: false,
             reflector_reasoning_effort: String::new(),
             explicit_outcome_signal: None,
@@ -447,6 +453,8 @@ pub struct ConfigHashInputs {
     pub review: super::critic::ReviewMode,
     /// Review rounds (see `review`).
     pub review_rounds: usize,
+    /// Feedback-reflection mode (see `AgentConfig::feedback_reflection`).
+    pub feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode,
 }
 
 /// Canonical config hash (Opus Runde 3): SHA-256 (hex, via the
@@ -486,6 +494,7 @@ pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
         "max_output_tokens": inputs.max_output_tokens,
         "review": inputs.review.as_str(),
         "review_rounds": inputs.review_rounds,
+        "feedback_reflection": inputs.feedback_reflection.as_str(),
     });
     // serde_json without `preserve_order` sorts object keys (BTreeMap),
     // so this serialization is canonical across processes.
@@ -558,6 +567,7 @@ impl AgentConfig {
             max_output_tokens: self.max_output_tokens,
             review: self.review,
             review_rounds: self.review_rounds,
+            feedback_reflection: self.feedback_reflection,
         })
     }
 }
