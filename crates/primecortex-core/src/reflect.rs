@@ -61,9 +61,10 @@ pub const MAX_REFLECTIONS_PER_TURN: usize = 1;
 /// yet below the default step budget (25), so long-but-successful
 /// episodes are caught without narrating every routine success.
 pub const COSTLY_SUCCESS_FALLBACK_MIN_STEPS: usize = 15;
-/// Hard `max_tokens` cap for reflector Reviewer calls (T9): reflection
-/// is a short narrating call; unbounded output is never requested.
-pub const MAX_REFLECTION_TOKENS: u32 = 400;
+/// Hard `max_tokens` cap for reflector Reviewer calls (T55: the
+/// side-call policy floor — reasoning models burn small caps on
+/// reasoning tokens alone, leaving empty reflections).
+pub const MAX_REFLECTION_TOKENS: u32 = primecortex_provider::SIDE_CALL_FLOOR;
 /// Minimum historical samples before a task-class median counts as
 /// history at all: below this the fallback threshold above applies
 /// instead of a 1–2-sample "median".
@@ -955,24 +956,9 @@ impl Reflector {
             max_tokens: Some(MAX_REFLECTION_TOKENS),
             response_format: None,
         };
-        let text = match self.provider.stream(req).await {
-            Ok(mut stream) => {
-                use futures::StreamExt as _;
-                let mut acc = String::new();
-                while let Some(event) = stream.next().await {
-                    match event {
-                        Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => acc.push_str(&t),
-                        Ok(_) => {}
-                        Err(_) => {
-                            acc.clear();
-                            break;
-                        }
-                    }
-                }
-                acc
-            }
-            Err(_) => String::new(),
-        };
+        let text = primecortex_provider::run_side_call(&self.provider, req, "reflect")
+            .await
+            .text;
         if text.trim().is_empty() {
             // Provider failure / empty reply: persist NOTHING (T9).
             // A labelled heuristic template is not a reflection and
@@ -1032,24 +1018,9 @@ impl Reflector {
             max_tokens: Some(MAX_REFLECTION_TOKENS),
             response_format: None,
         };
-        let text = match self.provider.stream(req).await {
-            Ok(mut stream) => {
-                use futures::StreamExt as _;
-                let mut acc = String::new();
-                while let Some(event) = stream.next().await {
-                    match event {
-                        Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => acc.push_str(&t),
-                        Ok(_) => {}
-                        Err(_) => {
-                            acc.clear();
-                            break;
-                        }
-                    }
-                }
-                acc
-            }
-            Err(_) => String::new(),
-        };
+        let text = primecortex_provider::run_side_call(&self.provider, req, "reflect")
+            .await
+            .text;
         if text.trim().is_empty() {
             // Provider failure/empty: persist nothing (T9).
             return Ok(None);
@@ -1113,17 +1084,9 @@ impl Reflector {
             max_tokens: Some(400),
             response_format: Some(schema),
         };
-        let mut raw = String::new();
-        if let Ok(mut stream) = self.provider.stream(req).await {
-            use futures::StreamExt as _;
-            while let Some(event) = stream.next().await {
-                match event {
-                    Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => raw.push_str(&t),
-                    Ok(_) => {}
-                    Err(_) => return None,
-                }
-            }
-        }
+        let raw = primecortex_provider::run_side_call(&self.provider, req, "distill-mechanism")
+            .await
+            .text;
         parse_distilled_mechanism(&raw)
     }
 }
@@ -2208,7 +2171,9 @@ mod tests {
             .await
             .expect("reflect");
         let seen = cap.0.lock().expect("lock").clone();
-        assert_eq!(seen, vec![String::new(), "low".to_owned()]);
+        // T55: unset effort defaults to `low` at the side-call
+        // helper (never `max`, never empty-on-the-wire).
+        assert_eq!(seen, vec!["low".to_owned(), "low".to_owned()]);
     }
 
     #[tokio::test]

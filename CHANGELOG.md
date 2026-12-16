@@ -4,6 +4,16 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Side calls survive reasoning models (W6 T55).** Every side
+  call (feedback reflection, reflect, distill, compaction,
+  profile, playbook/ExpeL, skills, titles, auto-review) now
+  uses one budget policy: floor 4096 (`side_call_max_tokens` /
+  `PRIMECORTEX_SIDE_CALL_MAX_TOKENS`), `reasoning_effort = low`
+  when unset, and one retry at 2x (cap 16384) on empty-at-cap
+  replies, traced as `side_call_budget_exhausted`. Small caps
+  (64-1024) previously emptied every reflection on reasoning
+  models. See `docs/LEARNING-SYSTEM.md` §16.
+
 - **Verdicts without a known outcome (W6 T54).** `learning
   verdict --feedback ...` without `--passed`/`--failed` (or
   explicit `--outcome unknown`) records an unknown outcome:

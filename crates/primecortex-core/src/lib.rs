@@ -71,6 +71,7 @@ pub use paging::{
     DEFAULT_PAGE_SIZE, Page, PageStatus, PagedHistory, page_token_table, page_tool_definitions,
     run_page_tool,
 };
+pub use primecortex_provider::side_call_budget;
 pub use profile::{
     DEFAULT_PROFILE_NUDGE_INTERVAL, ENTITY_TAG_PREFIX, MAX_DEDUP_CONTEXT, MAX_ENTITIES_PER_FACT,
     MAX_EXISTING_PROFILE_FACTS, MAX_LINKS_PER_FACT, MAX_PROFILE_FACT_CHARS,

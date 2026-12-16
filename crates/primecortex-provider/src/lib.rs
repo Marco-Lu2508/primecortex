@@ -36,6 +36,7 @@ pub mod responses;
 pub mod retry;
 pub mod routing;
 pub mod served;
+pub mod side_call;
 pub mod sse;
 pub mod vertex;
 pub mod vertex_token_cache;
@@ -43,6 +44,10 @@ pub mod wire_error;
 
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
+pub use side_call::{
+    SIDE_CALL_FLOOR, SIDE_CALL_RETRY_CAP, SideCallOutcome, run_side_call, side_call_budget,
+    side_call_budget_for,
+};
 
 use async_trait::async_trait;
 use futures::stream::Stream;

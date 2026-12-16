@@ -798,26 +798,11 @@ pub async fn extract_insight_from_pair(
                 max_tokens: None,
                 response_format: None,
             };
-            match provider.stream(req).await {
-                Ok(mut stream) => {
-                    use futures::StreamExt as _;
-                    let mut text = String::new();
-                    while let Some(event) = stream.next().await {
-                        match event {
-                            Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => {
-                                text.push_str(&t);
-                            }
-                            Ok(_) => {}
-                            Err(_) => {
-                                text.clear();
-                                break;
-                            }
-                        }
-                    }
-                    text.trim().to_owned()
-                }
-                Err(_) => String::new(),
-            }
+            primecortex_provider::run_side_call(provider, req, "expel-insight")
+                .await
+                .text
+                .trim()
+                .to_owned()
         }
         None => String::new(),
     };

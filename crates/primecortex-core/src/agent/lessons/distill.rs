@@ -98,16 +98,9 @@ pub(in crate::agent) async fn distill_pair_lesson(
         max_tokens: Some(400),
         response_format: Some(schema),
     };
-    let mut raw = String::new();
-    let mut stream = provider.stream(req).await.ok()?;
-    use futures::StreamExt as _;
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => raw.push_str(&t),
-            Ok(_) => {}
-            Err(_) => return None,
-        }
-    }
+    let raw = primecortex_provider::run_side_call(provider, req, "distill")
+        .await
+        .text;
     let mechanism = parse_pair_mechanism(&raw)?;
     if rule_grounded_in_digests(
         &mechanism.rule,

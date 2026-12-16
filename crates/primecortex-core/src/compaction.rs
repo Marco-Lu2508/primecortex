@@ -881,15 +881,39 @@ async fn summarize_with(
     transcript: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<Option<String>> {
-    let req = CompletionRequest {
+    let mut req = CompletionRequest {
         system: SUMMARIZE_SYSTEM.to_owned(),
         messages: vec![Message::user(transcript.to_owned())],
         tools: Vec::new(),
         reasoning_effort: "low".to_owned(),
-        max_tokens: Some(1024),
+        max_tokens: Some(primecortex_provider::side_call_budget()),
         response_format: None,
     };
-    let mut stream = provider.stream(req).await?;
+    // T55 empty-output retry at 2x (cancel still honoured per attempt).
+    for attempt_budget in [
+        primecortex_provider::side_call_budget(),
+        (primecortex_provider::side_call_budget().saturating_mul(2))
+            .min(primecortex_provider::SIDE_CALL_RETRY_CAP),
+    ] {
+        req.max_tokens = Some(attempt_budget);
+        let text = collect_summary(provider, &req, cancel).await?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
+        }
+        eprintln!(
+            "primecortex: side_call_budget_exhausted {{purpose: compaction, max_tokens: {attempt_budget}, completion_tokens: 0, retried: true}}"
+        );
+    }
+    Ok(None)
+}
+
+async fn collect_summary(
+    provider: &Arc<dyn Provider>,
+    req: &CompletionRequest,
+    cancel: Option<&CancellationToken>,
+) -> Result<String> {
+    let mut stream = provider.stream(req.clone()).await?;
     let mut text = String::new();
     loop {
         let next = match cancel {
@@ -918,12 +942,7 @@ async fn summarize_with(
             | ProviderEvent::CacheUsage { .. } => {}
         }
     }
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(trimmed.to_owned()))
-    }
+    Ok(text)
 }
 
 #[cfg(test)]

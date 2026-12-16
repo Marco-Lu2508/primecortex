@@ -59,7 +59,7 @@ use std::sync::Arc;
 
 /// Cap on extracted facts per turn (keeps one chatty model reply from
 /// Hard `max_tokens` cap for profile-extraction calls (T9).
-pub const MAX_PROFILE_TOKENS: u32 = 1_000;
+pub const MAX_PROFILE_TOKENS: u32 = primecortex_provider::SIDE_CALL_FLOOR;
 /// flooding the profile).
 pub const MAX_PROFILE_FACTS_PER_TURN: usize = 8;
 /// Char cap per extracted fact text (after trimming).
@@ -673,25 +673,9 @@ impl ProfileExtractor {
             max_tokens: Some(MAX_PROFILE_TOKENS),
             response_format: Some(profile_facts_response_format()),
         };
-        let text = match self.provider.stream(req).await {
-            Ok(mut stream) => {
-                use futures::StreamExt as _;
-                let mut acc = String::new();
-                let mut failed = false;
-                while let Some(event) = stream.next().await {
-                    match event {
-                        Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => acc.push_str(&t),
-                        Ok(_) => {}
-                        Err(_) => {
-                            failed = true;
-                            break;
-                        }
-                    }
-                }
-                if failed { String::new() } else { acc }
-            }
-            Err(_) => String::new(),
-        };
+        let text = primecortex_provider::run_side_call(&self.provider, req, "profile")
+            .await
+            .text;
         if text.trim().is_empty() {
             return Vec::new();
         }

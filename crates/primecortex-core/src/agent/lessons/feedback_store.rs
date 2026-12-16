@@ -66,37 +66,16 @@ pub async fn run_feedback_reviewer(
         messages: vec![primecortex_types::Message::user(user)],
         tools: Vec::new(),
         reasoning_effort: String::new(),
-        max_tokens: Some(700),
+        max_tokens: Some(primecortex_provider::side_call_budget()),
         response_format: None,
     };
-    let (reply, tokens) = match reviewer.stream(req).await {
-        Ok(mut stream) => {
-            use futures::StreamExt as _;
-            let mut acc = String::new();
-            let mut input_tokens: u64 = 0;
-            let mut output_tokens: u64 = 0;
-            while let Some(event) = stream.next().await {
-                match event {
-                    Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => acc.push_str(&t),
-                    Ok(primecortex_provider::ProviderEvent::Done {
-                        prompt_tokens,
-                        completion_tokens,
-                        ..
-                    }) => {
-                        input_tokens = u64::from(prompt_tokens.unwrap_or(0));
-                        output_tokens = u64::from(completion_tokens.unwrap_or(0));
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        acc.clear();
-                        break;
-                    }
-                }
-            }
-            (acc, (input_tokens, output_tokens))
-        }
-        Err(_) => (String::new(), (0, 0)),
-    };
+    let outcome_call =
+        primecortex_provider::run_side_call(&reviewer, req, "feedback-reflection").await;
+    let reply = outcome_call.text;
+    let tokens = (
+        u64::from(outcome_call.prompt_tokens),
+        u64::from(outcome_call.completion_tokens),
+    );
     eprintln!(
         "primecortex: feedback reflection session={session_id} items_reply_chars={} tokens_in={} tokens_out={}",
         reply.len(),
