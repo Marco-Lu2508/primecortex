@@ -4,6 +4,20 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Lesson attribution that moves (W6 T46): followed detection now
+matches lesson action tokens against tool calls (name +
+arguments) after injection — the CI lesson followed via
+`./ci/test.sh --fast` counts. External session verdicts
+(`record_session_verdict` library API and
+`primecortex learning verdict --session <id> (--passed|--failed)
+[--steps N]`, idempotent) attribute efficiency-aware
+helpful/harmful/ignored outcomes against a scope baseline into
+a separate lesson-utility keyspace; selection ranks by
+posterior utility with redundancy penalty, early stop and one
+probation exploration slot. The harness-bench learning runner
+feeds each grade back as a verdict. See
+`docs/LEARNING-SYSTEM.md` §14.
+
 ## 1.0.0-rc.1 — 2026-12-16
 
 First release candidate on the road to 1.0.0. The release train

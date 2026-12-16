@@ -67,6 +67,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "file",
     "daemon-heartbeat",
     "scope",
+    "steps",
 ];
 
 /// Boolean flag names for the strict pre-scan.
@@ -94,6 +95,8 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "insecure-no-auth",
     "learning",
     "json",
+    "passed",
+    "failed",
     "help",
 ];
 
@@ -119,6 +122,7 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
         match flag {
             "--at"
             | "--limit"
+            | "--steps"
             | "--max-concurrent"
             | "--self-refine"
             | "--max-context-tokens"

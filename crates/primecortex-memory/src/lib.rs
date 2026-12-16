@@ -11,6 +11,8 @@ pub mod expel;
 pub mod fingerprint;
 pub mod graph;
 pub mod lesson_hygiene;
+pub mod lesson_utility;
+pub mod lesson_utility_ops;
 pub mod lessons;
 pub mod lessons_index;
 #[cfg(test)]
@@ -31,6 +33,10 @@ pub use fingerprint::{
     url_path_pattern, web_path_hash, web_path_probe, web_scope, web_title_hash, workspace_scope,
 };
 pub use graph::{Relation, RelationKind};
+pub use lesson_utility::{
+    LessonOutcomeClass, LessonUtility, SessionVerdictRow, classify_outcome, median_steps,
+};
+pub use lesson_utility_ops::{LedgerRejectHook, NoopLedgerReject, VerdictApplyReport};
 pub use lessons::{
     InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
     LESSON_PRUNE_MIN_INJECTIONS, LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT,

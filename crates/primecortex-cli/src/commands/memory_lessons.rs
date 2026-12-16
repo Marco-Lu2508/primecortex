@@ -79,6 +79,14 @@ pub(crate) fn lessons_value(
             "helpful": l.helpful,
             "harmful": l.harmful,
             "unhelpful_injections": l.unhelpful_injections,
+            "utility": {
+                "rendered": store.lesson_utility(&l.id).map(|u| u.rendered).unwrap_or(0),
+                "followed": store.lesson_utility(&l.id).map(|u| u.followed).unwrap_or(0),
+                "ignored": store.lesson_utility(&l.id).map(|u| u.ignored).unwrap_or(0),
+                "ignore_rate": store.lesson_utility(&l.id).map(|u| u.ignore_rate()).unwrap_or(0.0),
+                "utility_sum": store.lesson_utility(&l.id).map(|u| u.utility_sum).unwrap_or(0.0),
+                "n": store.lesson_utility(&l.id).map(|u| u.n).unwrap_or(0),
+            },
             "probation": l.probation,
             "quarantined": l.quarantined,
             "invalid": !primecortex_memory::lessons_quality::validate_lesson_text(&l.text).passed,
@@ -130,6 +138,13 @@ pub(crate) fn render_lessons_text(
         }
         if l.is_demoted() {
             out.push_str(" demoted=true");
+        }
+        match store.lesson_utility(&l.id) {
+            Ok(u) if u.rendered > 0 => out.push_str(&format!(
+                " utility_rendered={} followed={} ignored={} ignore_rate={:.2} utility_sum={:.1} n={}",
+                u.rendered, u.followed, u.ignored, u.ignore_rate(), u.utility_sum, u.n
+            )),
+            _ => {}
         }
         if !primecortex_memory::lessons_quality::validate_lesson_text(&l.text).passed {
             out.push_str(" invalid=true");

@@ -1088,3 +1088,76 @@ at any nesting depth (`digest.links`,
 (markdown links, `[button: ..]`, heading/list/quote/table
 markers stripped) so T38-shaped results teach again; unnamed
 repeated visits still teach nothing.
+
+## 14. Attribution, external verdicts and utility-ranked injection (T46)
+
+### Why helpful/harmful stayed 0 (evidence diagnosis)
+
+On `evidence-t46/stores-5ad468d` (2 complete passes, 3 families):
+every lesson with `injections > 0` has `helpful = harmful = 0`
+and `unhelpful_injections = 0`. Injected lessons:
+
+| Store (pass) | Lesson (short) | inj | followed (old) | outcome (old) | why counters stayed 0 |
+|---|---|---|---|---|---|
+| ci persist p1/p2/p3 | agent CI lesson (`./ci/test.sh --fast`) | 3 | no (exclusions removed `ci/test.sh` segments; args-only channel) | Unknown | no verification tool in browser/answer turns; bench grade never reached the store |
+| ci persist p1/p2/p3 | auto path lesson (tools/helper.py …) | 3 | no | Unknown | same |
+| ci persist p3 | verify-retry lesson | 2 | no | Unknown | same |
+| archive-shop p1/p2/p3 | shop navigation lesson | 3 | no | Unknown | browser turns never carry verification evidence |
+| json-flag-cli p1/p2 | `./tool --format=json` lesson | 3 | no | Unknown | shell check not in the verification allowlist (`./ci/test.sh`, `./tool` are not `cargo test`/`pytest`/…) |
+
+Root causes: (1) `verified_success()` requires a verification
+tool that ran and passed after the last mutation — browser and
+answer-file tasks produce none, so the outcome was `Unknown`
+for every injected lesson; (2) the followed proxy excluded all
+trigger-context path segments (including the lesson's own
+command) and never saw tool names; (3) the bench graded after
+the run and never fed the grade back.
+
+### Followed detection (T46)
+
+Action tokens are extracted from the lesson text (commands,
+flags, paths, URLs, link texts, tool names), normalised
+(quotes, whitespace, `./` prefixes, backslashes), and matched
+against later calls logged as `tool-name {arguments}`. The CI
+lesson in instance 3 followed via `shell.run ./ci/test.sh --fast`
+counts as followed (regression test on the real pair).
+
+### External verdicts
+
+Library: `record_session_verdict(store, session_id, verdict{passed, steps})`
+(core; the harness-bench learning runner calls it after grading
+each instance). CLI: `primecortex learning verdict --session <id>
+(--passed|--failed) [--steps N]`. Idempotent: a second call for
+the same session is a no-op with a message.
+
+### Efficiency-aware outcomes
+
+- `helpful` = followed ∧ passed ∧ steps ≤ baseline
+- `harmful` = followed ∧ (failed ∨ steps > 1.5 × baseline)
+- `ignored` = not followed; anything else is neutral.
+
+Baseline = median steps of earlier verdicted sessions in the
+same scope in which the lesson was not rendered (≥2 required);
+fallback = the task-p50 signal; otherwise neutral. In-turn
+`verified_success` stays a valid pass signal.
+
+### Utility keyspace and selection
+
+Per lesson: `rendered`, `followed`, `helpful`, `harmful`,
+`ignored`, `utility_sum` (baseline − steps when followed∧passed),
+`n`. `memory lessons` exposes these plus
+`Ignore Rate = ignored / rendered`.
+
+Posterior expected utility = `(utility_sum + 2·prior) / (n + 2)`
+(prior: agent-written 1.0, verified 0.5, auto 0.0) times scope
+precision (followed/rendered, 0.5 at n=0), minus token-overlap
+redundancy penalty vs already-selected lessons, plus a boost
+for lessons naming the failing tool in failure contexts.
+Early stop: posterior < 0 at n ≥ 3 is never selected. Probation
+lessons get at most 1 exploration slot per turn.
+
+Promotion: probation → active after ≥2 helpful. Demotion:
+≥2 harmful, or posterior < 0 at n ≥ 3 (demoted lessons are
+excluded from selection and offered to the ledger hook —
+`LedgerRejectHook::ledger_reject`, a no-op shim until T44's
+ledger lands).

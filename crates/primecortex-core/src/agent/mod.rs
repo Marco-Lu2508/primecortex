@@ -264,9 +264,11 @@ pub use lessons::inject::{
     LESSON_INJECTION_MAX_CHARS, LESSON_INJECTION_TOP_K, LESSON_INJECTION_TOP_K_ERROR_EXACT,
     LESSON_INJECTION_TURN_BUDGET_CHARS,
 };
+pub use lessons::selection::{select_lessons_by_utility, token_overlap};
 pub(crate) use lessons::signatures::tool_content_error_text;
 pub use lessons::signatures::{build_lesson_signature_map, lesson_mistake_signature};
 use lessons::subtraj::*;
+pub use lessons::verdict::{SessionVerdict, SessionVerdictReport, record_session_verdict};
 use observer::SELF_REFINE_STOP_MARKER;
 pub use observer::{
     Approver, AsyncApprover, MAX_SELF_REFINE_ROUNDS, ModelStepFacts, SharedAsyncApprover,

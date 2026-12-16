@@ -514,6 +514,38 @@ async fn run_one(
         note_parts
             .push("approval denied: no interactive approver in this run (headless)".to_owned());
     }
+    // T46: feed the bench grade back as an external session verdict
+    // so lesson counters move exactly as with a user reporting the
+    // outcome. Best effort; only when stores are attached.
+    if let Some(data_dir) = &opts.data_dir {
+        let calls: Vec<String> = history
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter_map(|part| match part {
+                ContentPart::ToolCall {
+                    name, arguments, ..
+                } => Some(format!("{name} {arguments}")),
+                _ => None,
+            })
+            .collect();
+        if let (Ok(memory), Ok(sessions)) = (
+            primecortex_memory::MemoryStore::open(data_dir.join("memory.db")),
+            primecortex_core::SessionStore::open(data_dir.join("sessions.db")),
+        ) {
+            let steps_i = row.steps.and_then(|s| i64::try_from(s).ok());
+            let _ = primecortex_core::record_session_verdict(
+                &memory,
+                &sessions,
+                &session_id,
+                primecortex_core::SessionVerdict {
+                    passed: row.passed,
+                    steps: steps_i,
+                },
+                &calls,
+                None,
+            );
+        }
+    }
     if let Some(note) = browser_allow_note {
         note_parts.push(note);
     }
