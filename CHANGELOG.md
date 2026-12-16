@@ -11,6 +11,20 @@ read link texts from nested digest payloads (`digest.links`,
 count every hop of a multi-action `browser.run`; T37 hygiene
 refusals (output-only, garbled, meta-tool) are unchanged.
 
+Browser result shapes (W5 T41): `PRIMECORTEX_BROWSER_RESULT_SHAPE`
+(env or the `browser_result_shape` config key in `harness.json`)
+selects the `browser.open`/`browser.run`/`browser.wait` payload —
+`full` (default, unchanged: AX `state` + `digest` + long `hint`),
+`lean` (`digest` only plus safety fields, no `state`/`hint`), or
+`outline` (Hermes-style AX outline with roles, hrefs, heading
+levels, form-field names and `[#id]` refs resolving in
+`browser.cua`/`browser.run`, same-origin frame text inline) —
+each optionally `+hint` for a ≤120-char hint emitted only on
+empty pages. Unknown values fall back to `full` with a warning.
+Same-origin frame text is inlined into `digest.text` between
+`[frame <src-path>]` markers in `full`/`lean` (details:
+`docs/BROWSER.md` §Result shapes).
+
 Close-safety round (W5 T40-D): launched Chromium now speaks CDP
 over `--remote-debugging-pipe` (fds 3/4) by default instead of an
 unauthenticated loopback TCP debugging port; TCP remains an

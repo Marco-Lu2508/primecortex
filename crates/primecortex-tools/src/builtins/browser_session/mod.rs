@@ -86,6 +86,8 @@ mod run_act2;
 mod run_extract;
 mod run_fill;
 mod session;
+mod shape;
+mod shape_payload;
 mod tabs;
 mod tools;
 mod tools_extra;
@@ -166,6 +168,15 @@ pub(crate) use session::{
 pub use session::{
     close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
 };
+pub(crate) use shape::{
+    FULL_OPEN_HINT, OUTLINE_MAX_CHARS, OUTLINE_MAX_NODES, ResolvedResultShape, ResultShape,
+    SHORT_EMPTY_HINT, add_shape_warning, attach_consent_refs_from_snapshot, current_result_shape,
+    digest_text_is_empty, text_with_inline_frames,
+};
+pub(crate) use shape_payload::{
+    add_safety_fields, apply_open_shape, apply_wait_shape, build_page_outline_and_digest,
+    shaped_extraction,
+};
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
@@ -197,6 +208,10 @@ mod run_fake;
 mod run_guard_tests;
 #[cfg(test)]
 mod run_tests;
+#[cfg(test)]
+mod shape_tests;
+#[cfg(test)]
+mod shape_tests2;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

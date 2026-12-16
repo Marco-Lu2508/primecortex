@@ -115,6 +115,7 @@ impl Tool for BrowserRunTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let arguments = normalize_browser_args("browser.run", &arguments, &["session", "actions"])?;
+        let resolved_shape = current_result_shape();
         // Tolerant action keys (W5 T36): `"change:"` parses as `change`.
         let actions_owned: Vec<serde_json::Value> = arguments
             .get("actions")
@@ -230,10 +231,7 @@ impl Tool for BrowserRunTool {
         // Final bounded extraction when the flow did not end in one
         // (or halted before any): the digest caps keep it small.
         if last_extraction.is_none() {
-            let digest = build_page_digest(&mut sess)
-                .await
-                .unwrap_or_else(|| cap_digest(serde_json::json!({})));
-            last_extraction = Some(serde_json::json!({ "kind": "digest", "digest": digest }));
+            last_extraction = Some(shaped_extraction(&mut sess, &resolved_shape).await);
         }
         let url = eval_string(&mut sess, "location.href")
             .await
@@ -247,6 +245,9 @@ impl Tool for BrowserRunTool {
             "extraction": last_extraction,
             "untrusted_page_content": true,
         });
+        if let Some(warning) = &resolved_shape.warning {
+            batch_warnings.push(warning.clone());
+        }
         if !batch_warnings.is_empty() {
             payload["warnings"] = serde_json::json!(batch_warnings);
         }

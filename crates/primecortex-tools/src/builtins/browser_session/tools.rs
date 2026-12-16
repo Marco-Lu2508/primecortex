@@ -27,7 +27,9 @@ impl Tool for BrowserOpenTool {
                 profiles go through `browser.open_profile`. Results may carry a `consent_banner` \
                 field listing detected cookie-banner buttons for explicit clicking. \
                 `PRIMECORTEX_BROWSER_CONSENT` controls detection: report (default, click \
-                nothing), reject (click only a reject-labelled button), or off (no detection)."
+                nothing), reject (click only a reject-labelled button), or off (no detection). \
+                `PRIMECORTEX_BROWSER_RESULT_SHAPE` selects the result shape: full (default), \
+                lean (digest only), or outline (AX outline), each optionally `+hint` (short hint on empty pages)."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -88,23 +90,27 @@ impl Tool for BrowserOpenTool {
                     ));
                 }
             }
+            let resolved_shape = current_result_shape();
             // Repeated-open guard: same URL, still there, text unchanged -> cached digest.
-            if let Some(url) = initial_url.as_deref()
+            if resolved_shape.shape != ResultShape::Outline
+                && let Some(url) = initial_url.as_deref()
                 && let Ok(arc) = lookup_web_browser("shared")
             {
                 let mut sess = arc.lock().await;
                 if let Some(digest) = sess.cached_digest_for(url).await {
-                    let title = digest
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_owned();
+                    let title = digest["title"].as_str().unwrap_or_default().to_owned();
+                    let text = digest["text"].as_str().unwrap_or_default().to_owned();
                     remember_last_browser_session(ctx, "shared");
-                    return Ok(ToolOutput::ok(serde_json::json!({
+                    let mut cached_payload = serde_json::json!({
                         "session": "shared", "url": url, "title": title,
                         "reused_shared": true, "cached_digest": true,
                         "note": DIGEST_CACHE_NOTE, "digest": digest,
-                    })));
+                    });
+                    if resolved_shape.shape == ResultShape::Lean {
+                        add_safety_fields(&mut cached_payload, &text);
+                    }
+                    add_shape_warning(&mut cached_payload, &resolved_shape.warning);
+                    return Ok(ToolOutput::ok(cached_payload));
                 }
             }
             let res = web_browser_open_with(
@@ -120,25 +126,43 @@ impl Tool for BrowserOpenTool {
             let mut consent: Option<ConsentReport> = None;
             let mut ax_state = String::new();
             let mut digest: Option<serde_json::Value> = None;
+            let mut outline: Option<String> = None;
             if let Ok(arc) = lookup_web_browser("shared") {
                 let mut sess = arc.lock().await;
                 if initial_url.is_some() {
                     tokio::time::sleep(Duration::from_millis(1400)).await;
                     consent = handle_consent_banner(&mut sess).await;
                 }
-                let snap = crate::builtins::browser_cua::build_ax_snapshot(&mut sess, 150).await;
-                if let Some(report) = &mut consent {
-                    let cands: Vec<(String, String)> = snap
-                        .nodes
-                        .iter()
-                        .map(|n| (n.name.clone(), n.id.to_string()))
-                        .collect();
-                    attach_refs_by_name(report, &cands);
-                    sess.last_consent_banner = Some(report.clone());
+                match resolved_shape.shape {
+                    ResultShape::Outline => {
+                        let (ol, dg) = build_page_outline_and_digest(&mut sess).await;
+                        if let Some(report) = &mut consent {
+                            attach_consent_refs_from_snapshot(&mut sess, report);
+                        }
+                        outline = Some(ol);
+                        digest = Some(dg);
+                    }
+                    ResultShape::Full => {
+                        let snap =
+                            crate::builtins::browser_cua::build_ax_snapshot(&mut sess, 150).await;
+                        if let Some(report) = &mut consent {
+                            let cands: Vec<(String, String)> = snap
+                                .nodes
+                                .iter()
+                                .map(|n| (n.name.clone(), n.id.to_string()))
+                                .collect();
+                            attach_refs_by_name(report, &cands);
+                            sess.last_consent_banner = Some(report.clone());
+                        }
+                        ax_state = snap.format_full();
+                        sess.last_ax_snapshot = Some(snap);
+                        digest = build_page_digest(&mut sess).await;
+                    }
+                    ResultShape::Lean => {
+                        sess.last_consent_banner = consent.clone();
+                        digest = build_page_digest(&mut sess).await;
+                    }
                 }
-                ax_state = snap.format_full();
-                sess.last_ax_snapshot = Some(snap);
-                digest = build_page_digest(&mut sess).await;
                 if let (Some(u), Some(d)) = (initial_url.as_deref(), digest.clone()) {
                     sess.store_digest_cache(u, d).await;
                 }
@@ -148,12 +172,9 @@ impl Tool for BrowserOpenTool {
                 "url": res.url,
                 "title": res.title,
                 "reused_shared": true,
-                "state": ax_state,
-                "hint": "The bounded `digest` (text, links, forms, same-origin frames) usually names the next link or field directly — prefer following a digest link / `follow_link`, one `browser.run` call (open/click/fill/submit/wait_for/extract), `browser.wait {change:true}` for delayed content, or `browser.find` for bounded same-origin site search over step-by-step polling and coordinate clicks. Use AX `state` refs with `browser.cua` only as the fallback for canvas or non-DOM UIs."
             });
-            if let Some(digest) = digest {
-                payload["digest"] = digest;
-            }
+            apply_open_shape(&mut payload, &resolved_shape, ax_state, digest, outline);
+            add_shape_warning(&mut payload, &resolved_shape.warning);
             if let Some(report) = &consent {
                 payload["consent_banner"] = report.to_json();
             }

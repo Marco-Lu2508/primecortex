@@ -323,12 +323,35 @@ pub(crate) async fn launch_isolated_session(
         "stealth": stealth,
         "persistent_profile": profile_name.is_some(),
     });
+    let resolved_shape = current_result_shape();
     {
         let mut sess = arc.lock().await;
-        if let Some(digest) = build_page_digest(&mut sess).await {
-            payload["digest"] = digest;
+        match resolved_shape.shape {
+            ResultShape::Outline => {
+                let (outline, _digest) = build_page_outline_and_digest(&mut sess).await;
+                payload["outline"] = serde_json::json!(outline);
+                let text = payload["outline"].as_str().unwrap_or_default().to_owned();
+                add_safety_fields(&mut payload, &text);
+            }
+            ResultShape::Lean => {
+                if let Some(digest) = build_page_digest(&mut sess).await {
+                    let text = digest
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    payload["digest"] = digest;
+                    add_safety_fields(&mut payload, &text);
+                }
+            }
+            ResultShape::Full => {
+                if let Some(digest) = build_page_digest(&mut sess).await {
+                    payload["digest"] = digest;
+                }
+            }
         }
     }
+    add_shape_warning(&mut payload, &resolved_shape.warning);
     if let Some(name) = profile_name {
         payload["profile"] = serde_json::json!(name);
     }

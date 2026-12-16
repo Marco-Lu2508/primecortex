@@ -161,6 +161,53 @@ rendering applies wherever page text is produced for the model:
 selector / frames kinds), `browser.snapshot` text, and the page
 text behind `browser.find` match snippets.
 
+## Result shapes (W5 T41)
+
+`browser.open`, `browser.run` (final extraction and `wait_for`
+entries) and `browser.wait` shape their page payload with
+`PRIMECORTEX_BROWSER_RESULT_SHAPE` (env) or the equivalent
+`browser_result_shape` key in `<data_dir>/harness.json`
+(top-level, or nested as `browser.result_shape`; env wins).
+Accepted values:
+
+| Value | Payload |
+|---|---|
+| `full` (default) | Today's payload, unchanged: AX `state` + bounded `digest` + the long `hint` (`browser.open` shared path) |
+| `lean` | `digest` only — no AX `state`, no `hint` — plus `url`/`title`/`session` and the safety fields `untrusted_page_content`, `captcha_detected`, `consent_banner` (when detected) and `warnings` (when present) |
+| `outline` | An AX-style outline string instead of the digest, no `hint` |
+| `full+hint`, `lean+hint`, `outline+hint` | The base shape plus a one-line hint (≤ 120 chars) emitted only when the page text is empty or whitespace; on `full` the short hint replaces the long one |
+
+Unknown values fall back to `full` and add a `warnings` entry
+naming the bad value and the accepted list.
+
+The `outline` is one line per AX node within the digest caps
+(≤ 150 nodes, ≤ 4 000 chars total):
+
+```text
+heading "Slow Post Arrives At Dawn" [level=2] [#1]
+link "Next page" [href="https://example.com/next"] [#2]
+textbox "Query" [field name="q" type="search"] [#3]
+```
+
+Roles use the names `browser.run` resolves (`textbox`,
+`searchbox`); links carry their `href` from the digest, headings
+their level, and form fields the digest field `name`/`type`.
+`[#id]` is the numeric id in the session's stored AX snapshot,
+so outline refs drive `browser.cua` clicks directly, while
+role+name and field name drive `browser.run` click/fill.
+Same-origin frame text appears inline at the end of the outline
+under `[frame <src-path>]` … `[/frame]` markers (≤ 4 frames,
+≤ 600 chars each, as in the digest).
+
+In `full` and `lean`, same-origin frame text is also inlined
+into `digest.text` at the frame's position, between the same
+`[frame <src-path>]` … `[/frame]` markers, in addition to
+`digest.frames`; the shared ≤ 2 000-char text cap still applies.
+Cross-origin frames are never inlined.
+
+The default stays `full` in this branch; the default is switched
+only from measured live runs per shape.
+
 ## Guards (identical for `browser.run` and the single tools)
 
 - **Navigation:** every URL (`open`, `follow_link` hrefs) goes
