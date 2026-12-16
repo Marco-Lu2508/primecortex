@@ -1,5 +1,5 @@
 //! Unit tests for the one-line `doctor` browser summary.
-use super::browser_doctor_line;
+use super::{DoctorProblems, browser_doctor_line};
 use primecortex_tools::ChromiumDoctorReport;
 use std::time::Duration;
 
@@ -82,4 +82,22 @@ fn doctor_line_ok_and_fallback_shapes() {
         stderr_line: None,
     };
     assert!(browser_doctor_line(&missing).contains("not found"));
+}
+
+/// CLI-7: every failure verdict class flips `has_problems` (the
+/// exit-1 trigger in `cmd_doctor`); the clean default does not.
+#[test]
+fn doctor_problems_any_verdict_flips_has_problems() {
+    assert!(!DoctorProblems::default().has_problems());
+    for mark in [
+        (|p: &mut DoctorProblems| p.config = true) as fn(&mut DoctorProblems),
+        (|p| p.route = true),
+        (|p| p.data_dir = true),
+        (|p| p.browser = true),
+        (|p| p.probe = true),
+    ] {
+        let mut problems = DoctorProblems::default();
+        mark(&mut problems);
+        assert!(problems.has_problems());
+    }
 }

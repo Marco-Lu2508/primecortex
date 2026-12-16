@@ -100,12 +100,38 @@ pub(crate) fn print_json_done(out: &TurnOutcome, session_id: &str) {
     print_json_line(&json_done_value(out, session_id));
 }
 
-/// Print the final `done` line for the `--autonomous` path
-/// (which has no single [`TurnOutcome`]): token fields stay
-/// `null` there because the outcome carries no per-field usage
-/// split to report honestly.
-pub(crate) fn print_json_done_autonomous(completed: bool, gate_failed: bool, session_id: &str) {
-    print_json_line(&serde_json::json!({
+/// The terminal `error` object for a failed turn in JSON mode
+/// (CLI-5): a headless consumer must be able to distinguish a
+/// mid-turn failure from a truncated stream.
+#[must_use]
+pub(crate) fn json_error_value(message: &str, session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "error",
+        "error": message,
+        "finish_reason": "error",
+        "session_id": session_id,
+    })
+}
+
+/// Print the terminal `error` line for a failed turn (JSON mode).
+pub(crate) fn print_json_error(message: &str, session_id: &str) {
+    print_json_line(&json_error_value(message, session_id));
+}
+
+/// The final `done` object for the `--autonomous` path
+/// (which has no single [`TurnOutcome`]): carries the steps actually
+/// run and the reported total tokens (CLI-33); the input/output
+/// split stays `null` because the outcome carries no per-field
+/// usage split to report honestly.
+#[must_use]
+pub(crate) fn json_done_autonomous_value(
+    completed: bool,
+    gate_failed: bool,
+    session_id: &str,
+    steps: usize,
+    total_tokens: u64,
+) -> serde_json::Value {
+    serde_json::json!({
         "type": "done",
         "finish_reason": if gate_failed {
             "gate_failed"
@@ -115,13 +141,32 @@ pub(crate) fn print_json_done_autonomous(completed: bool, gate_failed: bool, ses
             "incomplete"
         },
         "session_id": session_id,
+        "steps": steps,
         "usage": {
             "input_tokens": serde_json::Value::Null,
             "output_tokens": serde_json::Value::Null,
+            "total_tokens": total_tokens,
             "cached_input_tokens": serde_json::Value::Null,
             "cache_creation_tokens": serde_json::Value::Null,
         },
-    }));
+    })
+}
+
+/// Print the final `done` line for the `--autonomous` path.
+pub(crate) fn print_json_done_autonomous(
+    completed: bool,
+    gate_failed: bool,
+    session_id: &str,
+    steps: usize,
+    total_tokens: u64,
+) {
+    print_json_line(&json_done_autonomous_value(
+        completed,
+        gate_failed,
+        session_id,
+        steps,
+        total_tokens,
+    ));
 }
 
 #[cfg(test)]
@@ -146,6 +191,32 @@ mod tests {
             budget_exhausted: false,
             persist_error: false,
         }
+    }
+
+    #[test]
+    fn json_error_value_is_a_terminal_error_line() {
+        // CLI-5: a failed turn in JSON mode ends with this line, not
+        // a silently truncated event stream.
+        let err = json_error_value("provider down", "sess-9");
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["error"], "provider down");
+        assert_eq!(err["finish_reason"], "error");
+        assert_eq!(err["session_id"], "sess-9");
+    }
+
+    #[test]
+    fn autonomous_done_carries_steps_and_total_tokens() {
+        // CLI-33: the autonomous variant matches the normal `done`
+        // shape (`steps` present) and reports the real total.
+        let done = json_done_autonomous_value(true, false, "sess-2", 3, 1234);
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["finish_reason"], "completed");
+        assert_eq!(done["steps"], 3);
+        assert_eq!(done["usage"]["total_tokens"], 1234);
+        assert_eq!(done["usage"]["input_tokens"], serde_json::Value::Null);
+        let failed = json_done_autonomous_value(false, true, "sess-2", 1, 0);
+        assert_eq!(failed["finish_reason"], "gate_failed");
+        assert_eq!(failed["steps"], 1);
     }
 
     #[test]

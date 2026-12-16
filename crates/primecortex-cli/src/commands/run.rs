@@ -309,7 +309,13 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             primecortex_orchestrate::GateOutcome::Failed { .. }
         );
         if json_mode {
-            print_json_done_autonomous(out.completed(), gate_failed, &session.id.to_string());
+            print_json_done_autonomous(
+                out.completed(),
+                gate_failed,
+                &session.id.to_string(),
+                out.turns_run,
+                out.total_tokens,
+            );
         } else {
             if !out.last_text.is_empty() {
                 println!("{}", out.last_text);
@@ -342,6 +348,11 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         Err(e) => {
+            // CLI-5: JSON mode gets a terminal `error` line on
+            // stdout (the stderr line stays for humans).
+            if json_mode {
+                print_json_error(&e.to_string(), &session.id.to_string());
+            }
             eprintln!("error: {e}");
             primecortex_tools::close_all_browser_sessions().await;
             std::process::exit(1);

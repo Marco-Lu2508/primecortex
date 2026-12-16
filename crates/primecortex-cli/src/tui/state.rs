@@ -423,6 +423,10 @@ pub struct TuiState {
     pub composer: String,
     pub cursor: usize,
     pub running: bool,
+    /// A cancel was requested but the turn's `TurnDone` has not
+    /// landed yet (CLI-6): submit is blocked so a second turn can
+    /// never start on the history the first turn took.
+    pub cancelling: bool,
     pub pending_approval: Option<PendingApproval>,
     pub focus: Focus,
     pub scroll: usize,
@@ -533,6 +537,7 @@ impl TuiState {
             composer: String::new(),
             cursor: 0,
             running: false,
+            cancelling: false,
             pending_approval: None,
             focus: Focus::Composer,
             scroll: 0,
@@ -638,6 +643,7 @@ impl TuiState {
         self.pending_delete = None;
         self.pending_undo = None;
         self.undo_applied = false;
+        self.cancelling = false;
     }
 
     pub fn start_new_session(&mut self) {
@@ -653,6 +659,7 @@ impl TuiState {
         self.pending_delete = None;
         self.pending_undo = None;
         self.undo_applied = false;
+        self.cancelling = false;
     }
 
     pub fn open_modal(&mut self, kind: ModalKind) -> Vec<Effect> {
@@ -914,7 +921,9 @@ impl TuiState {
                 return vec![Effect::AnswerApproval(false), Effect::Quit];
             }
             if self.running {
-                self.running = false;
+                // CLI-6: stay `running` (now `cancelling`) until the
+                // cancelled turn's TurnDone lands — submit stays blocked.
+                self.cancelling = true;
                 return vec![Effect::CancelTurn, Effect::Quit];
             }
             return vec![Effect::Quit];
@@ -1888,7 +1897,7 @@ impl TuiState {
                     }
                 }
                 if c == 'q' && self.composer.is_empty() && self.running {
-                    self.running = false;
+                    self.cancelling = true;
                     self.quit = true;
                     return vec![Effect::CancelTurn, Effect::Quit];
                 }
@@ -1938,9 +1947,22 @@ impl TuiState {
                     return effects;
                 }
                 if self.running {
+                    // CLI-6: while cancelling, Enter must not submit
+                    // (or steer into) a still-stopping turn — the
+                    // composer text is kept for after TurnDone.
+                    if self.cancelling {
+                        if !self.composer.trim().is_empty() {
+                            self.lines.push(TranscriptLine::System(
+                                "[turn still stopping — wait for it to finish before sending]"
+                                    .to_owned(),
+                            ));
+                            self.scroll = 0;
+                        }
+                        return Vec::new();
+                    }
                     let steer = self.composer.trim().to_owned();
                     if steer.is_empty() {
-                        self.running = false;
+                        self.cancelling = true;
                         return vec![Effect::CancelTurn];
                     }
                     self.clear_composer();
@@ -2012,7 +2034,8 @@ impl TuiState {
             Key::F5 => vec![Effect::RefreshSessions, Effect::RefreshHubData],
             Key::Esc => {
                 if self.running {
-                    self.running = false;
+                    // CLI-6: cancelling, not stopped — TurnDone clears.
+                    self.cancelling = true;
                     vec![Effect::CancelTurn]
                 } else {
                     Vec::new()
@@ -2958,6 +2981,7 @@ impl TuiState {
             }
             TurnEvent::TurnFinished { summary } => {
                 self.running = false;
+                self.cancelling = false;
                 if !summary.is_empty() {
                     self.last_usage = summary.clone();
                     self.lines.push(TranscriptLine::System(summary));
@@ -2966,6 +2990,7 @@ impl TuiState {
             }
             TurnEvent::TurnFailed { message } => {
                 self.running = false;
+                self.cancelling = false;
                 self.lines
                     .push(TranscriptLine::System(format!("error: {message}")));
                 self.scroll = 0;

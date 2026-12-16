@@ -47,22 +47,73 @@ pub const SCHEDULE_DB_NAME: &str = "schedule.cdb";
 
 /// Resolve the data dir: explicit `--data-dir` wins, then
 /// `$PRIMECORTEX_DATA_DIR`, then `$XDG_DATA_HOME/primecortex`, then
-/// `./primecortex-data`.
+/// (Windows) `%LOCALAPPDATA%/primecortex`, `%APPDATA%/primecortex`,
+/// then `./primecortex-data`.
 ///
 /// Pure with respect to `explicit` (the caller overrides with a flag);
-/// environment reading is isolated in [`data_dir_from_env`].
+/// environment reading is isolated in [`data_dir_from_env`] and
+/// [`resolve_data_dir`]'s own env gather.
 #[must_use]
 pub fn resolve_data_dir(explicit: Option<&Path>, env_dir: Option<&Path>) -> PathBuf {
-    if let Some(d) = explicit {
-        return d.to_path_buf();
+    fn env_nonempty_path(name: &str) -> Option<PathBuf> {
+        match std::env::var_os(name) {
+            Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+            _ => None,
+        }
     }
-    if let Some(d) = env_dir {
-        return d.to_path_buf();
+    // Per-user app-data fallback is a Windows convention; on other
+    // platforms LOCALAPPDATA/APPDATA are not consulted (CLI-29).
+    #[cfg(windows)]
+    let (local_appdata, appdata) = (
+        env_nonempty_path("LOCALAPPDATA"),
+        env_nonempty_path("APPDATA"),
+    );
+    #[cfg(not(windows))]
+    let (local_appdata, appdata) = (None, None);
+    resolve_data_dir_with(
+        explicit,
+        env_dir,
+        env_nonempty_path("XDG_DATA_HOME"),
+        local_appdata,
+        appdata,
+    )
+}
+
+/// Pure precedence core of [`resolve_data_dir`] (every input explicit,
+/// so tests can drive the Windows fallback on any platform). Empty
+/// paths are treated as absent at every level: an empty explicit
+/// `--data-dir` must never silently mean the cwd (CLI-29).
+#[must_use]
+pub fn resolve_data_dir_with(
+    explicit: Option<&Path>,
+    env_dir: Option<&Path>,
+    xdg_data_home: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+) -> PathBuf {
+    fn present(p: Option<&Path>) -> Option<PathBuf> {
+        p.filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
     }
-    match std::env::var_os("XDG_DATA_HOME") {
-        Some(base) if !base.is_empty() => PathBuf::from(base).join("primecortex"),
-        _ => PathBuf::from("./primecortex-data"),
+    fn present_owned(p: Option<PathBuf>) -> Option<PathBuf> {
+        p.filter(|p| !p.as_os_str().is_empty())
     }
+    if let Some(d) = present(explicit) {
+        return d;
+    }
+    if let Some(d) = present(env_dir) {
+        return d;
+    }
+    if let Some(base) = present_owned(xdg_data_home) {
+        return base.join("primecortex");
+    }
+    if let Some(base) = present_owned(local_appdata) {
+        return base.join("primecortex");
+    }
+    if let Some(base) = present_owned(appdata) {
+        return base.join("primecortex");
+    }
+    PathBuf::from("./primecortex-data")
 }
 
 /// `$PRIMECORTEX_DATA_DIR` when set and non-empty.
@@ -78,6 +129,51 @@ pub fn data_dir_from_env() -> Option<PathBuf> {
 pub fn ensure_dir(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)
         .map_err(|e| anyhow::anyhow!("create data dir {}: {e}", dir.display()))
+}
+
+/// Read one secret line from `reader` with terminal echo suppressed
+/// when stdin is a TTY (CLI-19): provider keys, PATs, MCP tokens and
+/// password prompts must not land in scrollback/transcripts. Raw
+/// mode (crossterm) disables echo; input is read byte-wise until
+/// Enter (CR/LF), Ctrl-D (EOF byte) or Ctrl-C (cancelled error).
+/// Non-TTY stdin (pipes/tests) reads a plain line. The returned
+/// line has its terminator stripped.
+pub fn read_secret_line_from<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+) -> std::io::Result<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        return Ok(line.trim_end_matches(['\r', '\n']).to_owned());
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let result = (|| {
+        let mut bytes: Vec<u8> = Vec::new();
+        loop {
+            let mut byte = [0u8; 1];
+            if reader.read(&mut byte)? == 0 {
+                break;
+            }
+            match byte[0] {
+                b'\r' | b'\n' | 4 => break,
+                3 => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "secret input cancelled",
+                    ));
+                }
+                127 | 8 => {
+                    bytes.pop();
+                }
+                b => bytes.push(b),
+            }
+        }
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    })();
+    let _ = crossterm::terminal::disable_raw_mode();
+    eprintln!();
+    result
 }
 
 /// Parse a `PRIMECORTEX_TRANSCRIPT_MEDIA` value into a media policy.
@@ -1703,6 +1799,42 @@ mod tests {
             fallback.ends_with("primecortex") || fallback.ends_with("primecortex-data"),
             "fallback {fallback:?}"
         );
+    }
+
+    #[test]
+    fn data_dir_windows_fallback_and_empty_explicit() {
+        // CLI-29: with no XDG, Windows per-user app data wins over the
+        // cwd-relative fallback; LOCALAPPDATA beats APPDATA.
+        let local = PathBuf::from("C:\\Users\\u\\AppData\\Local");
+        let roaming = PathBuf::from("C:\\Users\\u\\AppData\\Roaming");
+        assert_eq!(
+            resolve_data_dir_with(None, None, None, Some(local.clone()), Some(roaming.clone())),
+            local.join("primecortex")
+        );
+        assert_eq!(
+            resolve_data_dir_with(None, None, None, None, Some(roaming.clone())),
+            roaming.join("primecortex")
+        );
+        // XDG still beats the Windows fallbacks.
+        let xdg = PathBuf::from("/xdg");
+        assert_eq!(
+            resolve_data_dir_with(None, None, Some(xdg.clone()), Some(local), None),
+            xdg.join("primecortex")
+        );
+        // Empty explicit/env paths are absent, never the cwd.
+        assert_eq!(
+            resolve_data_dir_with(Some(Path::new("")), Some(Path::new("")), None, None, None),
+            PathBuf::from("./primecortex-data")
+        );
+    }
+
+    #[test]
+    fn secret_line_reads_stripped_line_from_pipe() {
+        // CLI-19 non-TTY path: one stripped line (tests/pipes have
+        // no terminal to suppress echo on).
+        let mut cursor = std::io::Cursor::new(b"hunter2\nrest".to_vec());
+        let line = read_secret_line_from(&mut cursor).expect("pipe secret line");
+        assert_eq!(line, "hunter2");
     }
 
     #[test]

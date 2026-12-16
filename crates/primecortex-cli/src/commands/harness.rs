@@ -81,14 +81,16 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let kind_text = flags.positional.first().cloned().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "usage: harness show <prompt_notes|memory|skills|subagents|base_prompt> [key]"
-                )
-            })?;
-            let kind = primecortex_core::ComponentKind::parse(&kind_text).ok_or_else(|| {
-                anyhow::anyhow!("harness show: unknown kind {kind_text:?} (expected prompt_notes|memory|skills|subagents|base_prompt)")
-            })?;
+            let Some(kind_text) = flags.positional.first().cloned() else {
+                exit_usage(
+                    "usage: harness show <prompt_notes|memory|skills|subagents|base_prompt> [key]",
+                );
+            };
+            let Some(kind) = primecortex_core::ComponentKind::parse(&kind_text) else {
+                exit_usage(&format!(
+                    "harness show: unknown kind {kind_text:?} (expected prompt_notes|memory|skills|subagents|base_prompt)"
+                ));
+            };
             if kind == primecortex_core::ComponentKind::BasePrompt {
                 println!(
                     "{}",
@@ -98,11 +100,9 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
                 );
                 return Ok(());
             }
-            let key = flags
-                .positional
-                .get(1)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: harness show {kind_text} <key>"))?;
+            let Some(key) = flags.positional.get(1).cloned() else {
+                exit_usage(&format!("usage: harness show {kind_text} <key>"));
+            };
             match harness
                 .read(kind, &key)
                 .map_err(|e| anyhow::anyhow!("harness: {e}"))?
@@ -118,11 +118,9 @@ pub(crate) fn cmd_harness(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "rollback" => {
-            let id = flags
-                .positional
-                .first()
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: harness rollback <audit-id>"))?;
+            let Some(id) = flags.positional.first().cloned() else {
+                exit_usage("usage: harness rollback <audit-id>");
+            };
             let entry = harness
                 .rollback(&id, "cli:harness-rollback")
                 .map_err(|e| anyhow::anyhow!("harness rollback: {e}"))?;

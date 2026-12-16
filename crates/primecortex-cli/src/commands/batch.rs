@@ -168,40 +168,103 @@ pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
         eprintln!("batch: no prompts in {file} (one task per line, blank/# lines skipped)");
         std::process::exit(2);
     }
+    let profile = profile_or_exit2(&flags);
     let dir = data_dir(&flags);
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-    let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let cfg = agent_config(flags.reasoning.as_deref());
+    // CLI-16: batch honours --profile/--personality/--self-refine/
+    // --max-context-tokens exactly like `run` (profiled registry +
+    // flags agent config + compactor), never the unfiltered rich set.
+    let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
+    let cfg = flags_agent_config(&flags);
+    let compactor = build_compactor(&flags);
     let cwd = cwd(&flags);
     let concurrency = flags.max_concurrent.unwrap_or(4);
-    let records = run_batch_tasks(provider, tools, cfg, cwd, prompts, concurrency).await;
+    // CLI-34: stream each record to the writer as its task completes
+    // (no whole-batch String), with writeln! error handling so a
+    // closed pipe cannot panic the process (exit 101).
+    let output_path = match flags.output.as_deref() {
+        None | Some("-") => None,
+        Some(path) => Some(path.to_owned()),
+    };
+    let mut writer: Box<dyn std::io::Write> = match &output_path {
+        None => Box::new(std::io::stdout()),
+        Some(path) => Box::new(
+            std::fs::File::create(path)
+                .map_err(|e| anyhow::anyhow!("batch: create output {path}: {e}"))?,
+        ),
+    };
+    let mut all_completed = true;
+    let mut write_failed = false;
+    let mut count: usize = 0;
+    run_batch_tasks_streaming(
+        provider,
+        tools,
+        cfg,
+        compactor,
+        cwd,
+        prompts,
+        concurrency,
+        |record| {
+            if !record.outcome.completed {
+                all_completed = false;
+            }
+            count += 1;
+            match write_batch_record(&mut writer, record) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+                Err(e) => {
+                    eprintln!("batch: write record {}: {e}", record.index);
+                    write_failed = true;
+                    false
+                }
+            }
+        },
+    )
+    .await;
     // One-shot command end: close every browser session the batch
     // opened (the guard above only sync-closes on unwinds).
     primecortex_tools::close_all_browser_sessions().await;
-
-    let mut jsonl = String::new();
-    let mut all_completed = true;
-    for record in &records {
-        if !record.outcome.completed {
-            all_completed = false;
-        }
-        let line = serde_json::to_string(record)
-            .map_err(|e| anyhow::anyhow!("batch: serialize record {}: {e}", record.index))?;
-        jsonl.push_str(&line);
-        jsonl.push('\n');
+    if let Some(path) = &output_path {
+        eprintln!("batch: wrote {count} record(s) to {path}");
     }
-    match flags.output.as_deref() {
-        None | Some("-") => print!("{jsonl}"),
-        Some(path) => {
-            std::fs::write(path, &jsonl)
-                .map_err(|e| anyhow::anyhow!("batch: write output {path}: {e}"))?;
-            eprintln!("batch: wrote {} record(s) to {path}", records.len());
-        }
+    if write_failed {
+        std::process::exit(1);
     }
     if !all_completed {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Serialize+write one batch record as a JSONL line (CLI-34).
+pub(crate) fn write_batch_record<W: std::io::Write>(
+    writer: &mut W,
+    record: &BatchRecord,
+) -> std::io::Result<()> {
+    let line = serde_json::to_string(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    writeln!(writer, "{line}")
+}
+
+/// The failed record for a panicked batch task (CLI-40): carries the
+/// task's own index/prompt (zipped with its handle before awaiting),
+/// never `records.len()`/empty guesses.
+pub(crate) fn panic_batch_record(index: usize, prompt: String, error: &str) -> BatchRecord {
+    BatchRecord {
+        index,
+        prompt,
+        messages: Vec::new(),
+        outcome: BatchOutcome {
+            completed: false,
+            status: "failed".to_owned(),
+            summary: format!("batch task panicked: {error}"),
+            tools_run: Vec::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            millis: 0,
+        },
+    }
 }
 
 /// Internal work item for `run_batch_tasks` (index + prompt).
@@ -210,15 +273,26 @@ pub(crate) struct BatchTaskItem {
     pub(crate) prompt: String,
 }
 
-/// Run batch tasks with bounded concurrency; records in input order.
-pub(crate) async fn run_batch_tasks(
+/// Run batch tasks with bounded concurrency, invoking `on_record`
+/// for each record as its task completes (CLI-34; completion order,
+/// each record carries its input index). The callback returns
+/// `false` to stop consuming (e.g. broken pipe). Handles are zipped
+/// with their task's index/prompt before awaiting (CLI-40), so a
+/// panicked task's record keeps its identity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_batch_tasks_streaming<F>(
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
     cfg: AgentConfig,
+    compactor: Option<Arc<primecortex_core::Compactor>>,
     cwd: String,
     prompts: Vec<String>,
     concurrency: usize,
-) -> Vec<BatchRecord> {
+    mut on_record: F,
+) where
+    F: FnMut(&BatchRecord) -> bool,
+{
+    use futures::StreamExt as _;
     let total = prompts.len();
     let items: Vec<BatchTaskItem> = prompts
         .into_iter()
@@ -231,14 +305,17 @@ pub(crate) async fn run_batch_tasks(
     } else {
         concurrency
     }));
-    let mut handles = Vec::with_capacity(total);
+    let mut pending = futures::stream::FuturesUnordered::new();
     for task in items {
         let provider = Arc::clone(&provider);
         let tools = Arc::clone(&tools);
         let cfg = cfg.clone();
+        let compactor = compactor.clone();
         let cwd = cwd.clone();
         let semaphore = Arc::clone(&semaphore);
-        handles.push(tokio::spawn(async move {
+        let index = task.index;
+        let prompt = task.prompt.clone();
+        let handle = tokio::spawn(async move {
             // The semaphore is never closed by this command, so
             // acquire only fails if a future change closes it. In
             // that case fail this job with an error record instead
@@ -270,33 +347,25 @@ pub(crate) async fn run_batch_tasks(
                     };
                 }
             };
-            run_one_batch_task(provider, tools, cfg, cwd, task).await
-        }));
+            run_one_batch_task(provider, tools, cfg, compactor, cwd, task).await
+        });
+        pending.push(async move {
+            let result = handle.await;
+            (index, prompt, result)
+        });
     }
-    let mut records = Vec::with_capacity(total);
-    for handle in handles {
-        match handle.await {
-            Ok(record) => records.push(record),
-            Err(e) => records.push(BatchRecord {
-                index: records.len(),
-                prompt: String::new(),
-                messages: Vec::new(),
-                outcome: BatchOutcome {
-                    completed: false,
-                    status: "failed".to_owned(),
-                    summary: format!("batch task panicked: {e}"),
-                    tools_run: Vec::new(),
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    total_tokens: 0,
-                    millis: 0,
-                },
-            }),
+    let mut done = 0usize;
+    while let Some((index, prompt, result)) = pending.next().await {
+        done += 1;
+        let record = match result {
+            Ok(record) => record,
+            Err(e) => panic_batch_record(index, prompt, &e.to_string()),
+        };
+        if !on_record(&record) {
+            break;
         }
+        debug_assert!(done <= total);
     }
-    // Handles complete out of order under concurrency; restore input order.
-    records.sort_by_key(|r| r.index);
-    records
 }
 
 /// Run one batch task to a structured record.
@@ -304,6 +373,7 @@ pub(crate) async fn run_one_batch_task(
     provider: Arc<dyn Provider>,
     tools: Arc<ToolRegistry>,
     cfg: AgentConfig,
+    compactor: Option<Arc<primecortex_core::Compactor>>,
     cwd: String,
     task: BatchTaskItem,
 ) -> BatchRecord {
@@ -312,6 +382,11 @@ pub(crate) async fn run_one_batch_task(
     // guardrails (fail-closed without an approver on this surface).
     let agent =
         Agent::new(provider, tools, cfg).with_codemode_gate(format!("batch-{}", task.index));
+    // CLI-16: `--max-context-tokens` compaction, like `run`.
+    let agent = match compactor {
+        Some(compactor) => agent.with_compactor(compactor),
+        None => agent,
+    };
     let ctx = ToolContext {
         cwd,
         session_id: format!("batch-{}", task.index),
@@ -353,5 +428,45 @@ pub(crate) async fn run_one_batch_task(
         prompt: task.prompt,
         messages: batch_messages(&history),
         outcome: structured,
+    }
+}
+
+#[cfg(test)]
+mod batch_record_tests {
+    use super::{BatchOutcome, BatchRecord, panic_batch_record, write_batch_record};
+
+    /// CLI-40: a panicked task's record carries its own index/prompt.
+    #[test]
+    fn panic_record_keeps_task_identity() {
+        let record = panic_batch_record(7, "deploy on friday".to_owned(), "boom");
+        assert_eq!(record.index, 7);
+        assert_eq!(record.prompt, "deploy on friday");
+        assert!(!record.outcome.completed);
+        assert!(record.outcome.summary.contains("boom"));
+    }
+
+    /// CLI-34: one JSONL line per record through the writer.
+    #[test]
+    fn write_batch_record_writes_one_jsonl_line() {
+        let record = BatchRecord {
+            index: 2,
+            prompt: "hi".to_owned(),
+            messages: Vec::new(),
+            outcome: BatchOutcome {
+                completed: true,
+                status: "completed".to_owned(),
+                summary: "done".to_owned(),
+                tools_run: Vec::new(),
+                prompt_tokens: 1,
+                completion_tokens: 2,
+                total_tokens: 3,
+                millis: 4,
+            },
+        };
+        let mut out: Vec<u8> = Vec::new();
+        write_batch_record(&mut out, &record).expect("write");
+        let text = String::from_utf8(out).expect("utf8");
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("\"index\":2"), "{text}");
     }
 }

@@ -59,9 +59,15 @@ fn enter_submits_turn_and_shows_placeholder_rows() {
         ]
     );
     // A second Enter while streaming cancels instead of submitting.
+    // CLI-6: the turn stays `running`+`cancelling` until its
+    // TurnDone lands (submit blocked in between).
     let effects = st.apply_key(Key::Enter);
     assert_eq!(effects, vec![Effect::CancelTurn]);
-    assert!(!st.running);
+    assert!(st.running && st.cancelling);
+    st.apply_event(TurnEvent::TurnFinished {
+        summary: "[cancelled]".to_owned(),
+    });
+    assert!(!st.running && !st.cancelling);
 }
 
 #[test]
@@ -594,9 +600,13 @@ fn autocomplete_steer_tool_output_and_custom_provider_flow() {
     assert!(st.running, "steering must keep turn running");
 
     // Empty Enter during running turn cancels cleanly.
+    // CLI-6: cancelling until the turn's TurnDone lands.
     let eff = st.apply_key(Key::Enter);
     assert_eq!(eff, vec![Effect::CancelTurn]);
-    assert!(!st.running);
+    assert!(st.running && st.cancelling);
+    st.apply_event(TurnEvent::TurnFinished {
+        summary: "[cancelled]".to_owned(),
+    });
 
     // 4. Tool output preview & click/Ctrl-O collapse toggle.
     st.apply_event(TurnEvent::ToolStarted {
@@ -877,4 +887,34 @@ fn undo_without_checkpoint_and_while_running_are_system_lines() {
         other => panic!("expected running-guard line, got {other:?}"),
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// CLI-6: Esc-cancel keeps the turn `running`+`cancelling` until
+/// its TurnDone lands; Enter in between must NOT submit a second
+/// turn (which would run on the taken history and clobber state).
+/// The typed text survives and submits after the turn finishes.
+#[test]
+fn esc_cancel_blocks_resubmit_until_turn_done() {
+    let mut st = TuiState::new();
+    type_str(&mut st, "first");
+    let fx = st.apply_key(Key::Enter);
+    assert!(matches!(fx.first(), Some(Effect::SubmitTurn(_))), "{fx:?}");
+    assert!(st.running);
+    let fx = st.apply_key(Key::Esc);
+    assert!(fx.iter().any(|e| matches!(e, Effect::CancelTurn)), "{fx:?}");
+    assert!(st.running, "cancelled turn is still stopping");
+    assert!(st.cancelling);
+    type_str(&mut st, "second");
+    let fx = st.apply_key(Key::Enter);
+    assert!(fx.is_empty(), "submit blocked while cancelling: {fx:?}");
+    assert_eq!(st.composer, "second", "typed text is kept");
+    st.apply_event(TurnEvent::TurnFinished {
+        summary: "[cancelled]".to_owned(),
+    });
+    assert!(!st.running && !st.cancelling);
+    let fx = st.apply_key(Key::Enter);
+    assert!(
+        matches!(fx.first(), Some(Effect::SubmitTurn(t)) if t == "second"),
+        "{fx:?}"
+    );
 }

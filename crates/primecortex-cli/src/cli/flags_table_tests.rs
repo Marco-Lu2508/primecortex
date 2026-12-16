@@ -51,8 +51,9 @@ const EXEMPTIONS: &[(&str, &str)] = &[
     // peel these before `parse_flags` (see `peel_local_flags`).
     ("direct", "mcp/github subcommands peel --direct"),
     ("deferred", "mcp add peels --deferred"),
-    ("auth", "mcp add peels --auth"),
-    ("token", "mcp install/team-sync peel --token"),
+    // `--token`/`--auth` (mcp install/add) are scanned dynamically
+    // by `scan_local_token` (bare names, flag built as `--{name}`),
+    // so no `"--token"`/`"--auth"` literals remain to exempt.
 ];
 
 /// Flag names (without `--`) appearing as `"--name"` or

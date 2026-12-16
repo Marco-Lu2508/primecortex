@@ -82,7 +82,20 @@ pub(crate) async fn cmd_wave(args: &[String]) -> anyhow::Result<()> {
         "{}",
         serde_json::to_string_pretty(&summary).map_err(|e| anyhow::anyhow!("{e}"))?
     );
+    // CLI-1: any failed child is a failed wave (same rule as the
+    // spawned form) — scripts/CI must not see exit 0 on an outage.
+    if !wave_all_ok(&outcomes) {
+        std::process::exit(1);
+    }
     Ok(())
+}
+
+/// True when every wave child finished cleanly (CLI-1).
+#[must_use]
+pub(crate) fn wave_all_ok(outcomes: &[primecortex_orchestrate::ChildOutcome]) -> bool {
+    outcomes
+        .iter()
+        .all(primecortex_orchestrate::ChildOutcome::ok)
 }
 
 /// `primecortex wave <label=goal> [<label=goal> …] [--fake] [--data-dir DIR]`
@@ -175,4 +188,33 @@ pub(crate) async fn cmd_wave_spawned(args: &[String]) -> anyhow::Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod wave_exit_tests {
+    use super::wave_all_ok;
+    use primecortex_orchestrate::{ChildOutcome, ChildStatus};
+
+    fn outcome(ok: bool) -> ChildOutcome {
+        ChildOutcome {
+            label: "child-1".to_owned(),
+            summary: String::new(),
+            status: if ok {
+                ChildStatus::Completed
+            } else {
+                ChildStatus::Failed("provider down".to_owned())
+            },
+            worktree_path: None,
+        }
+    }
+
+    /// CLI-1: the plain `wave --agents N` form must fail (exit 1 at
+    /// the call site) when any child did not finish cleanly.
+    #[test]
+    fn wave_all_ok_requires_every_child_ok() {
+        assert!(wave_all_ok(&[outcome(true), outcome(true)]));
+        assert!(!wave_all_ok(&[outcome(true), outcome(false)]));
+        assert!(!wave_all_ok(&[outcome(false)]));
+        assert!(wave_all_ok(&[]));
+    }
 }

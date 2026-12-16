@@ -224,6 +224,10 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     use std::io::IsTerminal;
 
     let flags = parse_flags(args)?;
+    // CLI-11: a present-but-unparseable positional session id is a
+    // usage error (exit 2) — checked before the TTY probe so scripts
+    // see the same verdict headless.
+    let resume_id = positional_session_id_or_usage(&flags, "tui");
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         println!(
             "primecortex tui needs an interactive terminal (stdin/stdout TTY).\n\
@@ -237,19 +241,17 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     let cwd = cwd(&flags);
 
     // Optional resume target: first positional may be a session id
-    // (same convention as `repl`).
+    // (same convention as `repl`; validated above).
     let mut initial_session: Option<Session> = None;
     let mut initial_history: Vec<Message> = Vec::new();
-    if let Some(id_text) = flags.positional.first()
-        && let Ok(id) = id_text.parse::<SessionId>()
-    {
+    if let Some(id) = resume_id {
         match store.resume(id) {
             Ok((session, messages)) => {
                 initial_session = Some(session);
                 initial_history = messages;
             }
             Err(e) => {
-                eprintln!("error: could not resume {id_text}: {e}");
+                eprintln!("error: could not resume {id}: {e}");
                 std::process::exit(1);
             }
         }
@@ -260,7 +262,7 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
     } else {
         HarnessProfile::Smart
     };
-    let reasoning = agent_config(flags.reasoning.as_deref()).reasoning_effort;
+    let reasoning = flags_agent_config(&flags).reasoning_effort;
     // MCP tools are loaded once for the whole TUI session; `_mcp`
     // owns the connections and must outlive every turn.
     let (tools_for_factory, _mcp) = registry_with_mcp_for(&dir, profile).await?;

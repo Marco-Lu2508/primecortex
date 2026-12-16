@@ -11,7 +11,7 @@ use super::state::{
 };
 use primecortex_core::{Agent, AsyncApprover, SessionSink, SessionStore, TurnObserver};
 use primecortex_memory::MemoryStore;
-use primecortex_orchestrate::PluginStore;
+use primecortex_orchestrate::{JobStore as _, PluginStore};
 use primecortex_provider::catalog::{
     CustomProviderSpec, PROVIDER_CATALOG, ProvidersConfig, WireKind, find_provider, mask_key,
 };
@@ -96,6 +96,8 @@ pub struct BlockingOutcome {
     pub deactivate: Option<String>,
     /// Refresh hub data after applying (saves that change listings).
     pub refresh_hub: bool,
+    /// Compacted history to adopt (CLI-20: computed off-loop).
+    pub compacted_history: Option<Vec<Message>>,
 }
 
 impl BlockingOutcome {
@@ -511,6 +513,11 @@ impl TuiRuntime {
                 });
             }
             WorkerMsg::BlockingDone(outcome) => {
+                if let Some(history) = outcome.compacted_history {
+                    self.history = history;
+                    let lines = messages_to_lines(&self.history);
+                    self.state.load_transcript(self.current_session.id, lines);
+                }
                 if let Some(status) = outcome.modal_status {
                     self.state.modal_status = status;
                 }
@@ -602,7 +609,10 @@ impl TuiRuntime {
                     }
                 }
                 Effect::CancelTurn => {
-                    if let Some(token) = self.turn_cancel.take() {
+                    // CLI-6: cancel in place — `turn_cancel` stays
+                    // `Some` until TurnDone so spawn_turn cannot
+                    // start a second turn on taken history.
+                    if let Some(token) = &self.turn_cancel {
                         token.cancel();
                     }
                 }
@@ -1224,36 +1234,24 @@ fn compute_hub_data(dir: &Path, active_slug: &str, cwd: &Path) -> (TurnEvent, Ve
         }
     }
 
-    // Cron schedules
+    // Cron schedules (CLI-4: read through the same CortexDB-backed
+    // store the ticker fires from — never the legacy JSON shape).
     let mut schedules: Vec<TuiScheduleItem> = Vec::new();
-    let sched_path = dir.join("schedule.json");
-    if sched_path.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&sched_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-        && let Some(jobs) = val.get("jobs").and_then(|j| j.as_array())
+    if (dir.join("schedule.cdb").exists() || dir.join("schedule.json").exists())
+        && let Ok(store) = crate::FileJobStore::load(&dir.join("schedule.json"))
+        && let Ok(jobs) = store.list()
     {
         for job in jobs {
+            let status = if job.is_paused() {
+                "paused".to_owned()
+            } else {
+                "scheduled".to_owned()
+            };
             schedules.push(TuiScheduleItem {
-                label: job
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-")
-                    .to_owned(),
-                cron: job
-                    .get("cron")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("-")
-                    .to_owned(),
-                timezone: job
-                    .get("timezone")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("UTC")
-                    .to_owned(),
-                status: job
-                    .get("last_status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("pending")
-                    .to_owned(),
+                label: job.label,
+                cron: job.expression,
+                timezone: job.zone,
+                status,
             });
         }
     }
@@ -1305,21 +1303,24 @@ impl TuiRuntime {
     /// itself is NOT rolled back — files only, stated in the notice
     /// (same restore the `rollback` command runs).
     fn restore_checkpoint(&mut self, session_id: SessionId, checkpoint_id: &str) {
-        let store = primecortex_core::CheckpointStore::new(&self.cwd);
-        match store.restore(&session_id.to_string(), checkpoint_id) {
-            Ok(manifest) => {
-                self.state.apply_event(TurnEvent::Notice(format!(
+        // CLI-20: file restore runs off the event loop; the notice
+        // lands via BlockingDone like every other blocking outcome.
+        let cwd = PathBuf::from(&self.cwd);
+        let session_text = session_id.to_string();
+        let checkpoint_id = checkpoint_id.to_owned();
+        let tx = self.tx.clone();
+        run_blocking(move || {
+            let store = primecortex_core::CheckpointStore::new(&cwd);
+            let notice = match store.restore(&session_text, &checkpoint_id) {
+                Ok(manifest) => format!(
                     "restored checkpoint {} ({} entries; files only — conversation unchanged)",
                     manifest.id,
                     manifest.entries.len()
-                )));
-            }
-            Err(e) => {
-                self.state.apply_event(TurnEvent::Notice(format!(
-                    "could not restore checkpoint {checkpoint_id}: {e}"
-                )));
-            }
-        }
+                ),
+                Err(e) => format!("could not restore checkpoint {checkpoint_id}: {e}"),
+            };
+            let _ = tx.blocking_send(WorkerMsg::BlockingDone(BlockingOutcome::notice(notice)));
+        });
     }
 
     fn load_git_diff(&mut self) {
@@ -1342,32 +1343,34 @@ impl TuiRuntime {
             )));
             return;
         }
-        let before_tokens: usize = self
-            .history
-            .iter()
-            .map(primecortex_core::estimate_message_tokens)
-            .sum();
-        let compacted = primecortex_core::compact(std::mem::take(&mut self.history), 8);
-        let after_msgs = compacted.len();
-        let after_tokens: usize = compacted
-            .iter()
-            .map(primecortex_core::estimate_message_tokens)
-            .sum();
-        self.history = compacted;
-        // Persist off the loop thread (fire-and-forget, as before:
-        // the save result was ignored inline too).
+        // CLI-20: token estimates + compaction + save run off the
+        // event loop; the compacted history is adopted when the
+        // BlockingDone outcome lands.
+        let history = self.history.clone();
         let store = Arc::clone(&self.store);
         let session = self.current_session.clone();
-        let history = self.history.clone();
+        let tx = self.tx.clone();
         run_blocking(move || {
-            let _ = store.save(&session, &history);
+            let before_tokens: usize = history
+                .iter()
+                .map(primecortex_core::estimate_message_tokens)
+                .sum();
+            let compacted = primecortex_core::compact(history, 8);
+            let after_msgs = compacted.len();
+            let after_tokens: usize = compacted
+                .iter()
+                .map(primecortex_core::estimate_message_tokens)
+                .sum();
+            let _ = store.save(&session, &compacted);
+            let saved = before_tokens.saturating_sub(after_tokens);
+            let _ = tx.blocking_send(WorkerMsg::BlockingDone(BlockingOutcome {
+                notice: Some(format!(
+                    "Compacted {before_msgs} -> {after_msgs} messages (saved ~{saved} tokens)."
+                )),
+                compacted_history: Some(compacted),
+                ..BlockingOutcome::default()
+            }));
         });
-        let lines = messages_to_lines(&self.history);
-        self.state.load_transcript(self.current_session.id, lines);
-        let saved = before_tokens.saturating_sub(after_tokens);
-        self.state.apply_event(TurnEvent::Notice(format!(
-            "Compacted {before_msgs} -> {after_msgs} messages (saved ~{saved} tokens)."
-        )));
     }
 
     fn copy_last_reply(&mut self) {
@@ -1445,6 +1448,15 @@ impl TuiRuntime {
     }
 
     fn spawn_turn(&mut self, text: String) {
+        // CLI-6: a previous turn (running or still stopping after
+        // cancel) owns the history — never start a second turn on
+        // the empty taken history.
+        if self.turn_cancel.is_some() {
+            self.state.apply_event(TurnEvent::Notice(
+                "previous turn is still stopping — wait for it to finish".to_owned(),
+            ));
+            return;
+        }
         let session = self.current_session.clone();
         let steer_queue = Arc::new(Mutex::new(VecDeque::new()));
         self.steer_queue = Some(Arc::clone(&steer_queue));
@@ -1604,52 +1616,203 @@ fn save_custom_provider_blocking(
     }
 }
 
-/// Blocking `mcp.toml` append (runs via `spawn_blocking`); returns
-/// the modal status text (empty name = the previous no-op).
-fn add_mcp_server_blocking(dir: &Path, name: &str, command_or_url: &str) -> String {
-    let slug = name.trim().replace(' ', "-");
-    if slug.is_empty() {
-        return String::new();
+/// Slugify a user-supplied MCP server name to the bare-key charset
+/// `[A-Za-z0-9_-]` (CLI-21): anything else becomes `-`, edges are
+/// trimmed, and an all-punctuation name is rejected — a name can
+/// never break out of its `[servers.<slug>]` table header.
+fn mcp_server_slug(name: &str) -> Option<String> {
+    let mapped: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let slug = mapped.trim_matches('-').to_owned();
+    if slug.is_empty() { None } else { Some(slug) }
+}
+
+/// Split a command line respecting single/double quotes and
+/// backslash escapes (CLI-21) — quoted arguments stay intact.
+fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    match chars.next() {
+                        Some(next) => current.push(next),
+                        None => current.push(c),
+                    }
+                } else if c == q {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            None if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c == '\\' => match chars.next() {
+                Some(next) => {
+                    current.push(next);
+                    started = true;
+                }
+                None => return Err("trailing backslash in command".to_owned()),
+            },
+            None => {
+                current.push(c);
+                started = true;
+            }
+        }
     }
-    let path = dir.join("mcp.toml");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let entry = if command_or_url.starts_with("http://") || command_or_url.starts_with("https://") {
-        format!("\n[servers.{slug}]\nurl = {:?}\n", command_or_url)
-    } else {
-        let mut parts = command_or_url.split_whitespace();
-        let cmd = parts.next().unwrap_or("");
-        let args: Vec<&str> = parts.collect();
-        format!("\n[servers.{slug}]\ncommand = {cmd:?}\nargs = {args:?}\n")
+    if quote.is_some() {
+        return Err("unterminated quote in command".to_owned());
+    }
+    if started {
+        words.push(current);
+    }
+    Ok(words)
+}
+
+/// Persist a TUI-added MCP server (runs via `spawn_blocking`);
+/// returns the modal status text. CLI-21: the name is slugified to
+/// a bare TOML key, duplicates and unparseable existing files are
+/// refused, the command line is tokenized respecting quotes, and
+/// the entry is written through `load/save_mcp_config` in the
+/// CURRENT schema (a `name`-carrying server table) — never a
+/// hand-interpolated `[servers.<raw-name>]` append.
+fn add_mcp_server_blocking(dir: &Path, name: &str, command_or_url: &str) -> String {
+    use primecortex_tools::mcp_bridge::config::{
+        Exposure, McpServerConfig, McpTransport, ProtocolMode,
     };
-    let mut next = existing;
-    next.push_str(&entry);
-    match std::fs::write(&path, next) {
-        Ok(()) => format!("added MCP `{slug}` to mcp.toml"),
+    let Some(slug) = mcp_server_slug(name) else {
+        return "mcp error: server name must contain letters, digits, '-' or '_'".to_owned();
+    };
+    let mut cfg = match crate::integrations::load_mcp_config(dir) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return format!(
+                "mcp error: existing mcp.toml does not parse ({e}); refusing to append"
+            );
+        }
+    };
+    if cfg.servers.contains_key(&slug) {
+        return format!("mcp error: server `{slug}` already exists in mcp.toml");
+    }
+    let (command, transport, args) =
+        if command_or_url.starts_with("http://") || command_or_url.starts_with("https://") {
+            (
+                String::new(),
+                McpTransport::Http {
+                    url: command_or_url.to_owned(),
+                    auth_header: None,
+                    headers: std::collections::HashMap::new(),
+                },
+                Vec::new(),
+            )
+        } else {
+            let words = match split_shell_words(command_or_url) {
+                Ok(words) => words,
+                Err(e) => return format!("mcp error: {e}"),
+            };
+            let Some((cmd, rest)) = words.split_first() else {
+                return "mcp error: empty command".to_owned();
+            };
+            (cmd.clone(), McpTransport::Stdio, rest.to_vec())
+        };
+    cfg.servers.insert(
+        slug.clone(),
+        McpServerConfig {
+            name: slug.clone(),
+            command,
+            transport,
+            args,
+            env: std::collections::HashMap::new(),
+            exposure: Exposure::Direct,
+            trusted: false,
+            mode: ProtocolMode::Auto,
+            tools: std::collections::HashMap::new(),
+            output_token_limit: None,
+        },
+    );
+    match crate::integrations::save_mcp_config(dir, &cfg) {
+        Ok(_) => format!("added MCP `{slug}` to mcp.toml"),
         Err(e) => format!("mcp save error: {e}"),
     }
 }
 
-/// Blocking `schedule.json` append (runs via `spawn_blocking`).
+/// Blocking cron-job create (runs via `spawn_blocking`): writes
+/// through the CortexDB-backed `FileJobStore` with the CURRENT
+/// schema (`expression`/`zone`) — never a legacy-shaped
+/// `schedule.json` document the migration cannot parse (CLI-4).
 fn add_schedule_job_blocking(dir: &Path, label: &str, cron: &str, prompt: &str) -> String {
-    let path = dir.join("schedule.json");
-    let mut doc: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({ "jobs": [] }));
-    if let Some(arr) = doc.get_mut("jobs").and_then(|j| j.as_array_mut()) {
-        arr.push(serde_json::json!({
-            "id": uuid::Uuid::new_v4().to_string(),
-            "label": label,
-            "cron": cron,
-            "timezone": "UTC",
-            "prompt": prompt,
-            "last_status": "scheduled"
-        }));
+    use primecortex_orchestrate::schedule::registry::{Job, JobPayload, JobState};
+    let label = label.trim();
+    if label.is_empty() {
+        return "schedule error: label must not be empty".to_owned();
     }
-    match serde_json::to_string_pretty(&doc).map(|s| std::fs::write(&path, s)) {
-        Ok(Ok(())) => format!("added cron job `{label}`"),
-        Ok(Err(e)) => format!("schedule write error: {e}"),
-        Err(e) => format!("schedule json error: {e}"),
+    if prompt.trim().is_empty() {
+        return "schedule error: prompt must not be empty".to_owned();
+    }
+    let tz = match primecortex_orchestrate::schedule::cron::parse_zone("UTC") {
+        Ok(tz) => tz,
+        Err(e) => return format!("schedule error: bad zone: {e}"),
+    };
+    let schedule = match primecortex_orchestrate::CronSchedule::parse(cron) {
+        Ok(schedule) => schedule,
+        Err(e) => return format!("schedule error: bad cron {cron:?}: {e}"),
+    };
+    let slug: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    let slug = if slug.is_empty() { "job" } else { &slug };
+    let job = Job {
+        id: format!("{slug}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
+        label: label.to_owned(),
+        expression: schedule.expression().to_owned(),
+        zone: tz.name().to_owned(),
+        schedule,
+        tz,
+        payload: JobPayload {
+            prompt: prompt.to_owned(),
+            cwd: None,
+            context_from: None,
+        },
+        state: JobState::Active,
+        created_at: chrono::Utc::now(),
+    };
+    let store = match crate::FileJobStore::load(&dir.join("schedule.json")) {
+        Ok(store) => store,
+        Err(e) => return format!("schedule store error: {e}"),
+    };
+    match store.insert(job) {
+        Ok(()) => format!("added cron job `{label}`"),
+        Err(e) => format!("schedule error: {e}"),
     }
 }
 
@@ -2187,6 +2350,9 @@ mod tests {
             "before\n",
             "confirmed undo must restore the checkpointed file"
         );
+        // CLI-20: the restore ran off-loop; its notice lands via
+        // the BlockingDone outcome on the next worker poll.
+        rt.poll_worker();
         assert!(
             rt.state().lines.iter().any(|l| matches!(
                 l,
@@ -2196,6 +2362,50 @@ mod tests {
             "restore notice line missing: {:?}",
             rt.state().lines
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// CLI-4: a TUI-added cron job lands in the CortexDB store with
+    /// the current schema and is listed back — no legacy JSON doc.
+    #[test]
+    fn tui_schedule_job_persists_through_file_job_store() {
+        let dir = std::env::temp_dir().join(format!("pc-cli4-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let status = add_schedule_job_blocking(&dir, "daily", "0 9 * * *", "say hi");
+        assert!(status.contains("added cron job"), "{status}");
+        let store = crate::FileJobStore::load(&dir.join("schedule.json")).expect("load store");
+        let jobs = store.list().expect("list jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].label, "daily");
+        assert_eq!(jobs[0].expression, "0 9 * * *");
+        assert_eq!(jobs[0].zone, "UTC");
+        assert_eq!(jobs[0].payload.prompt, "say hi");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CLI-21: a hostile server name cannot inject TOML tables,
+    /// duplicates are refused, quoted args survive tokenization,
+    /// and an unparseable existing file is never appended to.
+    #[test]
+    fn tui_mcp_add_slugifies_refuses_duplicates_and_quotes() {
+        let dir = std::env::temp_dir().join(format!("pc-cli21-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let status =
+            add_mcp_server_blocking(&dir, "evil]\n[servers.pwned", "https://example.invalid/mcp");
+        assert!(status.contains("added MCP"), "{status}");
+        let text = std::fs::read_to_string(dir.join("mcp.toml")).expect("read mcp");
+        let cfg = McpConfig::from_toml(&text).expect("mcp.toml parses");
+        assert_eq!(cfg.servers.len(), 1, "no injected table: {cfg:?}");
+        assert!(!cfg.servers.contains_key("pwned"));
+        let dup =
+            add_mcp_server_blocking(&dir, "evil]\n[servers.pwned", "https://example.invalid/mcp");
+        assert!(dup.contains("already exists"), "{dup}");
+        let quoted = add_mcp_server_blocking(&dir, "quoted", "my-cmd \"a b\" 'c d'");
+        assert!(quoted.contains("added MCP"), "{quoted}");
+        let text = std::fs::read_to_string(dir.join("mcp.toml")).expect("read mcp2");
+        let cfg = McpConfig::from_toml(&text).expect("still parses");
+        let srv = cfg.servers.get("quoted").expect("quoted server");
+        assert_eq!(srv.command, "my-cmd");
+        assert_eq!(srv.args, vec!["a b".to_owned(), "c d".to_owned()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

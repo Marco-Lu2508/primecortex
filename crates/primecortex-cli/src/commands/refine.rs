@@ -58,13 +58,24 @@ impl primecortex_core::RefineScorer for EvalGateScorer {
     }
 }
 
-/// Whether `--apply` must be refused because the held-out gate
-/// runs on a fake provider (LEARN-10): the fake ignores prompts,
-/// so baseline == candidate == 1.0 for ANY edit — a pass proves
-/// nothing. Fails closed (refuse) unless the user explicitly
-/// opted out of the gate with `--no-gate`.
-fn refine_fake_gate_blocks_apply(apply: bool, gate_is_fake: bool, no_gate: bool) -> bool {
-    apply && gate_is_fake && !no_gate
+/// Refuse an `--apply` whose gate cannot actually judge the edit
+/// (CLI-37): with a fake provider baseline == candidate, so a pass
+/// proves nothing — `--apply` requires a real provider, or the
+/// explicit `--no-gate` acknowledgement.
+#[must_use]
+pub(crate) const fn refine_apply_refusal(
+    apply: bool,
+    gate_is_fake: bool,
+    no_gate: bool,
+) -> Option<&'static str> {
+    if apply && gate_is_fake && !no_gate {
+        Some(
+            "refusing --apply with a fake provider (the gate cannot judge the edit: baseline == candidate); \
+             use a real provider or pass --no-gate explicitly",
+        )
+    } else {
+        None
+    }
 }
 
 /// `primecortex refine [--focus TEXT] [--apply]` — two-phase harness refinement.
@@ -152,15 +163,10 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if refine_fake_gate_blocks_apply(apply, gate_is_fake, no_gate) {
-        // LEARN-10 fail-closed: a fake-provider gate must never
-        // pass --apply (it proves nothing about the edit). Nothing
-        // is written; the user can configure a real provider or
-        // pass --no-gate to bypass the gate explicitly.
-        println!(
-            "[refine:gate] REFUSED: fake provider gate proves nothing (baseline == candidate) \
-             — refusing --apply; use a real provider or pass --no-gate explicitly"
-        );
+    // CLI-37: refuse BEFORE any mutation when the gate is fake —
+    // the warning must not arrive after the edit it warns about.
+    if let Some(reason) = refine_apply_refusal(apply, gate_is_fake, no_gate) {
+        eprintln!("[refine] {reason}");
         std::process::exit(1);
     }
     let applied = refiner
@@ -200,17 +206,16 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::refine_fake_gate_blocks_apply;
+mod refine_refusal_tests {
+    use super::refine_apply_refusal;
 
-    // LEARN-10: a fake-provider gate can never pass `--apply` — the
-    // fake ignores prompts, so baseline == candidate proves nothing.
-    // An explicit `--no-gate` opt-out stays the user's own choice.
+    /// CLI-37: fake-provider `--apply` is refused before applying;
+    /// plan-only, real-provider, and explicit `--no-gate` pass.
     #[test]
-    fn fake_gate_blocks_apply_unless_no_gate() {
-        assert!(refine_fake_gate_blocks_apply(true, true, false));
-        assert!(!refine_fake_gate_blocks_apply(true, true, true));
-        assert!(!refine_fake_gate_blocks_apply(true, false, false));
-        assert!(!refine_fake_gate_blocks_apply(false, true, false));
+    fn fake_provider_apply_is_refused_before_mutation() {
+        assert!(refine_apply_refusal(true, true, false).is_some());
+        assert!(refine_apply_refusal(false, true, false).is_none());
+        assert!(refine_apply_refusal(true, false, false).is_none());
+        assert!(refine_apply_refusal(true, true, true).is_none());
     }
 }

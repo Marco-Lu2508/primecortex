@@ -18,7 +18,7 @@ pub(crate) async fn cmd_acp_serve(args: &[String]) -> anyhow::Result<()> {
     let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
-    let cfg = agent_config(flags.reasoning.as_deref());
+    let cfg = flags_agent_config(&flags);
     let cwd = cwd(&flags);
     eprintln!(
         "PrimeCortex ACP ready (provider={}, model={}); serving JSON-RPC on stdin/stdout",

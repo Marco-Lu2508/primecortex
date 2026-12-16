@@ -243,6 +243,102 @@ pub(crate) async fn cmd_connectors(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parse `teams add` member specs (CLI-39): comma-separated
+/// `name:prompt` segments, split on the FIRST `:` per segment, with
+/// quote-aware comma handling — a prompt may be single- or
+/// double-quoted to contain commas/colons (`dev:"write code, then
+/// test"` stays one member). Zero-member specs and empty names are
+/// errors; an empty team is never saved as valid.
+pub(crate) fn parse_member_specs(
+    spec: &str,
+) -> Result<Vec<primecortex_orchestrate::TeamMember>, String> {
+    fn split_segments(spec: &str) -> Vec<String> {
+        let mut segments = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        let mut chars = spec.chars().peekable();
+        while let Some(c) = chars.next() {
+            match quote {
+                Some(q) => {
+                    current.push(c);
+                    if c == '\\' && q == '"' {
+                        if let Some(next) = chars.next() {
+                            current.push(next);
+                        }
+                    } else if c == q {
+                        quote = None;
+                    }
+                }
+                None if c == ',' => segments.push(std::mem::take(&mut current)),
+                None if c == '"' || c == '\'' => {
+                    quote = Some(c);
+                    current.push(c);
+                }
+                None => current.push(c),
+            }
+        }
+        segments.push(current);
+        segments
+    }
+    fn unquote(raw: &str) -> String {
+        let raw = raw.trim();
+        let bytes: Vec<char> = raw.chars().collect();
+        if bytes.len() >= 2
+            && (bytes[0] == '"' || bytes[0] == '\'')
+            && bytes[bytes.len() - 1] == bytes[0]
+        {
+            let inner: String = bytes[1..bytes.len() - 1].iter().collect();
+            if bytes[0] == '"' {
+                let mut out = String::new();
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        match chars.next() {
+                            Some(next) => out.push(next),
+                            None => out.push(c),
+                        }
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out
+            } else {
+                inner
+            }
+        } else {
+            raw.to_owned()
+        }
+    }
+    let mut members = Vec::new();
+    for segment in split_segments(spec) {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (name_raw, prompt_raw) = match segment.split_once(':') {
+            Some((n, pr)) => (n, pr),
+            None => (segment, ""),
+        };
+        let name = unquote(name_raw).trim().to_owned();
+        if name.is_empty() {
+            return Err(format!(
+                "member name must not be empty in spec segment {segment:?}"
+            ));
+        }
+        members.push(primecortex_orchestrate::TeamMember {
+            role: name.clone(),
+            name,
+            system_prompt: unquote(prompt_raw).trim().to_owned(),
+        });
+    }
+    if members.is_empty() {
+        return Err(
+            "at least one member is required (quote a prompt containing ',' or ':')".to_owned(),
+        );
+    }
+    Ok(members)
+}
+
 pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest: &[String] = if args.is_empty() { &[] } else { &args[1..] };
@@ -271,24 +367,12 @@ pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
                 );
                 std::process::exit(2);
             }
-            let members: Vec<primecortex_orchestrate::TeamMember> = p[2]
-                .split(',')
-                .filter_map(|item| {
-                    let item = item.trim();
-                    if item.is_empty() {
-                        return None;
-                    }
-                    let (name, prompt) = item
-                        .split_once(':')
-                        .map(|(n, pr)| (n.trim(), pr.trim()))
-                        .unwrap_or((item, ""));
-                    Some(primecortex_orchestrate::TeamMember {
-                        name: name.to_owned(),
-                        role: name.to_owned(),
-                        system_prompt: prompt.to_owned(),
-                    })
-                })
-                .collect();
+            let members = match parse_member_specs(&p[2]) {
+                Ok(members) => members,
+                Err(message) => exit_usage(&format!(
+                    "teams add: {message}\nusage: primecortex teams add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\" (quote a prompt containing ',' or ':')"
+                )),
+            };
             let saved = store
                 .upsert(primecortex_orchestrate::BotTeam {
                     name: p[0].clone(),
@@ -428,5 +512,31 @@ pub(crate) async fn cmd_routines(args: &[String]) -> anyhow::Result<()> {
             eprintln!("unknown routines subcommand: {other}");
             std::process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod member_spec_tests {
+    use super::parse_member_specs;
+
+    /// CLI-39: a quoted prompt containing ',' and ':' stays ONE
+    /// member (the old split mangled it into extra members), and a
+    /// zero-member spec is rejected.
+    #[test]
+    fn member_specs_quote_aware_and_nonempty() {
+        let members = parse_member_specs("dev:\"write code, then test: ship it\",qa:review")
+            .expect("two members");
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].name, "dev");
+        assert_eq!(members[0].system_prompt, "write code, then test: ship it");
+        assert_eq!(members[1].name, "qa");
+        assert_eq!(members[1].system_prompt, "review");
+        // Unquoted colon inside a prompt survives the first-colon split.
+        let one = parse_member_specs("dev:ship: it").expect("one member");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].system_prompt, "ship: it");
+        assert!(parse_member_specs("").is_err());
+        assert!(parse_member_specs(" , ,").is_err());
+        assert!(parse_member_specs(":prompt-without-name").is_err());
     }
 }

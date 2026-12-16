@@ -128,7 +128,7 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
                     .parse::<usize>()
                     .map_err(|_| bad("a non-negative integer"))?;
             }
-            "--interval" | "--max-tokens" | "--max-seconds" => {
+            "--interval" | "--max-tokens" | "--max-seconds" | "--seed" => {
                 value
                     .parse::<u64>()
                     .map_err(|_| bad("a non-negative integer"))?;
@@ -159,7 +159,13 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
                 value.parse::<f32>().map_err(|_| bad("a number"))?;
             }
             "--budget-usd" | "--price-input-per-1m" | "--price-output-per-1m" => {
-                value.parse::<f64>().map_err(|_| bad("a number"))?;
+                // Money values must be finite and non-negative: `NaN`
+                // parses as f64 but every `spend > budget` comparison
+                // is false, silently uncapping a live bench.
+                let parsed: f64 = value.parse().map_err(|_| bad("a number"))?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err(bad("a finite, non-negative number"));
+                }
             }
             _ => {}
         }
@@ -181,6 +187,11 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
             if BOOL_FLAGS.contains(&name) {
                 anyhow::bail!("flag {flag} takes no value");
             }
+            // An empty explicit data dir would silently store state
+            // in the cwd (CLI-29); reject it at validation.
+            if name == "data-dir" && value.is_empty() {
+                anyhow::bail!("flag {flag} requires a non-empty value");
+            }
             check_numeric(&flag, value)?;
             i += 1;
             continue;
@@ -199,6 +210,9 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
                 let Some(value) = args.get(i + 1) else {
                     anyhow::bail!("flag {flag} requires a value");
                 };
+                if name == "data-dir" && value.is_empty() {
+                    anyhow::bail!("flag {flag} requires a non-empty value");
+                }
                 // A following known flag means the value is missing
                 // (the main loop would otherwise swallow it silently
                 // for string flags only when it parses as a number —
@@ -278,19 +292,40 @@ pub(crate) fn validate_positional_count(command: &str, flags: &Flags) -> anyhow:
 ///   All other commands keep their existing handler-side parsing
 ///   (which now also exits 2 via [`parse_flags`]).
 pub(crate) fn pre_dispatch(command: &str, args: &[String]) {
-    // `primecortex help <cmd>` -> that subcommand's usage.
-    if command == "help"
+    // `primecortex help <cmd>` / `primecortex --help <cmd>` -> that
+    // subcommand's usage; an unknown topic is a usage error (exit 2),
+    // never the full usage at exit 0 (CLI-35).
+    if matches!(command, "help" | "--help" | "-h")
         && let Some(target) = args.first()
-        && let Some(line) = super::usage::usage_for_command(target)
+        && !target.starts_with('-')
     {
-        println!("usage: {line}");
-        std::process::exit(0);
+        match super::usage::usage_for_command(target) {
+            Some(line) => {
+                println!("usage: {line}");
+                std::process::exit(0);
+            }
+            None => {
+                eprintln!("unknown help topic: {target}");
+                eprintln!("usage: primecortex help <command>");
+                std::process::exit(2);
+            }
+        }
     }
-    // `<cmd> --help` / `<cmd> -h` before the `--` separator.
-    let help_requested = args
-        .iter()
-        .take_while(|a| a.as_str() != "--")
-        .any(|a| a == "--help" || a == "-h");
+    // `<cmd> --help` / `<cmd> -h` only when the help token is the
+    // FIRST subcommand arg (CLI-35): a `-h` prompt word later in the
+    // args (e.g. `run "fix the -h flag" -h`) must not hijack the
+    // command. The nested `eval bench ... --help` form keeps its
+    // historical any-before-`--` behaviour for the eval line.
+    let help_requested = match args.first().map(String::as_str) {
+        Some("--help" | "-h") => true,
+        _ => {
+            command == "eval"
+                && args
+                    .iter()
+                    .take_while(|a| a.as_str() != "--")
+                    .any(|a| a == "--help" || a == "-h")
+        }
+    };
     if help_requested {
         match super::usage::usage_for_command(command) {
             Some(line) => println!("usage: {line}"),
@@ -336,6 +371,38 @@ mod strict_parse_tests {
         assert!(err.to_string().contains("--limit"), "{err}");
         let err = parse_flags_inner(&args(&["--score=high"])).expect_err("score");
         assert!(err.to_string().contains("--score"), "{err}");
+    }
+
+    #[test]
+    fn seed_and_money_values_must_be_finite_non_negative() {
+        // CLI-12: `--seed` is a u64; junk silently became seed 0.
+        let err = parse_flags_inner(&args(&["--seed", "abc"])).expect_err("seed junk");
+        assert!(err.to_string().contains("--seed"), "{err}");
+        let err = parse_flags_inner(&args(&["--seed=-1"])).expect_err("seed negative");
+        assert!(err.to_string().contains("--seed"), "{err}");
+        // Money flags: NaN/inf/negative must not pass (NaN would
+        // silently uncap `spend > budget` comparisons).
+        for bad_value in ["nan", "inf", "-5"] {
+            let err =
+                parse_flags_inner(&args(&["--budget-usd", bad_value])).expect_err("budget junk");
+            assert!(err.to_string().contains("--budget-usd"), "{err}");
+            let err = parse_flags_inner(&args(&["--price-input-per-1m", bad_value]))
+                .expect_err("price junk");
+            assert!(err.to_string().contains("--price-input-per-1m"), "{err}");
+        }
+        let f = parse_flags_inner(&args(&["--seed", "42", "--budget-usd", "1.5"]))
+            .expect("valid seed+budget");
+        assert_eq!(f.seed, Some(42));
+        assert_eq!(f.budget_usd, Some(1.5));
+    }
+
+    #[test]
+    fn empty_data_dir_is_rejected() {
+        // CLI-29: an empty explicit data dir stores in the cwd.
+        let err = parse_flags_inner(&args(&["--data-dir="])).expect_err("empty eq");
+        assert!(err.to_string().contains("--data-dir"), "{err}");
+        let err = parse_flags_inner(&args(&["--data-dir", ""])).expect_err("empty sep");
+        assert!(err.to_string().contains("--data-dir"), "{err}");
     }
 
     #[test]

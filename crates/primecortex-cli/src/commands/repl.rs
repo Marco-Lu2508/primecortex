@@ -8,18 +8,20 @@ pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
     // open between turns and close only when the command ends.
     let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
+    // CLI-11: a present-but-unparseable positional session id is a
+    // usage error (exit 2), never a silent fresh session.
+    let resume_id = positional_session_id_or_usage(&flags, "repl");
     let profile = profile_or_exit2(&flags);
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let cwd = cwd(&flags);
 
-    // Optional resume target: first positional may be a session id.
+    // Optional resume target: first positional may be a session id
+    // (validated above — present-but-unparseable already exited 2).
     let mut session = new_session(&provider, &cwd);
     let mut history: Vec<Message> = Vec::new();
-    if let Some(id_text) = flags.positional.first()
-        && let Ok(id) = id_text.parse::<SessionId>()
-    {
+    if let Some(id) = resume_id {
         match store.resume(id) {
             Ok((loaded, restored)) => {
                 session = loaded;
@@ -31,7 +33,7 @@ pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
                 );
             }
             Err(e) => {
-                eprintln!("error: could not resume {id_text}: {e}");
+                eprintln!("error: could not resume {id}: {e}");
                 std::process::exit(1);
             }
         }
@@ -42,7 +44,7 @@ pub(crate) async fn cmd_repl(args: &[String]) -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION"),
         provider.slug(),
         provider.default_model(),
-        agent_config(flags.reasoning.as_deref()).reasoning_effort,
+        flags_agent_config(&flags).reasoning_effort,
         session.id,
         dir.display()
     );

@@ -163,6 +163,7 @@ async fn batch_inner_write_is_decided_by_the_gate() {
         shell_scripted_provider(),
         Arc::new(builtin_registry()),
         deny_cfg(),
+        None,
         dir.to_string_lossy().into_owned(),
         BatchTaskItem {
             index: 0,
