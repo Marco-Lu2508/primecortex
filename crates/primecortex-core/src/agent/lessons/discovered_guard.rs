@@ -48,11 +48,15 @@ fn token_core(token: &str) -> (&str, &str, &str) {
         - token
             .trim_start_matches(['"', '\'', '`', '(', '[', '<'])
             .len();
+    // SAFETY-UTF8: `lead_len` is the byte length of trimmed ASCII lead
+    // punctuation, a boundary of `token`; split_at cannot split a char.
     let (lead, rest) = token.split_at(lead_len);
     let trail_len = rest.len()
         - rest
             .trim_end_matches(['"', '\'', '`', ')', ']', '>', '.', ',', ';', ':'])
             .len();
+    // SAFETY-UTF8: `rest.len() - trail_len` is the byte length of the
+    // core after trimming ASCII trail punctuation — a boundary.
     let (core, trail) = rest.split_at(rest.len() - trail_len);
     (lead, core, trail)
 }

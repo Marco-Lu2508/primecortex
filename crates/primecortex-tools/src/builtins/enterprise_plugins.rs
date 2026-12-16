@@ -2423,6 +2423,8 @@ impl Tool for EnterpriseApiTool {
                 })?;
             // EXT-12: substituted values stay inside their path segment.
             let encoded = encode_path_segment(&key, val)?;
+            // SAFETY-UTF8: `open`/`open + 1 + close` are boundaries of
+            // `path` (the `{`/`}` were found by `find` on this string).
             path.replace_range(open..=(open + 1 + close), &encoded);
         }
         let query = self.action.query_param.and_then(|qp| {

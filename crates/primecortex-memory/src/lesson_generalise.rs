@@ -79,6 +79,8 @@ fn generalise_token(token: &str, flag_hint: Option<&str>) -> String {
     // is stripped with the other lead punctuation and re-added
     // only when the core itself is a path (starts with `/`).
     let lead_len = token.len() - token.trim_start_matches(['`', '"', '\'', '(', '[']).len();
+    // SAFETY-UTF8: `lead_len` is the byte length of trimmed ASCII lead
+    // punctuation, a boundary of `token`; split_at cannot split a char.
     let (lead, rest) = token.split_at(lead_len);
     let trail_len = rest.len()
         - rest
@@ -86,6 +88,8 @@ fn generalise_token(token: &str, flag_hint: Option<&str>) -> String {
                 matches!(c, '`' | '"' | '\'' | ')' | ']' | '>' | ',' | ';' | ':')
             })
             .len();
+    // SAFETY-UTF8: `rest.len() - trail_len` is the byte length of the
+    // core after trimming ASCII trail punctuation — a boundary.
     let (core, trail) = rest.split_at(rest.len() - trail_len);
     // A pure flag (`--format=json`) has no path part worth
     // slotting — only its digit-run VALUES slot (none here).
