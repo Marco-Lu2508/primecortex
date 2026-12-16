@@ -11,6 +11,8 @@
 use crate::base64url_encode;
 use crate::catalog::mask_key;
 use crate::http_client::http_client_with_request_timeout;
+
+pub use crate::oauth_refresh::refresh_oauth_token_and_store;
 use primecortex_types::{PrimeCortexError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -274,10 +276,29 @@ impl OAuthTokenStore {
         Ok(file)
     }
 
-    /// Save atomically under the store lock (`0o600` on Unix).
+    /// Merge-save this snapshot under the store lock (D16): the
+    /// on-disk store is reloaded first, this snapshot's entries
+    /// overlay it, and entries this snapshot does not know survive
+    /// — a stale copy can no longer delete another process's
+    /// tokens. One protection applies per key: an *expired* entry
+    /// in this snapshot never overwrites a different live on-disk
+    /// entry (a rotated token another process just saved). Fresh
+    /// entries always win; deletions go through
+    /// [`Self::remove`], not through omitting keys here.
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let _guard = Self::lock_store(data_dir)?;
-        self.save_locked(data_dir)
+        let mut fresh = Self::load(data_dir)?;
+        for (key, token) in &self.tokens {
+            let keep_fresh = matches!(
+                fresh.tokens.get(key),
+                Some(existing)
+                    if token.is_expired() && !existing.is_expired() && existing != token
+            );
+            if !keep_fresh {
+                fresh.tokens.insert(key.clone(), token.clone());
+            }
+        }
+        fresh.save_locked(data_dir)
     }
 
     /// Save assuming the caller already holds [`Self::lock_store`].
@@ -523,46 +544,6 @@ pub async fn refresh_oauth_token(
         updated.refresh_token = existing.refresh_token.clone();
     }
     Ok(updated)
-}
-
-/// Refresh the stored token for `provider_id` and persist it with
-/// compare-and-swap (D16): the network refresh runs unlocked, the
-/// write only lands when nobody else refreshed in between; on a
-/// lost race the winner's token is reloaded and returned. A
-/// still-valid stored token is returned without any network call.
-pub async fn refresh_oauth_token_and_store(
-    profile: &OAuthProviderProfile,
-    provider_id: &str,
-    data_dir: &Path,
-) -> Result<StoredOAuthToken> {
-    for _round in 0..2 {
-        let mut store = OAuthTokenStore::load(data_dir)?;
-        let existing = store.get(provider_id).cloned().ok_or_else(|| {
-            PrimeCortexError::Provider(format!(
-                "no OAuth token saved for {provider_id}; run login first"
-            ))
-        })?;
-        if !existing.is_expired() {
-            return Ok(existing);
-        }
-        let updated = refresh_oauth_token(profile, &existing).await?;
-        if store.cas_upsert(
-            provider_id,
-            Some(&existing.access_token),
-            updated.clone(),
-            data_dir,
-        )? {
-            return Ok(updated);
-        }
-        // Lost the race: loop reloads the winner's token (and
-        // returns it above when it is still valid).
-    }
-    let store = OAuthTokenStore::load(data_dir)?;
-    store.get(provider_id).cloned().ok_or_else(|| {
-        PrimeCortexError::Provider(format!(
-            "no OAuth token saved for {provider_id}; run login first"
-        ))
-    })
 }
 
 fn parse_token_response(

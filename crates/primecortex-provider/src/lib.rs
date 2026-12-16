@@ -29,6 +29,7 @@ pub mod http_client;
 pub mod idempotency;
 pub mod models_dev;
 pub mod oauth;
+pub mod oauth_refresh;
 pub mod openai_compatible;
 pub mod probe;
 pub mod responses;
