@@ -93,18 +93,26 @@ impl DbShared {
     }
 }
 
-/// Invalidate the value cache for one replaced ref (inline refs
-/// are never cached).
+/// Invalidate the value cache for one replaced ref. Both ref
+/// kinds are invalidated (T1I): inline-origin values can be
+/// cache-admitted through point-index locator reads even though
+/// their ordered-map refs are inline.
 fn invalidate_ref(shared: &DbShared, value_ref: &ValueRef) {
-    if let ValueRef::File {
-        segment,
-        offset,
-        len,
-        ..
-    } = value_ref
-    {
-        shared.cache.invalidate(&(*segment, *offset, *len));
-    }
+    let key = match value_ref {
+        ValueRef::File {
+            segment,
+            offset,
+            len,
+            ..
+        } => (*segment, *offset, *len),
+        ValueRef::Inline {
+            bytes,
+            segment,
+            offset,
+            ..
+        } => (*segment, *offset, bytes.len() as u64),
+    };
+    shared.cache.invalidate(&key);
 }
 
 /// Apply one owned op to state (maintainer notification, index
@@ -112,8 +120,11 @@ fn invalidate_ref(shared: &DbShared, value_ref: &ValueRef) {
 /// holds the state write lock. Notification runs before the op
 /// is consumed (maintainers observe the same values as before);
 /// the observed-table gate still skips name resolution entirely
-/// for plain KV tables.
-pub(crate) fn apply_one_owned(
+/// for plain KV tables. Point-index maintenance is deferred to
+/// a [`crate::state::State::apply_index_plan`] replay after the
+/// frame (two-phase frame apply; see the `point_index` field
+/// doc in `state`).
+pub(crate) fn apply_one_owned_deferred(
     shared: &DbShared,
     inner: &mut super::DbInner,
     fop: FrameOp,
@@ -140,7 +151,7 @@ pub(crate) fn apply_one_owned(
     if observed && let Some(name) = inner.state.table_name(table_id).map(str::to_string) {
         shared.notify(inner, &name, &fop);
     }
-    let outcome = inner.state.apply_op_owned(
+    let outcome = inner.state.apply_op_owned_deferred(
         fop.op,
         &loc,
         seg_idx,

@@ -182,13 +182,29 @@ pub(super) fn replay_scanned(
             ops,
             locs,
         } = frame;
+        let plan = state.build_index_plan(
+            ops.iter(),
+            &locs,
+            idx,
+            frame_offset,
+            frame_len,
+            options.inline_max,
+        );
         for (op, loc) in ops.into_iter().zip(locs) {
             if let Some(tail) = tail.as_deref_mut() {
                 let new_value = op.value.clone();
                 tail.push(state.capture_op(dir, op.table_id, op.kind, &op.key, new_value)?);
             }
-            state.apply_op_owned(op, &loc, idx, frame_offset, frame_len, options.inline_max);
+            state.apply_op_owned_deferred(
+                op,
+                &loc,
+                idx,
+                frame_offset,
+                frame_len,
+                options.inline_max,
+            );
         }
+        state.apply_index_plan(plan);
         state.last_txid = state.last_txid.max(txid);
     }
     if bad_at.is_none() && violation_at.is_none() {

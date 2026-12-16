@@ -389,6 +389,17 @@ fn apply_peer_frame(
         ops,
         locs,
     } = frame;
+    // Two-phase point-index maintenance (T1I): plan first, apply
+    // deferred, replay plan after the loop (see
+    // `State::apply_index_plan`).
+    let plan = inner.state.build_index_plan(
+        ops.iter(),
+        &locs,
+        seg_idx,
+        frame_offset,
+        frame_len,
+        shared.options.inline_max,
+    );
     for (op, loc) in ops.into_iter().zip(locs) {
         // Pre-images feed maintainer notification only, and apply
         // gates notification on the observed sets (mirroring
@@ -432,8 +443,17 @@ fn apply_peer_frame(
                 }
             }
         };
-        super::apply::apply_one_owned(shared, inner, fop, loc, seg_idx, frame_offset, frame_len);
+        super::apply::apply_one_owned_deferred(
+            shared,
+            inner,
+            fop,
+            loc,
+            seg_idx,
+            frame_offset,
+            frame_len,
+        );
     }
+    inner.state.apply_index_plan(plan);
     Ok(())
 }
 
@@ -455,6 +475,10 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         None
     };
     inner.state = outcome.state;
+    shared.point_index_pending.store(
+        inner.state.point_index_pending,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     inner.manifest = outcome.manifest;
     inner.appended_since_snapshot = outcome.bytes_since_snapshot;
     inner.last_snapshot_size = outcome.snapshot_size;

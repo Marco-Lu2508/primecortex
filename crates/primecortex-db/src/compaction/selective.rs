@@ -135,6 +135,7 @@ pub(crate) fn selective_locked(
     candidate.applied_segment = new_applied;
     candidate.applied_offset = inner.state.applied_offset;
     candidate.data = data;
+    candidate.rebuild_point_index();
     // Hints for every new segment (all are closed: appends continue
     // in the untouched active segment).
     for name in &created {
@@ -164,6 +165,10 @@ pub(crate) fn selective_locked(
     // Point of no return.
     let replaced: Vec<String> = plan.iter().map(|&i| old_segments[i].clone()).collect();
     inner.state = candidate;
+    shared.point_index_pending.store(
+        inner.state.point_index_pending,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     inner.manifest = new_manifest;
     shared.cache.clear();
     shared.clear_verified_frames();

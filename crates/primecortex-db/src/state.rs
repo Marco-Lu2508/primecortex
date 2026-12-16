@@ -5,11 +5,13 @@
 //! and encoded record length so per-segment live/dead counters stay exact
 //! enough for stats and (later) compaction triggers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
 use crate::segment::SegmentMeta;
+
+pub use crate::point_index::{FastMap, POINT_INLINE_MAX_BYTES, PointEntry, PointLoc};
 
 /// Table id of the system table mapping names to ids.
 pub const SYSTEM_TABLE_ID: u64 = 0;
@@ -128,15 +130,49 @@ fn read_segment_at(
 #[derive(Debug)]
 pub struct State {
     /// Table name → id.
-    pub tables_by_name: HashMap<String, u64>,
+    pub tables_by_name: FastMap<String, u64>,
     /// Table id → name.
-    pub tables_by_id: HashMap<u64, String>,
-    /// Per-table ordered key → value-ref maps.
-    pub data: HashMap<u64, BTreeMap<Vec<u8>, ValueRef>>,
+    pub tables_by_id: FastMap<u64, String>,
+    /// Per-table ordered key → value-ref maps (scans, ranges).
+    pub data: FastMap<u64, BTreeMap<Vec<u8>, ValueRef>>,
+    /// Per-table hash point index: key → [`PointEntry`] mirror of
+    /// `data` for O(1) point lookups (T1I: a random `BTreeMap`
+    /// descent over 200k keys measured ~1.1 us vs ~0.2 us for a
+    /// hash probe on the bench host, which capped `point_get`
+    /// near 2x SQLite). Inline values up to
+    /// [`POINT_INLINE_MAX_BYTES`] are duplicated as owned bytes
+    /// (cloned once when an entry is built, after the ordered
+    /// maps; reads clone them directly); larger inline values
+    /// and file-backed values store only a copy-only
+    /// [`PointLoc`] and read back through the verified-frame
+    /// path. Maintained at every
+    /// `data` mutation site (`apply_op_owned`, `apply_hint_op`,
+    /// `remove_key`) and rebuilt wholesale where state maps are
+    /// assembled directly (snapshot parse, hint-apply undo,
+    /// compaction candidates) via [`State::rebuild_point_index`];
+    /// frame-granular apply paths maintain it in a second phase
+    /// after the ordered maps (see [`State::apply_index_plan`]):
+    /// interleaving index allocations with tree allocations
+    /// during bulk apply scattered the tree's heap layout and
+    /// measurably slowed scans (~30% on the bench host). Point
+    /// reads fall back to `data` on a miss, so a missing entry
+    /// can only cost time, never correctness — a stale entry
+    /// would, which is why every mutation site is enumerated in
+    /// the T1I report and covered by model-based tests.
+    pub point_index: FastMap<u64, FastMap<Vec<u8>, PointEntry>>,
+    /// True while `point_index` is stale-empty because the state
+    /// was assembled wholesale without maintaining it (snapshot
+    /// load, T1I): index maintenance paths skip their work and
+    /// point reads fall back to `data` until the index is rebuilt
+    /// from `data` (lazily, on the first read through `Db::read`
+    /// — snapshot-open latency measured ~500ms of index building
+    /// on 1M entries, which the open path should not pay). Cleared
+    /// only by [`State::rebuild_point_index`].
+    pub(crate) point_index_pending: bool,
     /// Segments in replay order.
     pub segments: Vec<SegmentMeta>,
     /// Segment name → index into `segments`.
-    pub seg_index: HashMap<String, usize>,
+    pub seg_index: FastMap<String, usize>,
     /// Index of the segment `applied_offset` points into.
     pub applied_segment: usize,
     /// Byte offset just past the last applied frame.
@@ -152,11 +188,13 @@ impl State {
     #[must_use]
     pub fn new(segment_names: &[String]) -> Self {
         let mut state = Self {
-            tables_by_name: HashMap::new(),
-            tables_by_id: HashMap::new(),
-            data: HashMap::new(),
+            tables_by_name: FastMap::default(),
+            tables_by_id: FastMap::default(),
+            data: FastMap::default(),
+            point_index: FastMap::default(),
+            point_index_pending: false,
             segments: Vec::new(),
-            seg_index: HashMap::new(),
+            seg_index: FastMap::default(),
             applied_segment: 0,
             applied_offset: 0,
             last_txid: 0,
@@ -207,20 +245,20 @@ impl State {
         self.data.values().map(BTreeMap::len).sum()
     }
 
-    /// Look up one value reference.
+    /// Look up one value reference in the ordered maps.
     #[must_use]
     pub fn get_ref(&self, table_id: u64, key: &[u8]) -> Option<&ValueRef> {
         self.data.get(&table_id)?.get(key)
     }
 
-    fn adjust_live(&mut self, segment: usize, delta: i64) {
+    pub(crate) fn adjust_live(&mut self, segment: usize, delta: i64) {
         if let Some(meta) = self.segments.get_mut(segment) {
             meta.live_bytes =
                 (i64::try_from(meta.live_bytes).unwrap_or(i64::MAX) + delta).max(0) as u64;
         }
     }
 
-    fn make_ref_owned(
+    pub(crate) fn make_ref_owned(
         value: Vec<u8>,
         loc: &OpLoc,
         segment: usize,
@@ -251,10 +289,7 @@ impl State {
     }
 
     fn remove_key(&mut self, table_id: u64, key: &[u8]) -> Option<ValueRef> {
-        let old = self.data.get_mut(&table_id)?.remove(key)?;
-        let (seg, len) = (old.segment(), old.record_len());
-        self.adjust_live(seg, -(len as i64));
-        Some(old)
+        self.remove_key_inner(table_id, key, true)
     }
 
     /// Apply one op to the state by reference (clones payloads into
@@ -285,7 +320,11 @@ impl State {
 
     /// Apply one owned op to the state, moving the key (and the
     /// value, for inline refs) into the index instead of cloning.
-    /// Returns the replaced refs for cache invalidation.
+    /// Returns the replaced refs for cache invalidation. The
+    /// point index is maintained inline; frame-granular callers
+    /// use [`Self::apply_op_owned_deferred`] plus
+    /// [`Self::apply_index_plan`] instead (see the `point_index`
+    /// field doc).
     pub fn apply_op_owned(
         &mut self,
         op: Op,
@@ -295,59 +334,7 @@ impl State {
         frame_len: u64,
         inline_max: usize,
     ) -> ApplyOutcome {
-        match op.kind {
-            OpKind::Put => {
-                let Some(value) = op.value else {
-                    return ApplyOutcome {
-                        replaced: None,
-                        replaced_prefix: Vec::new(),
-                    };
-                };
-                if op.table_id == SYSTEM_TABLE_ID {
-                    self.register_system_entry(&op.key, &value);
-                }
-                let new_ref =
-                    Self::make_ref_owned(value, loc, seg_idx, frame_offset, frame_len, inline_max);
-                let map = self.data.entry(op.table_id).or_default();
-                let replaced = map.insert(op.key, new_ref);
-                if let Some(old) = &replaced {
-                    let (seg, len) = (old.segment(), old.record_len());
-                    self.adjust_live(seg, -(len as i64));
-                }
-                self.adjust_live(seg_idx, loc.record_len as i64);
-                ApplyOutcome {
-                    replaced,
-                    replaced_prefix: Vec::new(),
-                }
-            }
-            OpKind::Delete => {
-                let replaced = self.remove_key(op.table_id, &op.key);
-                ApplyOutcome {
-                    replaced,
-                    replaced_prefix: Vec::new(),
-                }
-            }
-            OpKind::DeletePrefix => {
-                let keys: Vec<Vec<u8>> = match self.data.get(&op.table_id) {
-                    Some(map) => map
-                        .range::<[u8], _>((Bound::Included(op.key.as_slice()), Bound::Unbounded))
-                        .take_while(|(k, _)| k.starts_with(&op.key))
-                        .map(|(k, _)| k.clone())
-                        .collect(),
-                    None => Vec::new(),
-                };
-                let mut replaced_prefix = Vec::with_capacity(keys.len());
-                for key in &keys {
-                    if let Some(old) = self.remove_key(op.table_id, key) {
-                        replaced_prefix.push(old);
-                    }
-                }
-                ApplyOutcome {
-                    replaced: None,
-                    replaced_prefix,
-                }
-            }
-        }
+        self.apply_op_owned_inner(op, loc, seg_idx, frame_offset, frame_len, inline_max, true)
     }
 
     /// Materialize one current value from a ref (for replay capture).
@@ -441,6 +428,7 @@ impl State {
                     self.register_system_entry(key, value);
                 }
                 let (seg, record_len) = (new_ref.segment(), new_ref.record_len());
+                self.index_insert(table_id, key, &new_ref);
                 let map = self.data.entry(table_id).or_default();
                 if let Some(old) = map.insert(key.to_vec(), new_ref) {
                     let (old_seg, old_len) = (old.segment(), old.record_len());
@@ -467,7 +455,7 @@ impl State {
         }
     }
 
-    fn register_system_entry(&mut self, name_bytes: &[u8], value: &[u8]) {
+    pub(crate) fn register_system_entry(&mut self, name_bytes: &[u8], value: &[u8]) {
         let Ok(name) = std::str::from_utf8(name_bytes) else {
             return;
         };

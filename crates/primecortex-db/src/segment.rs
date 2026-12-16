@@ -12,6 +12,22 @@
 //! [`ScanOutcome::valid_len`] always carry the logical end, never
 //! the physical file length.
 //!
+//! T1I: `create_segment_file` also *zero-writes* the first
+//! preallocation window (see [`prealloc_window`]) and syncs it, and
+//! the commit writer zero-writes further windows ahead of the
+//! logical end as it approaches them (see
+//! `prealloc::ensure_zero_ahead`). Measured reason: writing a
+//! frame into a sparse hole makes the commit's `fdatasync` carry
+//! block-allocation (extent) metadata in its journal transaction
+//! (~350 us at 20 KB on the bench host, growing with frame size),
+//! while writing into already-allocated, already-written blocks
+//! keeps `fdatasync` at the ~140 us journal-commit floor at every
+//! size. The zeroed tail is byte-identical to the sparse tail, so
+//! the logical format, recovery, and downgrade behaviour below are
+//! unchanged; allocated-but-never-framed blocks are lost harmlessly
+//! if a crash discards their allocation (the region reads as
+//! zeroes either way).
+//!
 //! [`scan_frames`] parses frames from an offset and classifies the
 //! end: clean EOF at the physical end or at a zero tail (the
 //! preallocated region past the last frame), a torn tail (incomplete
@@ -51,12 +67,15 @@ pub fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
 
 /// Create a new segment file at full preallocated length `bytes`
 /// (`0` = append-grown, no preallocation) and return its handle
-/// positioned at offset 0. The size is synced (`sync_all`) and the
-/// directory entry is synced before return, so a MANIFEST may
-/// reference the segment as soon as this call succeeds. On Unix the
-/// file is created `0600`. Every segment creation site goes through
-/// here.
+/// positioned at offset 0. The first [`prealloc_window`] bytes are
+/// zero-written (allocating their blocks), the size is synced
+/// (`sync_all`) and the directory entry is synced before return,
+/// so a MANIFEST may reference the segment as soon as this call
+/// succeeds and the first frames land in already-allocated blocks.
+/// On Unix the file is created `0600`. Every segment creation site
+/// goes through here.
 pub(crate) fn create_segment_file(dir: &Path, name: &str, bytes: u64) -> Result<std::fs::File> {
+    use std::io::{Seek, SeekFrom};
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -64,9 +83,12 @@ pub(crate) fn create_segment_file(dir: &Path, name: &str, bytes: u64) -> Result<
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts.open(dir.join(name))?;
+    let mut file = opts.open(dir.join(name))?;
     if bytes > 0 {
         file.set_len(bytes)?;
+        let window = crate::prealloc::prealloc_window(bytes);
+        crate::prealloc::zero_write(&mut file, 0, window)?;
+        file.seek(SeekFrom::Start(0))?;
     }
     file.sync_all()?;
     crate::manifest::sync_dir(dir)?;

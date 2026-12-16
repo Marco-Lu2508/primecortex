@@ -16,10 +16,14 @@ pub mod lock;
 pub mod maintainer;
 pub mod manifest;
 pub mod options;
+pub mod point_index;
+pub mod point_plan;
+pub mod prealloc;
 pub mod recovery;
 pub mod segment;
 pub mod snapshot;
 pub mod state;
+pub mod state_apply;
 pub mod table;
 pub mod vector;
 

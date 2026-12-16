@@ -1,0 +1,2216 @@
+{
+ "binaries": {
+  "base": "/opt/data/cache/scratch/t1i/cortexdb-bench-base",
+  "head": "/opt/data/cache/scratch/t1i/cortexdb-bench-final"
+ },
+ "rounds_per_group": 3,
+ "load1": {
+  "min": 2.01,
+  "median": 3.07,
+  "max": 10.84
+ },
+ "summaries": [
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.000927,
+   "min_ms_per_op": 0.000786,
+   "max_ms_per_op": 0.001683,
+   "load1_min": 2.83,
+   "load1_max": 4.6
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.001096,
+   "min_ms_per_op": 0.000771,
+   "max_ms_per_op": 0.001688,
+   "load1_min": 2.42,
+   "load1_max": 6.59
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.00164,
+   "min_ms_per_op": 0.001276,
+   "max_ms_per_op": 0.006372,
+   "load1_min": 2.83,
+   "load1_max": 4.6
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.001525,
+   "min_ms_per_op": 0.001336,
+   "max_ms_per_op": 0.007813,
+   "load1_min": 2.42,
+   "load1_max": 6.59
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.001623,
+   "min_ms_per_op": 0.001299,
+   "max_ms_per_op": 0.004704,
+   "load1_min": 2.68,
+   "load1_max": 4.74
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.001475,
+   "min_ms_per_op": 0.001288,
+   "max_ms_per_op": 0.0025,
+   "load1_min": 2.42,
+   "load1_max": 6.14
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.012057,
+   "min_ms_per_op": 0.008455,
+   "max_ms_per_op": 0.018963,
+   "load1_min": 2.99,
+   "load1_max": 3.07
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.010828,
+   "min_ms_per_op": 0.009321,
+   "max_ms_per_op": 0.022151,
+   "load1_min": 2.99,
+   "load1_max": 3.07
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.032437,
+   "min_ms_per_op": 0.023212,
+   "max_ms_per_op": 0.049075,
+   "load1_min": 2.99,
+   "load1_max": 3.07
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.035134,
+   "min_ms_per_op": 0.026774,
+   "max_ms_per_op": 0.040434,
+   "load1_min": 2.99,
+   "load1_max": 3.07
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.033771,
+   "min_ms_per_op": 0.024151,
+   "max_ms_per_op": 0.047156,
+   "load1_min": 2.99,
+   "load1_max": 3.07
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.034162,
+   "min_ms_per_op": 0.023889,
+   "max_ms_per_op": 0.05401,
+   "load1_min": 2.99,
+   "load1_max": 3.07
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 1.468022,
+   "min_ms_per_op": 0.943103,
+   "max_ms_per_op": 1.854244,
+   "load1_min": 3.21,
+   "load1_max": 4.67
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 1.12466,
+   "min_ms_per_op": 0.902125,
+   "max_ms_per_op": 1.548453,
+   "load1_min": 3.1,
+   "load1_max": 4.62
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 6.908176,
+   "min_ms_per_op": 6.138235,
+   "max_ms_per_op": 8.88426,
+   "load1_min": 3.21,
+   "load1_max": 4.67
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 7.458914,
+   "min_ms_per_op": 6.132727,
+   "max_ms_per_op": 11.12307,
+   "load1_min": 3.1,
+   "load1_max": 4.62
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 6.79662,
+   "min_ms_per_op": 6.029616,
+   "max_ms_per_op": 10.77118,
+   "load1_min": 3.11,
+   "load1_max": 4.67
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 7.866107,
+   "min_ms_per_op": 6.335646,
+   "max_ms_per_op": 9.386287,
+   "load1_min": 3.1,
+   "load1_max": 4.49
+  },
+  {
+   "row": "open_1m",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "replay",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 1193.23207,
+   "min_ms_per_op": 1055.702623,
+   "max_ms_per_op": 1452.186037,
+   "load1_min": 8.84,
+   "load1_max": 10.21
+  },
+  {
+   "row": "open_1m",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "replay",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 1746.55506,
+   "min_ms_per_op": 1131.336585,
+   "max_ms_per_op": 2257.000659,
+   "load1_min": 8.38,
+   "load1_max": 10.84
+  },
+  {
+   "row": "open_1m",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "snapshot",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 165.144273,
+   "min_ms_per_op": 84.72057,
+   "max_ms_per_op": 194.605722,
+   "load1_min": 8.75,
+   "load1_max": 10.21
+  },
+  {
+   "row": "open_1m",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "snapshot",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 379.545982,
+   "min_ms_per_op": 100.791975,
+   "max_ms_per_op": 424.917813,
+   "load1_min": 8.85,
+   "load1_max": 10.31
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.001251,
+   "min_ms_per_op": 0.001105,
+   "max_ms_per_op": 0.001903,
+   "load1_min": 5.82,
+   "load1_max": 6.43
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.000743,
+   "min_ms_per_op": 0.000658,
+   "max_ms_per_op": 0.000884,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.004245,
+   "min_ms_per_op": 0.003378,
+   "max_ms_per_op": 0.011039,
+   "load1_min": 5.82,
+   "load1_max": 6.43
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.003761,
+   "min_ms_per_op": 0.003526,
+   "max_ms_per_op": 0.004502,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.00324,
+   "min_ms_per_op": 0.002538,
+   "max_ms_per_op": 0.008754,
+   "load1_min": 5.82,
+   "load1_max": 6.43
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.00286,
+   "min_ms_per_op": 0.002472,
+   "max_ms_per_op": 0.003365,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.001934,
+   "min_ms_per_op": 0.001663,
+   "max_ms_per_op": 0.00316,
+   "load1_min": 5.82,
+   "load1_max": 6.43
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.00159,
+   "min_ms_per_op": 0.001528,
+   "max_ms_per_op": 0.001946,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.004906,
+   "min_ms_per_op": 0.004529,
+   "max_ms_per_op": 0.007332,
+   "load1_min": 5.82,
+   "load1_max": 6.43
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.004511,
+   "min_ms_per_op": 0.003974,
+   "max_ms_per_op": 0.006844,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.005409,
+   "min_ms_per_op": 0.003404,
+   "max_ms_per_op": 0.006639,
+   "load1_min": 5.82,
+   "load1_max": 6.43
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.003845,
+   "min_ms_per_op": 0.003472,
+   "max_ms_per_op": 0.006723,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.002555,
+   "min_ms_per_op": 0.002003,
+   "max_ms_per_op": 0.01228,
+   "load1_min": 5.51,
+   "load1_max": 6.16
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.002451,
+   "min_ms_per_op": 0.001639,
+   "max_ms_per_op": 0.005452,
+   "load1_min": 5.26,
+   "load1_max": 6.41
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.005139,
+   "min_ms_per_op": 0.004643,
+   "max_ms_per_op": 0.012188,
+   "load1_min": 5.51,
+   "load1_max": 6.16
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.004923,
+   "min_ms_per_op": 0.004621,
+   "max_ms_per_op": 0.006453,
+   "load1_min": 5.26,
+   "load1_max": 6.41
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.005672,
+   "min_ms_per_op": 0.004403,
+   "max_ms_per_op": 0.012206,
+   "load1_min": 5.51,
+   "load1_max": 6.16
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.005079,
+   "min_ms_per_op": 0.004359,
+   "max_ms_per_op": 0.006011,
+   "load1_min": 5.26,
+   "load1_max": 6.41
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.004827,
+   "min_ms_per_op": 0.004418,
+   "max_ms_per_op": 0.052705,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.006264,
+   "min_ms_per_op": 0.004202,
+   "max_ms_per_op": 0.043731,
+   "load1_min": 4.92,
+   "load1_max": 6.41
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.010054,
+   "min_ms_per_op": 0.009072,
+   "max_ms_per_op": 0.010617,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.010372,
+   "min_ms_per_op": 0.009174,
+   "max_ms_per_op": 0.017068,
+   "load1_min": 4.92,
+   "load1_max": 6.41
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.009658,
+   "min_ms_per_op": 0.009148,
+   "max_ms_per_op": 0.011358,
+   "load1_min": 5.23,
+   "load1_max": 6.14
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.010124,
+   "min_ms_per_op": 0.00945,
+   "max_ms_per_op": 0.016864,
+   "load1_min": 4.92,
+   "load1_max": 6.15
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.065715,
+   "min_ms_per_op": 0.062637,
+   "max_ms_per_op": 0.067729,
+   "load1_min": 4.92,
+   "load1_max": 4.92
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.071539,
+   "min_ms_per_op": 0.064253,
+   "max_ms_per_op": 0.091279,
+   "load1_min": 4.92,
+   "load1_max": 4.92
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.132696,
+   "min_ms_per_op": 0.121901,
+   "max_ms_per_op": 0.136141,
+   "load1_min": 4.92,
+   "load1_max": 4.92
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.130146,
+   "min_ms_per_op": 0.11968,
+   "max_ms_per_op": 0.182327,
+   "load1_min": 4.92,
+   "load1_max": 4.92
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 9,
+   "median_ms_per_op": 0.112427,
+   "min_ms_per_op": 0.108788,
+   "max_ms_per_op": 0.127703,
+   "load1_min": 4.92,
+   "load1_max": 4.92
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 9,
+   "median_ms_per_op": 0.114701,
+   "min_ms_per_op": 0.107503,
+   "max_ms_per_op": 0.133036,
+   "load1_min": 4.92,
+   "load1_max": 4.92
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.160798,
+   "min_ms_per_op": 0.146583,
+   "max_ms_per_op": 0.323597,
+   "load1_min": 2.06,
+   "load1_max": 3.66
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.165641,
+   "min_ms_per_op": 0.145969,
+   "max_ms_per_op": 0.401536,
+   "load1_min": 2.2,
+   "load1_max": 4.04
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.002299,
+   "min_ms_per_op": 0.001703,
+   "max_ms_per_op": 0.002854,
+   "load1_min": 2.12,
+   "load1_max": 3.45
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.002139,
+   "min_ms_per_op": 0.001797,
+   "max_ms_per_op": 0.00349,
+   "load1_min": 2.1,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.272194,
+   "min_ms_per_op": 0.256644,
+   "max_ms_per_op": 0.311844,
+   "load1_min": 2.06,
+   "load1_max": 3.45
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.264883,
+   "min_ms_per_op": 0.226065,
+   "max_ms_per_op": 0.716278,
+   "load1_min": 2.2,
+   "load1_max": 4.04
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.265703,
+   "min_ms_per_op": 0.258555,
+   "max_ms_per_op": 0.331648,
+   "load1_min": 2.06,
+   "load1_max": 3.45
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.278946,
+   "min_ms_per_op": 0.247778,
+   "max_ms_per_op": 1.228752,
+   "load1_min": 2.1,
+   "load1_max": 4.04
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.0155,
+   "min_ms_per_op": 0.011192,
+   "max_ms_per_op": 0.018611,
+   "load1_min": 2.12,
+   "load1_max": 3.45
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.015516,
+   "min_ms_per_op": 0.01094,
+   "max_ms_per_op": 0.020032,
+   "load1_min": 2.1,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.015401,
+   "min_ms_per_op": 0.011099,
+   "max_ms_per_op": 0.018586,
+   "load1_min": 2.12,
+   "load1_max": 3.45
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.015278,
+   "min_ms_per_op": 0.013206,
+   "max_ms_per_op": 0.020865,
+   "load1_min": 2.1,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.170827,
+   "min_ms_per_op": 0.154704,
+   "max_ms_per_op": 0.197178,
+   "load1_min": 2.12,
+   "load1_max": 3.41
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.161028,
+   "min_ms_per_op": 0.146994,
+   "max_ms_per_op": 0.180658,
+   "load1_min": 2.02,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.002094,
+   "min_ms_per_op": 0.001974,
+   "max_ms_per_op": 0.004287,
+   "load1_min": 2.22,
+   "load1_max": 3.41
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.00226,
+   "min_ms_per_op": 0.001963,
+   "max_ms_per_op": 0.004945,
+   "load1_min": 2.02,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.252254,
+   "min_ms_per_op": 0.239845,
+   "max_ms_per_op": 0.303762,
+   "load1_min": 2.12,
+   "load1_max": 3.41
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.286753,
+   "min_ms_per_op": 0.247749,
+   "max_ms_per_op": 0.296414,
+   "load1_min": 2.02,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.279532,
+   "min_ms_per_op": 0.254534,
+   "max_ms_per_op": 0.303254,
+   "load1_min": 2.12,
+   "load1_max": 3.41
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.276516,
+   "min_ms_per_op": 0.255392,
+   "max_ms_per_op": 0.328058,
+   "load1_min": 2.02,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.017653,
+   "min_ms_per_op": 0.011852,
+   "max_ms_per_op": 0.023747,
+   "load1_min": 2.22,
+   "load1_max": 3.41
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.017724,
+   "min_ms_per_op": 0.012549,
+   "max_ms_per_op": 0.097266,
+   "load1_min": 2.02,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.01706,
+   "min_ms_per_op": 0.011633,
+   "max_ms_per_op": 0.022687,
+   "load1_min": 2.22,
+   "load1_max": 3.22
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.016854,
+   "min_ms_per_op": 0.012156,
+   "max_ms_per_op": 0.105094,
+   "load1_min": 2.02,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.295909,
+   "min_ms_per_op": 0.257218,
+   "max_ms_per_op": 0.737875,
+   "load1_min": 2.22,
+   "load1_max": 3.22
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.162434,
+   "min_ms_per_op": 0.149417,
+   "max_ms_per_op": 0.414252,
+   "load1_min": 2.01,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.005414,
+   "min_ms_per_op": 0.004644,
+   "max_ms_per_op": 0.022311,
+   "load1_min": 2.3,
+   "load1_max": 3.06
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.005484,
+   "min_ms_per_op": 0.004329,
+   "max_ms_per_op": 0.01974,
+   "load1_min": 2.15,
+   "load1_max": 3.8
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.289503,
+   "min_ms_per_op": 0.258169,
+   "max_ms_per_op": 0.761324,
+   "load1_min": 2.22,
+   "load1_max": 3.22
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.295471,
+   "min_ms_per_op": 0.277925,
+   "max_ms_per_op": 0.658062,
+   "load1_min": 2.01,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.297181,
+   "min_ms_per_op": 0.263629,
+   "max_ms_per_op": 0.724904,
+   "load1_min": 2.22,
+   "load1_max": 3.22
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.288387,
+   "min_ms_per_op": 0.258221,
+   "max_ms_per_op": 0.70027,
+   "load1_min": 2.01,
+   "load1_max": 3.96
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.036612,
+   "min_ms_per_op": 0.030601,
+   "max_ms_per_op": 0.194565,
+   "load1_min": 2.3,
+   "load1_max": 3.06
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.03734,
+   "min_ms_per_op": 0.027708,
+   "max_ms_per_op": 0.195264,
+   "load1_min": 2.15,
+   "load1_max": 3.8
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.039951,
+   "min_ms_per_op": 0.029548,
+   "max_ms_per_op": 0.045895,
+   "load1_min": 2.3,
+   "load1_max": 3.06
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.03652,
+   "min_ms_per_op": 0.029223,
+   "max_ms_per_op": 0.206833,
+   "load1_min": 2.15,
+   "load1_max": 3.8
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.445563,
+   "min_ms_per_op": 0.418005,
+   "max_ms_per_op": 0.52065,
+   "load1_min": 2.3,
+   "load1_max": 3.06
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "full",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.234976,
+   "min_ms_per_op": 0.200468,
+   "max_ms_per_op": 0.825431,
+   "load1_min": 2.15,
+   "load1_max": 3.66
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.037445,
+   "min_ms_per_op": 0.029682,
+   "max_ms_per_op": 0.048162,
+   "load1_min": 2.2,
+   "load1_max": 2.98
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.039534,
+   "min_ms_per_op": 0.026641,
+   "max_ms_per_op": 0.070657,
+   "load1_min": 2.06,
+   "load1_max": 3.66
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.421785,
+   "min_ms_per_op": 0.383272,
+   "max_ms_per_op": 0.525724,
+   "load1_min": 2.3,
+   "load1_max": 3.06
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.42917,
+   "min_ms_per_op": 0.362161,
+   "max_ms_per_op": 1.629979,
+   "load1_min": 2.15,
+   "load1_max": 3.66
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.472486,
+   "min_ms_per_op": 0.371515,
+   "max_ms_per_op": 0.654483,
+   "load1_min": 2.3,
+   "load1_max": 3.06
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.440305,
+   "min_ms_per_op": 0.352841,
+   "max_ms_per_op": 1.17228,
+   "load1_min": 2.15,
+   "load1_max": 3.66
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.085931,
+   "min_ms_per_op": 0.065082,
+   "max_ms_per_op": 0.128805,
+   "load1_min": 2.2,
+   "load1_max": 2.98
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.093755,
+   "min_ms_per_op": 0.062962,
+   "max_ms_per_op": 0.13421,
+   "load1_min": 2.06,
+   "load1_max": 3.66
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "base",
+   "n": 15,
+   "median_ms_per_op": 0.091763,
+   "min_ms_per_op": 0.071945,
+   "max_ms_per_op": 0.12832,
+   "load1_min": 2.2,
+   "load1_max": 2.98
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "arm": "head",
+   "n": 15,
+   "median_ms_per_op": 0.099146,
+   "min_ms_per_op": 0.069322,
+   "max_ms_per_op": 0.129064,
+   "load1_min": 2.06,
+   "load1_max": 3.66
+  }
+ ],
+ "table": [
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.000927,
+    "min_ms_per_op": 0.000786,
+    "max_ms_per_op": 0.001683
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.001096,
+    "min_ms_per_op": 0.000771,
+    "max_ms_per_op": 0.001688
+   }
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.00164,
+    "min_ms_per_op": 0.001276,
+    "max_ms_per_op": 0.006372
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.001525,
+    "min_ms_per_op": 0.001336,
+    "max_ms_per_op": 0.007813
+   }
+  },
+  {
+   "row": "bulk_tx",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.001623,
+    "min_ms_per_op": 0.001299,
+    "max_ms_per_op": 0.004704
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.001475,
+    "min_ms_per_op": 0.001288,
+    "max_ms_per_op": 0.0025
+   }
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.012057,
+    "min_ms_per_op": 0.008455,
+    "max_ms_per_op": 0.018963
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.010828,
+    "min_ms_per_op": 0.009321,
+    "max_ms_per_op": 0.022151
+   }
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.032437,
+    "min_ms_per_op": 0.023212,
+    "max_ms_per_op": 0.049075
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.035134,
+    "min_ms_per_op": 0.026774,
+    "max_ms_per_op": 0.040434
+   }
+  },
+  {
+   "row": "contention",
+   "value_size": 8,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.033771,
+    "min_ms_per_op": 0.024151,
+    "max_ms_per_op": 0.047156
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.034162,
+    "min_ms_per_op": 0.023889,
+    "max_ms_per_op": 0.05401
+   }
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 1.468022,
+    "min_ms_per_op": 0.943103,
+    "max_ms_per_op": 1.854244
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 1.12466,
+    "min_ms_per_op": 0.902125,
+    "max_ms_per_op": 1.548453
+   }
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 6.908176,
+    "min_ms_per_op": 6.138235,
+    "max_ms_per_op": 8.88426
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 7.458914,
+    "min_ms_per_op": 6.132727,
+    "max_ms_per_op": 11.12307
+   }
+  },
+  {
+   "row": "fts_top10",
+   "value_size": 0,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 6.79662,
+    "min_ms_per_op": 6.029616,
+    "max_ms_per_op": 10.77118
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 7.866107,
+    "min_ms_per_op": 6.335646,
+    "max_ms_per_op": 9.386287
+   }
+  },
+  {
+   "row": "open_1m",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "replay",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 1193.23207,
+    "min_ms_per_op": 1055.702623,
+    "max_ms_per_op": 1452.186037
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 1746.55506,
+    "min_ms_per_op": 1131.336585,
+    "max_ms_per_op": 2257.000659
+   }
+  },
+  {
+   "row": "open_1m",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "snapshot",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 165.144273,
+    "min_ms_per_op": 84.72057,
+    "max_ms_per_op": 194.605722
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 379.545982,
+    "min_ms_per_op": 100.791975,
+    "max_ms_per_op": 424.917813
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.001251,
+    "min_ms_per_op": 0.001105,
+    "max_ms_per_op": 0.001903
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.000743,
+    "min_ms_per_op": 0.000658,
+    "max_ms_per_op": 0.000884
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.004245,
+    "min_ms_per_op": 0.003378,
+    "max_ms_per_op": 0.011039
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.003761,
+    "min_ms_per_op": 0.003526,
+    "max_ms_per_op": 0.004502
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.00324,
+    "min_ms_per_op": 0.002538,
+    "max_ms_per_op": 0.008754
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.00286,
+    "min_ms_per_op": 0.002472,
+    "max_ms_per_op": 0.003365
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.001934,
+    "min_ms_per_op": 0.001663,
+    "max_ms_per_op": 0.00316
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.00159,
+    "min_ms_per_op": 0.001528,
+    "max_ms_per_op": 0.001946
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.004906,
+    "min_ms_per_op": 0.004529,
+    "max_ms_per_op": 0.007332
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.004511,
+    "min_ms_per_op": 0.003974,
+    "max_ms_per_op": 0.006844
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.005409,
+    "min_ms_per_op": 0.003404,
+    "max_ms_per_op": 0.006639
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.003845,
+    "min_ms_per_op": 0.003472,
+    "max_ms_per_op": 0.006723
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.002555,
+    "min_ms_per_op": 0.002003,
+    "max_ms_per_op": 0.01228
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.002451,
+    "min_ms_per_op": 0.001639,
+    "max_ms_per_op": 0.005452
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.005139,
+    "min_ms_per_op": 0.004643,
+    "max_ms_per_op": 0.012188
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.004923,
+    "min_ms_per_op": 0.004621,
+    "max_ms_per_op": 0.006453
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.005672,
+    "min_ms_per_op": 0.004403,
+    "max_ms_per_op": 0.012206
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.005079,
+    "min_ms_per_op": 0.004359,
+    "max_ms_per_op": 0.006011
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.004827,
+    "min_ms_per_op": 0.004418,
+    "max_ms_per_op": 0.052705
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.006264,
+    "min_ms_per_op": 0.004202,
+    "max_ms_per_op": 0.043731
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.010054,
+    "min_ms_per_op": 0.009072,
+    "max_ms_per_op": 0.010617
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.010372,
+    "min_ms_per_op": 0.009174,
+    "max_ms_per_op": 0.017068
+   }
+  },
+  {
+   "row": "point_get",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.009658,
+    "min_ms_per_op": 0.009148,
+    "max_ms_per_op": 0.011358
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.010124,
+    "min_ms_per_op": 0.00945,
+    "max_ms_per_op": 0.016864
+   }
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.065715,
+    "min_ms_per_op": 0.062637,
+    "max_ms_per_op": 0.067729
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.071539,
+    "min_ms_per_op": 0.064253,
+    "max_ms_per_op": 0.091279
+   }
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.132696,
+    "min_ms_per_op": 0.121901,
+    "max_ms_per_op": 0.136141
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.130146,
+    "min_ms_per_op": 0.11968,
+    "max_ms_per_op": 0.182327
+   }
+  },
+  {
+   "row": "prefix_scan_1k",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 9,
+    "median_ms_per_op": 0.112427,
+    "min_ms_per_op": 0.108788,
+    "max_ms_per_op": 0.127703
+   },
+   "head": {
+    "n": 9,
+    "median_ms_per_op": 0.114701,
+    "min_ms_per_op": 0.107503,
+    "max_ms_per_op": 0.133036
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "full",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.160798,
+    "min_ms_per_op": 0.146583,
+    "max_ms_per_op": 0.323597
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.165641,
+    "min_ms_per_op": 0.145969,
+    "max_ms_per_op": 0.401536
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.002299,
+    "min_ms_per_op": 0.001703,
+    "max_ms_per_op": 0.002854
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.002139,
+    "min_ms_per_op": 0.001797,
+    "max_ms_per_op": 0.00349
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.272194,
+    "min_ms_per_op": 0.256644,
+    "max_ms_per_op": 0.311844
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.264883,
+    "min_ms_per_op": 0.226065,
+    "max_ms_per_op": 0.716278
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.265703,
+    "min_ms_per_op": 0.258555,
+    "max_ms_per_op": 0.331648
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.278946,
+    "min_ms_per_op": 0.247778,
+    "max_ms_per_op": 1.228752
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.0155,
+    "min_ms_per_op": 0.011192,
+    "max_ms_per_op": 0.018611
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.015516,
+    "min_ms_per_op": 0.01094,
+    "max_ms_per_op": 0.020032
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.015401,
+    "min_ms_per_op": 0.011099,
+    "max_ms_per_op": 0.018586
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.015278,
+    "min_ms_per_op": 0.013206,
+    "max_ms_per_op": 0.020865
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "full",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.170827,
+    "min_ms_per_op": 0.154704,
+    "max_ms_per_op": 0.197178
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.161028,
+    "min_ms_per_op": 0.146994,
+    "max_ms_per_op": 0.180658
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.002094,
+    "min_ms_per_op": 0.001974,
+    "max_ms_per_op": 0.004287
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.00226,
+    "min_ms_per_op": 0.001963,
+    "max_ms_per_op": 0.004945
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.252254,
+    "min_ms_per_op": 0.239845,
+    "max_ms_per_op": 0.303762
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.286753,
+    "min_ms_per_op": 0.247749,
+    "max_ms_per_op": 0.296414
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.279532,
+    "min_ms_per_op": 0.254534,
+    "max_ms_per_op": 0.303254
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.276516,
+    "min_ms_per_op": 0.255392,
+    "max_ms_per_op": 0.328058
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.017653,
+    "min_ms_per_op": 0.011852,
+    "max_ms_per_op": 0.023747
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.017724,
+    "min_ms_per_op": 0.012549,
+    "max_ms_per_op": 0.097266
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 200,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.01706,
+    "min_ms_per_op": 0.011633,
+    "max_ms_per_op": 0.022687
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.016854,
+    "min_ms_per_op": 0.012156,
+    "max_ms_per_op": 0.105094
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "full",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.295909,
+    "min_ms_per_op": 0.257218,
+    "max_ms_per_op": 0.737875
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.162434,
+    "min_ms_per_op": 0.149417,
+    "max_ms_per_op": 0.414252
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.005414,
+    "min_ms_per_op": 0.004644,
+    "max_ms_per_op": 0.022311
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.005484,
+    "min_ms_per_op": 0.004329,
+    "max_ms_per_op": 0.01974
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.289503,
+    "min_ms_per_op": 0.258169,
+    "max_ms_per_op": 0.761324
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.295471,
+    "min_ms_per_op": 0.277925,
+    "max_ms_per_op": 0.658062
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.297181,
+    "min_ms_per_op": 0.263629,
+    "max_ms_per_op": 0.724904
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.288387,
+    "min_ms_per_op": 0.258221,
+    "max_ms_per_op": 0.70027
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.036612,
+    "min_ms_per_op": 0.030601,
+    "max_ms_per_op": 0.194565
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.03734,
+    "min_ms_per_op": 0.027708,
+    "max_ms_per_op": 0.195264
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 2048,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.039951,
+    "min_ms_per_op": 0.029548,
+    "max_ms_per_op": 0.045895
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.03652,
+    "min_ms_per_op": 0.029223,
+    "max_ms_per_op": 0.206833
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "full",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.445563,
+    "min_ms_per_op": 0.418005,
+    "max_ms_per_op": 0.52065
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.234976,
+    "min_ms_per_op": 0.200468,
+    "max_ms_per_op": 0.825431
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "cortexdb",
+   "variant": "normal",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.037445,
+    "min_ms_per_op": 0.029682,
+    "max_ms_per_op": 0.048162
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.039534,
+    "min_ms_per_op": 0.026641,
+    "max_ms_per_op": 0.070657
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "FULL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.421785,
+    "min_ms_per_op": 0.383272,
+    "max_ms_per_op": 0.525724
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.42917,
+    "min_ms_per_op": 0.362161,
+    "max_ms_per_op": 1.629979
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "FULL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.472486,
+    "min_ms_per_op": 0.371515,
+    "max_ms_per_op": 0.654483
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.440305,
+    "min_ms_per_op": 0.352841,
+    "max_ms_per_op": 1.17228
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-default",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.085931,
+    "min_ms_per_op": 0.065082,
+    "max_ms_per_op": 0.128805
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.093755,
+    "min_ms_per_op": 0.062962,
+    "max_ms_per_op": 0.13421
+   }
+  },
+  {
+   "row": "single_put",
+   "value_size": 20480,
+   "engine": "sqlite",
+   "variant": "NORMAL-tuned",
+   "base": {
+    "n": 15,
+    "median_ms_per_op": 0.091763,
+    "min_ms_per_op": 0.071945,
+    "max_ms_per_op": 0.12832
+   },
+   "head": {
+    "n": 15,
+    "median_ms_per_op": 0.099146,
+    "min_ms_per_op": 0.069322,
+    "max_ms_per_op": 0.129064
+   }
+  }
+ ]
+}

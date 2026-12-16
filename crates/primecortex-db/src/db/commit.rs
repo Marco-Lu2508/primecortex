@@ -12,16 +12,12 @@
 //! A frame never straddles segment rotation (rotate before writing;
 //! oversized frames get their own segment).
 
-use std::fs::File;
-#[cfg(not(unix))]
-use std::io::{Seek, SeekFrom, Write};
-
-use super::apply::apply_one_owned;
 use super::rotate::{rollback, rotate};
 use super::{Db, DbShared, GroupInner, OverlayMap, PreparedFrame};
 use crate::codec::frame::{OpRef, encode_frame_into_iter};
 use crate::error::{Error, Result};
 use crate::options::Durability;
+use crate::prealloc::{ensure_zero_ahead, write_at};
 
 /// Maximum estimated encoded bytes per commit generation.
 pub(crate) const GROUP_MAX_BYTES: usize = 1024 * 1024;
@@ -249,34 +245,6 @@ fn encode_generation(
     Ok(())
 }
 
-/// Positioned write at logical `offset` (preallocated segments
-/// must never be written through `O_APPEND` positioning). On Unix
-/// this is one `pwrite64` per call instead of seek+write.
-fn write_at(file: &mut File, offset: u64, bytes: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        let mut done = 0usize;
-        while done < bytes.len() {
-            let n = file.write_at(&bytes[done..], offset + done as u64)?;
-            if n == 0 {
-                return Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::WriteZero,
-                    "short positioned write in segment commit",
-                )));
-            }
-            done += n;
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(bytes)?;
-        Ok(())
-    }
-}
-
 /// Physically write one generation (rotating before any frame that would
 /// straddle), sync per durability mode, then apply it to memory. On any
 /// write/sync failure the generation is rolled back wholesale.
@@ -308,7 +276,29 @@ fn write_and_apply(
     let outcome: Result<()> = (|| {
         let mut cur_seg = start_seg.clone();
         let mut cur_len = start_len;
-        let mut cur_file = shared.take_append_handle(&cur_seg)?;
+        let (mut cur_file, allocated_seed) = shared.take_append_handle(&cur_seg)?;
+        // Zero-written allocation high-water mark for the active
+        // segment (see `rotate::ensure_zero_ahead`). A fresh
+        // handle seeds it from the logical length (bytes already
+        // on disk are allocated by definition) plus one window
+        // claimed optimistically: segment creation zero-writes
+        // and syncs that window, and treating a legacy sparse
+        // tail as written only forfeits the optimisation until
+        // the logical end crosses the window (the region reads
+        // as zeroes either way, and `fdatasync` still syncs any
+        // allocation a frame write itself causes).
+        let mut allocated = allocated_seed.unwrap_or_else(|| {
+            cur_len.max(crate::prealloc::prealloc_window(
+                shared.options.segment_bytes,
+            ))
+        });
+        // Peer processes append under the same lock between our
+        // generations; their leaders already zeroed the windows
+        // they crossed, but our cached mark did not move — align
+        // it past the caught-up logical end so this commit does
+        // not re-zero a peer-zeroed window under the file lock.
+        allocated =
+            crate::prealloc::align_allocated(allocated, cur_len, shared.options.segment_bytes);
         let hook = shared.hook();
         // Contiguous run of frame bytes in `write_buf` not yet
         // written (no-hook path batches one write per segment;
@@ -324,6 +314,12 @@ fn write_and_apply(
                 && cur_len + bytes_len > shared.options.segment_bytes
             {
                 if let Some(lo) = run_lo.take() {
+                    ensure_zero_ahead(
+                        shared,
+                        &mut cur_file,
+                        &mut allocated,
+                        run_off + (run_hi - lo) as u64,
+                    )?;
                     write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
                 }
                 if let Some(hook) = hook {
@@ -346,9 +342,13 @@ fn write_and_apply(
                     .cloned()
                     .ok_or_else(|| Error::Codec("rotation produced no segment".into()))?;
                 cur_len = 0;
+                // Creation zero-wrote and synced the new
+                // segment's first window (see `create_segment_file`).
+                allocated = crate::prealloc::prealloc_window(shared.options.segment_bytes);
             }
             frame.seg_name = cur_seg.clone();
             frame.frame_offset = cur_len;
+            ensure_zero_ahead(shared, &mut cur_file, &mut allocated, cur_len + bytes_len)?;
             if let Some(hook) = hook {
                 if let Some(lo) = run_lo.take() {
                     write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
@@ -368,6 +368,12 @@ fn write_and_apply(
             cur_len += bytes_len;
         }
         if let Some(lo) = run_lo.take() {
+            ensure_zero_ahead(
+                shared,
+                &mut cur_file,
+                &mut allocated,
+                run_off + (run_hi - lo) as u64,
+            )?;
             write_at(&mut cur_file, run_off, &write_buf[lo..run_hi])?;
         }
         if shared.options.durability == Durability::Full {
@@ -377,9 +383,9 @@ fn write_and_apply(
             cur_file.sync_data()?;
         }
         // Cache the handle for the next generation (the leader is
-        // the only writer thread, and O_APPEND positions each
-        // write at the then-current end of file).
-        shared.store_append_handle(cur_seg, cur_file);
+        // the only writer thread; writes are positioned at the
+        // logical offsets chosen above).
+        shared.store_append_handle(cur_seg, cur_file, allocated);
         Ok(())
     })();
     match outcome {
@@ -416,20 +422,9 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
         let Some(&seg_idx) = inner.state.seg_index.get(&frame.seg_name) else {
             continue;
         };
-        // Drain ops: apply moves keys/values into the index
-        // instead of cloning them a second time.
-        let ops = std::mem::take(&mut frame.ops);
-        for (fop, loc) in ops.into_iter().zip(frame.locs.iter().copied()) {
-            apply_one_owned(
-                shared,
-                &mut inner,
-                fop,
-                loc,
-                seg_idx,
-                frame.frame_offset,
-                frame.len as u64,
-            );
-        }
+        // Bulk-shape judging + collect/two-phase apply (T1I)
+        // lives in `bulk_apply`; this loop tracks position only.
+        super::bulk_apply::apply_one_frame(shared, &mut inner, frame, seg_idx);
         inner.state.last_txid = frame.txid;
         inner.appended_since_snapshot += frame.len as u64;
         inner.state.applied_segment = seg_idx;

@@ -7,7 +7,7 @@ use super::SegReader;
 use super::view::ReadView;
 use super::{Db, DbShared, Stats};
 use crate::error::{Error, Result};
-use crate::state::{State, ValueRef};
+use crate::state::{PointEntry, State, ValueRef};
 
 /// Copy one value out of a closed-segment mapping (bounds are
 /// corruption, never a panic or a short slice).
@@ -176,11 +176,13 @@ impl DbShared {
             return Ok(Vec::new());
         };
         let cache_key = (*segment, *offset, *len);
-        // Values at or below inline_max are never cached, and
-        // values above the admission cap are never admitted, so
-        // both skip the probe.
-        let cacheable = (*len as usize) > self.options.inline_max
-            && (*len as usize) <= crate::cache::MAX_CACHED_VALUE_BYTES;
+        // Cache admission is by size alone (T1I): genuine file
+        // refs always exceed `inline_max`, but point-index
+        // locators for inline-origin values arrive here as file
+        // refs too, and admitting them keeps hot recent keys off
+        // a `pread` per get. Invalidation covers both ref kinds
+        // (see `apply::invalidate_ref`).
+        let cacheable = (*len as usize) <= crate::cache::MAX_CACHED_VALUE_BYTES;
         if cacheable && let Some(cached) = self.cache.get(&cache_key) {
             return Ok(cached);
         }
@@ -240,12 +242,22 @@ impl DbShared {
     }
 
     /// Materialize the current value for `(table_id, key)`, if present.
+    /// The hash point index answers first (inline entries clone
+    /// directly; locators read through the verified-frame path);
+    /// the ordered map is the fallback for any key the index does
+    /// not hold (T1I).
     pub(crate) fn materialize(
         &self,
         state: &State,
         table_id: u64,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>> {
+        if let Some(entry) = state.point_entry(table_id, key) {
+            return Ok(Some(match entry {
+                PointEntry::Inline(bytes) => bytes.clone(),
+                PointEntry::Loc(loc) => self.materialize_ref(state, &loc.to_file_ref())?,
+            }));
+        }
         match state.get_ref(table_id, key) {
             Some(value_ref) => Ok(Some(self.materialize_ref(state, value_ref)?)),
             None => Ok(None),
@@ -275,6 +287,7 @@ impl Db {
         F: FnOnce(&ReadView<'_>) -> Result<T>,
     {
         self.shared.catch_up()?;
+        self.shared.ensure_point_index();
         let inner = self.shared.lock_state_read();
         self.shared.ensure_segment_readers(&inner.state);
         f(&ReadView::new(&self.shared, &inner))

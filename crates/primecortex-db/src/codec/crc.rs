@@ -37,7 +37,71 @@ const fn build_tables() -> [[u32; 256]; 8] {
 
 const TABLES: [[u32; 256]; 8] = build_tables();
 
-/// Incremental CRC-32C hasher (slicing-by-8 over each `update` call).
+/// Whether the x86_64 SSE4.2 CRC32 instruction (which computes
+/// CRC-32C directly) is available, detected once per process.
+/// Measured on the bench host: ~10 GB/s vs ~2 GB/s for
+/// slicing-by-8, which made CRC the largest CPU cost of 20 KB
+/// frames (~11 us per frame) and ~12% of the 1M-put bulk frame.
+fn hw_crc_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| std::is_x86_feature_detected!("sse4.2"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Feed `data` into CRC state `crc` with the SSE4.2 CRC32
+/// instruction. The instruction's polynomial is CRC-32C
+/// (Castagnoli, reflected), matching the table implementation.
+#[cfg(target_arch = "x86_64")]
+fn update_hw(crc: &mut u32, data: &[u8]) {
+    use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let mut state = u64::from(*crc);
+    let (chunks, remainder) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        // SAFETY: `update` only reaches here after
+        // `hw_crc_available()` detected SSE4.2 at runtime; the
+        // intrinsics used are exactly the SSE4.2 CRC32 pair.
+        state = unsafe { _mm_crc32_u64(state, word) };
+    }
+    for &byte in remainder {
+        // SAFETY: same runtime SSE4.2 detection as above.
+        state = u64::from(unsafe { _mm_crc32_u8(state as u32, byte) });
+    }
+    *crc = state as u32;
+}
+
+/// Feed `data` into CRC state `crc` with slicing-by-8 tables.
+fn update_slicing(crc: &mut u32, data: &[u8]) {
+    let mut state = *crc;
+    for chunk in data.chunks(8) {
+        if chunk.len() < 8 {
+            for &byte in chunk {
+                state = TABLES[0][((state ^ u32::from(byte)) & 0xFF) as usize] ^ (state >> 8);
+            }
+            break;
+        }
+        let lo = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default()) ^ state;
+        let hi = u32::from_le_bytes(chunk[4..8].try_into().unwrap_or_default());
+        state = TABLES[7][(lo & 0xFF) as usize]
+            ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ TABLES[3][(hi & 0xFF) as usize]
+            ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    *crc = state;
+}
+
+/// Incremental CRC-32C hasher (hardware CRC32C where available,
+/// slicing-by-8 otherwise).
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32c(u32);
 
@@ -50,26 +114,12 @@ impl Crc32c {
 
     /// Feed more bytes.
     pub fn update(&mut self, data: &[u8]) {
-        let mut crc = self.0;
-        for chunk in data.chunks(8) {
-            if chunk.len() < 8 {
-                for &byte in chunk {
-                    crc = TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
-                }
-                break;
-            }
-            let lo = u32::from_le_bytes(chunk[0..4].try_into().unwrap_or_default()) ^ crc;
-            let hi = u32::from_le_bytes(chunk[4..8].try_into().unwrap_or_default());
-            crc = TABLES[7][(lo & 0xFF) as usize]
-                ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
-                ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
-                ^ TABLES[4][((lo >> 24) & 0xFF) as usize]
-                ^ TABLES[3][(hi & 0xFF) as usize]
-                ^ TABLES[2][((hi >> 8) & 0xFF) as usize]
-                ^ TABLES[1][((hi >> 16) & 0xFF) as usize]
-                ^ TABLES[0][((hi >> 24) & 0xFF) as usize];
+        #[cfg(target_arch = "x86_64")]
+        if hw_crc_available() {
+            update_hw(&mut self.0, data);
+            return;
         }
-        self.0 = crc;
+        update_slicing(&mut self.0, data);
     }
 
     /// Final checksum value.
@@ -109,6 +159,29 @@ mod tests {
         assert_eq!(crc32c(&ascending), 0x46DD_794E);
         let descending: Vec<u8> = (0u8..32).rev().collect();
         assert_eq!(crc32c(&descending), 0x113F_DB5C);
+    }
+
+    #[test]
+    fn hw_path_matches_slicing_when_available() {
+        // The dispatched path (hardware where detected) must agree
+        // with the slicing-by-8 reference on every length class,
+        // including remainders and the bench frame sizes.
+        let mut seed = 0x1234_5678u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut lens: Vec<usize> = (0..130).collect();
+        lens.extend([255, 256, 257, 2048, 20_480, 65_535]);
+        for len in lens {
+            let data: Vec<u8> = (0..len).map(|_| (next() >> 32) as u8).collect();
+            let mut reference = 0xFFFF_FFFFu32;
+            super::update_slicing(&mut reference, &data);
+            let expected = reference ^ 0xFFFF_FFFF;
+            assert_eq!(crc32c(&data), expected, "len {len}");
+        }
     }
 
     #[test]

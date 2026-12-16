@@ -3,6 +3,9 @@
 
 use std::collections::HashSet;
 use std::fs::File;
+use std::hash::BuildHasherDefault;
+
+use super::super::FastHasher;
 
 use super::super::SegReader;
 use super::super::read::verify_frame_bytes;
@@ -37,7 +40,7 @@ fn cache_put_for(
 /// Per-batch state shared by the frame-group helpers.
 pub(super) struct BatchGroup<'a> {
     pub(super) shared: &'a DbShared,
-    pub(super) verified: &'a mut HashSet<FrameKey>,
+    pub(super) verified: &'a mut HashSet<FrameKey, BuildHasherDefault<FastHasher>>,
     pub(super) newly_verified: &'a mut Vec<FrameKey>,
     pub(super) cache_puts: &'a mut CachePuts,
 }

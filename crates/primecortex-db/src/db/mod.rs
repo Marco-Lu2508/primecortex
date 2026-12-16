@@ -8,6 +8,7 @@
 
 pub mod admin;
 pub mod apply;
+pub mod bulk_apply;
 pub mod catch_up;
 pub mod commit;
 pub mod read;
@@ -280,7 +281,9 @@ pub struct DbShared {
     /// straight to their bytes (a frame must not be re-CRC'd per
     /// value — group frames can hold thousands). Cleared when the
     /// segment layout changes (compaction swap, reload).
-    pub verified_frames: Mutex<std::collections::HashSet<(usize, u64, u64)>>,
+    pub verified_frames: Mutex<
+        std::collections::HashSet<(usize, u64, u64), std::hash::BuildHasherDefault<FastHasher>>,
+    >,
     /// `LOCK` file handle for inter-process locking.
     pub lock_file: File,
     /// Shared commit-sequence mapping (`COMMITSEQ`), when the
@@ -295,11 +298,21 @@ pub struct DbShared {
     /// Whether the seen pair is meaningful (sequence file present
     /// and a sync completed since open).
     pub seq_seen_valid: AtomicBool,
+    /// Mirror of `state.point_index_pending` for the read fast
+    /// path: while true, `Db::read` takes the write lock once to
+    /// rebuild the deferred snapshot-load point index (T1I).
+    /// Only ever cleared under the state write lock after
+    /// checking the state flag (a stale `true` costs one check).
+    pub point_index_pending: AtomicBool,
     /// Cached append handle for the active segment, reused across
     /// commit generations (name-checked on take: a rotation or
     /// rollback that changed the active segment reopens instead
-    /// of writing through a stale handle).
-    pub writer_file: Mutex<Option<(String, File)>>,
+    /// of writing through a stale handle). The `u64` is the
+    /// zero-written allocation high-water mark of that segment
+    /// (see `rotate::ensure_zero_ahead`); it is only meaningful
+    /// alongside its file handle and is forgotten whenever the
+    /// handle is.
+    pub writer_file: Mutex<Option<(String, File, u64)>>,
     /// Read handles for segment files, indexed by segment position:
     /// slot `i` serves `state.segments[i]` (name-checked on use, so
     /// a layout change without a clear reopens instead of reading
@@ -485,26 +498,32 @@ impl DbShared {
 
     /// Take the cached append handle for `segment_name`, opening a
     /// fresh one when the cache holds a different segment (or
-    /// nothing). The leader stores it back via
-    /// [`Self::store_append_handle`] on success. The handle is
-    /// positioned-read/write (never `O_APPEND`): preallocated
-    /// segments hold a zero tail past the logical end, so the
-    /// leader seeks to the logical offset before every write.
-    pub(crate) fn take_append_handle(&self, segment_name: &str) -> Result<File> {
+    /// nothing). Returns the handle plus its zero-written
+    /// allocation high-water mark when the cached handle was
+    /// reused (`None` after a fresh open: the caller seeds the
+    /// mark from the segment's logical length). The leader stores
+    /// it back via [`Self::store_append_handle`] on success. The
+    /// handle is positioned-read/write (never `O_APPEND`):
+    /// preallocated segments hold a zero tail past the logical
+    /// end, so the leader writes at explicit offsets.
+    pub(crate) fn take_append_handle(&self, segment_name: &str) -> Result<(File, Option<u64>)> {
         let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
         match slot.take() {
-            Some((name, file)) if name == segment_name => Ok(file),
-            _ => Ok(std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(self.dir.join(segment_name))?),
+            Some((name, file, allocated)) if name == segment_name => Ok((file, Some(allocated))),
+            _ => Ok((
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(self.dir.join(segment_name))?,
+                None,
+            )),
         }
     }
 
     /// Return an append handle to the cache for the next generation.
-    pub(crate) fn store_append_handle(&self, segment_name: String, file: File) {
+    pub(crate) fn store_append_handle(&self, segment_name: String, file: File, allocated: u64) {
         let mut slot = self.writer_file.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some((segment_name, file));
+        *slot = Some((segment_name, file, allocated));
     }
 
     /// Whether applied state is known to match the shared sequence
@@ -877,6 +896,7 @@ impl Db {
             (outcome, seen)
         };
         let stamp = manifest_stamp_of(&dir);
+        let point_index_pending = outcome.state.point_index_pending;
         let restore_head = if outcome.snapshot_size > 0 {
             Some(outcome.state.last_txid)
         } else {
@@ -923,11 +943,12 @@ impl Db {
             writer_gate: Mutex::new(()),
             gen_cond: std::sync::Condvar::new(),
             cache: ShardedCache::new(options.cache_bytes),
-            verified_frames: Mutex::new(std::collections::HashSet::new()),
+            verified_frames: Mutex::new(std::collections::HashSet::default()),
             seq_file,
             seq_seen_epoch: AtomicU64::new(seq_seen.map_or(0, |(epoch, _)| epoch)),
             seq_seen_seq: AtomicU64::new(seq_seen.map_or(0, |(_, seq)| seq)),
             seq_seen_valid: AtomicBool::new(seq_seen.is_some()),
+            point_index_pending: AtomicBool::new(point_index_pending),
             writer_file: Mutex::new(None),
             seg_readers: Mutex::new(Vec::new()),
             seg_reader_slots: AtomicUsize::new(0),

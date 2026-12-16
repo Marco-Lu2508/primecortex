@@ -1129,3 +1129,286 @@ instead of reading a materialized overlay).
   on this filesystem.
 - `Normal` single-put at 20 KB (2.70×, target 3×):
   large-value copy paths at parity class, as in T1G.
+
+## CortexDB vs SQLite (T1I)
+
+Round 5 (`feat/pcx5-dbperf5` from integ `7c2e656`; A/B base
+`7c2e656` vs head `ae28f16`+docs). Targets: Full 20 KB ≥1.0×,
+point_get ≥3×, prefix_scan ≥2×, bulk ≥2×, Normal 20 KB ≥3×.
+Load during the final A/B: load1 min 2.01 / median 3.07 /
+max 10.84 (parallel builder; per-row ranges in
+`results/ab-t1i-summary.json`, n=15/arm for single_put/bulk_tx,
+n=9/arm elsewhere). Rows marked *(load-sensitive)* move
+measurably with host contention; their quiet-host values are
+the orchestrator's re-measurement to make — the mechanism
+evidence per row is below so the direction is checkable.
+
+### Item 1: Full 20 KB (0.88× → 1.83×)
+
+Cost split measured three ways (no `strace`/`perf` on the
+bench host): a Python pattern probe of
+write+`fdatasync` on this filesystem, in-engine phase probes,
+and the interleaved A/B. Writing a 20 KB frame into a sparse
+preallocated hole charged block-allocation metadata to the
+commit's sync (~350 µs median at 20 KB, growing with frame
+size; ~140 µs flat into already-written blocks at every size;
+`fallocate` extents charge the same conversion at write
+time). Segment creation now zero-writes+syncs the first
+8 MiB window and the commit writer extends the window ahead
+of the logical end (`ensure_zero_ahead`, no-op under
+`IoHook`/append-grown mode): bytes past the logical end stay
+zero, so format, recovery and downgrade are unchanged and a
+crash discarding the allocation is harmless. Hardware
+CRC32C (SSE4.2, ~10 GB/s vs slicing-by-8 ~1.8 GB/s at 20 KB)
+removes a further ~9 µs/frame. Crash tests
+`tests/prealloc.rs` (4 tests) pin zero tails, rotation and
+power-loss-truncated tails; proven red against nonzero-fill
+and sparse-creation variants (temporarily broken builds).
+
+### Item 2: point_get (tree walk → hash point index)
+
+Raw probes (200k keys): `BTreeMap` random get ~1.1 µs vs
+hash probe + clone ~0.2 µs — the tree walk was nearly all of
+`point_get`; catch-up/lock overheads measured negligible.
+`State` now mirrors every ref in a per-table hash index
+(fast hasher; inline values duplicated as owned bytes, file
+values as copy-only locators through the verified-frame
+path), maintained at every mutation site and rebuilt
+wholesale at snapshot parse (deferred to first read, see
+below), hint-apply undo and compaction candidates.
+Frame apply is two-phase (plan → ordered maps → plan
+replay) at commit, peer catch-up and replay: interleaving
+index allocations with tree allocations during seeding
+scattered the tree heap layout and slowed prefix scans
+~30% (measured, then fixed). Model-based test
+`tests/point_index.rs` mirrors a BTreeMap oracle across
+replay/snapshot/hint/compaction assembly; red/green proven
+with `index_remove` disabled. Warm-path p50 ratios vs best
+SQLite in the final A/B: 20 B 3.64×, 200 B 2.43×, 2 KB 2.94×,
+20 KB 2.81× *(load-sensitive; ms/op medians in the table
+include first-touch CRC verification outliers in rep 0)*.
+
+### Item 3: prefix_scan_1k (1.60×, parity with base)
+
+Successor-bound ranges measured 1.5–2× *slower* interleaved
+(reverted); the owned-return floor (iteration + two clones
+per row, raw probe 35.5/50.3/67.1 µs per 1k rows) stands.
+Two allocator-churn regressions were found and removed by
+isolation A/Bs: converting inline bytes to `Arc` anywhere
+in apply/replay (ref storage, plan building, insert-time
+conversion) regressed scans ~2× vs base (0.136 vs 0.068 ms
+medians, SQLite control arm flat) — entries and refs now
+clone plain `Vec` bytes exactly as pre-T1I. Final scan:
+head/base 1.089 (ranges overlap), parity restored, 2×
+target not reached.
+
+### Item 4: Normal 20 KB median shift re-check (15/arm)
+
+Interleaved vs `7c2e656` (which contains `c9752fa`): head
+0.039534 [0.026641–0.070657] vs base 0.037445
+[0.029682–0.048162] ms/op — ranges overlap heavily at
+median load1 3.07; the T1H +29% median shift is not
+reproduced as a resolution-grade effect at this load, and
+the hardware-CRC saving (~9.6 µs/op at 20 KB, ~25% of the
+T1H median) is the mechanism expected to erase it. Ratio
+vs best SQLite (NORMAL-default, head arm): 2.37× — below
+the 3× target at this load *(load-sensitive)*.
+
+### Item 5: bulk_tx (1.35× under load; collect + index build)
+
+Fresh-table ascending put runs ≥250k ops take a collect
+bulk-build (one bulk tree build instead of per-op inserts;
+raw probe ~100 vs ~240 ns/op incl. generation) with the
+point index built from the finished map at exact capacity;
+smaller frames keep per-op apply. The observed-table gate
+reads the new table's name from its lead registration op
+(pinned by a 250k-put maintainer-notification regression
+test). Head/base in the final A/B: 1.182 (ranges overlap:
+head [0.000771–0.001688], base [0.000786–0.001683]) —
+CPU-bound bulk inflates most under the parallel builder;
+the 2× target is not proven at this load *(load-sensitive)*.
+
+### T1I final A/B table (ms/op: median [min, max])
+
+| row | size | class | head | base `7c2e656` | head/base | best SQLite (head arm) | ratio |
+|---|---|---|---|---|---|---|---|
+| single_put | 20 | Full | 0.165641 [0.145969–0.401536] | 0.160798 [0.146583–0.323597] | 1.030 | 0.264883 FULL-default | 1.60 |
+| single_put | 200 | Full | 0.161028 [0.146994–0.180658] | 0.170827 [0.154704–0.197178] | 0.943 | 0.276516 FULL-tuned | 1.72 |
+| single_put | 2048 | Full | 0.162434 [0.149417–0.414252] | 0.295909 [0.257218–0.737875] | 0.549 | 0.288387 FULL-tuned | 1.78 |
+| single_put | 20480 | Full | 0.234976 [0.200468–0.825431] | 0.445563 [0.418005–0.520650] | 0.527 | 0.429170 FULL-default | 1.83 |
+| single_put | 20 | Normal | 0.002139 [0.001797–0.003490] | 0.002299 [0.001703–0.002854] | 0.930 | 0.015278 NORMAL-tuned | 7.14 |
+| single_put | 200 | Normal | 0.002260 [0.001963–0.004945] | 0.002094 [0.001974–0.004287] | 1.079 | 0.016854 NORMAL-tuned | 7.46 |
+| single_put | 2048 | Normal | 0.005484 [0.004329–0.019740] | 0.005414 [0.004644–0.022311] | 1.013 | 0.036520 NORMAL-tuned | 6.66 |
+| single_put | 20480 | Normal | 0.039534 [0.026641–0.070657] | 0.037445 [0.029682–0.048162] | 1.056 | 0.093755 NORMAL-default | 2.37 |
+| point_get | 20 | Normal | 0.000743 [0.000658–0.000884] | 0.001251 [0.001105–0.001903] | 0.594 | 0.002860 NORMAL-tuned | 3.85 |
+| point_get | 200 | Normal | 0.001590 [0.001528–0.001946] | 0.001934 [0.001663–0.003160] | 0.822 | 0.003845 NORMAL-tuned | 2.42 |
+| point_get | 2048 | Normal | 0.002451 [0.001639–0.005452] | 0.002555 [0.002003–0.012280] | 0.959 | 0.004923 NORMAL-default | 2.01 |
+| point_get | 20480 | Normal | 0.006264 [0.004202–0.043731] | 0.004827 [0.004418–0.052705] | 1.298 | 0.010124 NORMAL-tuned | 1.62 |
+| prefix_scan_1k | 200 | Normal | 0.071539 [0.064253–0.091279] | 0.065715 [0.062637–0.067729] | 1.089 | 0.114701 NORMAL-tuned | 1.60 |
+| bulk_tx | 200 | Normal | 0.001096 [0.000771–0.001688] | 0.000927 [0.000786–0.001683] | 1.182 | 0.001475 NORMAL-tuned | 1.35 |
+| contention | 8 | Normal | 0.010828 [0.009321–0.022151] | 0.012057 [0.008455–0.018963] | 0.898 | 0.034162 NORMAL-tuned | 3.15 |
+| fts_top10 | 0 | Normal | 1.124660 [0.902125–1.548453] | 1.468022 [0.943125–1.854244] | 0.766 | 7.458914 NORMAL-default | 6.63 |
+| open_1m snapshot | 200 | — | 379.5 ms [100.8–424.9] | 165.1 ms | 2.30 | — | — |
+| open_1m replay | 200 | — | 1746.6 ms [1131.3–2257.0] | 1193.2 ms | 1.46 | — | — |
+
+Raw samples (scratch, regenerated with `scripts/ab.sh
+<base> <head> <out> 5` for single/bulk and `3` for the rest):
+compact summary committed at `results/ab-t1i-summary.json`.
+`open_1m` snapshot-open no longer builds the point index
+(deferred to first read; maintenance skips while pending),
+so its remaining delta vs base in this loaded run is
+parse-path load asymmetry — the mechanism is parity by
+construction. Replay-open pays two-phase plan building per
+frame (+46% under load *(load-sensitive)*).
+
+### Verdicts per T1I target (loaded-host numbers above)
+
+- Full 20 KB ≥1.0×: **1.83×** ✓ (target row reached;
+  zero-ahead allocation + hardware CRC).
+- Full 2 KB margin: **1.78×** ✓ (was 1.05×).
+- point_get ≥3×: 20 B 3.85× ✓; 200 B/2 KB/20 KB
+  2.42/2.01/1.62× on ms/op medians (warm p50s 2.43/2.94/
+  2.81×) — not proven at this load *(load-sensitive)*.
+- prefix_scan ≥2×: 1.60× ✗ (parity with base restored;
+  successor ranges and Arc conversions both measured
+  worse and reverted).
+- bulk ≥2×: 1.35× ✗ under load *(load-sensitive)*;
+  head/base ranges overlap.
+- Normal 20 KB ≥3×: 2.37× ✗ under load
+  *(load-sensitive)*; item-4 shift not reproduced at
+  resolution (ranges overlap, n=15/arm).
+
+### Invariants (T1I)
+
+Gate on the T1I tip: `cargo fmt --all -- --check` clean;
+`cargo clippy --workspace --all-targets -j 6 -- -D warnings`
+clean; `cargo test -p primecortex-db -j 6` green 3×
+consecutive (139 passed/run, incl. 4 prealloc crash tests,
+2 point-index model/gate tests, 1 hardware-CRC equivalence
+test); `-p primecortex-memory -p primecortex-core
+-p primecortex-vault -j 6` green (547 passed); bench
+`cargo test --release` green (11 passed) + `--self-check`
+ALL PASS. Torture (release `torture` binary, final tree):
+kill9 50/50, powercut 36/36, contention pass,
+contention8 pass, fuzz 200/200. No new dependencies.
+Cross-version compat (`examples/compat_probe.rs`, built at
+`7c2e656` and HEAD): a directory written by `7c2e656`
+opens/reads byte-identically on HEAD and vice versa
+(identical checksum `0x39bfde8d94f67413`). No on-disk
+format change: frame, manifest and snapshot encodings are
+untouched — zero-ahead writes only already-zero bytes past
+the logical end, the point index is memory-only state, and
+hardware CRC32C produces identical digests (equivalence
+test on CPU-detected path vs slicing reference).
+
+### Memory cost of the point index (T1I review)
+
+Measured with a counting global allocator (live requested
+bytes) plus `VmRSS` from `/proc/self/status`, same probe
+source built against `7c2e656` and HEAD (scratch crate, not
+shipped). Datasets: 200k keys (`k%08d`), seeded in 5k-put
+txs (20 B / 2048 B values) or one 1M-put tx (200 B, bulk
+shape); Normal durability. Points: A = after seeding (same
+handle), B = after reopen, C = after first point get.
+Deltas are vs the empty-open baseline of the same run;
+bytes/key = live delta / keys.
+
+| dataset | point | base live (B/key) | head live (B/key) | head−base B/key | base RSS | head RSS |
+|---|---|---|---|---|---|---|
+| get20 (200k×20 B) | A seeded | 39,221,323 (196.1) | 64,158,349 (320.8) | +124.7 | 49,540 KiB | 81,036 KiB |
+| get20 | B reopened | 39,056,163 (195.3) | 63,993,189 (320.0) | +124.7 | 49,540 KiB | 88,364 KiB |
+| get2k (200k×2 KB) | A seeded | 45,367,622 (226.8) | 66,304,648 (331.5) | +104.7 | 145,232 KiB | 141,580 KiB |
+| get2k | B reopened (snapshot) | 19,840,325 (99.2) | 19,840,325 (99.2) | 0.0 (deferred) | 145,232 KiB | 141,580 KiB |
+| get2k | C after first get | 19,845,037 (99.2) | 40,782,055 (203.9) | +104.7 | 155,344 KiB | 151,692 KiB |
+| bulk1m (1M×200 B) | A seeded* | 589,284,508 (589.3) | 875,280,246 (875.3) | +286.0 | 859,988 KiB | 1,168,872 KiB |
+| bulk1m | B reopened | 375,284,347 (375.3) | 737,376,957 (737.4) | +362.1 | 536,412 KiB | 808,088 KiB |
+
+\* A for bulk1m retains the probe's own pre-generated value
+vecs (~200 MB, both binaries); B is the steady-state point
+the bench rows measure from. Live-allocation counts track
+the same story: head−base = +400,005 allocs for get20
+(2.00/key: key clone + inline value clone), +200,005 for
+get2k (1.00/key: key clone only — locators copy), +2,000,005
+for bulk1m at B (2.00/key). Decomposition of the bulk
++362 B/key (estimate): inline value clones 200 B/key +
+hash-table buckets/slack ~120–150 B/key + key clones ~9
+B/key requested. The deferral is visible at get2k B:
+byte-identical live totals (19,840,325) until the first
+get triggers the one-time rebuild (+20.9 MB). RSS includes
+glibc-retained freed heap and mmap'd segment pages, so it
+is the looser number (bulk B: RSS +271,676 KiB vs live
++362,092,610 B; get20 B: RSS +38,824 KiB vs live
++24,937,026 B). Live requested bytes are the tighter
+measure; both are reported so the trade-off is auditable.
+The point index roughly doubles steady-state heap for
+inline-heavy tables (bulk B: 375→737 MB) — that is the
+RAM price of the point_get ratios above.
+
+### Open regressions fixed + index threshold (T1I review)
+
+Orchestrator quiet-host A/B (load1 1.51–3.30) confirmed the
+Full rows and point_get 20 B, but blocked on open: snapshot
+378.1 ms median (bimodal 85/~380) vs base 87.7 ms, replay
+1046.3 ms vs 709.5 ms (+47%, ranges disjoint). Phase
+profile (probe vs bench binary, both paths):
+
+- Snapshot open itself never rebuilt the index (deferred);
+  clean-process opens measure ~95 ms before and after.
+  The bimodal slow reps in the bench process track the
+  previous rep's untimed sanity get triggering the deferred
+  rebuild (~340 MB churn with 200 B inline clones), which
+  evicts the ~230 MB snapshot file from pagecache/arenas
+  for the next timed parse (reproduced 80/440/97 ms across
+  reps; base has no rebuild churn and stays ~88 ms).
+- Replay open paid per-frame plan clones (key + ≤512 B
+  value clones) plus 1M hash inserts on top of decode +
+  ordered inserts (probe 995–1073 ms vs base-class ~710).
+- Zero-ahead on open: no writes on existing-DB open (no
+  `ensure_zero_ahead` call sites in recovery/`Db::open`;
+  segment creation zero-writing is creation-time only).
+
+Fixes: full-replay loads now mark the index pending (like
+snapshot loads) and skip plan building entirely — replay
+pays decode + ordered inserts only; the index builds once
+on first `Db::read`. The mirror atomic is synced at
+catch-up/compaction state installs. Point entries now
+duplicate only values ≤ `POINT_INLINE_MAX_BYTES` (64 B);
+larger inline values store locators (threshold table
+below). Contention path: peer leaders zero windows ahead
+as they cross them, but a cached handle's mark lags peer
+appends, so its next commit re-zeroed a peer-zeroed window
+under the file lock (once per boundary per process —
+steady-state commits inside a window never extend);
+generation-start alignment raises the mark past peer
+appended logical ends (`prealloc::align_allocated`, unit
+test + alternating-handles crossing test).
+
+Threshold measurement (counting-allocator probe, C =
+index built; point_get = 50k random-get stream):
+
+| value size | before: live B/key (C) | after: live B/key (C) | point_get before (A seeded / C reopened) | point_get after (C) |
+|---|---|---|---|---|
+| 20 B | 320.0 | 320.0 (inline ≤64) | 628 / 604 ns | 522 ns |
+| 200 B | 343.4 | 308.4 (locator) | 689 (inline clones) / 2046 (locator via snapshot refs) | 1836 ns |
+| 2048 B | 203.9 | 203.9 (locator) | 4507 / 4183 ns | 4454 ns |
+| bulk 200 B (1M) | 737.4 at reopen (built in replay) | 375.3 at reopen (= base; deferred), 537.4 after first get | 957 (A) / 1110 (C) | 9856 ns at A* / 2238 (C) |
+
+\* A after includes the one-time deferred rebuild inside the
+first timed loop; bench point_get rows reopen seeded
+datasets (already locator path via snapshot refs before
+this change), and an interleaved bench gets check after
+the fix shows 200 B head/base 0.905 (was 0.95 in the
+orchestrator run) — no bench-protocol regression. Seeded-
+handle bulk gets do pay locator reads (1110→2238 ns at
+load ~5 in-probe) — that is the deliberate trade for
+−200 B/key of duplicated values.
+
+Interleaved open A/B after the fix (own run, 5 rounds,
+15/arm, load1 min/med/max 2.01/3.07/10.84 overall;
+open-chunk load med 3.33): snapshot head **88.8 ms**
+[75.3–108.6] vs base 88.9 ms [79.3–108.7] (**0.999×**, no
+slow mode in 15 samples); replay head **669.4 ms**
+[592.5–728.3] vs base 691.9 ms [651.8–803.8] (**0.968×**).
+Both within the +10% target. First-get rebuild cost after
+reopen: 200k entries ~26–35 ms, 1M entries ~382 ms
+(one-time, on first read).
