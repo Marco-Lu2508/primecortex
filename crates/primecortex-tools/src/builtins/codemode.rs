@@ -461,10 +461,12 @@ impl Tool for CodeModeExecuteTool {
 }
 
 /// Register both Cloudflare Code Mode tools (`codemode.search` and `codemode.execute`)
-/// into `registry`. The tools hold a clone of `registry` that shares the
-/// live tool maps, so tools registered afterwards stay visible (TOOLS-16).
+/// into `registry`. The tools hold a live view of `registry` (shared
+/// tool map, `live_view`), so tools registered into
+/// `registry` afterwards stay visible to Code Mode (TOOLS-16) — while
+/// ordinary `clone()`s of the registry remain independent copies.
 pub fn register_codemode_tools(registry: &mut ToolRegistry) {
-    let shared = Arc::new(registry.clone());
+    let shared = Arc::new(registry.live_view());
     registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
     registry.register(Arc::new(CodeModeExecuteTool::new(shared)));
 }
@@ -473,7 +475,7 @@ pub fn register_codemode_tools(registry: &mut ToolRegistry) {
 /// `codemode.execute` (the core's real inner-call policy). Same
 /// live-shared registry behaviour as [`register_codemode_tools`].
 pub fn register_codemode_tools_with_gate(registry: &mut ToolRegistry, gate: Arc<dyn CallGate>) {
-    let shared = Arc::new(registry.clone());
+    let shared = Arc::new(registry.live_view());
     registry.register(Arc::new(CodeModeSearchTool::new(Arc::clone(&shared))));
     registry.register(Arc::new(CodeModeExecuteTool::new(shared).with_gate(gate)));
 }
