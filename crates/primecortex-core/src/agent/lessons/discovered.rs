@@ -104,3 +104,6 @@ mod tests;
 #[cfg(test)]
 #[path = "discovered_tests2.rs"]
 mod tests2;
+#[cfg(test)]
+#[path = "discovered_web_tests.rs"]
+mod web_tests;
