@@ -58,3 +58,6 @@ pub use state::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod delta_tests;
