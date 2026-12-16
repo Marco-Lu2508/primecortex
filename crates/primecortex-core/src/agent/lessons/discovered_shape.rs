@@ -105,7 +105,7 @@ pub(super) fn command_flags(command: &str) -> Vec<String> {
 
 /// Bare alphabetic subcommand word directly after the program
 /// (`git status`, `cargo clippy`), if present.
-fn subcommand_word(command: &str) -> Option<String> {
+pub(super) fn subcommand_word(command: &str) -> Option<String> {
     let mut tokens = command.split_whitespace();
     let program = tokens.next()?;
     let second = tokens.next()?;

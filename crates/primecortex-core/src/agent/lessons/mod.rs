@@ -3,6 +3,9 @@
 pub mod discovered;
 pub mod discovered_detect;
 pub mod discovered_guard;
+pub mod discovered_links;
+pub mod discovered_path;
+pub mod discovered_plumbing;
 pub mod discovered_shape;
 pub mod discovered_write;
 pub mod distill;

@@ -6,10 +6,8 @@
 use primecortex_types::Message;
 
 use super::super::*;
-use super::discovered_shape::{
-    changed_command_shape, changed_keys, is_script_check, program_token, subject_of_program,
-    success_shape,
-};
+use super::discovered_plumbing::{interface_keys, shell_interface_shape};
+use super::discovered_shape::{is_script_check, program_token, subject_of_program, success_shape};
 use super::subtraj::{arg_command, shell_check_programs, subtraj_check_signal};
 
 /// Tool calls (resulted) needed before a long exploration counts
@@ -208,17 +206,21 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
                 let shell_like =
                     lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.");
                 let (program, shape, subject) = if shell_like {
-                    (
-                        token.clone(),
-                        changed_command_shape(&fail_command, &ok_command),
-                        subject_of_program(&token, cwd),
-                    )
+                    // T35 item 2: only a real interface change
+                    // (flag/subcommand) teaches; plumbing-only
+                    // shell retries keep searching.
+                    let Some(shape) = shell_interface_shape(&fail_command, &ok_command) else {
+                        continue;
+                    };
+                    (token.clone(), shape, subject_of_program(&token, cwd))
                 } else {
-                    (
-                        String::new(),
-                        changed_keys(fail.arguments, ok.arguments).join(", "),
-                        String::new(),
-                    )
+                    // T35 item 2: plumbing keys and path-only
+                    // normalizations teach nothing.
+                    let keys = interface_keys(fail.arguments, ok.arguments, cwd);
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    (String::new(), keys.join(", "), String::new())
                 };
                 out.push(DiscoveredFacts {
                     kind: DiscoveredKind::FailedRetry,
@@ -233,6 +235,9 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
         }
     }
     // (c) long exploration compressed to a short final path.
+    // T35 item 1: the path must name navigation structure
+    // (browser link texts + path pattern, or workspace
+    // files/commands) — tool names alone teach nothing.
     if rows.len() >= DISCOVERED_EXPLORATION_MIN_CALLS {
         let start = history
             .iter()
@@ -242,26 +247,17 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
             .iter()
             .rev()
             .any(|m| m.role == Role::Assistant && !m.plain_text().trim().is_empty());
-        if answered {
-            let mut chain: Vec<String> = Vec::new();
-            for row in rows.iter().filter(|r| r.succeeded) {
-                let name = row.name.to_owned();
-                if chain.last() != Some(&name) {
-                    chain.push(name);
-                }
-            }
-            let tail: Vec<String> = chain.iter().rev().take(3).rev().cloned().collect();
-            if tail.len() >= 2 {
-                out.push(DiscoveredFacts {
-                    kind: DiscoveredKind::Exploration,
-                    tool: "exploration".to_owned(),
-                    program: String::new(),
-                    shape: tail.join(" -> "),
-                    subject: String::new(),
-                    fail_class: "none".to_owned(),
-                });
-            }
-            let _ = cwd;
+        if answered
+            && let Some((shape, tool)) = super::discovered_path::exploration_shape(history, cwd)
+        {
+            out.push(DiscoveredFacts {
+                kind: DiscoveredKind::Exploration,
+                tool,
+                program: String::new(),
+                shape,
+                subject: String::new(),
+                fail_class: "none".to_owned(),
+            });
         }
     }
     out

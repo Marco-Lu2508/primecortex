@@ -518,6 +518,9 @@ pub struct Lesson {
     /// pre-v2 serialized lessons.
     #[serde(default)]
     pub shadow_eligible: i64,
+    /// Demotion counter (T35): over-baseline injections never followed.
+    #[serde(default)]
+    pub unhelpful_injections: i64,
     /// Unix seconds the lesson entered the store (preserved on replace).
     pub created_at: i64,
     /// Unix seconds of last injection (insert time until first use).
@@ -545,6 +548,7 @@ impl Lesson {
             force: false,
             quarantined: false,
             shadow_eligible: 0,
+            unhelpful_injections: 0,
             created_at,
             last_used_at: created_at,
         }
@@ -807,6 +811,15 @@ impl MemoryStore {
             .map(normalize_error_string)
             .filter(|s| !s.is_empty());
         if !lesson.force {
+            // T35 shared quality gate (see `lessons_quality`):
+            // every non-force production writer passes here.
+            let quality = crate::lessons_quality::validate_lesson_text(&lesson.text);
+            if !quality.passed {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "lesson refused: quality check failed ({})",
+                    quality.reason
+                )));
+            }
             let verdict =
                 check_lesson_specificity(&lesson.text, &scope_glob, error_signature.as_deref());
             if !verdict.passed {
@@ -851,6 +864,7 @@ impl MemoryStore {
                         force: lesson.force,
                         quarantined: existing.quarantined,
                         shadow_eligible: existing.shadow_eligible,
+                        unhelpful_injections: existing.unhelpful_injections,
                         created_at: existing.created_at,
                         last_used_at: new_last_used,
                     }
@@ -889,6 +903,7 @@ impl MemoryStore {
                         force: lesson.force,
                         quarantined: false,
                         shadow_eligible: 0,
+                        unhelpful_injections: 0,
                         created_at: created_eff,
                         last_used_at: last_used,
                     }
@@ -941,14 +956,18 @@ impl MemoryStore {
         let now = chrono::Utc::now().timestamp();
         let mut matched: Vec<Lesson> = load_all_lessons(self)?
             .into_iter()
-            .filter(|l| l.force || !l.quarantined)
+            .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
             .filter(|l| l.force || scope_matches(&l.scope_glob, path))
             .filter(|l| l.force || opts.include_probation || !l.probation)
             .collect();
         matched.sort_by(|a, b| {
-            b.rank_score(now)
-                .partial_cmp(&a.rank_score(now))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            crate::lessons_quality::lesson_rank_tier(a)
+                .cmp(&crate::lessons_quality::lesson_rank_tier(b))
+                .then_with(|| {
+                    b.rank_score(now)
+                        .partial_cmp(&a.rank_score(now))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| b.injections.cmp(&a.injections))
                 .then_with(|| b.last_used_at.cmp(&a.last_used_at))
                 .then_with(|| a.id.cmp(&b.id))
@@ -989,7 +1008,7 @@ impl MemoryStore {
         let query_tokens = error_tokens(&query);
         let mut hits: Vec<(u8, f64, Lesson)> = Vec::new();
         for lesson in load_all_lessons(self)? {
-            if lesson.quarantined && !lesson.force {
+            if (lesson.quarantined || lesson.is_demoted()) && !lesson.force {
                 continue;
             }
             let Some(stored) = &lesson.error_signature else {
@@ -1011,6 +1030,10 @@ impl MemoryStore {
         }
         hits.sort_by(|a, b| {
             a.0.cmp(&b.0)
+                .then_with(|| {
+                    crate::lessons_quality::lesson_rank_tier(&a.2)
+                        .cmp(&crate::lessons_quality::lesson_rank_tier(&b.2))
+                })
                 .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
                 .then_with(|| {
                     b.2.rank_score(now)

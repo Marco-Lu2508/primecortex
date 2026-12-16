@@ -104,6 +104,9 @@ impl Agent {
         }) else {
             return;
         };
+        if state.rendered.len() >= LESSON_INJECTION_TOP_K {
+            return;
+        }
         let header = "\n\n## Lessons for this page (from prior sessions)\n";
         let room = LESSON_INJECTION_MAX_CHARS.saturating_sub(header.chars().count());
         let mut line = format!("- {}\n", lesson.text);

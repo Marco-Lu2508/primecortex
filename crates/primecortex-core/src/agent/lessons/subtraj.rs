@@ -245,8 +245,7 @@ pub(in crate::agent) struct SubTrajectory {
     /// Scope glob derived from the segment's affected paths (the
     /// first failure's + the fix calls' target paths).
     pub(in crate::agent) scope_glob: String,
-    /// Excerpt of the changing calls between fail and pass
-    /// (≤ [`SUB_TRAJECTORY_EXCERPT_CHAR_CAP`] chars).
+    /// Guidance naming the changing calls (T35: no result echo).
     pub(in crate::agent) text: String,
 }
 
@@ -385,7 +384,9 @@ pub(in crate::agent) fn mine_sub_trajectories(
                 }
             }
         }
-        let mut lines: Vec<String> = Vec::new();
+        // T35 item 3: guidance naming the changing calls, using
+        // each excerpt line's prefix only (never its result echo).
+        let mut actions: Vec<String> = Vec::new();
         for &idx in &changing {
             let row = &rows[idx];
             let line = subtraj_excerpt_line(
@@ -395,16 +396,28 @@ pub(in crate::agent) fn mine_sub_trajectories(
                 row.is_error,
                 &subtraj_result_summary(row.content),
             );
-            let line = line.trim().to_owned();
-            if !line.is_empty() && !lines.contains(&line) {
-                lines.push(line);
+            let action = line
+                .split('\u{2192}')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if !action.is_empty() && !actions.contains(&action) {
+                actions.push(action);
             }
         }
-        let text: String = lines
-            .join("\n")
-            .chars()
-            .take(SUB_TRAJECTORY_EXCERPT_CHAR_CAP)
-            .collect();
+        if actions.is_empty() {
+            i = pass + 1;
+            continue;
+        }
+        let text: String = format!(
+            "When this check fails, fix it via {} and re-run the same check \
+             instead of repeating the failing run.",
+            actions.join(", ")
+        )
+        .chars()
+        .take(SUB_TRAJECTORY_EXCERPT_CHAR_CAP)
+        .collect();
         if !text.trim().is_empty() {
             out.push(SubTrajectory {
                 signature,
@@ -518,6 +531,10 @@ pub(in crate::agent) fn write_sub_trajectory_lessons(
     let now = chrono::Utc::now().timestamp();
     let mut written = 0usize;
     for segment in segments {
+        // T35 item 3: shared validator gate before the write.
+        if !primecortex_memory::lessons_quality::validate_lesson_text(&segment.text).passed {
+            continue;
+        }
         let normalized_new = primecortex_memory::normalize_text(&segment.text);
         let duplicate = guard
             .lessons_for_error(&segment.signature)
@@ -628,5 +645,13 @@ pub(in crate::agent) fn attribute_rendered_lessons(
         let later = &call_log[idx.min(call_log.len())..];
         let followed = lesson_followed(&lesson.text, &lesson.exclude, later);
         let _ = guard.record_injection_outcome(&lesson.id, followed, outcome);
+        // T35 item 5: never followed + past the p50 baseline
+        // demotes after K=2 such turns (store retrieval).
+        let over_baseline = signal
+            .task_p50_steps
+            .is_some_and(|p50| p50 > 0 && signal.steps > p50);
+        if !followed && over_baseline {
+            let _ = guard.record_unhelpful_injection(&lesson.id);
+        }
     }
 }

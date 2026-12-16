@@ -160,9 +160,11 @@ impl Agent {
                 }
                 if lesson.probation
                     && !lesson.force
+                    && !lesson.provenance.agent_reported
                     // T32: structure-scoped lessons are exempt from
                     // the probation coin-flip (exact match is the
-                    // gate; attribution still applies).
+                    // gate; attribution still applies). T35: an
+                    // agent-reported lesson is never starved by it.
                     && !primecortex_memory::is_structure_scope(&lesson.scope_glob)
                     && !lesson_probation_admitted(session_id, &lesson.id)
                 {
@@ -263,6 +265,7 @@ impl Agent {
             }
             if lesson.probation
                 && !lesson.force
+                && !lesson.provenance.agent_reported
                 && !primecortex_memory::is_structure_scope(&lesson.scope_glob)
                 && !lesson_probation_admitted(session_id, &lesson.id)
             {

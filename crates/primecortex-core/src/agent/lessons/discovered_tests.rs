@@ -118,7 +118,9 @@ fn detects_verification_failed_then_passed() {
 }
 
 #[test]
-fn detects_long_exploration_compressed_path() {
+fn tool_names_only_exploration_yields_no_lesson() {
+    // T35 item 1: six browser calls over one URL with no links
+    // carry no navigation structure — pattern (c) writes nothing.
     let mut history = vec![Message::user("find the notice on the site")];
     let tools = [
         "browser.open",
@@ -144,13 +146,10 @@ fn detects_long_exploration_compressed_path() {
     }
     history.push(answer("The notice says the office opens at nine."));
     let facts = detect_discovered(&history, "/tmp/ws");
-    let explore = facts
-        .iter()
-        .find(|f| f.kind == DiscoveredKind::Exploration)
-        .unwrap_or_else(|| panic!("pattern (c) must fire: {facts:?}"));
-    let text = template_lesson(explore);
-    assert!(text.starts_with("When exploring"), "{text}");
-    assert!(text.contains("browser."), "{text}");
+    assert!(
+        facts.iter().all(|f| f.kind != DiscoveredKind::Exploration),
+        "no links named, so no pattern-(c) lesson: {facts:?}"
+    );
 }
 
 #[test]
@@ -182,9 +181,10 @@ fn usage_output_counts_as_failure() {
 }
 
 #[test]
-fn success_shape_excludes_interpreter_code_values() {
-    // Regression from the injection proof: `python3 -c "…"` must
-    // not leak the script text into the lesson shape.
+fn code_value_only_change_yields_no_lesson() {
+    // T35 item 2: `python3 -c "…"` changing only its quoted code
+    // value is not an interface change — no lesson, so no script
+    // text can leak either.
     let history = vec![
         Message::user("write the file"),
         call(
@@ -212,11 +212,10 @@ fn success_shape_excludes_interpreter_code_values() {
         answer("Wrote the file."),
     ];
     let facts = detect_discovered(&history, "/tmp/ws");
-    assert_eq!(facts.len(), 1, "{facts:?}");
-    assert_eq!(facts[0].shape, "python3", "shape: {}", facts[0].shape);
-    let text = template_lesson(&facts[0]);
-    assert!(!text.contains("out.txt"), "no value leak: {text}");
-    assert!(!text.contains("write('one')"), "no code leak: {text}");
+    assert!(
+        facts.is_empty(),
+        "code-value-only change teaches no interface procedure: {facts:?}"
+    );
 }
 
 const FINAL: &str = "The total is 4213 euros for customer Zweigwerk, code ZX-9917.";

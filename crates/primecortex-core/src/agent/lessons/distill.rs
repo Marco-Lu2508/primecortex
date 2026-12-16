@@ -39,6 +39,9 @@ pub(in crate::agent) fn rule_grounded_in_digests(
     if !verdict.passed {
         return false;
     }
+    if !primecortex_memory::lessons_quality::validate_lesson_text(rule).passed {
+        return false;
+    }
     let lowered: Vec<String> = digests.iter().map(|d| d.to_ascii_lowercase()).collect();
     verdict.grounded_tokens.iter().any(|tok| {
         let needle = tok.to_ascii_lowercase();

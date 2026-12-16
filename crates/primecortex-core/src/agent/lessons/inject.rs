@@ -15,15 +15,16 @@ use super::super::*;
 /// lessons out of the shared pool.
 pub const LESSON_INJECTION_MAX_CHARS: usize = 400;
 
-/// Max lessons rendered per injection event (Wave 4 dose limit,
-/// R3B C5: 1 by default — was 3 in pc16). In an on-failure event a
-/// second lesson may render only when the first matched the exact
-/// error-signature tier ([`LESSON_INJECTION_TOP_K_ERROR_EXACT`]).
-pub const LESSON_INJECTION_TOP_K: usize = 1;
+/// Max lessons rendered per turn (T35 item 4: up to 3 per turn
+/// within the existing 400-char block / 1,200-char turn budgets;
+/// was 1 per scope event in Wave 4). In an on-failure event a
+/// second lesson may render only when the first matched the
+/// exact error-signature tier ([`LESSON_INJECTION_TOP_K_ERROR_EXACT`]).
+pub const LESSON_INJECTION_TOP_K: usize = 3;
 
 /// Second-lesson allowance for on-failure events whose first admitted
 /// lesson matched the exact error-signature tier (Wave 4 dose rule).
-pub const LESSON_INJECTION_TOP_K_ERROR_EXACT: usize = 2;
+pub const LESSON_INJECTION_TOP_K_ERROR_EXACT: usize = 3;
 
 /// Dedicated per-turn lesson budget in rendered chars (Wave 4):
 /// total lesson lines rendered per turn across all injection events,
@@ -622,6 +623,10 @@ pub(in crate::agent) fn append_lesson_injections(
     let mut block_used = header.chars().count();
     let mut planned: Vec<(EligibleLesson, String)> = Vec::new();
     for eligible in admitted {
+        // T35 item 4: at most 3 lessons rendered per turn total.
+        if state.rendered.len() + planned.len() >= LESSON_INJECTION_TOP_K {
+            break;
+        }
         if block_used >= LESSON_INJECTION_MAX_CHARS {
             break;
         }
