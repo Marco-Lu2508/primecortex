@@ -33,7 +33,6 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
 
 const GOOGLE_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const DEFAULT_GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -408,9 +407,9 @@ fn strip_mistral_prefix(model: &str) -> &str {
 }
 
 #[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at_unix: u64,
+pub(crate) struct CachedToken {
+    pub(crate) access_token: String,
+    pub(crate) expires_at_unix: u64,
 }
 
 impl std::fmt::Debug for VertexConfig {
@@ -442,7 +441,7 @@ impl std::fmt::Debug for CachedToken {
 pub struct VertexProvider {
     cfg: VertexConfig,
     client: ClientSlot,
-    token_cache: Arc<Mutex<Option<CachedToken>>>,
+    token_cache: Arc<crate::vertex_token_cache::VertexTokenCache>,
     sleeper: Arc<dyn Sleeper>,
     jitter: Arc<dyn JitterSource>,
 }
@@ -461,31 +460,50 @@ impl VertexProvider {
         sleeper: Arc<dyn Sleeper>,
         jitter: Arc<dyn JitterSource>,
     ) -> Self {
+        Self::with_seams_and_token_cache(
+            cfg,
+            sleeper,
+            jitter,
+            crate::vertex_token_cache::VertexTokenCache::shared(),
+        )
+    }
+
+    /// Build with an explicit token cache (D17: tests inject an
+    /// isolated cache; production shares the process-wide one
+    /// keyed by credential fingerprint).
+    #[must_use]
+    pub fn with_seams_and_token_cache(
+        cfg: VertexConfig,
+        sleeper: Arc<dyn Sleeper>,
+        jitter: Arc<dyn JitterSource>,
+        token_cache: Arc<crate::vertex_token_cache::VertexTokenCache>,
+    ) -> Self {
         let client = ClientSlot::from_retry_config(&cfg.retry);
         Self {
             cfg,
             client,
-            token_cache: Arc::new(Mutex::new(None)),
+            token_cache,
             sleeper,
             jitter,
         }
     }
 
     /// Fetch or return a cached OAuth2 access token (auto-refreshes
-    /// 60s before expiry). The cache lock is held across the fetch
-    /// (D17): concurrent callers queue on the one lock instead of
-    /// stampeding the token endpoint, and every waiter re-checks
-    /// the cache after acquiring it.
+    /// 60s before expiry). The cache is process-shared and keyed
+    /// by credential fingerprint (D17): the per-fingerprint fetch
+    /// lock is held across the fetch, so concurrent instances with
+    /// the same credentials queue on the one lock and every waiter
+    /// re-checks the cache after acquiring it.
     pub async fn bearer_token(&self) -> Result<String> {
         if let VertexAuth::StaticBearer(s) = &self.cfg.auth {
             return Ok(s.clone());
         }
         let now = unix_now_u64();
-        let mut guard = self.token_cache.lock().await;
-        if let Some(ref c) = *guard
-            && now + 60 < c.expires_at_unix
-        {
-            return Ok(c.access_token.clone());
+        let fingerprint = crate::vertex_token_cache::credential_fingerprint(&self.cfg.auth);
+        let fetch_lock = self.token_cache.fetch_lock(&fingerprint).await;
+        let _fetch_guard = fetch_lock.lock().await;
+        if let Some(tok) = self.token_cache.cached(&fingerprint, now).await {
+            return Ok(tok);
         }
         let client = self.client.client()?.clone();
         // PROV-6/D5: fetch is time-bounded below (send + capped
@@ -543,18 +561,23 @@ impl VertexProvider {
             .map_err(|_| {
                 PrimeCortexError::Provider("Vertex OAuth token fetch timed out".into())
             })??;
-        *guard = Some(CachedToken {
-            access_token: tok.clone(),
-            expires_at_unix: now + ttl,
-        });
+        self.token_cache
+            .store(
+                &fingerprint,
+                CachedToken {
+                    access_token: tok.clone(),
+                    expires_at_unix: now + ttl,
+                },
+            )
+            .await;
         Ok(tok)
     }
 
     /// Drop the cached token so the next [`Self::bearer_token`]
     /// call fetches a fresh one (used after a 401, D17).
     pub async fn invalidate_cached_token(&self) {
-        let mut guard = self.token_cache.lock().await;
-        *guard = None;
+        let fingerprint = crate::vertex_token_cache::credential_fingerprint(&self.cfg.auth);
+        self.token_cache.invalidate(&fingerprint).await;
     }
 
     /// One Vertex HTTP attempt: fetch token (cached under one

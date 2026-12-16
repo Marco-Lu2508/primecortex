@@ -37,6 +37,7 @@ pub mod routing;
 pub mod served;
 pub mod sse;
 pub mod vertex;
+pub mod vertex_token_cache;
 pub mod wire_error;
 
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
