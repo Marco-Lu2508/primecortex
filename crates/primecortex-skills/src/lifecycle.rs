@@ -159,28 +159,13 @@ pub async fn extract_candidate_model_assisted(
             "Transcript:\n{transcript_text}"
         ))],
         tools: Vec::new(),
-        reasoning_effort: "max".to_owned(),
-        max_tokens: Some(4_000),
+        reasoning_effort: String::new(),
+        max_tokens: Some(primecortex_provider::side_call_budget()),
         response_format: None,
     };
-    let distilled = match provider.stream(req).await {
-        Ok(mut stream) => {
-            use futures::StreamExt as _;
-            let mut text = String::new();
-            while let Some(event) = stream.next().await {
-                match event {
-                    Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => text.push_str(&t),
-                    Ok(_) => {}
-                    Err(_) => {
-                        text.clear();
-                        break;
-                    }
-                }
-            }
-            text
-        }
-        Err(_) => String::new(),
-    };
+    let distilled = primecortex_provider::run_side_call(provider, req, "skill-distill")
+        .await
+        .text;
     let trimmed = distilled.trim();
     let mut skill = if trimmed.is_empty() {
         extract_candidate(name, transcript)?

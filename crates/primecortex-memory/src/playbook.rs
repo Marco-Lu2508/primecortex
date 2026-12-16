@@ -35,7 +35,7 @@ pub const PLAYBOOK_MAX_CHARS: usize = 8_000;
 pub const PLAYBOOK_HARMFUL_PRUNE: i32 = 2;
 /// Hard `max_tokens` cap for playbook distillation calls (LEARN-11):
 /// the distributor drafts at most 3 short bullets — never unbounded.
-pub const PLAYBOOK_DISTILL_MAX_TOKENS: u32 = 400;
+pub const PLAYBOOK_DISTILL_MAX_TOKENS: u32 = primecortex_provider::SIDE_CALL_FLOOR;
 
 /// One playbook bullet.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,19 +392,10 @@ pub async fn distill_lessons(
             max_tokens: Some(PLAYBOOK_DISTILL_MAX_TOKENS),
             response_format: None,
         };
-        if let Ok(mut stream) = provider.stream(req).await {
-            use futures::StreamExt as _;
-            let mut text = String::new();
-            while let Some(event) = stream.next().await {
-                match event {
-                    Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => text.push_str(&t),
-                    Ok(_) => {}
-                    Err(_) => {
-                        text.clear();
-                        break;
-                    }
-                }
-            }
+        {
+            let text = primecortex_provider::run_side_call(provider, req, "playbook-distill")
+                .await
+                .text;
             let parsed: Vec<PlaybookEntry> = text
                 .lines()
                 .filter(|l| !l.trim().is_empty())

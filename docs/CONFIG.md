@@ -254,3 +254,22 @@ default `auto` (reflect on failed/unknown-outcome verdicts;
 passed verdicts need `--needs-reflection`; `--outcome unknown`
 records free-text-only feedback with counters untouched). See
 `docs/LEARNING-SYSTEM.md` §15.
+
+## Side-call output budgets (`side_call_max_tokens`)
+
+Every side call (reflection, distillation, feedback reflection,
+compaction summaries, profile extraction, playbook/ExpeL
+distillation, title generation, auto-review) requests the
+shared side-call budget instead of a small fixed cap: reasoning
+models spend the whole small cap on reasoning tokens and return
+empty visible text. Default floor **4096**; override with
+`PRIMECORTEX_SIDE_CALL_MAX_TOKENS=<n>` (n >= 256) or the
+routing-config/harness.json key `side_call_max_tokens`. Side
+calls also send `reasoning_effort = "low"` when unset. When a
+reply comes back empty at/near the cap (or finish = length),
+the helper retries ONCE at 2x (cap 16384) and logs
+`side_call_budget_exhausted {purpose, max_tokens,
+completion_tokens, retried}` to stderr. The main agent turn is
+unchanged (`max_output_tokens`, default 16384); the T45 critic
+rides the main-turn cap already. See
+`docs/LEARNING-SYSTEM.md` §16.

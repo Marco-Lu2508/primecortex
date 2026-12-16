@@ -130,8 +130,7 @@ pub(crate) fn spawn_ai_session_title(
     assistant_text: String,
 ) {
     tokio::spawn(async move {
-        use futures::StreamExt;
-        use primecortex_provider::{CompletionRequest, ProviderEvent};
+        use primecortex_provider::CompletionRequest;
 
         let user_short: String = user_text.chars().take(320).collect();
         let prompt = format!(
@@ -142,25 +141,18 @@ pub(crate) fn spawn_ai_session_title(
             messages: vec![Message::user(prompt)],
             tools: Vec::new(),
             reasoning_effort: "low".to_owned(),
-            max_tokens: Some(1024),
+            max_tokens: Some(primecortex_provider::side_call_budget()),
             response_format: None,
         };
-        let Ok(Ok(mut stream)) =
-            tokio::time::timeout(Duration::from_secs(20), provider.stream(req)).await
-        else {
-            return;
-        };
-        let mut raw = String::new();
-        while let Ok(Some(item)) =
-            tokio::time::timeout(Duration::from_secs(15), stream.next()).await
+        let raw = match tokio::time::timeout(
+            Duration::from_secs(20),
+            primecortex_provider::run_side_call(&provider, req, "title"),
+        )
+        .await
         {
-            if let Ok(ProviderEvent::TextDelta(t)) = item {
-                raw.push_str(&t);
-                if raw.len() > 120 {
-                    break;
-                }
-            }
-        }
+            Ok(outcome) => outcome.text,
+            Err(_) => return,
+        };
         let first_line = raw
             .lines()
             .map(str::trim)

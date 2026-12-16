@@ -1327,3 +1327,20 @@ T46/T52 utility counters — it is unverified. Conflicting
 spellings (`--passed --failed`, `--passed --outcome unknown`)
 exit 2. The in-session `Feedback (passed=...)` prefix stays
 binary; unknown outcomes enter through the verdict CLI/library.
+
+## 16. Side calls must survive reasoning models (T55)
+
+Live probe (muse-ember-1.1): feedback reflection returned
+`items_reply_chars=0 tokens_out=700` — the 700-token cap was
+spent entirely on reasoning tokens, so nothing was stored.
+The same small caps sat on every side call (reflect 400,
+distill 400, compaction 1024, profile 1000, auto-review 64,
+titles 1024), which is why reflections/playbook entries stayed
+at zero. One policy now governs all of them
+(`primecortex_provider::run_side_call`): floor 4096
+(`PRIMECORTEX_SIDE_CALL_MAX_TOKENS` override, minimum 256),
+`reasoning_effort = "low"` when unset, and one empty-output
+retry at 2x (cap 16384) when completion is empty at >=90% of
+the cap or finish = length, traced as
+`side_call_budget_exhausted`. Main turns keep
+`max_output_tokens` (default 16384); the T45 critic rides it.

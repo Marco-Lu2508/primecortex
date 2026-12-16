@@ -20,9 +20,10 @@
 //! Opt-in only: `--auto-review` or `PRIMECORTEX_AUTO_REVIEW=1`.
 
 use async_trait::async_trait;
-use futures::StreamExt as _;
 use primecortex_core::{AsyncApprover, SharedAsyncApprover};
-use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
+#[cfg(test)]
+use primecortex_provider::ProviderEvent;
+use primecortex_provider::{CompletionRequest, Provider};
 use primecortex_tools::ToolRegistry;
 use primecortex_types::Message;
 use std::sync::Arc;
@@ -153,17 +154,14 @@ impl AutoReviewApprover {
             ))],
             tools: Vec::new(),
             reasoning_effort: "low".to_owned(),
-            max_tokens: Some(64),
+            max_tokens: Some(primecortex_provider::side_call_budget()),
             response_format: Some(auto_review_response_format()),
         };
-        let mut stream = self.reviewer.stream(req).await.ok()?;
-        let mut raw = String::new();
-        while let Some(event) = stream.next().await {
-            match event {
-                Ok(ProviderEvent::TextDelta(text)) => raw.push_str(&text),
-                Ok(_) => {}
-                Err(_) => return None,
-            }
+        let raw = primecortex_provider::run_side_call(&self.reviewer, req, "auto-review")
+            .await
+            .text;
+        if raw.trim().is_empty() {
+            return None;
         }
         parse_auto_review_verdict(&raw)
     }

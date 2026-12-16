@@ -189,18 +189,9 @@ pub(super) async fn distill_live(
         max_tokens: Some(400),
         response_format: None,
     };
-    let mut raw = String::new();
-    let Ok(mut stream) = provider.stream(req).await else {
-        return template;
-    };
-    use futures::StreamExt as _;
-    while let Some(event) = stream.next().await {
-        match event {
-            Ok(primecortex_provider::ProviderEvent::TextDelta(t)) => raw.push_str(&t),
-            Ok(_) => {}
-            Err(_) => return template,
-        }
-    }
+    let raw = primecortex_provider::run_side_call(provider, req, "discovered-write")
+        .await
+        .text;
     let draft = raw.trim().trim_matches('"');
     draft.chars().take(600).collect()
 }
