@@ -20,7 +20,12 @@ where
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("${") {
+        // SAFETY-UTF8: `start` is the byte index of `${` in `rest` per
+        // `find` on the same string; `+2` crosses the two ASCII bytes.
+        #[allow(clippy::string_slice)]
         out.push_str(&rest[..start]);
+        // SAFETY-UTF8: `start` per `find` above; `${` is ASCII (2 bytes).
+        #[allow(clippy::string_slice)]
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
             // Unclosed `${` — keep literal verbatim.
@@ -28,6 +33,9 @@ where
             rest = after;
             continue;
         };
+        // SAFETY-UTF8: `end` is the byte index of `}` in `after` per
+        // `find` on the same string.
+        #[allow(clippy::string_slice)]
         let expr = &after[..end];
         let (var_name, default_val) = match expr.split_once(":-") {
             Some((k, d)) => (k, Some(d)),
@@ -37,7 +45,13 @@ where
             out.push_str("${");
             out.push_str(expr);
             out.push('}');
-            rest = &after[end + 1..];
+            // SAFETY-UTF8: `end + 1` crosses the ASCII `}` found in `after`.
+            rest = {
+                #[allow(clippy::string_slice)]
+                {
+                    &after[end + 1..]
+                }
+            };
             continue;
         }
         match lookup(var_name).filter(|v| !v.is_empty()) {
@@ -51,7 +65,13 @@ where
                 }
             },
         }
-        rest = &after[end + 1..];
+        // SAFETY-UTF8: `end + 1` crosses the ASCII `}` found in `after`.
+        rest = {
+            #[allow(clippy::string_slice)]
+            {
+                &after[end + 1..]
+            }
+        };
     }
     out.push_str(rest);
     Ok(out)
@@ -113,5 +133,17 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("MISSING_SECRET"));
+    }
+
+    /// Panic-proof: multi-byte chars around and inside `${...}` spans
+    /// (indices come from `find` on the same string).
+    #[test]
+    fn multibyte_around_template_spans_do_not_panic() {
+        let input = "ä♣😀 ${API_KEY} 中 ${MISSING:-dä🎉fault} →${UNCLOSED";
+        let expanded =
+            expand_env_with(input, |k| (k == "API_KEY").then(|| "tok-🔑".to_owned())).expect("expand");
+        assert!(expanded.contains("🔑"), "{expanded}");
+        assert!(expanded.contains("dä🎉fault"), "{expanded}");
+        assert!(expanded.contains("${UNCLOSED"), "{expanded}");
     }
 }

@@ -186,7 +186,12 @@ mod tests {
         assert!(a.starts_with("pc-idem-"), "{a}");
         assert_eq!(a.len(), 8 + 32, "{a}");
         assert_ne!(a, b);
-        assert!(a[8..].chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        // SAFETY-UTF8: `a` is ASCII by construction ("pc-idem-" + hex);
+        // allowed at the test fn because attributes on expressions are
+        // experimental (stable statements only).
+        #[allow(clippy::string_slice)]
+        let hex = &a[8..];
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
     }
 
     #[tokio::test]

@@ -960,7 +960,7 @@ mod tests {
         assert!(
             head.contains("gemini-test-model:streamgeneratecontent?alt=sse"),
             "request line must carry the SSE endpoint: {}",
-            &seen[0][..seen[0].len().min(200)]
+            primecortex_types::text::truncate_bytes(&seen[0], 200)
         );
         assert!(
             head.contains("x-goog-api-key: test-key"),
