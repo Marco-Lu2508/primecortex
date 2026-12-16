@@ -139,3 +139,137 @@ pub fn structure_scope_matches(scope: &str, probe: &str) -> bool {
         fingerprint_scope_matches(scope, probe)
     }
 }
+
+/// Entry-point file names (no extension) that count as subjects
+/// when named bare: a lesson about the `Makefile` is about that
+/// file in a workspace that has one.
+const ENTRY_FILE_NAMES: &[&str] = &[
+    "Makefile",
+    "makefile",
+    "Dockerfile",
+    "dockerfile",
+    "Justfile",
+    "justfile",
+    "Taskfile",
+    "Rakefile",
+    "Gemfile",
+];
+
+/// Whether a relative path names an output-stem file
+/// (`answer.txt` & friends): never a subject — the agent writes
+/// it, so scoping a lesson to it would serve the lesson only
+/// where a stale answer file happens to exist.
+fn is_output_rel(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = base.split('.').next().unwrap_or(base).to_ascii_lowercase();
+    matches!(stem.as_str(), "answer" | "output" | "result")
+}
+
+fn text_token_cores(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|tok| {
+            tok.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+                )
+            })
+            .trim_end_matches('.')
+            .to_owned()
+        })
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+/// The workspace subject an agent-reported lesson names (T37
+/// item 1), if any: the model writes free text via `memory.add`
+/// ("use `./tool --format=json` …", "When workspace tool fails
+/// …"), so derivation scans the text, in mention order, for
+/// an explicit slash path naming an existing file in `dir`
+/// (`./tool`, `ci/test.sh`, `tools/helper.py`) first, then a
+/// bare token equal to an executable subject in `dir`
+/// (`tool`), an entry-point file name (`Makefile`), or an
+/// existing top-level file name with an extension. Output-stem
+/// files (`answer.txt`) never qualify. Token cores carrying
+/// `=`/quotes/braces or URLs are skipped (assignments and
+/// templates are not paths). `None` when nothing named exists
+/// in `dir`.
+#[must_use]
+pub fn subject_named_in_text(text: &str, dir: &Path) -> Option<String> {
+    let cores = text_token_cores(text);
+    let usable = |core: &str| {
+        !core.contains("://")
+            && !core.contains('=')
+            && !core.contains('"')
+            && !core.contains('\'')
+            && !core.contains('{')
+            && !core.contains('<')
+    };
+    // Pass 1: explicit slash paths, in mention order.
+    for core in &cores {
+        if !core.contains('/') || core.starts_with('/') || !usable(core) {
+            continue;
+        }
+        let mut rel = core.as_str();
+        while let Some(rest) = rel.strip_prefix("./") {
+            rel = rest;
+        }
+        if rel.is_empty()
+            || rel
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == ".." || seg == ".")
+            || is_output_rel(rel)
+        {
+            continue;
+        }
+        if dir.join(rel).is_file() {
+            return Some(rel.to_owned());
+        }
+    }
+    // Pass 2: bare names, in mention order.
+    let subjects = workspace_subjects(dir);
+    for core in &cores {
+        if core.contains('/') || !usable(core) || is_output_rel(core) {
+            continue;
+        }
+        if subjects.iter().any(|s| s == core) {
+            return Some(core.clone());
+        }
+        let file_like = ENTRY_FILE_NAMES.contains(&core.as_str())
+            || (core.contains('.')
+                && core.rsplit('.').next().is_some_and(|ext| {
+                    !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                }));
+        if file_like && dir.join(core).is_file() {
+            return Some(core.clone());
+        }
+    }
+    None
+}
+
+/// Probe subjects for turn-start serving (T37): the executable
+/// subjects of [`workspace_subjects`] first (existing order),
+/// then every other top-level regular file, sorted — so a
+/// subject lesson about a non-executable entry file
+/// (`Makefile`) also serves in a later workspace that has the
+/// file. The caller caps the probe count.
+#[must_use]
+pub fn workspace_probe_subjects(dir: &Path) -> Vec<String> {
+    let mut out = workspace_subjects(dir);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut files: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        if entry.path().is_file() {
+            files.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    files.sort();
+    for name in files {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}

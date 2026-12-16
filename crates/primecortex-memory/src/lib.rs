@@ -10,6 +10,7 @@
 pub mod expel;
 pub mod fingerprint;
 pub mod graph;
+pub mod lesson_hygiene;
 pub mod lessons;
 pub mod lessons_quality;
 pub mod lessons_scope;
@@ -48,7 +49,8 @@ pub use rank::{
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};
 pub use subject::{
     is_structure_scope, is_subject_scope, parse_subject_scope, structure_scope_matches,
-    subject_probe, subject_scope, subject_scope_matches, workspace_subjects,
+    subject_named_in_text, subject_probe, subject_scope, subject_scope_matches,
+    workspace_probe_subjects, workspace_subjects,
 };
 
 pub use playbook::{
