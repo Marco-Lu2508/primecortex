@@ -64,6 +64,7 @@ mod consent;
 #[cfg(test)]
 mod consent_fixtures;
 mod consent_labels;
+mod default_session;
 mod digest;
 mod digest_cache;
 mod find;
@@ -125,6 +126,11 @@ pub(crate) use consent::{
     ConsentButtonKind, ConsentCandidate, ConsentPolicy, ConsentReport, attach_refs_by_name,
     classify_consent_label, report_from_candidates, select_reject_index,
 };
+pub(crate) use default_session::{
+    clear_last_browser_sessions, forget_last_browser_session, normalize_browser_args,
+    normalize_object_keys, reject_unknown_browser_keys, remember_last_browser_session,
+    resolve_browser_session, resolve_browser_session_or_shared,
+};
 pub(crate) use digest::{build_page_digest, cap_digest};
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
 pub(crate) use frames::{collect_child_frames, eval_in_oopif_target, find_iframe_viewport_offset};
@@ -156,9 +162,13 @@ pub(crate) use session::{fake_shared_lock, plant_fake_session, plant_fake_shared
 pub use session::{fake_shared_lock_for_tests, plant_fake_browser_for_tests};
 
 #[cfg(test)]
+mod argkeys_tests;
+#[cfg(test)]
 mod close_tests;
 #[cfg(test)]
 mod conn_flag_tests;
+#[cfg(test)]
+mod default_session_tests;
 #[cfg(test)]
 mod digest_cache_tests;
 #[cfg(test)]

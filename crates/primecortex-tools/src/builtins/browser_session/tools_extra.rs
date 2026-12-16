@@ -18,7 +18,7 @@ impl Tool for BrowserEvalTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string"},
+                    "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "expression": {"type": "string"}
                 },
                 "required": ["expression"],
@@ -30,7 +30,9 @@ impl Tool for BrowserEvalTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
+        let arguments =
+            normalize_browser_args("browser.eval", &arguments, &["session", "expression"])?;
+        let key = resolve_browser_session(ctx, &arguments)?;
         let expr = required_string(&arguments, "expression")?;
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
@@ -71,7 +73,7 @@ impl Tool for BrowserScreenshotTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string"},
+                    "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "output_path": {"type": "string", "description": "Workspace-relative PNG output path (default: browser-screenshot.png)."},
                     "full_page": {"type": "boolean", "description": "Capture beyond the viewport (default false)."}
                 },
@@ -85,7 +87,12 @@ impl Tool for BrowserScreenshotTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
+        let arguments = normalize_browser_args(
+            "browser.screenshot",
+            &arguments,
+            &["session", "output_path", "full_page"],
+        )?;
+        let key = resolve_browser_session(ctx, &arguments)?;
         let out_rel = optional_string(&arguments, "output_path")?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "browser-screenshot.png".to_owned());
@@ -149,7 +156,8 @@ impl Tool for BrowserCloseTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
+        let arguments = normalize_browser_args("browser.close", &arguments, &["session"])?;
+        let key = resolve_browser_session_or_shared(ctx, &arguments);
         let removed = sessions_table()
             .lock()
             .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?

@@ -26,6 +26,29 @@ use async_trait::async_trait;
 /// Max actions per `browser.run` call (the bounded batch).
 pub(crate) const RUN_MAX_ACTIONS: usize = 12;
 
+/// Keys recognised on any `browser.run` action object (the union
+/// of the per-action fields; unknown keys halt the batch).
+pub(crate) const RUN_ACTION_ALLOWED_KEYS: &[&str] = &[
+    "type",
+    "url",
+    "text",
+    "role",
+    "name",
+    "label",
+    "selector",
+    "target",
+    "value",
+    "kind",
+    "url_contains",
+    "url_changed",
+    "change",
+    "stable_ms",
+    "ignore_selector",
+    "network_idle",
+    "timeout_ms",
+    "ms",
+];
+
 /// `browser.run` — ordered guarded actions in one call.
 pub struct BrowserRunTool;
 
@@ -52,7 +75,7 @@ impl Tool for BrowserRunTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id, else the shared live browser)."},
+                    "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "actions": {
                         "type": "array",
                         "description": "Ordered actions (1..=12). Types: open {url}, click {text|role+name|selector|target}, fill {selector|name|label|text, value}, submit {text|selector}, wait_for {text|selector|url_contains|url_changed|network_idle, timeout_ms}, follow_link {text}, extract {kind: text|selector|table|frames|digest, selector}.",
@@ -90,12 +113,16 @@ impl Tool for BrowserRunTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let actions = arguments
+        let arguments = normalize_browser_args("browser.run", &arguments, &["session", "actions"])?;
+        // Tolerant action keys (W5 T36): `"change:"` parses as `change`.
+        let actions_owned: Vec<serde_json::Value> = arguments
             .get("actions")
             .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(normalize_object_keys).collect())
             .ok_or_else(|| {
                 PrimeCortexError::InvalidInput("browser.run: `actions` array required".into())
             })?;
+        let actions = &actions_owned;
         if actions.is_empty() {
             return Err(PrimeCortexError::InvalidInput(
                 "browser.run: `actions` must not be empty".into(),
@@ -109,16 +136,11 @@ impl Tool for BrowserRunTool {
         }
         let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
 
-        // Session resolution mirrors browser.open/browser.cua: an
-        // explicit session wins; else the caller's own session when
-        // one is registered; else the shared live browser (opened
-        // on demand with the first `open` URL, guarded first).
-        let explicit = optional_string(&arguments, "session")?.filter(|s| !s.is_empty());
-        let key = match explicit {
-            Some(k) => k,
-            None if lookup_web_browser(&ctx.session_id).is_ok() => ctx.session_id.clone(),
-            None => "shared".to_owned(),
-        };
+        // Session resolution is the shared T36 default-session
+        // rule (explicit, else last-used, else own, else shared —
+        // created on demand with the first `open` URL, guarded
+        // first, when nothing is open yet).
+        let key = resolve_browser_session_or_shared(ctx, &arguments);
         if key == "shared" && lookup_web_browser("shared").is_err() {
             let first_url = actions.iter().find_map(|a| {
                 (a.get("type").and_then(|v| v.as_str()) == Some("open"))
@@ -150,18 +172,30 @@ impl Tool for BrowserRunTool {
 
         for (idx, act) in actions.iter().enumerate() {
             let kind = act.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            let outcome: StepOutcome = match kind {
-                "open" => exec_open(&mut sess, act, &private_allowlist).await,
-                "click" => exec_click(&mut sess, act).await,
-                "fill" => exec_fill(&mut sess, act).await,
-                "submit" => exec_submit(&mut sess, act).await,
-                "wait_for" => exec_wait_for(&mut sess, act).await,
-                "follow_link" => exec_follow_link(&mut sess, act, &private_allowlist).await,
-                "extract" => exec_extract(&mut sess, act).await,
-                other => StepOutcome::halted(
-                    serde_json::json!({"type": other, "status": "failed", "error": format!("unknown action type {other:?}")}),
-                    Halt::Failed(format!("unknown action type {other:?}")),
+            // Unknown action keys halt the batch (W5 T36), naming
+            // the allowed keys; malformed keys were normalised above.
+            let outcome: StepOutcome = match reject_unknown_browser_keys(
+                "browser.run action",
+                act,
+                RUN_ACTION_ALLOWED_KEYS,
+            ) {
+                Err(e) => StepOutcome::halted(
+                    serde_json::json!({"type": kind, "status": "failed", "error": e.to_string()}),
+                    Halt::Failed(e.to_string()),
                 ),
+                Ok(()) => match kind {
+                    "open" => exec_open(&mut sess, act, &private_allowlist).await,
+                    "click" => exec_click(&mut sess, act).await,
+                    "fill" => exec_fill(&mut sess, act).await,
+                    "submit" => exec_submit(&mut sess, act).await,
+                    "wait_for" => exec_wait_for(&mut sess, act).await,
+                    "follow_link" => exec_follow_link(&mut sess, act, &private_allowlist).await,
+                    "extract" => exec_extract(&mut sess, act).await,
+                    other => StepOutcome::halted(
+                        serde_json::json!({"type": other, "status": "failed", "error": format!("unknown action type {other:?}")}),
+                        Halt::Failed(format!("unknown action type {other:?}")),
+                    ),
+                },
             };
             if let Some(consent) = &outcome.consent {
                 last_consent = Some(consent.clone());

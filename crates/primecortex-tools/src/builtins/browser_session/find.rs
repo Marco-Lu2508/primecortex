@@ -47,7 +47,7 @@ impl Tool for BrowserFindTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id, else the shared live browser)."},
+                    "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "query": {"type": "string", "description": "Case-insensitive text to search for in page text/title."},
                     "start_url": {"type": "string", "description": "Optional http(s) start URL (default: the session's current page). Same-origin BFS root; guarded exactly like browser.open."},
                     "max_pages": {"type": "integer", "description": "Max pages visited (default 25, max 25)."},
@@ -65,6 +65,11 @@ impl Tool for BrowserFindTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let arguments = normalize_browser_args(
+            "browser.find",
+            &arguments,
+            &["session", "query", "start_url", "max_pages", "max_depth"],
+        )?;
         let query = required_string(&arguments, "query")?;
         if query.trim().is_empty() {
             return Err(PrimeCortexError::InvalidInput(
@@ -80,20 +85,16 @@ impl Tool for BrowserFindTool {
             let parsed = parse_http_url(u)?;
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
-        // Session resolution mirrors browser.run: explicit, else
-        // the caller's own, else shared (created on demand only
-        // when a guarded start_url is given).
-        let explicit = optional_string(&arguments, "session")?.filter(|s| !s.is_empty());
-        let key = match explicit {
-            Some(k) => k,
-            None if lookup_web_browser(&ctx.session_id).is_ok() => ctx.session_id.clone(),
-            None => "shared".to_owned(),
-        };
+        // Session resolution is the shared T36 default-session
+        // rule; the shared session is created on demand only when
+        // a guarded start_url is given.
+        let key = resolve_browser_session_or_shared(ctx, &arguments);
         if key == "shared" && lookup_web_browser("shared").is_err() {
             let Some(u) = &start_arg else {
                 return Err(PrimeCortexError::NotFound(
                     "browser.find: no browser session open and no `start_url` given; \
-                     open a page first or pass `start_url`"
+                     browser.open would create the \"shared\" session — open a page first \
+                     or pass `start_url`"
                         .into(),
                 ));
             };

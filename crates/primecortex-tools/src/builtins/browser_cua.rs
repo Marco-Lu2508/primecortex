@@ -22,9 +22,11 @@ use std::time::Duration;
 
 use super::browser_session::{
     BrowserSession, attach_refs_by_name, detect_captcha_challenge, eval_in_oopif_target,
-    eval_string, find_iframe_viewport_offset, handle_consent_banner, human_click_opts, human_drag,
-    human_move_mouse, human_scroll_at, human_type, lookup_web_browser, web_browser_close_tab,
-    web_browser_new_tab, web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
+    eval_string, find_iframe_viewport_offset, get_owned_session, handle_consent_banner,
+    human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
+    lookup_web_browser, normalize_browser_args, normalize_object_keys,
+    resolve_browser_session_or_shared, web_browser_close_tab, web_browser_new_tab,
+    web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
 };
 
 /// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
@@ -1221,6 +1223,10 @@ impl Tool for BrowserCuaTool {
                     "screenshot_path": {
                         "type": "string",
                         "description": "Optional workspace path when include_screenshot is true."
+                    },
+                    "session": {
+                        "type": "string",
+                        "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."
                     }
                 },
                 "required": ["actions"],
@@ -1232,12 +1238,25 @@ impl Tool for BrowserCuaTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let actions = arguments
+        let arguments = normalize_browser_args(
+            "browser.cua",
+            &arguments,
+            &[
+                "actions",
+                "disable_diffing",
+                "include_screenshot",
+                "screenshot_path",
+                "session",
+            ],
+        )?;
+        let actions_owned: Vec<serde_json::Value> = arguments
             .get("actions")
             .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().map(normalize_object_keys).collect())
             .ok_or_else(|| {
                 PrimeCortexError::InvalidInput("browser.cua: `actions` array required".into())
             })?;
+        let actions = &actions_owned;
         let disable_diffing = arguments
             .get("disable_diffing")
             .and_then(|v| v.as_bool())
@@ -1247,7 +1266,9 @@ impl Tool for BrowserCuaTool {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        // Ensure shared live browser is running (reuses existing persistent profile + visible UI stream).
+        // T36 default-session rule: explicit, else last-used, else own,
+        // else shared (created on demand below when missing).
+        let key = resolve_browser_session_or_shared(ctx, &arguments);
         let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         let first_url = actions.first().and_then(|a| {
             let t = a.get("type").and_then(|v| v.as_str())?;
@@ -1257,13 +1278,13 @@ impl Tool for BrowserCuaTool {
                 None
             }
         });
-        let just_opened = if lookup_web_browser("shared").is_err() {
+        let just_opened = if lookup_web_browser(&key).is_err() {
             if let Some(u) = first_url {
                 let parsed = parse_http_url(u)?;
                 guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
             }
             web_browser_open_with(
-                "shared",
+                &key,
                 first_url,
                 None,
                 1280,
@@ -1305,7 +1326,7 @@ impl Tool for BrowserCuaTool {
             // Multi-tab operations lock the session internally, so handle them before taking the mutex.
             match kind {
                 "list_tabs" => {
-                    let tabs = web_browser_tabs("shared").await?;
+                    let tabs = web_browser_tabs(&key).await?;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "list_tabs", "count": tabs.len()}));
                     return Ok(());
@@ -1316,9 +1337,9 @@ impl Tool for BrowserCuaTool {
                         let parsed = parse_http_url(u)?;
                         guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                     }
-                    let tabs = web_browser_new_tab("shared", url).await?;
+                    let tabs = web_browser_new_tab(&key, url).await?;
                     tokio::time::sleep(Duration::from_millis(600)).await;
-                    let arc = lookup_web_browser("shared")?;
+                    let arc = lookup_web_browser(&key)?;
                     let mut sess = arc.lock().await;
                     if !sess.active_target_id.is_empty() {
                         let active_id = sess.active_target_id.clone();
@@ -1330,7 +1351,7 @@ impl Tool for BrowserCuaTool {
                     return Ok(());
                 }
                 "cleanup_temp_tabs" => {
-                    let (to_close, kept_count) = if let Ok(arc_t) = lookup_web_browser("shared") {
+                    let (to_close, kept_count) = if let Ok(arc_t) = lookup_web_browser(&key) {
                         let s = arc_t.lock().await;
                         let candidates: Vec<String> = s
                             .agent_created_tabs
@@ -1343,16 +1364,16 @@ impl Tool for BrowserCuaTool {
                         (Vec::new(), 0)
                     };
                     let mut closed = 0usize;
-                    let all_tabs = web_browser_tabs("shared").await.unwrap_or_default();
+                    let all_tabs = web_browser_tabs(&key).await.unwrap_or_default();
                     let mut remaining = all_tabs.len();
                     for tid in to_close {
                         if remaining <= 1 {
                             break;
                         }
-                        if web_browser_close_tab("shared", &tid).await.is_ok() {
+                        if web_browser_close_tab(&key, &tid).await.is_ok() {
                             closed += 1;
                             remaining = remaining.saturating_sub(1);
-                            if let Ok(arc_t) = lookup_web_browser("shared") {
+                            if let Ok(arc_t) = lookup_web_browser(&key) {
                                 arc_t.lock().await.agent_created_tabs.remove(&tid);
                             }
                         }
@@ -1368,7 +1389,7 @@ impl Tool for BrowserCuaTool {
                     let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
                         PrimeCortexError::InvalidInput("switch_tab requires `tab_id`".into())
                     })?;
-                    let tabs = web_browser_switch_tab("shared", tid).await?;
+                    let tabs = web_browser_switch_tab(&key, tid).await?;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "switch_tab", "tab_id": tid}));
                     return Ok(());
@@ -1377,7 +1398,7 @@ impl Tool for BrowserCuaTool {
                     let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
                         PrimeCortexError::InvalidInput("close_tab requires `tab_id`".into())
                     })?;
-                    let tabs = web_browser_close_tab("shared", tid).await?;
+                    let tabs = web_browser_close_tab(&key, tid).await?;
                     tabs_output = Some(serde_json::to_value(&tabs).unwrap_or_default());
                     action_log.push(serde_json::json!({"type": "close_tab", "tab_id": tid}));
                     return Ok(());
@@ -1385,7 +1406,7 @@ impl Tool for BrowserCuaTool {
                 _ => {}
             }
 
-            let arc = lookup_web_browser("shared")?;
+            let arc = get_owned_session(ctx, &key).await?;
             let mut sess = arc.lock().await;
             sess.clear_digest_cache();
 
@@ -2240,7 +2261,7 @@ impl Tool for BrowserCuaTool {
         }
 
         // Capture fresh Accessibility Tree + compact diff automatically after the batch!
-        let arc = lookup_web_browser("shared")?;
+        let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
         // Consent observation (before the snapshot so refs attach to
         // the fresh tree). A banner rejected earlier in this batch is
@@ -2343,7 +2364,7 @@ impl Tool for BrowserCuaTool {
         sess.diagnostics_seen_ts = next_seen_ts;
 
         let mut result = serde_json::json!({
-            "session": "shared",
+            "session": &key,
             "url": url,
             "title": title,
             "node_count": node_count,

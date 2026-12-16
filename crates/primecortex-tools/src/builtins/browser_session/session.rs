@@ -340,6 +340,9 @@ pub(crate) async fn get_owned_session(
                 "browser session {key:?} is owned by another session"
             )));
         }
+        // Successful owned access makes this the agent session's
+        // last-used browser session (the T36 default-session rule).
+        remember_last_browser_session(ctx, key);
     }
     Ok(arc)
 }
@@ -371,6 +374,7 @@ pub(crate) fn stop_session_sync(arc: &Arc<tokio::sync::Mutex<BrowserSession>>) {
 /// Returns `true` when a session was registered under `id`.
 /// Idempotent — a second call finds nothing and returns `false`.
 pub async fn close_browser_session(id: &str) -> bool {
+    forget_last_browser_session(id);
     let removed = match sessions_table().lock() {
         Ok(mut table) => table.remove(id),
         Err(poisoned) => poisoned.into_inner().remove(id),
@@ -392,6 +396,7 @@ pub async fn close_browser_session(id: &str) -> bool {
 /// agent process (reparented to init) with its profile dir left
 /// on disk.
 pub async fn close_all_browser_sessions() {
+    clear_last_browser_sessions();
     let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> = match sessions_table().lock() {
         Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
         Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),
@@ -408,6 +413,7 @@ pub async fn close_all_browser_sessions() {
 /// whose lock is free; a still-locked session shuts down via its
 /// `Drop` when the last clone releases it.
 pub fn close_all_browser_sessions_sync() {
+    clear_last_browser_sessions();
     let drained: Vec<Arc<tokio::sync::Mutex<BrowserSession>>> = match sessions_table().lock() {
         Ok(mut table) => table.drain().map(|(_, arc)| arc).collect(),
         Err(poisoned) => poisoned.into_inner().drain().map(|(_, arc)| arc).collect(),

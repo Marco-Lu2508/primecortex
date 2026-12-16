@@ -25,6 +25,22 @@ opens bench-layout stores (`memory.db`) when no CLI-layout
 store exists, and `learning report` counts injection totals
 from the lessons-table counters. Details: `docs/LEARNING-SYSTEM.md` §12.
 
+Browser default-session consistency (W5 T36): every `browser.*`
+tool now shares one default-session resolver (explicit `session`,
+else the turn's last-used browser session, else the agent session
+id's own session, else the `"shared"` session `browser.open`
+creates, else a `NotFound` naming `"shared"`), fixing live-trace
+failures where `browser.snapshot`/`browser.wait` without `session`
+answered `browser session "<agent-session-id>" not found` after a
+`"shared"` open. Every `browser.wait` result and `browser.run`
+`wait_for` entry carries the bounded current page `digest` (open
+caps), and a `change` timeout adds a hint that the page text did
+not change during the wait (the content may predate the wait).
+Browser argument/action keys are tolerant (surrounding whitespace
+and trailing `:` trimmed, `"change:"` parses as `change`); unknown
+keys are still rejected with the allowed-key list. Details:
+`docs/BROWSER.md` §Default session.
+
 Browser efficiency round 2 (W5 T34): `browser.wait`/`wait_for` gained
 visible-text `change: true` waits (delta vs call-start text incl.
 same-origin frames, `stable_ms` stability window default 300/max 5000,
