@@ -254,7 +254,7 @@ impl DbShared {
     ) -> Result<Option<Vec<u8>>> {
         if let Some(entry) = state.point_entry(table_id, key) {
             return Ok(Some(match entry {
-                PointEntry::Inline(bytes) => (*bytes).to_vec(),
+                PointEntry::Inline(bytes) => bytes.clone(),
                 PointEntry::Loc(loc) => self.materialize_ref(state, &loc.to_file_ref())?,
             }));
         }

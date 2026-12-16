@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
-use std::sync::Arc;
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
 use crate::db::FastHasher;
@@ -33,29 +32,17 @@ pub const SYSTEM_TABLE_NAME: &str = "__tables";
 /// entry when the frame's total inline bytes fit the plan cap
 /// (see [`State::build_index_plan`]); otherwise entries are
 /// derived from the post-frame ordered maps at replay time.
-/// Inline plan entries hold plain `Vec` clones (converted to
-/// the shared `Arc` only when inserted at replay): converting
-/// during plan building added per-op alloc/free churn that
-/// measurably scattered the replayed tree's heap layout and
-/// regressed scans ~2x on the bench host (T1I).
+/// Inline plan entries hold plain clones, inserted as-is at
+/// replay (no conversion churn in the apply/replay allocation
+/// pattern — see [`PointEntry`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum IndexPlan {
     /// Insert/refresh `key`'s entry (`None` = derive at replay).
-    Insert(u64, Vec<u8>, Option<PlanEntry>),
+    Insert(u64, Vec<u8>, Option<PointEntry>),
     /// Drop `key`'s entry.
     Remove(u64, Vec<u8>),
     /// Drop every entry whose key starts with the prefix.
     Prefix(u64, Vec<u8>),
-}
-
-/// Pre-cloned index entry carried by an [`IndexPlan::Insert`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlanEntry {
-    /// Inline value bytes (plain clone; converted to the shared
-    /// `Arc` at insert time).
-    Inline(Vec<u8>),
-    /// Segment locator for a file-backed value.
-    Loc(PointLoc),
 }
 
 /// Where a value lives.
@@ -193,30 +180,28 @@ impl PointLoc {
     }
 }
 
-/// One point-index entry: inline values are converted to a
-/// shared `Arc` when the entry is built (mirroring copies once,
-/// at index-build time after the tree is built; reads clone
-/// them straight back, no locks or syscalls); file-backed
-/// values store only their [`PointLoc`].
+/// One point-index entry: inline values are duplicated as owned
+/// bytes (mirroring copies once, at index-build time after the
+/// ordered maps are built; reads clone them straight back, no
+/// locks or syscalls); file-backed values store only their
+/// [`PointLoc`]. Entries deliberately clone plain `Vec` bytes:
+/// converting to `Arc` during apply/replay added per-op
+/// alloc/free churn that measurably scattered the tree heap
+/// layout and regressed scans ~2x (interleaved A/B, T1I).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PointEntry {
-    /// Inline value bytes (≤ the writer's `inline_max`), shared
-    /// between index entries built from the same ref.
-    Inline(Arc<[u8]>),
+    /// Inline value bytes (≤ the writer's `inline_max`).
+    Inline(Vec<u8>),
     /// Segment locator for a file-backed value.
     Loc(PointLoc),
 }
 
 impl PointEntry {
-    /// Entry mirroring `value_ref` (inline bytes are converted
-    /// to a shared `Arc` here; callers run this after the ordered
-    /// maps are built, never interleaved with tree inserts —
-    /// `Arc::from(Vec)` allocation churn during apply scattered
-    /// the tree heap layout and regressed scans ~2x, measured).
+    /// Entry mirroring `value_ref` (clones inline bytes).
     #[must_use]
     pub fn from_ref(value_ref: &ValueRef) -> Self {
         match value_ref {
-            ValueRef::Inline { bytes, .. } => Self::Inline(Arc::from(bytes.clone())),
+            ValueRef::Inline { bytes, .. } => Self::Inline(bytes.clone()),
             ValueRef::File { .. } => Self::Loc(PointLoc::from_ref(value_ref)),
         }
     }
@@ -279,9 +264,9 @@ pub struct State {
     /// `data` for O(1) point lookups (T1I: a random `BTreeMap`
     /// descent over 200k keys measured ~1.1 us vs ~0.2 us for a
     /// hash probe on the bench host, which capped `point_get`
-    /// near 2x SQLite). Inline values are mirrored as shared
-    /// `Arc` bytes (converted once when an entry is built, after
-    /// the ordered maps; reads clone them directly); file-backed
+    /// near 2x SQLite). Inline values are duplicated as owned
+    /// bytes (cloned once when an entry is built, after the
+    /// ordered maps; reads clone them directly); file-backed
     /// values store only a copy-only [`PointLoc`] and read back
     /// through the verified-frame path. Maintained at every
     /// `data` mutation site (`apply_op_owned`, `apply_hint_op`,
@@ -455,10 +440,10 @@ impl State {
                                 capped = true;
                                 None
                             } else {
-                                Some(PlanEntry::Inline(value.clone()))
+                                Some(PointEntry::Inline(value.clone()))
                             }
                         } else {
-                            Some(PlanEntry::Loc(PointLoc {
+                            Some(PointEntry::Loc(PointLoc {
                                 segment: seg_idx,
                                 offset: frame_offset
                                     + HEADER_LEN
@@ -502,17 +487,12 @@ impl State {
         for step in plan {
             match step {
                 IndexPlan::Insert(tid, key, entry) => {
-                    let entry = entry
-                        .map(|planned| match planned {
-                            PlanEntry::Inline(bytes) => PointEntry::Inline(bytes.into()),
-                            PlanEntry::Loc(loc) => PointEntry::Loc(loc),
-                        })
-                        .or_else(|| {
-                            self.data
-                                .get(&tid)
-                                .and_then(|map| map.get(&key))
-                                .map(PointEntry::from_ref)
-                        });
+                    let entry = entry.or_else(|| {
+                        self.data
+                            .get(&tid)
+                            .and_then(|map| map.get(&key))
+                            .map(PointEntry::from_ref)
+                    });
                     if let Some(entry) = entry {
                         self.point_index.entry(tid).or_default().insert(key, entry);
                     }
