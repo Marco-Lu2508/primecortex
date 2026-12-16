@@ -162,6 +162,14 @@ diese Nachzählung ersetzt.)
   Approval (Checkpoints sind default an). Ob diese Flags stimmen,
   ist eine Semantik-Frage für einen eigenen, getesteten Vorgang —
   hier nur protokolliert.
+- Nachtrag (W5 T38, außerhalb des obigen Snapshots; die
+  Zeichen-Zahlen sind Snapshot-Stand): `fs.write`/`fs.edit` tragen
+  im Ergebnis `content_preview` (erste ≤240 Zeichen des realen
+  Dateiinhalts nach dem Schreiben, bei Binärinhalt `null` mit
+  `binary: true`), `lines` und bei `fs.edit` das `edited_region`
+  (ersetzte Spanne ±1 Zeile) — die Verifikation eines Writes
+  braucht keinen Folge-`fs.read` mehr. Die Tool-Beschreibungen
+  sagen das ausdrücklich.
 
 ## 3. Prompt-Audit
 
