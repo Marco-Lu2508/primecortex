@@ -992,3 +992,70 @@ stores inspect instead of spawning an empty store beside them.
 `learning report` takes its injection **total** from the
 lessons-table counters the injector writes (the included/shadow
 split still comes from the per-call session log).
+
+## 13. Lesson transfer and hygiene, round 3 (T37)
+
+T35's live stores showed the remaining transfer and hygiene
+defects: agent-reported lessons scoped to one instance's exact
+workspace fingerprint never served in the next instance,
+path lessons carrying garbled command fragments merged across
+compound shell commands, a lesson about retrying `memory.add`
+itself, and path lessons pointing at `answer.txt` — the file
+the agent itself writes.
+
+**Subject transfer for agent lessons.** When a `memory.add`
+lesson (no explicit `scope_glob`) names a workspace-relative
+executable or file that exists in the current workspace
+(`./tool`, `ci/test.sh`, a bare subject name like "workspace
+tool", a `Makefile`), derivation
+(`subject_named_in_text`, `primecortex-memory`) stores it under
+`subj:<rel>|fpws:<writer fingerprint>` — the subject is the
+serving key (served wherever that subject exists: turn-start
+probes now include executable subjects plus top-level files),
+the embedded fingerprint the precision secondary. Serving
+order is unchanged and bounded: an exact-fingerprint match
+ranks above a subject match (probe order is fingerprint first,
+then subjects), and the T35 attribution demotion covers
+subject-served lessons too, so a wrong transfer dies after
+K=2 unhelpful injections. Without a named subject the exact
+fingerprint scope stands as before.
+
+**Command hygiene in path lessons.** A pattern-(c) workspace
+lesson lists only (a) input files read before any write of the
+same path and (b) complete commands taken from successful
+`shell.run` calls. Compound commands are split on `;`, `|`,
+`&&` outside quotes and each segment is validated and shaped
+on its own — flags never merge across segments (`cat
+--format=json` wearing the tool's flag is gone), and segments
+that are `;`/`---` fragments or lone flags drop. If no
+informative item remains, nothing is written. The template
+re-filters its items through the same check. The garbled-item
+validator rule is scoped to workspace path lessons: a
+backticked code snippet carrying `;` in a convention lesson
+(a Rust `pub mod <name>;` line) is code, not a fragment —
+patterns (a)/(b) instead refuse garbled program tokens at
+generation time.
+
+**No meta-tool lessons.** Patterns (a) and (c) never produce a
+lesson whose subject is a bookkeeping tool. The catalogue
+lives in one place (`META_TOOL_PREFIXES` in
+`primecortex-memory::lesson_hygiene`: `memory.*`, `skill.*`,
+`todo.*`, `reflect.*`/`reflection.*`, `playbook.*`, `lesson.*`,
+`checkpoint.*`) and the shared validator rejects any text
+naming one — a retry of `memory.add` is not a workspace
+procedure.
+
+**No output-only path lessons.** Files the agent created or
+overwrote in the same turn (write/edit/delete-family tools,
+shell redirection targets) do not count as navigation; a file
+read back after being written does not resurrect it. A path
+lesson needs at least one input it read or a command it ran
+successfully. The validator's text-only approximation refuses
+workspace path lessons naming an output-stem file (`answer`,
+`output`, `result` + a data extension).
+
+**Prune.** `memory lessons --prune-invalid` removes all of
+the above shapes from pre-T37 stores through the same
+validator (new reasons: `meta_tool_lesson`,
+`garbled_command_item`, `output_only_path`); the serving
+collectors likewise skip such rows instead of rendering them.

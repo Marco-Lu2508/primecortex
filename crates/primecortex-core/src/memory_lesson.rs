@@ -44,7 +44,17 @@ pub(crate) fn write_lesson_record(
                 current_fp.clone().unwrap_or_default()
             }
         })
-        .unwrap_or_else(|| current_fp.clone().unwrap_or_default());
+        // T37 item 1: no explicit scope — derive the subject
+        // the text names (an existing workspace executable or
+        // file) and store `subj:<rel>` precision-tagged with
+        // the writer fingerprint, so the lesson serves in any
+        // later workspace where that subject exists. Without a
+        // named subject, the exact structure fingerprint stands.
+        .unwrap_or_else(|| {
+            primecortex_memory::subject_named_in_text(text, std::path::Path::new(&ctx.cwd))
+                .map(|subject| primecortex_memory::subject_scope(&subject, current_fp.as_deref()))
+                .unwrap_or_else(|| current_fp.clone().unwrap_or_default())
+        });
     let trigger = primecortex_memory::lessons::LessonTrigger::parse(
         arguments
             .get("trigger")
@@ -63,6 +73,10 @@ pub(crate) fn write_lesson_record(
     lesson.trigger = trigger;
     guard.upsert_lesson(&lesson)
 }
+
+#[cfg(test)]
+#[path = "memory_lesson_t37_tests.rs"]
+mod t37_tests;
 
 #[cfg(test)]
 mod tests {

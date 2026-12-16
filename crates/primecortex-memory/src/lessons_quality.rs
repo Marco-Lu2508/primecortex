@@ -13,7 +13,17 @@
 //!    by `->`/`→` (the T32 pattern-(c) junk shape);
 //! 4. no plumbing-only change lessons: a `(keys: …)` list whose
 //!    every key is an internal/plumbing parameter;
-//! 5. natural-language shape: at least three alphabetic words.
+//! 5. no meta-tool subjects (T37): any token naming a
+//!    bookkeeping tool (`memory.*`, `skill.*`, `todo.*`, … —
+//!    the catalogue in [`crate::lesson_hygiene`]);
+//! 6. no garbled command items (T37): in a workspace path
+//!    lesson, a backticked item carrying `;`/`---` fragments or
+//!    a lone leading flag; a bare `---` fragment token anywhere;
+//! 7. no output-only path lessons (T37): a workspace path
+//!    lesson ("go directly to …" / "short path …") naming an
+//!    output-stem file (`answer.txt`, …) the agent itself
+//!    writes;
+//! 8. natural-language shape: at least three alphabetic words.
 //!
 //! `force` lessons (placebo/oracle seeding paths) stay exempt,
 //! exactly as with the specificity gate — production writers
@@ -164,6 +174,33 @@ pub fn validate_lesson_text(text: &str) -> LessonQualityVerdict {
                 return verdict("plumbing_only_change");
             }
         }
+    }
+    // T37 hygiene (see `lesson_hygiene`): meta-tool subjects,
+    // garbled command items (path lessons also refuse lone
+    // flags), output-only path lessons. Same checks at write
+    // time and in `prune_invalid_lessons`.
+    if crate::lesson_hygiene::contains_meta_tool(text) {
+        return verdict("meta_tool_lesson");
+    }
+    let path_lesson = crate::lesson_hygiene::is_workspace_path_lesson(text);
+    for item in crate::lesson_hygiene::backticked_items(text) {
+        // T37 command hygiene is scoped to workspace path
+        // lessons: there, an item must be one complete command.
+        // Outside them a backticked snippet may legitimately
+        // carry `;` (a Rust `pub mod <name>;` line in a
+        // convention lesson) or be a lone changed flag.
+        if path_lesson && crate::lesson_hygiene::path_item_is_garbled(&item) {
+            return verdict("garbled_command_item");
+        }
+    }
+    if text
+        .split_whitespace()
+        .any(crate::lesson_hygiene::token_is_garbled_fragment)
+    {
+        return verdict("garbled_command_item");
+    }
+    if crate::lesson_hygiene::path_lesson_names_output(text) {
+        return verdict("output_only_path");
     }
     let words = text
         .split_whitespace()

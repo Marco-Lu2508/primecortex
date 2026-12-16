@@ -241,5 +241,6 @@ pub fn fingerprint_scope_matches(scope: &str, probe: &str) -> bool {
 
 pub use crate::subject::{
     is_structure_scope, is_subject_scope, parse_subject_scope, structure_scope_matches,
-    subject_probe, subject_scope, subject_scope_matches, workspace_subjects,
+    subject_named_in_text, subject_probe, subject_scope, subject_scope_matches,
+    workspace_probe_subjects, workspace_subjects,
 };

@@ -11,7 +11,7 @@ use primecortex_types::Message;
 use super::super::*;
 use super::discovered_detect::content_text;
 use super::discovered_links::{links_of, local_path_pattern, render_link_text};
-use super::discovered_shape::{command_shape, title_from_text};
+use super::discovered_shape::title_from_text;
 use super::subtraj::{arg_command, subtraj_check_signal};
 
 /// Tool-result map of the turn slice (call id → verdict+content).
@@ -182,11 +182,19 @@ fn browser_chain(history: &[Message], start: usize) -> Option<(String, String)> 
 }
 
 /// Workspace structure of the final successful calls: distinct
-/// target files in order plus shell command shapes, capped.
-/// `None` when no call names a file or a shaped command.
+/// input files (read before any write of the same path) plus
+/// complete command shapes of successful shell runs, capped.
+/// Files the agent itself created/overwrote in this turn never
+/// count as navigation (T37 item 4): a written path joins the
+/// segment list only when a non-writing call read it *before*
+/// the first write, and shell compound commands contribute
+/// only their complete, well-formed segments (T37 item 2).
+/// Meta/bookkeeping tools contribute nothing. `None` when no
+/// informative item remains.
 fn workspace_shape(history: &[Message], start: usize, cwd: &str) -> Option<String> {
     let results = results_map(history, start);
     let mut segments: Vec<String> = Vec::new();
+    let mut written: Vec<String> = Vec::new();
     for message in &history[start..] {
         for part in &message.content {
             let ContentPart::ToolCall {
@@ -200,24 +208,48 @@ fn workspace_shape(history: &[Message], start: usize, cwd: &str) -> Option<Strin
             let Some((is_error, content)) = results.get(id) else {
                 continue;
             };
-            if subtraj_check_signal(*is_error, content) == Some(false) {
+            let signal = subtraj_check_signal(*is_error, content);
+            if signal == Some(false) {
                 continue;
             }
             let lower = name.to_ascii_lowercase();
-            if lower.starts_with("browser.") {
+            if lower.starts_with("browser.")
+                || primecortex_memory::lesson_hygiene::is_meta_tool_name(&lower)
+            {
                 continue;
             }
             let shell_like =
                 lower == "shell.run" || lower == "code.exec" || lower.starts_with("shell.");
             if shell_like {
-                let shape = command_shape(&arg_command(arguments));
-                let shaped = format!("cmd:{shape}");
-                if shape.contains(' ') && !segments.contains(&shaped) {
-                    segments.push(shaped);
+                // Only a shell run with an explicit pass verdict
+                // contributes commands; its redirection targets
+                // count as written by this turn.
+                if signal == Some(true) {
+                    let command = arg_command(arguments);
+                    for path in super::discovered_cmd::shell_written_paths(&command, cwd) {
+                        if !written.contains(&path) {
+                            written.push(path);
+                        }
+                    }
+                    for shape in super::discovered_cmd::shell_command_shapes(&command) {
+                        let shaped = format!("cmd:{shape}");
+                        if !segments.contains(&shaped) {
+                            segments.push(shaped);
+                        }
+                    }
                 }
+                continue;
+            }
+            if super::discovered_cmd::is_writing_tool(&lower) {
+                for path in super::inject::lesson_target_paths(arguments, cwd) {
+                    if !written.contains(&path) {
+                        written.push(path);
+                    }
+                }
+                continue;
             }
             for path in super::inject::lesson_target_paths(arguments, cwd) {
-                if !segments.contains(&path) {
+                if !written.contains(&path) && !segments.contains(&path) {
                     segments.push(path);
                 }
             }

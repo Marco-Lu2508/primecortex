@@ -176,6 +176,11 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
             {
                 let ok_command = arg_command(pass.arguments);
                 let token = program_token(&ok_command);
+                if token.starts_with('-')
+                    || primecortex_memory::lesson_hygiene::command_item_problem(&token).is_some()
+                {
+                    continue;
+                }
                 out.push(DiscoveredFacts {
                     kind: DiscoveredKind::VerifyRetry,
                     tool: fail.name.to_owned(),
@@ -192,6 +197,11 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
     // arguments (verification calls belong to pattern (b)).
     'retry: for (i, fail) in rows.iter().enumerate() {
         if !fail.failed || is_verify_call(fail.name, fail.arguments) {
+            continue;
+        }
+        // T37 item 3: a bookkeeping-tool retry (memory/skill/
+        // todo/reflection) teaches no workspace procedure.
+        if primecortex_memory::lesson_hygiene::is_meta_tool_name(fail.name) {
             continue;
         }
         for ok in rows.iter().skip(i + 1) {
@@ -249,6 +259,8 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
             .any(|m| m.role == Role::Assistant && !m.plain_text().trim().is_empty());
         if answered
             && let Some((shape, tool)) = super::discovered_path::exploration_shape(history, cwd)
+            // T37 item 3: never a meta-tool subject either.
+            && !primecortex_memory::lesson_hygiene::is_meta_tool_name(&tool)
         {
             out.push(DiscoveredFacts {
                 kind: DiscoveredKind::Exploration,
