@@ -165,6 +165,9 @@ pub(crate) use session::{
     BrowserSession, apply_authentic_browser_identity, get_owned_session, insert_browser_session,
     lookup_web_browser, now_ms, session_key, sessions_table, stop_session_sync,
 };
+pub use session::{
+    close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
+};
 pub(crate) use shape::{
     FULL_OPEN_HINT, OUTLINE_MAX_CHARS, OUTLINE_MAX_NODES, ResolvedResultShape, ResultShape,
     SHORT_EMPTY_HINT, add_shape_warning, attach_consent_refs_from_snapshot, current_result_shape,
@@ -173,9 +176,6 @@ pub(crate) use shape::{
 pub(crate) use shape_payload::{
     add_safety_fields, apply_open_shape, apply_wait_shape, build_page_outline_and_digest,
     shaped_extraction,
-};
-pub use session::{
-    close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};

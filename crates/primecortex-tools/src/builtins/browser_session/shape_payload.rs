@@ -18,6 +18,10 @@ fn outline_name(raw: &str) -> String {
         .collect()
 }
 
+fn field_str<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or_default()
+}
+
 fn heading_level_for(name: &str, digest_text: &str) -> Option<usize> {
     for line in digest_text.lines() {
         let hashes = line.chars().take_while(|c| *c == '#').count();
@@ -31,18 +35,24 @@ fn heading_level_for(name: &str, digest_text: &str) -> Option<usize> {
     None
 }
 
+fn trimmed_field_str<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
+    field_str(v, key).trim()
+}
+
 fn link_href_for(name: &str, digest: &serde_json::Value) -> Option<String> {
     let links = digest.get("links").and_then(|v| v.as_array())?;
-    let exact = links.iter().find(|l| {
-        l.get("text").and_then(|v| v.as_str()).unwrap_or_default().trim().eq_ignore_ascii_case(name)
-    });
+    let exact = links
+        .iter()
+        .find(|l| trimmed_field_str(l, "text").eq_ignore_ascii_case(name));
     let loose = links.iter().find(|l| {
-        let text = l.get("text").and_then(|v| v.as_str()).unwrap_or_default();
-        !name.is_empty() && text.to_ascii_lowercase().contains(&name.to_ascii_lowercase())
+        !name.is_empty()
+            && trimmed_field_str(l, "text")
+                .to_ascii_lowercase()
+                .contains(&name.to_ascii_lowercase())
     });
     exact
         .or(loose)
-        .and_then(|l| l.get("href").and_then(|v| v.as_str()))
+        .map(|l| field_str(l, "href"))
         .filter(|h| !h.is_empty())
         .map(ToOwned::to_owned)
 }
@@ -50,18 +60,15 @@ fn link_href_for(name: &str, digest: &serde_json::Value) -> Option<String> {
 fn field_for(name: &str, digest: &serde_json::Value) -> Option<(String, String, String)> {
     let forms = digest.get("forms").and_then(|v| v.as_array())?;
     let matches = |f: &serde_json::Value| {
-        let label = f.get("label").and_then(|v| v.as_str()).unwrap_or_default().trim();
-        let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or_default().trim();
-        label.eq_ignore_ascii_case(name) || fname.eq_ignore_ascii_case(name)
+        field_str(f, "label").trim().eq_ignore_ascii_case(name)
+            || field_str(f, "name").trim().eq_ignore_ascii_case(name)
     };
     for form in forms {
-        if let Some(fields) = form.get("fields").and_then(|v| v.as_array()) {
-            for field in fields.iter().filter(|f| matches(f)) {
-                let get = |k: &str| {
-                    field.get(k).and_then(|v| v.as_str()).unwrap_or_default().trim().to_owned()
-                };
-                return Some((get("name"), get("label"), get("type")));
-            }
+        if let Some(fields) = form.get("fields").and_then(|v| v.as_array())
+            && let Some(field) = fields.iter().find(|f| matches(f))
+        {
+            let get = |k: &str| field_str(field, k).trim().to_owned();
+            return Some((get("name"), get("label"), get("type")));
         }
     }
     None
@@ -75,11 +82,8 @@ fn field_for(name: &str, digest: &serde_json::Value) -> Option<(String, String, 
 /// (`text entry area` → `textbox`, `search box` → `searchbox`).
 /// Pure: unit-tested without a browser.
 #[must_use]
-pub(crate) fn render_outline(
-    snap: &AxTreeSnapshot,
-    digest: &serde_json::Value,
-) -> String {
-    let digest_text = digest.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+pub(crate) fn render_outline(snap: &AxTreeSnapshot, digest: &serde_json::Value) -> String {
+    let digest_text = field_str(digest, "text");
     let mut lines: Vec<String> = Vec::new();
     let mut total = 0usize;
     let push = |lines: &mut Vec<String>, total: &mut usize, line: String| {
@@ -118,10 +122,7 @@ pub(crate) fn render_outline(
                 line.push_str(&format!(" [field label={flabel:?} type={ftype:?}]"));
             }
         }
-        if node.settable
-            && !node.value.is_empty()
-            && node.value != node.name
-        {
+        if node.settable && !node.value.is_empty() && node.value != node.name {
             let value: String = strip_control_chars(&node.value).chars().take(80).collect();
             line.push_str(&format!(" [value={value:?}]"));
         }
@@ -136,11 +137,11 @@ pub(crate) fn render_outline(
             if frame.get("same_origin").and_then(|v| v.as_bool()) != Some(true) {
                 continue;
             }
-            let text = frame.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+            let text = field_str(frame, "text");
             if text.trim().is_empty() {
                 continue;
             }
-            let src = frame.get("src").and_then(|v| v.as_str()).unwrap_or_default();
+            let src = field_str(frame, "src");
             let marker = format!("[frame {}]", frame_path_of(src));
             if !push(&mut lines, &mut total, marker) {
                 break;
@@ -238,16 +239,8 @@ pub(crate) async fn apply_wait_shape(
 /// Add the top-level safety fields (`untrusted_page_content` and
 /// `captcha_detected` over url/title/text) to a shaped payload.
 pub(crate) fn add_safety_fields(payload: &mut serde_json::Value, text: &str) {
-    let url = payload
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_owned();
-    let title = payload
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_owned();
+    let url = field_str(payload, "url").to_owned();
+    let title = field_str(payload, "title").to_owned();
     payload["untrusted_page_content"] = serde_json::json!(true);
     payload["captcha_detected"] = serde_json::json!(detect_captcha_challenge(&url, &title, text));
 }
@@ -269,9 +262,7 @@ pub(crate) fn apply_open_shape(
     match resolved.shape {
         ResultShape::Full => {
             payload["state"] = serde_json::json!(ax_state);
-            let empty = digest
-                .as_ref()
-                .map_or(true, digest_text_is_empty);
+            let empty = digest.as_ref().is_none_or(digest_text_is_empty);
             if resolved.short_hint {
                 if empty {
                     payload["hint"] = serde_json::json!(SHORT_EMPTY_HINT);
@@ -286,10 +277,7 @@ pub(crate) fn apply_open_shape(
         ResultShape::Lean => {
             let text = digest
                 .as_ref()
-                .and_then(|d| d.get("text"))
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned();
+                .map_or_else(String::new, |d| field_str(d, "text").to_owned());
             let empty = text.trim().is_empty();
             if let Some(digest) = digest {
                 payload["digest"] = digest;
@@ -310,5 +298,3 @@ pub(crate) fn apply_open_shape(
         }
     }
 }
-
-

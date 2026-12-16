@@ -134,9 +134,13 @@ pub(crate) async fn open_shared(
     let (addr, state) = start_run_fake(cfg).await;
     let eph_dir = std::env::temp_dir().join(format!("pcx5-shape-{tag}-ephemeral"));
     let _ = std::fs::remove_dir_all(&eph_dir);
-    plant_fake_session("shared", &format!("ws://{addr}/devtools/page/fake"), Some(eph_dir))
-        .await
-        .expect("plant ephemeral shared");
+    plant_fake_session(
+        "shared",
+        &format!("ws://{addr}/devtools/page/fake"),
+        Some(eph_dir),
+    )
+    .await
+    .expect("plant ephemeral shared");
     let ctx = ToolContext {
         cwd: std::env::temp_dir().to_string_lossy().into_owned(),
         session_id: "shape-test".into(),
@@ -256,7 +260,10 @@ async fn outline_open_slow_notice_lines_and_cua_ref_resolves() {
         let node = sess
             .last_ax_snapshot
             .as_ref()
-            .and_then(|s| s.by_id.get(&u32::try_from(heading_id).expect("id fits u32")))
+            .and_then(|s| {
+                s.by_id
+                    .get(&u32::try_from(heading_id).expect("id fits u32"))
+            })
             .expect("outline ref resolves in last AX snapshot");
         assert_eq!(node.name, "Slow Post Arrives At Dawn");
     }
@@ -279,4 +286,3 @@ async fn outline_open_slow_notice_lines_and_cua_ref_resolves() {
     );
     let _ = close_browser_session("shared").await;
 }
-

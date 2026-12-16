@@ -98,11 +98,7 @@ impl Tool for BrowserOpenTool {
             {
                 let mut sess = arc.lock().await;
                 if let Some(digest) = sess.cached_digest_for(url).await {
-                    let title = digest
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_owned();
+                    let title = digest["title"].as_str().unwrap_or_default().to_owned();
                     let text = digest["text"].as_str().unwrap_or_default().to_owned();
                     remember_last_browser_session(ctx, "shared");
                     let mut cached_payload = serde_json::json!({
@@ -163,9 +159,7 @@ impl Tool for BrowserOpenTool {
                         digest = build_page_digest(&mut sess).await;
                     }
                     ResultShape::Lean => {
-                        if let Some(report) = &consent {
-                            sess.last_consent_banner = Some(report.clone());
-                        }
+                        sess.last_consent_banner = consent.clone();
                         digest = build_page_digest(&mut sess).await;
                     }
                 }

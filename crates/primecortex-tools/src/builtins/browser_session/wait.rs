@@ -265,7 +265,8 @@ impl Tool for BrowserWaitTool {
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         // Read-only tool (W5 T38): unknown keys are ignored with
         // a warning instead of failing the call.
-        let (arguments, mut warnings) = normalize_browser_args_lenient(&arguments, WAIT_ALLOWED_KEYS);
+        let (arguments, mut warnings) =
+            normalize_browser_args_lenient(&arguments, WAIT_ALLOWED_KEYS);
         let resolved_shape = current_result_shape();
         if let Some(warning) = &resolved_shape.warning {
             warnings.push(warning.clone());

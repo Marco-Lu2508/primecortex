@@ -211,7 +211,10 @@ fn cap_digest_inlines_same_origin_frame_only() {
         text.contains("[frame /inner]\nFrame Note\n[/frame]"),
         "same-origin frame inline with src path: {text:?}"
     );
-    assert!(!text.contains("other.example"), "cross-origin not inline: {text:?}");
+    assert!(
+        !text.contains("other.example"),
+        "cross-origin not inline: {text:?}"
+    );
     assert_eq!(capped["frames"][0]["text"], "Frame Note");
 }
 
@@ -250,7 +253,10 @@ fn shape_parse_and_resolve_precedence() {
         ResolvedResultShape::resolve(Some("  "), Some("outline")).shape,
         ResultShape::Outline
     );
-    assert_eq!(ResolvedResultShape::resolve(None, None).shape, ResultShape::Full);
+    assert_eq!(
+        ResolvedResultShape::resolve(None, None).shape,
+        ResultShape::Full
+    );
     assert_eq!(frame_path_of("https://example.com/inner?x=1"), "/inner");
     assert_eq!(frame_path_of("https://example.com"), "example.com");
     assert_eq!(frame_path_of("/local/path#frag"), "/local/path");

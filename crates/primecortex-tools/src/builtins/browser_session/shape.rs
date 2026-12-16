@@ -33,8 +33,7 @@ pub(crate) const BROWSER_RESULT_SHAPE_CONFIG_KEY: &str = "browser_result_shape";
 pub(crate) const FULL_OPEN_HINT: &str = "The bounded `digest` (text, links, forms, same-origin frames) usually names the next link or field directly — prefer following a digest link / `follow_link`, one `browser.run` call (open/click/fill/submit/wait_for/extract), `browser.wait {change:true}` for delayed content, or `browser.find` for bounded same-origin site search over step-by-step polling and coordinate clicks. Use AX `state` refs with `browser.cua` only as the fallback for canvas or non-DOM UIs.";
 /// One-line hint for the `+hint` modifier, emitted only when the
 /// page text is empty or whitespace (≤ 120 chars).
-pub(crate) const SHORT_EMPTY_HINT: &str =
-    "No visible page text yet; it may still be loading — try browser.wait {change:true} or re-open.";
+pub(crate) const SHORT_EMPTY_HINT: &str = "No visible page text yet; it may still be loading — try browser.wait {change:true} or re-open.";
 /// Max AX nodes rendered into an outline (the `browser.open` AX cap).
 pub(crate) const OUTLINE_MAX_NODES: usize = 150;
 /// Max total chars of an outline string.
@@ -141,9 +140,10 @@ fn config_result_shape() -> Option<String> {
     }
     let raw = std::fs::read_to_string(&path).ok()?;
     let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let nested = parsed
-        .get("browser")
-        .and_then(|b| b.get("result_shape").or_else(|| b.get(BROWSER_RESULT_SHAPE_CONFIG_KEY)));
+    let nested = parsed.get("browser").and_then(|b| {
+        b.get("result_shape")
+            .or_else(|| b.get(BROWSER_RESULT_SHAPE_CONFIG_KEY))
+    });
     parsed
         .get(BROWSER_RESULT_SHAPE_CONFIG_KEY)
         .or(nested)
@@ -163,10 +163,7 @@ pub(crate) fn current_result_shape() -> ResolvedResultShape {
 
 /// Merge the shape parse warning (if any) into a payload's
 /// `warnings` array.
-pub(crate) fn add_shape_warning(
-    payload: &mut serde_json::Value,
-    warning: &Option<String>,
-) {
+pub(crate) fn add_shape_warning(payload: &mut serde_json::Value, warning: &Option<String>) {
     let Some(warning) = warning else { return };
     match payload.get_mut("warnings") {
         Some(serde_json::Value::Array(arr)) => arr.push(serde_json::json!(warning)),
@@ -182,7 +179,7 @@ pub(crate) fn digest_text_is_empty(digest: &serde_json::Value) -> bool {
     digest
         .get("text")
         .and_then(|v| v.as_str())
-        .map_or(true, |t| t.trim().is_empty())
+        .is_none_or(|t| t.trim().is_empty())
 }
 
 /// The path component of a frame `src` (`/inner` for
@@ -228,7 +225,10 @@ pub(crate) fn text_with_inline_frames(text: &str, frames: &[serde_json::Value]) 
         if frame_text.is_empty() {
             continue;
         }
-        let src = frame.get("src").and_then(|v| v.as_str()).unwrap_or_default();
+        let src = frame
+            .get("src")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
         let marker = format!("[frame {}]", frame_path_of(src));
         if out.contains(&marker) {
             continue;
@@ -250,16 +250,15 @@ pub(crate) fn attach_consent_refs_from_snapshot(
     sess: &mut BrowserSession,
     report: &mut ConsentReport,
 ) {
-    let cands: Vec<(String, String)> = sess
-        .last_ax_snapshot
-        .as_ref()
-        .map_or_else(Vec::new, |snap| {
-            snap.nodes
-                .iter()
-                .map(|n| (n.name.clone(), n.id.to_string()))
-                .collect()
-        });
+    let cands: Vec<(String, String)> =
+        sess.last_ax_snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |snap| {
+                snap.nodes
+                    .iter()
+                    .map(|n| (n.name.clone(), n.id.to_string()))
+                    .collect()
+            });
     attach_refs_by_name(report, &cands);
     sess.last_consent_banner = Some(report.clone());
 }
-
