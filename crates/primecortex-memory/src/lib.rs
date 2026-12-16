@@ -17,6 +17,7 @@ pub mod lesson_junk;
 pub mod lesson_ledger;
 pub mod lesson_present;
 pub mod lesson_quality_junk;
+pub mod lesson_slots;
 pub mod lesson_structure;
 pub mod lesson_utility;
 pub mod lesson_utility_ops;

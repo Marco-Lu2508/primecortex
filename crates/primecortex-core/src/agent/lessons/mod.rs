@@ -2,6 +2,7 @@
 
 pub mod discovered;
 pub mod discovered_cmd;
+pub mod discovered_contrast;
 pub mod discovered_detect;
 pub mod discovered_guard;
 pub mod discovered_hops;

@@ -39,7 +39,7 @@ pub fn junk_verdict_reason(text: &str) -> Option<&'static str> {
     // refuse into the ledger rather than store it. Typed slots
     // (`<year from the task>`, `<id from the task>`, `<n ...>`)
     // stay.
-    if crate::lesson_generalise::has_untyped_value_slot(text) {
+    if crate::lesson_slots::has_untyped_value_slot(text) {
         return Some("untyped_value_slot");
     }
     let lower_retry = text.to_ascii_lowercase();
