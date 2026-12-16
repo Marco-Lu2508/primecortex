@@ -360,11 +360,23 @@ pub fn render_jsonl(session: &Session, messages: &[Message]) -> String {
 }
 
 /// Render a session as one JSON document (`{session, messages}`).
+/// `review_events` (W6 T45) lists the persisted independent-review
+/// revision notes (system messages) so exports show which
+/// critic rounds intervened; ok/skipped verdicts that caused no
+/// revision live in trace/outcome surfaces, not the transcript.
 #[must_use]
 pub fn render_transcript_json(session: &Session, messages: &[Message]) -> String {
+    let review_events: Vec<serde_json::Value> = messages
+        .iter()
+        .filter(|m| m.role == primecortex_types::Role::System)
+        .map(|m| m.plain_text())
+        .filter(|text| text.starts_with("[independent review]"))
+        .map(|text| serde_json::json!({"type": "review", "note": text}))
+        .collect();
     serde_json::to_string_pretty(&serde_json::json!({
         "session": session,
         "messages": messages,
+        "review_events": review_events,
     }))
     .unwrap_or_default()
 }

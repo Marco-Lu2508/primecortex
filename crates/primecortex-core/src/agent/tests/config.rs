@@ -28,6 +28,8 @@ fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
             budget_max_session_tokens: None,
             reasoning_effort: "high".to_owned(),
             max_output_tokens: None,
+            review: ReviewMode::Auto,
+            review_rounds: 1,
         }
     }
     let base = compute_config_hash(&inputs());

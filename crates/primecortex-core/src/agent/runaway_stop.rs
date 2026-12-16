@@ -224,6 +224,7 @@ impl Agent {
             budget_exhausted: false,
             persist_error,
             runaway: *runaway,
+            ..Default::default()
         }
     }
 }

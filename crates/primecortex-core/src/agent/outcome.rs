@@ -7,8 +7,11 @@ use super::*;
 /// Shared observer handle.
 pub type SharedTurnObserver = Arc<dyn TurnObserver>;
 
-/// Result of one user turn.
-#[derive(Debug, Clone, PartialEq)]
+/// Result of one user turn. `Default` is the pristine outcome
+/// (empty, no tools, every stop flag clear, no review) so the
+/// turn loop's many early-return literals can spell only the
+/// fields that differ via `..Default::default()`.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TurnOutcome {
     /// Full assistant text produced this turn.
     pub text: String,
@@ -72,6 +75,14 @@ pub struct TurnOutcome {
     /// `degenerate_output` stop flags. Rendered into bench row
     /// notes and `primecortex run --mode json` done events by hosts.
     pub runaway: RunawayTelemetry,
+    /// Fresh-context review outcome for this turn (W6 T45): the
+    /// last critic verdict, its issues, spend and skip reason.
+    /// The pristine [`super::critic::ReviewTrace::default`] means
+    /// the critic never ran (mode `off`, no change, or the turn
+    /// did not finish cleanly). Critic tokens are already folded
+    /// into [`Self::usage`]. Boxed so outcomes stay small inside
+    /// downstream result enums.
+    pub review: Box<super::critic::ReviewTrace>,
 }
 
 impl TurnOutcome {

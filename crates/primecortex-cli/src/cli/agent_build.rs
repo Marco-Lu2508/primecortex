@@ -72,6 +72,10 @@ pub(crate) fn attach_learning(
     data: &Path,
     reviewer: Arc<dyn Provider>,
 ) {
+    // W6 T45: harness.json review keys sit below flag/env/routing
+    // in the pick, so re-applying the full resolution here (with
+    // the data dir known) only fills what those layers left open.
+    review_cfg::apply_review_resolution(cfg, flags, Some(data));
     // Lesson store mode + frozen costly p50 (Opus Runde 3): parsed
     // BEFORE the learning opt-out so an explicit arm still lands in
     // the config (and its hash) when learning is off — with no
@@ -216,6 +220,7 @@ pub(crate) fn learning_from_config(flags: &Flags) -> Option<bool> {
 }
 
 mod output_cap;
+mod review_cfg;
 
 #[cfg(test)]
 pub(crate) use output_cap::{
@@ -506,6 +511,7 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
         route_reasoning_effort(flags, flags_role(flags)).as_deref(),
     );
     cfg.max_output_tokens = output_cap::max_output_tokens_for_flags(flags);
+    review_cfg::apply_review_resolution(&mut cfg, flags, None);
     // A10/D1 (T40-A): documented budget defaults next to the T33
     // output cap (idempotent — `agent_config_for` already filled
     // them; explicit caller caps from anywhere upstream survive).

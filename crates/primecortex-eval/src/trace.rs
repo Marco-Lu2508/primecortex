@@ -43,8 +43,13 @@
 //! `on_model_step_finished` / `on_tool_call_timed`. This crate's
 //! [`TraceRecorder`] implements them and assembles records; core never
 //! depends on this schema.
+//! - `reviews` (additive, W6 T45): fresh-context critic passes of
+//!   the turn (`ok`/`issues`, issues, tokens, truncated, skip
+//!   reason) attached to the turn's last step record; empty on
+//!   pre-T45 records.
 
-use primecortex_core::agent::{ModelStepFacts, ToolCallFacts, TurnObserver};
+use crate::trace_review::ReviewTraceFact;
+use primecortex_core::agent::{ModelStepFacts, ReviewFacts, ToolCallFacts, TurnObserver};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 
@@ -126,6 +131,11 @@ pub struct TurnTraceRecord {
     /// Serving model id (D7); `""` likewise.
     #[serde(default)]
     pub served_model: String,
+    /// Fresh-context review passes of this turn (W6 T45), in
+    /// round order; `#[serde(default)]`: pre-T45 trace files
+    /// parse as empty (no review ran / unknown), never upgraded.
+    #[serde(default)]
+    pub reviews: Vec<ReviewTraceFact>,
 }
 
 impl TurnTraceRecord {
@@ -440,6 +450,7 @@ impl TraceRecorder {
                 },
                 served_provider: pending.served_provider,
                 served_model: pending.served_model,
+                reviews: Vec::new(),
             });
         }
     }
@@ -500,6 +511,14 @@ impl TurnObserver for TraceRecorder {
         // loop only dispatches tools after a step, so this is a
         // defensive no-op, not an expected path.
     }
+
+    fn on_review_finished(&self, facts: &ReviewFacts) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.flush_locked(&mut state);
+        if let Some(last) = state.finished.last_mut() {
+            last.reviews.push(ReviewTraceFact::from_facts(facts));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -529,6 +548,7 @@ mod tests {
             config_hash: "cfg-hash-sample".to_owned(),
             served_provider: "fake-provider".to_owned(),
             served_model: "fake-model".to_owned(),
+            reviews: Vec::new(),
         }
     }
 

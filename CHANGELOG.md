@@ -18,6 +18,26 @@ probation exploration slot. The harness-bench learning runner
 feeds each grade back as a verdict. See
 `docs/LEARNING-SYSTEM.md` §14.
 
+Independent review at completion (W6 T45): before a clean final
+answer is accepted, a workspace-changing turn may run one
+fresh-context critic call (same model, no tools, no history)
+fed only the task, unified diffs of the changed files (≤ ~6k
+tokens, truncation recorded) and the executed commands with
+exit codes and output tails — never the agent's prose. The
+critic answers `{"verdict":"ok"|"issues",...}` with ≤ 3 issues;
+malformed replies count as `ok`. On `issues` the findings are
+injected as one system-style note for one revision round
+(second cycle only with `review_rounds = 2`). Trigger:
+`review=off|auto|on` (default `auto`; also `--review`,
+`PRIMECORTEX_REVIEW`, routing-config and harness.json keys):
+`on` always reviews a changed turn, `auto` skips turns whose
+verification passed after the last edit and single-new-file
+answer turns. Critic tokens fold into turn/session/bench
+usage; the `review` trace event (verdict, issues, tokens,
+truncated, skipped_reason) lands in eval trace records, the
+`run --mode json` stream and session exports. Details:
+`docs/CONFIG.md` §Independent review.
+
 ## 1.0.0-rc.1 — 2026-12-16
 
 First release candidate on the road to 1.0.0. The release train

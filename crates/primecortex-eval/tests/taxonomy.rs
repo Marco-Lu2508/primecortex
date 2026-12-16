@@ -46,6 +46,7 @@ fn rec(
         config_hash: String::new(),
         served_provider: String::new(),
         served_model: String::new(),
+        reviews: Vec::new(),
     }
 }
 

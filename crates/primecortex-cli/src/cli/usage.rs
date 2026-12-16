@@ -109,7 +109,7 @@ pub(crate) fn usage_for_path(command: &str, args: &[String]) -> Option<&'static 
 }
 
 pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
-  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--max-context-tokens N] [--max-output-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]   (help: --help/-h before the prompt prints usage and runs nothing; after the prompt -h is prompt text; use -- -h for a literal \"-h\" prompt)\n\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--max-context-tokens N] [--max-output-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--auto-review] [--review off|auto|on] [--review-rounds N] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]   (help: --help/-h before the prompt prints usage and runs nothing; after the prompt -h is prompt text; use -- -h for a literal \"-h\" prompt)\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\n\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
   team|team-sync status|share \"<title>\" \"<body>\" [--topic T] [--tags a,b]|recall|search \"<q>\"|sync|config [--author A] [--hub URL] [--peers U1,U2] [--token T]\n\

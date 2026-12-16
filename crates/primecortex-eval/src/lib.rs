@@ -25,6 +25,7 @@ pub mod suite;
 pub mod taskbank;
 pub mod taxonomy;
 pub mod trace;
+pub mod trace_review;
 
 pub use bench::{
     AgentDisclosure, ArtifactBenchOpts, ArtifactBenchReport, ArtifactRun, BenchReport,

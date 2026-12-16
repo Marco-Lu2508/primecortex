@@ -69,6 +69,19 @@ impl TurnObserver for JsonRunObserver {
             "is_error": is_error,
         }));
     }
+
+    fn on_review_finished(&self, facts: &primecortex_core::ReviewFacts) {
+        print_json_line(&serde_json::json!({
+            "type": "review",
+            "verdict": facts.verdict,
+            "issues": facts.issues.iter().map(|i| serde_json::json!({
+                "file": i.file, "problem": i.problem, "evidence": i.evidence,
+            })).collect::<Vec<_>>(),
+            "tokens": facts.tokens,
+            "truncated": facts.truncated,
+            "skipped_reason": facts.skipped_reason,
+        }));
+    }
 }
 
 /// The final `done` object for one finished turn. Usage fields
@@ -90,6 +103,9 @@ pub(crate) fn json_done_value(out: &TurnOutcome, session_id: &str) -> serde_json
         "finish_length": out.runaway.finish_length,
         "degenerate_aborts": out.runaway.degenerate_aborts,
         "truncation_recoveries": out.runaway.truncation_recoveries,
+        // W6 T45: the fresh-context review outcome (verdict, issues,
+        // critic tokens, truncation, skip reason) for this turn.
+        "review": out.review.to_json(),
         "usage": {
             "input_tokens": reported.then_some(out.usage.prompt_tokens),
             "output_tokens": reported.then_some(out.usage.completion_tokens),
@@ -197,6 +213,7 @@ mod tests {
             budget_exhausted: false,
             persist_error: false,
             runaway: primecortex_core::RunawayTelemetry::default(),
+            ..Default::default()
         }
     }
 
