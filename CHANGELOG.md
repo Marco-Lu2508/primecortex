@@ -25,6 +25,24 @@ opens bench-layout stores (`memory.db`) when no CLI-layout
 store exists, and `learning report` counts injection totals
 from the lessons-table counters. Details: `docs/LEARNING-SYSTEM.md` §12.
 
+Lesson transfer and hygiene (W5 T37): agent-reported lessons
+that name an existing workspace executable or file now store
+under a subject scope (`subj:<rel>` plus the writer fingerprint
+as a secondary key) and serve in later workspaces where that
+subject exists — exact-fingerprint matches still rank first,
+and attribution demotion covers subject-served lessons. Path
+lessons list only complete, well-formed commands from
+successful shell runs: compound commands split into segments
+shaped on their own (no `;`/`---` fragments, no lone flags, no
+flags merged across a pipeline), and files the agent itself
+created or overwrote in the turn never count as navigation.
+Patterns (a) and (c) never produce lessons about
+bookkeeping tools (`memory.*`, `skill.*`, `todo.*`, reflection
+tools — one catalogue in `primecortex-memory`); the shared
+validator refuses meta-tool, garbled-command and output-only
+path texts, and `memory lessons --prune-invalid` removes them
+from older stores. Details: `docs/LEARNING-SYSTEM.md` §13.
+
 Browser default-session consistency (W5 T36): every `browser.*`
 tool now shares one default-session resolver (explicit `session`,
 else the turn's last-used browser session, else the agent session
