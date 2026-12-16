@@ -115,8 +115,10 @@ fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, String)>, depth:
         serde_json::Value::Object(map) => {
             for (key, item_value) in map {
                 match key.as_str() {
-                    "links" if let Some(items) = item_value.as_array() => {
-                        for item in items {
+                    // Plain arms + inner `if let`: `if let` match guards need a newer
+                    // compiler than the MSRV (1.89).
+                    "links" => {
+                        for item in item_value.as_array().into_iter().flatten() {
                             let text = ["text", "label", "name"]
                                 .iter()
                                 .find_map(|k| item.get(*k).and_then(|v| v.as_str()))
@@ -128,8 +130,8 @@ fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, String)>, depth:
                             push_link(out, text, href);
                         }
                     }
-                    "refs" if let Some(items) = item_value.as_array() => {
-                        for item in items {
+                    "refs" => {
+                        for item in item_value.as_array().into_iter().flatten() {
                             if item.get("role").and_then(|v| v.as_str()) == Some("link") {
                                 let text = ["name", "text", "label"]
                                     .iter()
@@ -139,8 +141,10 @@ fn walk_links(value: &serde_json::Value, out: &mut Vec<(String, String)>, depth:
                             }
                         }
                     }
-                    "text" if let Some(s) = item_value.as_str() => {
-                        parse_structured_text(s, out);
+                    "text" => {
+                        if let Some(s) = item_value.as_str() {
+                            parse_structured_text(s, out);
+                        }
                     }
                     _ => {}
                 }
