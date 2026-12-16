@@ -72,6 +72,41 @@ pub struct TurnOutcome {
     /// `degenerate_output` stop flags. Rendered into bench row
     /// notes and `primecortex run --mode json` done events by hosts.
     pub runaway: RunawayTelemetry,
+    /// Fresh-context review outcome for this turn (W6 T45): the
+    /// last critic verdict, its issues, spend and skip reason.
+    /// The pristine [`super::critic::ReviewTrace::default`] means
+    /// the critic never ran (mode `off`, no change, or the turn
+    /// did not finish cleanly). Critic tokens are already folded
+    /// into [`Self::usage`].
+    pub review: super::critic::ReviewTrace,
+}
+
+impl Default for TurnOutcome {
+    /// Pristine outcome (empty text, no tools, every stop flag
+    /// clear, no review). Exists so the many early-return
+    /// literals in the turn loop can spell only the fields that
+    /// differ via `..Default::default()`; hosts never observe a
+    /// default outcome from a real turn.
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            tools_run: Vec::new(),
+            steps: 0,
+            finished_cleanly: false,
+            usage: Usage::default(),
+            cancelled: false,
+            self_refine_rounds: 0,
+            quiet_stop: false,
+            loop_guard_stopped: false,
+            stall_aborted: false,
+            stall_would_nudge: false,
+            stall_would_abort: false,
+            budget_exhausted: false,
+            persist_error: false,
+            runaway: RunawayTelemetry::default(),
+            review: super::critic::ReviewTrace::default(),
+        }
+    }
 }
 
 impl TurnOutcome {

@@ -154,6 +154,7 @@ impl Agent {
         let mut consecutive_tool_searches: usize = 0;
         let turn_initial_tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
         let mut rstate = RunawayStepState::default();
+        let mut snapshot = critic_facts::TurnSnapshot::new(&ctx.cwd); // W6 T45 baseline
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -174,7 +175,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: false,
                     persist_error,
-                    runaway: rstate.runaway,
+                    runaway: rstate.runaway, ..Default::default()
                 });
             }
             // Live mid-turn user steering: drain any messages queued while
@@ -424,7 +425,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            runaway: rstate.runaway,
+                            runaway: rstate.runaway, ..Default::default()
                         });
                     }
                 };
@@ -776,7 +777,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: false,
                     persist_error,
-                    runaway: rstate.runaway,
+                    runaway: rstate.runaway, ..Default::default()
                 });
             }
 
@@ -847,7 +848,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: true,
                     persist_error,
-                    runaway: rstate.runaway,
+                    runaway: rstate.runaway, ..Default::default()
                 });
             }
 
@@ -984,6 +985,13 @@ impl Agent {
                     }
                 }
                 let steps = step + 1;
+                let mut review_trace = critic::ReviewTrace::default();
+                if model_stopped_cleanly && !cancel.is_cancelled() {
+                    match critic_run::review_at_acceptance(self, history, ctx, &cancel, &turn_user_text, &snapshot, &mut usage, &mut folded_usage, &mut refine_budget_hit).await {
+                        Some(trace) => review_trace = trace,
+                        None => continue,
+                    }
+                }
                 // Quiet-stop gate (Finish-Gate light): evaluated on
                 // the EFFECTIVE text (a refined answer rescues the
                 // turn; an empty refined text stays quiet) and the
@@ -1057,7 +1065,8 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: refine_budget_hit,
                     persist_error,
-                    runaway: rstate.runaway,
+                    review: review_trace,
+                    runaway: rstate.runaway, ..Default::default()
                 });
             }
 
@@ -1555,7 +1564,7 @@ impl Agent {
                         stall_would_abort,
                         budget_exhausted: false,
                         persist_error,
-                        runaway: rstate.runaway,
+                        runaway: rstate.runaway, ..Default::default()
                     });
                 }
                 match &prepared[idx] {
@@ -1758,7 +1767,7 @@ impl Agent {
                                 stall_would_abort,
                                 budget_exhausted: false,
                                 persist_error,
-                                runaway: rstate.runaway,
+                                runaway: rstate.runaway, ..Default::default()
                             });
                         }
                         for (item, (output, executed, tool_latency)) in run.iter().zip(outputs) {
@@ -1820,6 +1829,11 @@ impl Agent {
                         let call_idx = *call_idx;
                         let paths_len = *paths_len;
                         let call = &calls[call_idx];
+                        if *mutates { // W6 T45 review baseline
+                            for p in crate::checkpoint::affected_paths(&call.name, &call.arguments) {
+                                snapshot.note_path(&p);
+                            }
+                        }
                         // `executed` = the registry/page dispatch function was
                         // actually entered (ledger-blocked, denied, blocked,
                         // unapproved and nudged calls are NOT executed and
@@ -1905,7 +1919,7 @@ impl Agent {
                                             stall_would_abort,
                                             budget_exhausted: false,
                                             persist_error,
-                                            runaway: rstate.runaway,
+                                            runaway: rstate.runaway, ..Default::default()
                                         });
                                     }
                                     if approved {
@@ -2007,7 +2021,7 @@ impl Agent {
                                 stall_would_abort,
                                 budget_exhausted: false,
                                 persist_error,
-                                runaway: rstate.runaway,
+                                runaway: rstate.runaway, ..Default::default()
                             });
                         }
                         self.finish_tool_result(
@@ -2120,7 +2134,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            runaway: rstate.runaway,
+                            runaway: rstate.runaway, ..Default::default()
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -2159,7 +2173,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            runaway: rstate.runaway,
+                            runaway: rstate.runaway, ..Default::default()
                         });
                     }
                 }
@@ -2264,7 +2278,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            runaway: rstate.runaway,
+                            runaway: rstate.runaway, ..Default::default()
                         });
                     }
                 }
@@ -2316,7 +2330,7 @@ impl Agent {
             stall_would_abort,
             budget_exhausted: false,
             persist_error,
-            runaway: rstate.runaway,
+            runaway: rstate.runaway, ..Default::default()
         })
     }
 }

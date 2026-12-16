@@ -216,6 +216,11 @@ mod after_turn;
 mod approval;
 mod config;
 mod core;
+pub mod critic;
+pub use critic::ReviewMode;
+mod critic_facts;
+mod critic_request;
+mod critic_run;
 mod dynamic_context;
 pub mod gate;
 mod guards;
@@ -269,8 +274,8 @@ pub use lessons::signatures::{build_lesson_signature_map, lesson_mistake_signatu
 use lessons::subtraj::*;
 use observer::SELF_REFINE_STOP_MARKER;
 pub use observer::{
-    Approver, AsyncApprover, MAX_SELF_REFINE_ROUNDS, ModelStepFacts, SharedAsyncApprover,
-    ToolCallFacts, TurnObserver, self_refine_continues,
+    Approver, AsyncApprover, MAX_SELF_REFINE_ROUNDS, ModelStepFacts, ReviewFacts,
+    SharedAsyncApprover, ToolCallFacts, TurnObserver, self_refine_continues,
 };
 use outcome::*;
 pub use outcome::{SharedTurnObserver, TurnOutcome};

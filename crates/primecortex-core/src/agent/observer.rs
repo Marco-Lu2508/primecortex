@@ -128,6 +128,22 @@ pub struct ToolCallFacts {
     pub target_path: String,
 }
 
+/// Facts about one finished independent-review pass (W6 T45):
+/// the critic verdict and its accounting, delivered via
+/// [`TurnObserver::on_review_finished`]. Fires once per critic
+/// round that ran; skipped reviews ride `TurnOutcome::review`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewFacts {
+    /// `ok` or `issues` (malformed replies count as `ok`).
+    pub verdict: String,
+    /// Number of issues found (0..=3).
+    pub issues: usize,
+    /// Provider-reported critic tokens (prompt + completion).
+    pub tokens: u64,
+    /// Whether the diff section was truncated to the budget.
+    pub truncated: bool,
+}
+
 /// Live events of one turn, for transports that stream to a host.
 ///
 /// Synchronous callbacks (called with the turn in flight); keep them
@@ -183,6 +199,11 @@ pub trait TurnObserver: Send + Sync {
     /// no-op. Fires for every dispatch through the central observed
     /// dispatch path, including paging tools and cancellations.
     fn on_tool_call_timed(&self, _facts: &ToolCallFacts) {}
+    /// One fresh-context review pass finished (W6 T45): the
+    /// critic verdict (`ok`/`issues`), issue count and token
+    /// spend. Default no-op; trace recorders append the `review`
+    /// trace event from it. Fires once per critic round that ran.
+    fn on_review_finished(&self, _facts: &ReviewFacts) {}
 }
 
 /// Hard cap on Self-Refine rounds per turn (`--self-refine N` is

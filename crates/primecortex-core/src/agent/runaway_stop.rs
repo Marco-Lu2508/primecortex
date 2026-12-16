@@ -223,7 +223,7 @@ impl Agent {
             stall_would_abort,
             budget_exhausted: false,
             persist_error,
-            runaway: *runaway,
+            runaway: *runaway, ..Default::default()
         }
     }
 }
