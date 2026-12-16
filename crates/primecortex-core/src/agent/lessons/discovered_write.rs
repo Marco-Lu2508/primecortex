@@ -60,28 +60,34 @@ pub(crate) fn template_lesson(facts: &DiscoveredFacts) -> String {
             },
         ),
         DiscoveredKind::Exploration => {
-            // T35 item 1 shapes (see `discovered_path`): browser
-            // `chain @ pattern`, workspace `file|cmd:shape`
-            // segments. Anything else is a legacy/manual fact and
-            // renders the old text (the write-path validator
-            // refuses tool chains, so it never stores).
+            // T35 shapes (see `discovered_path`); anything else
+            // renders legacy text (never stores).
             if let Some((chain, pattern)) = facts.shape.split_once(" @ ") {
                 format!(
                     "When exploring this site takes many steps, follow {chain} \
                      (path `{pattern}`) directly instead of browsing broadly first."
                 )
             } else if facts.shape.contains('|') || facts.shape.starts_with("cmd:") {
+                // T37: drop garbled items; none left = empty.
                 let items: Vec<String> = facts
                     .shape
                     .split('|')
                     .filter(|s| !s.is_empty())
-                    .map(|s| format!("`{}`", s.trim_start_matches("cmd:")))
+                    .filter_map(|s| {
+                        let item = s.trim_start_matches("cmd:");
+                        (!primecortex_memory::lesson_hygiene::path_item_is_garbled(item))
+                            .then(|| format!("`{}`", item))
+                    })
                     .collect();
-                format!(
-                    "When exploring this workspace takes many steps, go directly to {} \
-                     instead of browsing broadly first.",
-                    items.join(", ")
-                )
+                let joined = items.join(", ");
+                if joined.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "When exploring this workspace takes many steps, go directly to {joined} \
+                         instead of browsing broadly first."
+                    )
+                }
             } else {
                 format!(
                     "When exploring this workspace takes many steps, follow the short \

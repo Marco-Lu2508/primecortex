@@ -194,6 +194,11 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
         if !fail.failed || is_verify_call(fail.name, fail.arguments) {
             continue;
         }
+        // T37 item 3: a bookkeeping-tool retry (memory/skill/
+        // todo/reflection) teaches no workspace procedure.
+        if primecortex_memory::lesson_hygiene::is_meta_tool_name(fail.name) {
+            continue;
+        }
         for ok in rows.iter().skip(i + 1) {
             if ok.succeeded
                 && ok.name.eq_ignore_ascii_case(fail.name)
@@ -249,6 +254,8 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
             .any(|m| m.role == Role::Assistant && !m.plain_text().trim().is_empty());
         if answered
             && let Some((shape, tool)) = super::discovered_path::exploration_shape(history, cwd)
+            // T37 item 3: never a meta-tool subject either.
+            && !primecortex_memory::lesson_hygiene::is_meta_tool_name(&tool)
         {
             out.push(DiscoveredFacts {
                 kind: DiscoveredKind::Exploration,

@@ -53,16 +53,19 @@ impl TurnStructure {
 
     /// Turn-start structure probes in serving order: the exact
     /// workspace fingerprint first (precision tier), then a
-    /// subject probe per executable subject present in `cwd`
-    /// (cap 32). Web lessons are not probed here — they serve
-    /// at observation time (see `lessons::web_inject`).
+    /// subject probe per subject present in `cwd` (executable
+    /// subjects first, then top-level files; cap 32 — T37 item
+    /// 1: a subject lesson about a non-executable entry file
+    /// serves wherever that file exists). Web lessons are not
+    /// probed here — they serve at observation time (see
+    /// `lessons::web_inject`).
     #[must_use]
     pub fn probes(&self, cwd: &str) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         if !self.workspace_scope.is_empty() {
             out.push(self.workspace_scope.clone());
         }
-        for subject in primecortex_memory::workspace_subjects(std::path::Path::new(cwd))
+        for subject in primecortex_memory::workspace_probe_subjects(std::path::Path::new(cwd))
             .into_iter()
             .take(32)
         {
@@ -89,6 +92,9 @@ fn first_http_url(text: &str) -> Option<String> {
 #[cfg(test)]
 pub(crate) use super::discovered_write::template_lesson;
 pub(crate) use super::discovered_write::write_discovered_lessons;
+#[cfg(test)]
+#[path = "discovered_hygiene_tests.rs"]
+mod hygiene_tests;
 #[cfg(test)]
 #[path = "discovered_quality_tests.rs"]
 mod quality_tests;
