@@ -68,37 +68,82 @@ pub(crate) fn usage_for_command(command: &str) -> Option<&'static str> {
     None
 }
 
+/// Extract the usage line for a full command path (`command` plus
+/// its leading subcommand words in `args`).
+///
+/// Longest-prefix match against [`USAGE`] lines: `bench harness`
+/// and `bench harness report` have their own lines, and a first
+/// `--flag` in `args` may refine the match further (`eval bench
+/// --skill` picks the A/B-producer line). Paths without a
+/// dedicated nested line (`sessions list`, `goal show`, …) fall
+/// back to [`usage_for_command`] for the top-level command.
+#[must_use]
+pub(crate) fn usage_for_path(command: &str, args: &[String]) -> Option<&'static str> {
+    fn line_with_prefix(prefix: &str) -> Option<&'static str> {
+        USAGE.lines().map(str::trim).find(|line| {
+            line.starts_with(prefix)
+                && line[prefix.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == ' ' || c == '|')
+        })
+    }
+    let mut words: Vec<&str> = vec![command];
+    words.extend(
+        args.iter()
+            .take_while(|a| !a.starts_with('-'))
+            .map(String::as_str),
+    );
+    if let Some(flag) = args.iter().find(|a| a.starts_with("--")) {
+        let extended = format!("{} {flag}", words.join(" "));
+        if let Some(line) = line_with_prefix(&extended) {
+            return Some(line);
+        }
+    }
+    for len in (2..=words.len()).rev() {
+        if let Some(line) = line_with_prefix(&words[..len].join(" ")) {
+            return Some(line);
+        }
+    }
+    usage_for_command(command)
+}
+
 pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
-  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--max-context-tokens N] [--max-output-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]\n\
+  run \"<prompt>\" [--cwd DIR] [--model M] [--reasoning E] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--max-context-tokens N] [--max-output-tokens N] [--keep-recent N] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--fake] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD]   (help: --help/-h before the prompt prints usage and runs nothing; after the prompt -h is prompt text; use -- -h for a literal \"-h\" prompt)\n\
   repl|chat [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--profile rich|smart|minimal|bash-only|plan] [--max-context-tokens N] [--data-dir DIR]   (alias: sessions resume <id>)\n\
   tui [<session-id>] [--cwd DIR] [--model M] [--role R] [--config FILE] [--max-context-tokens N] [--data-dir DIR] [--approve-all|--deny-gated] [--fake]   (needs a TTY)\n\
-  team|team-sync status|share \"<title>\" \"<body>\" [--topic T] [--tags a,b]|recall \"<q>\"|sync|config [--author A] [--hub URL] [--peers U1,U2] [--token T]\n\
+  team|team-sync status|share \"<title>\" \"<body>\" [--topic T] [--tags a,b]|recall|search \"<q>\"|sync|config [--author A] [--hub URL] [--peers U1,U2] [--token T]\n\
   inbox list|push \"<title>\" \"<body>\" [--priority info|warn|urgent]|read-all\n\
   connectors list|search \"<q>\"|test <plugin_id>\n\
   version|--version|-V\n\
   sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|purge <id> --with-ledger|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]\n\
   models [--provider …] [--model M]\n\
-  providers list|connect <id> [--base-url URL] [--model M]|use <id> [--model M]|remove <id>   (alias: `connect <id>`)\n\
+  providers list|catalog|connect <id> [--base-url URL] [--model M]|connect-custom <slug> <base_url> [api_key] [--model M]|use <id> [--model M]|remove <id>   (alias: `connect <id>`)\n\
   doctor [--online] [--data-dir DIR] [--learning]\n\
-  voice status   (STT/TTS configuration probe; no model calls)\n\
+  voice status|speak \"<text>\" [--out PATH]   (STT/TTS configuration probe; no model calls)\n\
   setup|onboard [--data-dir DIR]                 (guided 4-step setup wizard: provider, GitHub, MCP presets, theme)\n\
   github status|connect [PAT]|disconnect         (connect GitHub token + Official Remote GitHub MCP)\n\
-  mcp list|catalog|install|add|remove|tools|serve (manage MCP servers in <data-dir>/mcp.toml or expose built-ins over stdio)\n\
-  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
+  mcp list|catalog|install|add|remove|tools|serve|resources <server> [uri] (manage MCP servers in <data-dir>/mcp.toml or expose built-ins over stdio)\n\
+  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|list|link <from-id> <relation> <to-id>|unlink <from-id> <relation> <to-id>|edges <id>|embed|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   learning report [--data-dir DIR] [--json]   (holdout arms + report/decision + injection stats from the stores; read-only)\n\
   playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\
-  skills list|select \"<prompt>\"|promote <name> --run <eval-run-id> [--force] (verified only from a LIVE run bound to this skill's current SKILL.md bytes with arm B >=0.7 and > arm A; or --score E --force-unverified as the only bypass, writes unverified: true; manual scores never promote verified)|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate and never overwrites an active skill; promote is eval-gated + audit-gated; audit = heuristic prose-malware scan of front-matter + body, exit 1 on high finding)\n\
+  skills list|catalog|create <name> \"<desc>\"|install <name|path>|remove <name>|select \"<prompt>\"|promote <name> --run <eval-run-id> [--force] (verified only from a LIVE run bound to this skill's current SKILL.md bytes with arm B >=0.7 and > arm A; or --score E --force-unverified as the only bypass, writes unverified: true; manual scores never promote verified)|show <name>|extract <name> [--text TEXT|--file PATH]|audit [<name>|all] [--context] (extract writes one inactive candidate and never overwrites an active skill; promote is eval-gated + audit-gated; audit = heuristic prose-malware scan of front-matter + body, exit 1 on high finding)\n\
   teams list|add \"<name>\" \"<desc>\" \"<role1:prompt1,role2:prompt2>\"|run \"<name>\" \"<goal>\" [--data-dir DIR] [--fake]\n\
   routines list|add-webhook \"<id>\" \"<secret-env>\" \"<prompt>\"|add-digest \"<id>\" \"<topic>\" \"<prompt>\" [--data-dir DIR]\n\
   plugins list|catalog|install <name|path>|enable <name>|disable <name>|remove <name>|init \"<name>\" \"<desc>\" [--data-dir DIR]\n\
   audit [--days=90] [--limit=50] [--otel=SESSION_ID] [--data-dir DIR]   (90-day action recording + OTLP JSON export)\n\
   trust [PATH] [--list] [--data-dir DIR]   (trust a workspace: its .primecortex/hooks.toml may load; untrusted workspaces load hooks never and rules tighten-only)\n\
   untrust [PATH] [--data-dir DIR]   (remove a workspace from the trust store)\n\
+  auth hash|hash-password [PASSWORD]   (print a PBKDF2-HMAC-SHA256 hash for PRIMECORTEX_ADMIN_PASSWORD_HASH)\n\
+  handoff send -m \"<text>\" [--session ID]|list|get <id>|daemon [--data-dir DIR]\n\
+  oauth list|status|start|login <provider> [--code CODE]|logout <provider> [--data-dir DIR]   (providers: openai-codex|anthropic|google|kiro)\n\
+  vault status|search \"<query>\"|log|sync [--data-dir DIR]   (vault dir: $PRIMECORTEX_VAULT_DIR or <data-dir>/vault)\n\
+  a2a card [base-url]|discover <base-url>\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\
     wave <label=goal> [<label=goal> …] [--fake] [--cwd DIR] [--data-dir DIR]   (parallel subagents; bus transcript printed)\n\
   batch <prompts-file> [--output FILE|-] [--max-concurrent N] [--fake] [--cwd DIR] [--data-dir DIR]   (one prompt per line → JSONL)\n\
-  daemon start|status|stop|attach [--data-dir DIR] [--interval SECONDS] [--daemon-heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
+  daemon start|status|stop|attach|run [--data-dir DIR] [--interval SECONDS] [--daemon-heartbeat \"id|prompt|seconds\"]   (detached keep-alive; no systemd)\n\
   harness list|show <kind> [key]|rollback <audit-id>|audit [--data-dir DIR]   (continual harness CRUD over the unified stores — skills live in <data>/skills; base prompt immutable)\n\
   refine [--focus TEXT] [--apply] [--no-gate] [--fake] [--cwd DIR] [--data-dir DIR]   (two-phase harness refinement: plan over a harness snapshot, plan-only by default; --apply runs the real eval gate and applies; PRIMECORTEX_REFINE_GATE=0 disables the gate)\n\
   schedule list|next|add \"<label>\" \"<cron>\" \"<zone>\" \"<prompt>\"|run [--interval SECONDS] [--max-concurrent N] [--catch-up skip|once|catch-up] [--heartbeat SECONDS] [--approve-all|--deny-gated] [--data-dir DIR] [--fake]\n\
@@ -123,7 +168,7 @@ Env: PRIMECORTEX_BASE_URL, PRIMECORTEX_API_KEY, PRIMECORTEX_MODEL, PRIMECORTEX_P
 
 #[cfg(test)]
 mod usage_tests {
-    use super::usage_for_command;
+    use super::{usage_for_command, usage_for_path};
 
     #[test]
     fn usage_lookup_finds_subcommand_lines() {
@@ -143,5 +188,42 @@ mod usage_tests {
         assert!(usage_for_command("serve").expect("serve").contains("--acp"));
         assert!(usage_for_command("acp").expect("acp").contains("--acp"));
         assert!(usage_for_command("bogus-command").is_none());
+    }
+
+    #[test]
+    fn usage_lookup_by_path_finds_nested_lines() {
+        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let bench_harness =
+            usage_for_path("bench", &owned(&["harness", "--help"])).expect("bench harness");
+        assert!(
+            bench_harness.starts_with("bench harness [--bank"),
+            "{bench_harness}"
+        );
+        let report = usage_for_path("bench", &owned(&["harness", "report", "-h"]))
+            .expect("bench harness report");
+        assert!(report.starts_with("bench harness report"), "{report}");
+        let serve_fixtures =
+            usage_for_path("bench", &owned(&["serve-fixtures", "--help"])).expect("fixtures");
+        assert!(
+            serve_fixtures.starts_with("bench serve-fixtures"),
+            "{serve_fixtures}"
+        );
+        let skill = usage_for_path("eval", &owned(&["bench", "--skill", "--help"]))
+            .expect("eval bench --skill");
+        assert!(skill.starts_with("eval bench --skill"), "{skill}");
+        let sessions =
+            usage_for_path("sessions", &owned(&["list", "--help"])).expect("sessions list");
+        assert!(sessions.starts_with("sessions list"), "{sessions}");
+        // Commands that had no dedicated line before T43.
+        for (cmd, needle) in [
+            ("auth", "auth hash"),
+            ("handoff", "handoff send"),
+            ("oauth", "oauth list"),
+            ("vault", "vault status"),
+            ("a2a", "a2a card"),
+        ] {
+            let line = usage_for_path(cmd, &owned(&["--help"])).expect(cmd);
+            assert!(line.starts_with(needle), "{cmd}: {line}");
+        }
     }
 }
