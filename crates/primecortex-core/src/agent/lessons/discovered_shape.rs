@@ -144,30 +144,6 @@ pub(super) fn command_shape(command: &str) -> String {
     parts.join(" ")
 }
 
-/// Changed shape between a failed and a succeeded command: the
-/// succeeding program, its subcommand when it changed, and the
-/// flags it added or changed (normalized; enumerated alphabetic
-/// values kept). This is the reusable procedure of pattern (a).
-pub(super) fn changed_command_shape(fail_command: &str, ok_command: &str) -> String {
-    let mut parts: Vec<String> = vec![program_token(ok_command)];
-    if subcommand_word(ok_command) != subcommand_word(fail_command)
-        && let Some(sub) = subcommand_word(ok_command)
-    {
-        parts.push(sub);
-    }
-    let fail_flags = command_flags(fail_command);
-    for flag in command_flags(ok_command) {
-        if parts.len() >= 6 {
-            break;
-        }
-        if !fail_flags.contains(&flag) && !parts.contains(&flag) {
-            parts.push(flag);
-        }
-    }
-    parts.retain(|p| !p.is_empty());
-    parts.join(" ")
-}
-
 /// Subject relative path for a program token (T32 review item 2):
 /// a token with a slash names a workspace-relative script path
 /// (`./tool` → `tool`, `ci/test.sh` → `ci/test.sh`; absolute

@@ -66,6 +66,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "text",
     "file",
     "daemon-heartbeat",
+    "scope",
 ];
 
 /// Boolean flag names for the strict pre-scan.

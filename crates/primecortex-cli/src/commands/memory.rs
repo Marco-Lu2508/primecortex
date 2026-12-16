@@ -110,55 +110,10 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "lessons" => {
-            // Explicit retention consumer (T9/E5): `memory lessons
-            // --force` runs the lesson retention rules (negative
-            // attribution after >=10 injections, or 90d unused) and
-            // reports how many lessons were deleted. Plain listing
-            // stays read-only.
-            if flags.force {
-                match store.prune_lessons() {
-                    Ok(removed) => println!("pruned {removed} lesson(s)"),
-                    Err(e) => println!("prune failed: {e}"),
-                }
-            }
-            // ExpeL insights first (kind=insight, with importance count),
-            // then lesson-kind entries. Both are "lessons" for the user;
-            // the insight count is the ExpeL importance signal.
-            let insights_q = primecortex_memory::RecallQuery::at("", now);
-            let insights = store
-                .recall_scored(&insights_q, flags.limit.unwrap_or(20).min(100))
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .into_iter()
-                .filter(|h| h.entry.kind == MemoryKind::Insight)
-                .collect::<Vec<_>>();
-            if !insights.is_empty() {
-                println!("insights (expeL):");
-                for hit in &insights {
-                    println!(
-                        "{} [count={}] {}",
-                        hit.entry.id,
-                        hit.entry.insight_count.unwrap_or(0),
-                        hit.entry.text
-                    );
-                }
-            }
-            // All lesson-kind entries, newest first (empty query = recent).
-            let q = primecortex_memory::RecallQuery::at("", now);
-            let scored = store
-                .recall_scored(&q, flags.limit.unwrap_or(20).min(100))
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let lessons: Vec<_> = scored
-                .iter()
-                .filter(|h| h.entry.kind == MemoryKind::Lesson)
-                .collect();
-            if lessons.is_empty() {
-                println!("no lessons stored yet");
-                return Ok(());
-            }
-            for hit in lessons {
-                println!("{}: {}", hit.entry.id, hit.entry.text);
-            }
-            Ok(())
+            // T35 item 6: list the lessons TABLE (all scopes)
+            // with insights/lesson-kind entries in their own
+            // sections; `--scope/--json/--limit`, `--force` prunes.
+            super::memory_lessons::run_lessons(&store, &flags)
         }
         "list" => {
             let q = primecortex_memory::RecallQuery::at("", now);
@@ -371,7 +326,7 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown memory subcommand: {other}\nusage: primecortex memory recall \"<query>\" [--limit N] [--vector]|add [--kind …] \"<text>\"|lessons|list|embed|link <from> <relation> <to>|unlink <from> <relation> <to>|edges <id>"
+                "unknown memory subcommand: {other}\nusage: primecortex memory recall \"<query>\" [--limit N] [--vector]|add [--kind …] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force]|list|embed|link <from> <relation> <to>|unlink <from> <relation> <to>|edges <id>"
             );
             std::process::exit(2);
         }

@@ -77,6 +77,7 @@ pub mod harness;
 pub mod learning;
 pub mod mcp;
 pub mod memory;
+pub mod memory_lessons;
 pub mod plugins;
 pub mod providers;
 pub mod refine;

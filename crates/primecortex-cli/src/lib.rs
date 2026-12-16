@@ -199,6 +199,23 @@ pub fn media_policy_from_value(value: Option<&str>) -> (MediaPolicy, Option<Stri
     }
 }
 
+/// Resolve a store path inside `data_dir`: the CLI-layout name
+/// wins when present; otherwise the bench-layout name
+/// (`memory.db`/`sessions.db`) is used when it exists, so
+/// inspection reads the stores a bench run wrote instead of
+/// creating an empty CLI-layout store beside them (T35 item 6).
+fn existing_store_path(data_dir: &Path, preferred: &str, bench_layout: &str) -> PathBuf {
+    let exists = |name: &str| {
+        let plain = data_dir.join(name);
+        plain.exists() || PathBuf::from(format!("{}.cdb", plain.display())).exists()
+    };
+    if exists(preferred) || !exists(bench_layout) {
+        data_dir.join(preferred)
+    } else {
+        data_dir.join(bench_layout)
+    }
+}
+
 /// Open (creating the parent dir first) the session store inside `data_dir`.
 ///
 /// File-backed stores strip transcript media at rest by default
@@ -212,16 +229,24 @@ pub fn open_session_store(data_dir: &Path) -> anyhow::Result<Arc<SessionStore>> 
     if let Some(warning) = warning {
         eprintln!("warning: {warning}");
     }
-    SessionStore::open(data_dir.join(SESSION_DB_NAME))
-        .map(|store| Arc::new(store.with_media_policy(policy)))
-        .map_err(|e| anyhow::anyhow!("open session store: {e}"))
+    SessionStore::open(existing_store_path(
+        data_dir,
+        SESSION_DB_NAME,
+        "sessions.db",
+    ))
+    .map(|store| Arc::new(store.with_media_policy(policy)))
+    .map_err(|e| anyhow::anyhow!("open session store: {e}"))
 }
 
 /// Open (creating the parent dir first) the memory store inside `data_dir`.
 pub fn open_memory_store(data_dir: &Path) -> anyhow::Result<primecortex_memory::MemoryStore> {
     ensure_dir(data_dir)?;
-    primecortex_memory::MemoryStore::open(data_dir.join(MEMORY_DB_NAME))
-        .map_err(|e| anyhow::anyhow!("open memory store: {e}"))
+    primecortex_memory::MemoryStore::open(existing_store_path(
+        data_dir,
+        MEMORY_DB_NAME,
+        "memory.db",
+    ))
+    .map_err(|e| anyhow::anyhow!("open memory store: {e}"))
 }
 
 /// The skills directory inside `data_dir`.

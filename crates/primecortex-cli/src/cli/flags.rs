@@ -177,6 +177,8 @@ pub(crate) struct Flags {
     /// Conservative auto-review approver opt-in (`--auto-review`
     /// or `PRIMECORTEX_AUTO_REVIEW=1` at agent build time).
     pub(crate) auto_review: bool,
+    /// Lesson scope filter (`memory lessons --scope GLOB`).
+    pub(crate) scope: Option<String>,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -346,6 +348,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
             "--session" => {
                 i += 1;
                 flags.session = args.get(i).cloned();
+            }
+            "--scope" => {
+                i += 1;
+                flags.scope = args.get(i).cloned();
             }
             "--latest" => flags.latest = true,
             "--learning" => flags.learning = true,
@@ -569,6 +575,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.mode = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--session=") {
                     flags.session = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--scope=") {
+                    flags.scope = Some(v.to_owned());
                 } else if other == "--" {
                     // everything after is positional
                     flags.positional.extend_from_slice(&args[i + 1..]);

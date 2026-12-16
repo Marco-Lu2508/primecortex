@@ -9,7 +9,7 @@ use super::discovered_detect::content_text;
 /// href}`) and HTML anchors in string payloads.
 pub(super) fn links_of(content: &serde_json::Value) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut push = |text: &str, href: &str, out: &mut Vec<(String, String)>| {
+    let push = |text: &str, href: &str, out: &mut Vec<(String, String)>| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let text: String = text.chars().take(80).collect();
         if !text.is_empty() && !out.iter().any(|(t, h)| t == &text && h == href) {
