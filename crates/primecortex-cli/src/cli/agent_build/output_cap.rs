@@ -73,3 +73,62 @@ pub(crate) fn env_or_default() -> Option<u32> {
     max_output_tokens_from_value(env_nonempty("PRIMECORTEX_MAX_OUTPUT_TOKENS").as_deref())
         .unwrap_or(Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS))
 }
+
+/// Fill unset token-budget fields with the documented CLI/ACP
+/// defaults (A10/D1, T40-A): turn 2M / session 10M provider-reported
+/// tokens (see `primecortex_core::DEFAULT_MAX_TURN_TOKENS`). Explicit
+/// caller caps are preserved; only `None` fields are filled, so a
+/// CLI-built agent never runs uncapped (mirrors the T33 output-cap
+/// resolution in `flags_agent_config`).
+pub(crate) fn with_default_budgets(cfg: &mut AgentConfig) {
+    if cfg.budget.max_turn_tokens.is_none() {
+        cfg.budget.max_turn_tokens = Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS);
+    }
+    if cfg.budget.max_session_tokens.is_none() {
+        cfg.budget.max_session_tokens = Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS);
+    }
+}
+
+#[cfg(test)]
+mod budget_default_tests {
+    use crate::cli::{Flags, agent_config, flags_agent_config};
+    use primecortex_core::AgentConfig;
+
+    use super::with_default_budgets;
+
+    #[test]
+    fn cli_builders_set_default_budgets_and_output_cap() {
+        // A10/D1 (T40-A): CLI-built agents carry the documented budget
+        // defaults (2M turn / 10M session) and the T33 output cap —
+        // never uncapped. Pure-field assertions on the builders.
+        let cfg = flags_agent_config(&Flags::default());
+        assert_eq!(
+            cfg.budget.max_turn_tokens,
+            Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS)
+        );
+        assert_eq!(
+            cfg.budget.max_session_tokens,
+            Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS)
+        );
+        assert_eq!(
+            cfg.max_output_tokens,
+            Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS)
+        );
+        // The helper path (web/daemon/tui factories via `agent_config`)
+        // carries the same budget defaults.
+        let helper = agent_config(None);
+        assert_eq!(
+            helper.budget.max_turn_tokens,
+            Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS)
+        );
+        // Explicit caller caps survive the fill (only unset fields fill).
+        let mut explicit = AgentConfig::default();
+        explicit.budget.max_turn_tokens = Some(123);
+        with_default_budgets(&mut explicit);
+        assert_eq!(explicit.budget.max_turn_tokens, Some(123));
+        assert_eq!(
+            explicit.budget.max_session_tokens,
+            Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS)
+        );
+    }
+}

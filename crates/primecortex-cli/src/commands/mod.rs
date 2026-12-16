@@ -80,6 +80,8 @@ pub mod memory;
 pub mod memory_lessons;
 #[cfg(test)]
 mod memory_lessons_tests;
+#[cfg(test)]
+mod memory_reflect_tests;
 pub mod plugins;
 pub mod providers;
 pub mod refine;
@@ -87,6 +89,8 @@ pub mod repl;
 pub mod rollback;
 pub mod run;
 pub mod run_json;
+#[cfg(test)]
+mod run_sink_tests;
 pub mod schedule;
 pub mod sessions;
 pub mod skills;
