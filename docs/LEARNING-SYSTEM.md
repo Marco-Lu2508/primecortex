@@ -1220,7 +1220,11 @@ Library: `record_session_verdict(store, session_id, verdict{passed, steps})`
 (core; the harness-bench learning runner calls it after grading
 each instance). CLI: `primecortex learning verdict --session <id>
 (--passed|--failed) [--steps N]`. Idempotent: a second call for
-the same session is a no-op with a message.
+the same session is a no-op with a message. The verdict
+covers the whole session: turns appended later via
+`run --session`/`run --continue` (W6 T49) belong to the
+same session, so they neither re-attribute nor reset the
+verdict.
 
 ### Efficiency-aware outcomes
 

@@ -102,6 +102,7 @@ pub(crate) const BOOL_FLAGS: &[&str] = &[
     "passed",
     "failed",
     "help",
+    "continue",
 ];
 
 fn is_known_flag_token(token: &str) -> bool {

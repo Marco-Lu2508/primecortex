@@ -92,6 +92,9 @@ pub mod repl;
 pub mod rollback;
 pub mod run;
 pub mod run_json;
+pub mod run_session;
+#[cfg(test)]
+mod run_session_tests;
 #[cfg(test)]
 mod run_sink_tests;
 pub mod schedule;
@@ -128,6 +131,7 @@ pub(crate) use repl::*;
 pub(crate) use rollback::*;
 pub(crate) use run::*;
 pub(crate) use run_json::*;
+pub(crate) use run_session::*;
 pub(crate) use schedule::*;
 pub(crate) use sessions::*;
 pub(crate) use skills::*;

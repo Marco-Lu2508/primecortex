@@ -249,7 +249,7 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let profile = profile_or_exit2(&flags);
     if flags.common.positional.is_empty() {
         eprintln!(
-            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
+            "usage: primecortex run [--cwd DIR] [--model M] [--reasoning E] [--profile rich|smart|minimal|bash-only|plan] [--mode text|json] [--session ID|--continue] [--approve-all|--deny-gated] [--auto-review] [--data-dir DIR] [--autonomous --max-turns N --max-tokens N --max-seconds N --gate-cmd CMD] \"<prompt>\""
         );
         std::process::exit(2);
     }
@@ -263,7 +263,24 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp_for(&dir, profile).await?;
     let cwd = cwd(&flags);
-    let session = new_session(&provider, &cwd);
+    // `--session`/`--continue` (W6 T49): resume the existing
+    // session through the REPL restore path so this turn loads
+    // its history, persists into the same id, and reports that id
+    // in the `session:` / JSON `done` lines. Unknown ids exit 2
+    // before any turn runs — no silent fresh session.
+    let (session, mut history) = match resolve_run_session(
+        &store,
+        flags.cmd.session.as_deref(),
+        flags.cmd.continue_session,
+        &cwd,
+        &provider,
+    ) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
     let agent = build_agent(provider, tools, &flags, &store, &session).with_reflect_async(false);
     // JSON mode: stream turn events as JSONL on stdout. Text
     // mode attaches no observer, so its output is unchanged.
@@ -281,7 +298,9 @@ pub(crate) async fn cmd_run(args: &[String]) -> anyhow::Result<()> {
     // closed when the command ends — see BrowserCleanupGuard.
     // Every process-exit path below closes explicitly first.
     let _browser_guard = BrowserCleanupGuard;
-    let mut history: Vec<Message> = Vec::new();
+    // `history` carries the resumed transcript (empty for a fresh
+    // session); the turn appends to it and the sink persists the
+    // whole history under the same session id.
     if flags.agent.autonomous {
         // Bounded autonomous mode: each non-empty line of the prompt
         // is one goal turn (same conversation). Budgets are LIMITS;

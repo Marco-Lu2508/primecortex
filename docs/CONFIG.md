@@ -89,6 +89,35 @@ estimate — the same estimator the compaction budget uses — so a
 budgeted turn cannot hide aborted spend. Provider-reported
 counts elsewhere are never estimated.
 
+## Continuing a session with `run` (`--session` / `--continue`)
+
+`primecortex run "<prompt>" --session <id>` continues an
+existing session non-interactively (W6 T49): the REPL resume
+path (`SessionStore::resume`) loads the history, the prompt
+runs as the next turn, and the turn persists into the same
+session id. The text `session:` line and the JSON `done`
+line both report that id, so scripts can chain turns.
+Without `--session`, plain `run` starts a fresh session, as
+before.
+
+- Unknown or unparseable id: exit 2 naming `--session` and
+  the id (try `sessions list`); nothing is created. The
+  command never silently starts a fresh session instead.
+- `run "<prompt>" --continue`: same, for the newest session
+  for the current `--cwd` in the data dir (newest activity
+  first, as `sessions list` orders). No session for the cwd:
+  exit 2 naming `--continue`.
+- `--session` and `--continue` compose with `--autonomous`,
+  `--fake`, `--mode json` and `--data-dir`; when both are
+  given, `--session` wins.
+- Compaction/truncation and token budgets apply to the
+  loaded history exactly as in an interactive resume, and
+  lesson injection/attribution treat the continued turn as
+  a new turn of the same session. A `learning verdict
+  --session <id>` therefore covers the whole (possibly
+  continued) session, once — subsequent continuations do
+  not re-attribute it (T46 idempotence).
+
 ## Related budgets
 
 `AgentBudget` (`max_turn_tokens` / `max_session_tokens`) bounds
