@@ -189,8 +189,8 @@ with process-group kill, and capped output (30 000 chars/stream).
   as the stop target — anyone who can write the data dir can point it
   at another PID; the data dir is operator-private by assumption.
 - `primecortex batch`: prompts come from a local file the operator
-  names; outputs are JSONL the operator routes. No network beyond the
-  configured provider.
+  names; outputs are JSONL the operator routes, written in input
+  order. No network beyond the configured provider.
 - Wave messaging (`primecortex-orchestrate::messaging`): in-process
   bounded channels only; a full inbox drops with an honest
   `InboxFull` result instead of blocking or unbounded growth.

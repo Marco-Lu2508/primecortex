@@ -150,8 +150,9 @@ pub(crate) fn batch_messages(history: &[Message]) -> Vec<BatchMessage> {
 /// Runs one prompt per line (blank/`#` lines skipped) in parallel with
 /// bounded concurrency (default 4, `0` = unlimited) and writes one
 /// structured JSONL record per task (ShareGPT-shaped messages +
-/// outcome). `--output -` (default when omitted) writes to stdout.
-/// Exit code: 0 when every task completed, 1 otherwise.
+/// outcome) in input order. `--output -` (default when omitted)
+/// writes to stdout. Exit code: 0 when every task completed, 1
+/// otherwise.
 pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
     let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
@@ -179,9 +180,11 @@ pub(crate) async fn cmd_batch(args: &[String]) -> anyhow::Result<()> {
     let compactor = build_compactor(&flags);
     let cwd = cwd(&flags);
     let concurrency = flags.max_concurrent.unwrap_or(4);
-    // CLI-34: stream each record to the writer as its task completes
-    // (no whole-batch String), with writeln! error handling so a
-    // closed pipe cannot panic the process (exit 101).
+    // CLI-34: stream each record to the writer as soon as it and
+    // every earlier-index record are complete (input order via a
+    // bounded reorder buffer, no whole-batch String), with
+    // writeln! error handling so a closed pipe cannot panic the
+    // process (exit 101).
     let output_path = match flags.output.as_deref() {
         None | Some("-") => None,
         Some(path) => Some(path.to_owned()),
@@ -273,12 +276,99 @@ pub(crate) struct BatchTaskItem {
     pub(crate) prompt: String,
 }
 
+/// Bounded reorder buffer for batch records: holds completed
+/// records until every earlier-index record has been emitted, so
+/// `run_batch_tasks_streaming` can stream in input order.
+#[derive(Debug, Default)]
+pub(crate) struct BatchReorderBuffer {
+    /// Index of the next record to emit.
+    next_expected: usize,
+    /// Completed records waiting for their predecessors.
+    buffered: std::collections::BTreeMap<usize, BatchRecord>,
+}
+
+impl BatchReorderBuffer {
+    /// An empty buffer expecting index 0 first.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records completed but not yet emitted.
+    pub(crate) fn buffered_len(&self) -> usize {
+        self.buffered.len()
+    }
+
+    /// Buffer one completed record by its input index. A record
+    /// behind `next_expected` was already emitted; the streaming
+    /// runner produces each index exactly once, so such a record
+    /// is dropped defensively instead of being emitted twice.
+    pub(crate) fn push(&mut self, record: BatchRecord) {
+        if record.index >= self.next_expected {
+            self.buffered.insert(record.index, record);
+        }
+    }
+
+    /// Take the next record when it (and therefore every earlier
+    /// record) is ready; `None` while an earlier index is missing.
+    pub(crate) fn pop_ready(&mut self) -> Option<BatchRecord> {
+        let record = self.buffered.remove(&self.next_expected)?;
+        self.next_expected += 1;
+        Some(record)
+    }
+}
+
+/// One completed batch task as delivered by the pending futures:
+/// the task's input index/prompt (zipped before awaiting, CLI-40)
+/// plus the spawned task's result.
+type BatchCompletion = (usize, String, Result<BatchRecord, tokio::task::JoinError>);
+
+/// In-flight batch task futures awaiting their spawned handles.
+type BatchPending = futures::stream::FuturesUnordered<
+    std::pin::Pin<Box<dyn futures::Future<Output = BatchCompletion> + Send>>,
+>;
+
+/// Spawn one batch task and queue its completion on `pending`.
+fn spawn_batch_task(
+    pending: &mut BatchPending,
+    provider: &Arc<dyn Provider>,
+    tools: &Arc<ToolRegistry>,
+    cfg: &AgentConfig,
+    compactor: &Option<Arc<primecortex_core::Compactor>>,
+    cwd: &str,
+    task: BatchTaskItem,
+) {
+    let provider = Arc::clone(provider);
+    let tools = Arc::clone(tools);
+    let cfg = cfg.clone();
+    let compactor = compactor.clone();
+    let cwd = cwd.to_owned();
+    let index = task.index;
+    let prompt = task.prompt.clone();
+    let handle = tokio::spawn(async move {
+        run_one_batch_task(provider, tools, cfg, compactor, cwd, task).await
+    });
+    pending.push(Box::pin(async move {
+        let result = handle.await;
+        (index, prompt, result)
+    }));
+}
+
 /// Run batch tasks with bounded concurrency, invoking `on_record`
-/// for each record as its task completes (CLI-34; completion order,
-/// each record carries its input index). The callback returns
-/// `false` to stop consuming (e.g. broken pipe). Handles are zipped
-/// with their task's index/prompt before awaiting (CLI-40), so a
-/// panicked task's record keeps its identity.
+/// in INPUT order: a record is emitted as soon as it and every
+/// earlier-index record have completed. This keeps CLI-34's
+/// streaming (records are written as soon as their prefix is
+/// complete, not held to the end of the batch) while correcting
+/// CLI-34's completion order back to the documented input order.
+/// Out-of-order completions wait in a [`BatchReorderBuffer`]; at
+/// most `window` tasks are spawned-but-not-yet-emitted at any
+/// time (`window` is `concurrency`, or the task total when
+/// `concurrency` is 0 = unlimited), so buffered records are
+/// bounded by the concurrency window. The callback returns
+/// `false` to stop consuming (e.g. broken pipe): no further
+/// records are emitted and no further tasks are spawned.
+/// Handles are zipped with their task's index/prompt before
+/// awaiting (CLI-40), so a panicked task's record keeps its
+/// identity and takes its input-order slot like any completion.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_batch_tasks_streaming<F>(
     provider: Arc<dyn Provider>,
@@ -294,77 +384,61 @@ pub(crate) async fn run_batch_tasks_streaming<F>(
 {
     use futures::StreamExt as _;
     let total = prompts.len();
+    if total == 0 {
+        return;
+    }
+    let window = if concurrency == 0 {
+        total
+    } else {
+        concurrency.min(total)
+    };
     let items: Vec<BatchTaskItem> = prompts
         .into_iter()
         .enumerate()
         .map(|(index, prompt)| BatchTaskItem { index, prompt })
         .collect();
-    // Bounded concurrency via a semaphore; unlimited when 0.
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(if concurrency == 0 {
-        usize::MAX
-    } else {
-        concurrency
-    }));
-    let mut pending = futures::stream::FuturesUnordered::new();
-    for task in items {
-        let provider = Arc::clone(&provider);
-        let tools = Arc::clone(&tools);
-        let cfg = cfg.clone();
-        let compactor = compactor.clone();
-        let cwd = cwd.clone();
-        let semaphore = Arc::clone(&semaphore);
-        let index = task.index;
-        let prompt = task.prompt.clone();
-        let handle = tokio::spawn(async move {
-            // The semaphore is never closed by this command, so
-            // acquire only fails if a future change closes it. In
-            // that case fail this job with an error record instead
-            // of running it unbounded (no permit = no concurrency
-            // bound) or panicking the spawned task.
-            let _permit = match semaphore.acquire().await {
-                Ok(permit) => permit,
-                Err(e) => {
-                    eprintln!(
-                        "batch: task {} not run, concurrency permit unavailable: {e}",
-                        task.index
-                    );
-                    return BatchRecord {
-                        index: task.index,
-                        prompt: task.prompt,
-                        messages: Vec::new(),
-                        outcome: BatchOutcome {
-                            completed: false,
-                            status: "failed".to_owned(),
-                            summary: format!(
-                                "batch task not run: concurrency permit unavailable: {e}"
-                            ),
-                            tools_run: Vec::new(),
-                            prompt_tokens: 0,
-                            completion_tokens: 0,
-                            total_tokens: 0,
-                            millis: 0,
-                        },
-                    };
-                }
-            };
-            run_one_batch_task(provider, tools, cfg, compactor, cwd, task).await
-        });
-        pending.push(async move {
-            let result = handle.await;
-            (index, prompt, result)
-        });
-    }
-    let mut done = 0usize;
-    while let Some((index, prompt, result)) = pending.next().await {
-        done += 1;
+    let mut pending = BatchPending::new();
+    let mut reorder = BatchReorderBuffer::new();
+    let mut next_to_spawn = 0usize;
+    loop {
+        // Spawn only while spawned-but-not-yet-emitted (running in
+        // `pending` plus completed-ahead in `reorder`) stays within
+        // the window; emitting a record frees its slot. This bounds
+        // the reorder buffer by the window even when an early task
+        // finishes last.
+        while next_to_spawn < total && pending.len() + reorder.buffered_len() < window {
+            let source = &items[next_to_spawn];
+            spawn_batch_task(
+                &mut pending,
+                &provider,
+                &tools,
+                &cfg,
+                &compactor,
+                &cwd,
+                BatchTaskItem {
+                    index: source.index,
+                    prompt: source.prompt.clone(),
+                },
+            );
+            next_to_spawn += 1;
+        }
+        let Some((index, prompt, result)) = pending.next().await else {
+            break;
+        };
         let record = match result {
             Ok(record) => record,
             Err(e) => panic_batch_record(index, prompt, &e.to_string()),
         };
-        if !on_record(&record) {
-            break;
+        reorder.push(record);
+        while let Some(ready) = reorder.pop_ready() {
+            if !on_record(&ready) {
+                // Stop consuming (e.g. broken pipe): emit nothing
+                // further and spawn nothing further. Dropping
+                // `pending` discards in-flight results without
+                // awaiting them, as CLI-34's early stop did.
+                return;
+            }
         }
-        debug_assert!(done <= total);
     }
 }
 
@@ -470,3 +544,7 @@ mod batch_record_tests {
         assert!(text.contains("\"index\":2"), "{text}");
     }
 }
+
+#[cfg(test)]
+#[path = "batch_streaming_tests.rs"]
+mod batch_streaming_tests;
