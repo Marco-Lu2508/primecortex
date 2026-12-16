@@ -57,7 +57,7 @@ pub fn in_session_verdict(
         .find(|m| m.role == primecortex_types::Role::User)?;
     let (passed, steps, feedback) = parse_feedback_prefix(&last_user.plain_text())?;
     Some(super::verdict::SessionVerdict {
-        passed,
+        outcome: Some(passed),
         steps,
         feedback: Some(feedback),
         needs_reflection: !passed,

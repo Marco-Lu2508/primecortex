@@ -74,6 +74,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "scope",
     "release-rejected",
     "steps",
+    "outcome",
 ];
 
 /// Boolean flag names for the strict pre-scan.

@@ -225,6 +225,9 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
             }
             "--needs-reflection" => {}
+            "--outcome" => {
+                i += 1;
+            }
             "--steps" => {
                 i += 1;
             }

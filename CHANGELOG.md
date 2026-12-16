@@ -4,6 +4,17 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Verdicts without a known outcome (W6 T54).** `learning
+  verdict --feedback ...` without `--passed`/`--failed` (or
+  explicit `--outcome unknown`) records an unknown outcome:
+  utility counters stay untouched, and the feedback reflection
+  (`External verdict: unknown — judge from the feedback`) runs
+  under `auto`/`on`. The reviewer first emits `OUTCOME:
+  passed|failed|unclear` (recorded for reporting only, never
+  feeding counters); failed/unclear stores lessons/facts/
+  corrections as before, passed stores FACT lines only
+  (facts-from-successes). See `docs/LEARNING-SYSTEM.md` §15.
+
 - **Learn from external feedback (W6 T53).** `learning verdict`
   carries `--feedback`/`--feedback-file` (4 KB cap) and
   `--needs-reflection`; a failed verdict (or an explicit flag)

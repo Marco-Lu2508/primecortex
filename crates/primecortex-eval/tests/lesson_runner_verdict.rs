@@ -214,10 +214,11 @@ async fn t46_runner_verdict_moves_helpful_after_four_instances() {
             baseline_store
                 .put_session_verdict(&primecortex_memory::SessionVerdictRow {
                     session_id: sid.to_owned(),
-                    passed: true,
+                    passed: Some(true),
                     steps: Some(steps),
                     rendered_lesson_ids: Vec::new(),
                     feedback: None,
+                    judged_outcome: None,
                     recorded_at: 1_699_000_000 + steps,
                 })
                 .expect("baseline verdict");

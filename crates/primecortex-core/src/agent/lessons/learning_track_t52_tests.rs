@@ -69,20 +69,22 @@ async fn six_instances_ci_lesson_never_harmful() {
         guard
             .put_session_verdict(&primecortex_memory::SessionVerdictRow {
                 session_id: "ci-1".to_owned(),
-                passed: true,
+                passed: Some(true),
                 steps: Some(9),
                 rendered_lesson_ids: Vec::new(),
                 feedback: None,
+                judged_outcome: None,
                 recorded_at: 1_700_000_150,
             })
             .expect("baseline verdict");
         guard
             .put_session_verdict(&primecortex_memory::SessionVerdictRow {
                 session_id: "ci-1b".to_owned(),
-                passed: true,
+                passed: Some(true),
                 steps: Some(11),
                 rendered_lesson_ids: Vec::new(),
                 feedback: None,
+                judged_outcome: None,
                 recorded_at: 1_700_000_160,
             })
             .expect("baseline verdict 2");

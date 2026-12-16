@@ -9,7 +9,7 @@ use super::feedback_config::FeedbackReflectionMode;
 use super::feedback_facts::store_feedback_fact;
 use super::feedback_reflect::{
     FEEDBACK_REFLECTION_SYSTEM, FEEDBACK_REFLECTION_USER, FeedbackItem, FeedbackItemKind,
-    FeedbackReflectionReport, parse_feedback_items, transcript_tail,
+    FeedbackReflectionReport, JudgedOutcome, parse_feedback_reply, transcript_tail,
 };
 use super::verdict::SessionVerdict;
 use crate::session_store::SessionStore;
@@ -25,12 +25,12 @@ pub async fn run_feedback_reviewer(
     mode: FeedbackReflectionMode,
     reviewer: Option<std::sync::Arc<dyn primecortex_provider::Provider>>,
     fake_live: bool,
-) -> Option<(Vec<FeedbackItem>, (u64, u64))> {
+) -> Option<(JudgedOutcome, Vec<FeedbackItem>, (u64, u64))> {
     let has_feedback = verdict
         .feedback
         .as_deref()
         .is_some_and(|f| !f.trim().is_empty());
-    if !mode.triggers(verdict.passed, verdict.needs_reflection, has_feedback) {
+    if !mode.triggers_outcome(verdict.outcome, verdict.needs_reflection, has_feedback) {
         return None;
     }
     let reviewer = reviewer?;
@@ -52,7 +52,11 @@ pub async fn run_feedback_reviewer(
     };
     let tail = transcript_tail(messages);
     let feedback = verdict.feedback.as_deref().unwrap_or_default();
-    let outcome = if verdict.passed { "passed" } else { "failed" };
+    let outcome = match verdict.outcome {
+        Some(true) => "passed",
+        Some(false) => "failed",
+        None => "unknown — judge from the feedback",
+    };
     let user = FEEDBACK_REFLECTION_USER
         .replace("{outcome}", outcome)
         .replace("{feedback}", feedback)
@@ -99,7 +103,8 @@ pub async fn run_feedback_reviewer(
         tokens.0,
         tokens.1
     );
-    Some((parse_feedback_items(&reply), tokens))
+    let (judged, items) = parse_feedback_reply(&reply);
+    Some((judged, items, tokens))
 }
 
 /// Phase 2 (store lock held, no await): store parsed items.
@@ -109,15 +114,26 @@ pub fn store_feedback_items(
     cwd: &str,
     items: &[FeedbackItem],
     tokens: (u64, u64),
+    judged: JudgedOutcome,
 ) -> Result<FeedbackReflectionReport> {
+    // T54: record the judgment for reporting (never counters).
+    let _ = memory.set_judged_outcome(session_id, judged.as_option());
     let mut report = FeedbackReflectionReport {
         ran: true,
         items_written: 0,
         lesson_id: None,
         fact_ids: Vec::new(),
         tokens,
+        judged,
     };
+    // T54 gating: a passed judgment stores FACT lines only
+    // (facts-from-successes); lessons/corrections need a
+    // failed/unclear judgment (or a known-failed verdict).
+    let passed_judged = judged == JudgedOutcome::Passed;
     for item in items {
+        if passed_judged && item.kind != FeedbackItemKind::Fact {
+            continue;
+        }
         match item.kind {
             FeedbackItemKind::Lesson => {
                 if let Some(id) = store_feedback_lesson(memory, item, session_id, cwd)? {
@@ -160,15 +176,16 @@ pub async fn apply_feedback_reflection(
         lesson_id: None,
         fact_ids: Vec::new(),
         tokens: (0, 0),
+        judged: JudgedOutcome::Unclear,
     };
-    let Some((items, tokens)) = run_feedback_reviewer(
+    let Some((judged, items, tokens)) = run_feedback_reviewer(
         sessions, session_id, verdict, history, mode, reviewer, fake_live,
     )
     .await
     else {
         return Ok(empty);
     };
-    store_feedback_items(memory, session_id, cwd, &items, tokens)
+    store_feedback_items(memory, session_id, cwd, &items, tokens, judged)
 }
 
 /// Store one lesson item through the T44 gates: secret/junk

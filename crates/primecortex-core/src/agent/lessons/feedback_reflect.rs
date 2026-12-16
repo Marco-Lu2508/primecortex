@@ -8,14 +8,15 @@
 
 use primecortex_types::ContentPart;
 
-/// System prompt of the single reviewer call (T53).
+/// System prompt of the single reviewer call (T53+T54).
 pub const FEEDBACK_REFLECTION_SYSTEM: &str = "You distil durable knowledge from external feedback on a finished session. \
-Output at most 3 lines, each starting with exactly one tag: LESSON:, FACT: or CORRECTION:. \
-LESSON: one reusable procedure as situation/action/why (\"When ..: .. (..)\"). \
-FACT: a durable statement about this workspace or environment (schema, naming, units, conventions, traps). \
+First emit exactly one line `OUTCOME: passed` or `OUTCOME: failed` or `OUTCOME: unclear`, judging the feedback (and transcript) yourself. \
+Then emit at most 3 lines, each starting with exactly one tag: LESSON:, FACT: or CORRECTION:. \
+LESSON: one reusable procedure as situation/action/why (\"When ..: .. (..)\"), only when the verdict is failed or unclear. \
+FACT: a durable statement about this workspace or environment (schema, naming, units, conventions, traps) — also on passed verdicts when the feedback or transcript reveals one. \
 CORRECTION: \"X is wrong, Y is right\" for a claim the feedback refutes. \
 State concrete names, columns, files or values. Never vague advice, never JSON, never tool output echoes. \
-If nothing durable follows, output NOTHING.";
+If nothing durable follows, output only the OUTCOME line.";
 
 /// User template of the reviewer call (T53; `{tail}`/`{feedback}`).
 pub const FEEDBACK_REFLECTION_USER: &str = "External verdict: {outcome}\nExternal feedback:\n{feedback}\n\nSession transcript tail:\n{tail}";
@@ -53,6 +54,55 @@ pub struct FeedbackReflectionReport {
     pub fact_ids: Vec<String>,
     /// Reviewer tokens (`(input, output)`), best effort.
     pub tokens: (u64, u64),
+    /// Reviewer-judged outcome (T54; reporting only).
+    pub judged: JudgedOutcome,
+}
+
+/// Reviewer-judged outcome (T54 `OUTCOME:` line): reporting
+/// only — never feeds utility counters (unverified).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgedOutcome {
+    /// Reviewer judged the session passed.
+    Passed,
+    /// Reviewer judged the session failed.
+    Failed,
+    /// Reviewer could not judge (`unclear`) or line absent.
+    Unclear,
+}
+
+impl JudgedOutcome {
+    /// Tri-state verdict value (`None` for unclear/absent).
+    #[must_use]
+    pub const fn as_option(self) -> Option<bool> {
+        match self {
+            Self::Passed => Some(true),
+            Self::Failed => Some(false),
+            Self::Unclear => None,
+        }
+    }
+}
+
+/// Parse the optional leading `OUTCOME:` line (T54). Returns
+/// `(judgment, items)`; the OUTCOME line never counts as an item.
+#[must_use]
+pub fn parse_feedback_reply(reply: &str) -> (JudgedOutcome, Vec<FeedbackItem>) {
+    let mut judged = JudgedOutcome::Unclear;
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("OUTCOME:") {
+            let word = rest.split_whitespace().next().unwrap_or_default();
+            judged = match word.to_ascii_lowercase().as_str() {
+                "passed" => JudgedOutcome::Passed,
+                "failed" => JudgedOutcome::Failed,
+                _ => JudgedOutcome::Unclear,
+            };
+            break;
+        }
+        if !trimmed.is_empty() {
+            break;
+        }
+    }
+    (judged, parse_feedback_items(reply))
 }
 
 /// Parse the reviewer's tagged reply into ≤3 typed items.
