@@ -204,12 +204,104 @@ lessons in all scopes, and stamps
 
 <!-- RC1-RESULTS -->
 
+All numbers below were measured by the orchestrator on the release
+host (Intel Core Ultra 5 235U, 15 GB, Linux 6.8) and are reproducible
+with the scripts named in the methodology. "×" = speed-up versus the
+best SQLite configuration in the same run (higher is better).
+
+### CortexDB vs SQLite (final A/B, 15 samples per arm)
+
+Base `a998bde` vs head `d32f94a` (the CortexDB code of this release),
+load1 1.13 / 2.26 / 3.35 (min / median / max). Medians; every
+head-vs-base shift lies inside overlapping min–max ranges. Raw
+samples: `pc-plan/evidence-t1j-ab/summary.json` (orchestrator) and
+`bench/cortexdb-bench/results/`.
+
+| Row | Size | Durability | CortexDB vs best SQLite |
+|---|---|---|---|
+| single_put | 20 B / 200 B / 2 KB / 20 KB | FULL (fsync per commit) | 1.63× / 1.75× / 1.78× / 1.55× |
+| single_put | 20 B / 200 B / 2 KB / 20 KB | NORMAL | 5.48× / 5.44× / 6.49× / 2.60× |
+| point_get | 20 B / 200 B / 2 KB / 20 KB | — | 3.54× / 2.08× / 1.92× / 1.73× |
+| prefix_scan_1k | 200 B | — | 1.63× |
+| bulk_tx | 200 B | NORMAL | 2.18× |
+| contention (8 writers) | — | NORMAL | 1.95× |
+| fts_top10 | — | — | 9.08× |
+| open_1m (1 M keys) | 200 B | snapshot / replay | 89.5 ms / 639 ms (no SQLite equivalent) |
+
+**No row is slower than SQLite.** Disk footprint after T1J: a fresh
+store costs 0.26 MB real disk (was 8.4 MB), 1 MB of data 1.0 MB,
+50 MB of data 58.7 MB (unchanged). Durability: torture suite ALL
+PASS on the release tree (kill -9 50/50, power-cut 36/36, contention
+1/1 and 8/8, fuzz 200/200).
+
+### Harness: Bank v3, live model, 3 runs
+
+Model `meta/muse-ember-1.1` through an OpenAI-compatible router,
+profile `smart`, 37 tasks × 3 runs, release code `5ad468d` (identical
+to this tag except version strings). Hermes Agent ran the same tasks
+and model with the protocol in `BENCHMARK-HERMES-ARM.md`.
+
+| Kind | Tasks × runs | PrimeCortex pass | PrimeCortex steps | PrimeCortex tokens / task | PrimeCortex wall / task | Hermes pass | Hermes steps | Hermes wall / task |
+|---|---|---|---|---|---|---|---|---|
+| **All** | 37 × 3 | **111/111** | **5.60** | 53.0k | **8.2 s** | 111/111 | 5.32 | 25.0 s |
+| artifact | 6 × 3 | 18/18 | **3.11** | 13.1k | 2.4 s | 18/18 | 3.56 | 11.1 s |
+| browser | 13 × 3 | 39/39 | 7.26 | 75.1k | 15.1 s | 39/39 | **6.15** | 36.1 s |
+| code | 7 × 3 | 21/21 | **5.62** | 56.1k | 6.3 s | 21/21 | 6.33 | 25.2 s |
+| shell | 11 × 3 | 33/33 | 5.00 | 46.5k | 4.3 s | 33/33 | **4.64** | 19.3 s |
+
+Hermes token counts were not recorded by the Hermes arm, so no token
+comparison is claimed.
+
+### Learning: persistent memory vs fresh, live model
+
+Learning track: 3 task families × 4 instances, every instance run
+twice (persist: one memory store across instances; fresh: a new store
+per instance), steps of instances 2–4 compared with a two-sided
+permutation test.
+
+| Measurement | Persist | Fresh | Δ | p |
+|---|---|---|---|---|
+| This release, 3 passes (72 rows, 72/72 passed) | 6.37 steps | 7.41 steps | **−14.0 %** | 0.031 |
+| Pooled, 9 passes on the last three release-candidate trees (216 rows, 216/216 passed) | 6.96 | 8.01 | **−13.1 %** | 0.0008 |
+| …ci-test-command (pooled) | 5.78 | 7.04 | −17.9 % | < 0.001 |
+| …archive-shop (pooled) | 8.74 | 9.96 | −12.3 % | 0.016 |
+| …json-flag-cli (pooled) | 6.37 | 7.04 | −9.5 % | 0.082 |
+| Tokens, instances 2–4 (pooled) | 54.8k | 63.9k | −14.3 % | — |
+| Control: instance 1, before any memory exists (pooled) | 8.26 | 7.74 | +6.7 % | — |
+
+The persist arm was faster in 9 of 9 passes; at instance 1, where
+neither arm has memory yet, it was slightly slower, so the gain comes
+from what was learned and not from arm luck.
+
+
 ## Where PrimeCortex is not ahead (1.0.0-rc.1)
 
 Measured rows that are slower, tied at the ceiling, or not
 proven — listed by name, never omitted.
 
 <!-- RC1-GAPS -->
+
+- **Browser steps:** 7.26 vs Hermes 6.15 on the 13 browser tasks
+  (all pass on both). Switchable result shapes (T41: `lean`,
+  `outline`, `+hint`) did not close the gap in a 4-way live matrix
+  (full 8.18, lean 8.59, outline 8.72, lean+hint 8.36 steps); the
+  default stays `full`.
+- **Shell steps:** 5.00 vs Hermes 4.64.
+- **Bank v3 is saturated:** both harnesses solve 111/111, so it shows
+  efficiency, not capability on hard tasks. External hard benchmarks
+  (Terminal-Bench, SWE-bench) are not yet measured for this release.
+- **Learning is measured on PrimeCortex's own track only.** No
+  external continual-learning benchmark (e.g. CL-Bench) and no
+  same-model Hermes learning arm yet; `json-flag-cli` alone is not
+  significant (p 0.082).
+- **Lesson attribution:** helpful/harmful counters did not move in
+  the bench stores of this release (no verdict reaches the store for
+  tasks without an in-turn verification step), so lesson ranking runs
+  on provenance and precision, not on measured utility.
+- **Windows:** built and smoke-tested in CI only; the local Windows
+  check covers the pure-Rust crates (`primecortex-db`,
+  `primecortex-types`).
+
 
 ## History
 
