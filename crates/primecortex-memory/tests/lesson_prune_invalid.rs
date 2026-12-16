@@ -1,3 +1,5 @@
+// T35 lint policy: integration-test file; expect/unwrap in helpers is the test diagnostic.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 //! T35 follow-up: `prune_invalid_lessons` deletes exactly the
 //! stored lessons that fail the shared validator (seeded here
 //! with `force`, as pre-T35 stores hold them).
