@@ -424,7 +424,10 @@ impl Agent {
             && let Ok(guard) = store.lock()
         {
             envfact_entries = crate::agent::lessons::feedback_facts::collect_env_facts(
-                &guard, &ctx.cwd, &user_text, 8,
+                &guard,
+                &ctx.cwd,
+                &user_text,
+                crate::agent::lessons::fact_merge::env_facts_max(),
             );
             for (item_id, chars) in
                 crate::agent::lessons::feedback_facts::env_fact_candidates(&envfact_entries)

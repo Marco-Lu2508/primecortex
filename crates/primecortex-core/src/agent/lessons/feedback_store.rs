@@ -109,9 +109,31 @@ pub fn store_feedback_items(
     // (facts-from-successes); lessons/corrections need a
     // failed/unclear judgment (or a known-failed verdict).
     let passed_judged = judged == JudgedOutcome::Passed;
+    let max_facts = super::fact_merge::feedback_max_facts();
+    let mut facts_seen = 0usize;
+    let mut lessons_seen = 0usize;
     for item in items {
         if passed_judged && item.kind != FeedbackItemKind::Fact {
             continue;
+        }
+        // T56 caps: passed verdicts keep at most `max_facts`
+        // fact items; other verdicts cap each type at 3.
+        match item.kind {
+            FeedbackItemKind::Fact | FeedbackItemKind::Correction => {
+                facts_seen += 1;
+                if passed_judged && facts_seen > max_facts {
+                    continue;
+                }
+                if !passed_judged && facts_seen > 3 {
+                    continue;
+                }
+            }
+            FeedbackItemKind::Lesson => {
+                lessons_seen += 1;
+                if lessons_seen > 3 {
+                    continue;
+                }
+            }
         }
         match item.kind {
             FeedbackItemKind::Lesson => {

@@ -31,12 +31,24 @@ pub fn facts_for_workspace_at(
     let tag = envfact_tag(&scope);
     let mut query = RecallQuery::at(prompt, now);
     query.tags = vec![tag];
+    // T56 ranking: relevance x confidence x recency (recall
+    // supplies the relevance/importance score; confidence and
+    // a 30-day recency decay reweight it, durable merged facts
+    // with reinforced confidence win the slots).
     let hits = store.recall_scored(&query, limit.saturating_mul(4).max(limit))?;
-    let mut out: Vec<MemoryEntry> = hits
-        .into_iter()
-        .map(|h| h.entry)
-        .filter(|e| e.kind == MemoryKind::Fact && e.is_valid_at(now))
-        .collect();
+    let mut scored: Vec<(f64, MemoryEntry)> = Vec::new();
+    for hit in hits {
+        let e = hit.entry;
+        if e.kind != MemoryKind::Fact || !e.is_valid_at(now) {
+            continue;
+        }
+        let age_days = ((now - e.last_used_at).max(0) as f64) / 86_400.0;
+        let recency = (-age_days / 30.0).exp();
+        let relevance = hit.score.total.max(0.01) as f64;
+        scored.push((relevance * f64::from(e.confidence) * recency, e));
+    }
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<MemoryEntry> = scored.into_iter().map(|(_, e)| e).collect();
     // Corrections carry high importance; keep recall order but
     // drop any fact a same-scope correction superseded whose
     // validity window still overlaps `now` (defensive: validity
@@ -68,8 +80,22 @@ pub fn collect_env_facts(
     prompt: &str,
     limit: usize,
 ) -> Vec<MemoryEntry> {
-    facts_for_workspace_at(store, cwd, prompt, limit, chrono::Utc::now().timestamp())
-        .unwrap_or_default()
+    let facts = facts_for_workspace_at(store, cwd, prompt, limit, chrono::Utc::now().timestamp())
+        .unwrap_or_default();
+    // T56 token cap (~1 token ~= 4 chars heuristic): keep the
+    // ranked prefix fitting env_facts_tokens.
+    let budget_chars = super::fact_merge::env_facts_tokens() * 4;
+    let mut used = 0usize;
+    let mut out: Vec<MemoryEntry> = Vec::new();
+    for f in facts {
+        let c = format!("- {}\n", f.text).chars().count();
+        if used + c > budget_chars && !out.is_empty() {
+            break;
+        }
+        used += c;
+        out.push(f);
+    }
+    out
 }
 
 /// Candidate rows `(item_id, chars)` for turn-setup injection.
@@ -104,8 +130,30 @@ pub(crate) fn store_feedback_fact(
     if super::discovered_guard::contains_secret_like(&item.text) {
         return Ok(None);
     }
+    // T56 durability gate: refuse one-off results (ledgered),
+    // keep only the rule clause of mixed texts.
+    let text = match super::fact_durability::gate_fact_durability(&item.text) {
+        super::fact_durability::DurabilityVerdict::Keep => item.text.clone(),
+        super::fact_durability::DurabilityVerdict::KeepPart(part) => part,
+        super::fact_durability::DurabilityVerdict::Refuse => {
+            let scope_s =
+                primecortex_memory::workspace_scope(std::path::Path::new(cwd)).unwrap_or_default();
+            let _ = memory.ledger_reject(
+                &item.text,
+                &scope_s,
+                super::fact_durability::REJECT_ONE_OFF,
+                "fact is a one-off result tied to one request",
+            );
+            return Ok(None);
+        }
+    };
     let scope = primecortex_memory::workspace_scope(std::path::Path::new(cwd));
-    let mut entry = MemoryEntry::new(MemoryKind::Fact, item.text.clone());
+    // T56 merge: same normalised key + polarity in scope ->
+    // reinforce existing row instead of duplicating.
+    if let Some(existing) = super::fact_merge::find_mergeable_fact(memory, &text, &scope) {
+        return super::fact_merge::reinforce_fact(memory, &existing, session_id);
+    }
+    let mut entry = MemoryEntry::new(MemoryKind::Fact, text);
     entry.importance = Some(if item.kind == FeedbackItemKind::Correction {
         9
     } else {
@@ -172,6 +220,10 @@ fn supersede_contradicted_facts(
 
 /// Content tokens of a fact statement (backticked names weigh
 /// double): stopword-filtered length ≥ 4 words.
+pub(crate) fn subject_tokens_pub(text: &str) -> Vec<String> {
+    subject_tokens(text)
+}
+
 fn subject_tokens(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '.') {

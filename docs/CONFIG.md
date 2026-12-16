@@ -273,3 +273,10 @@ completion_tokens, retried}` to stderr. The main agent turn is
 unchanged (`max_output_tokens`, default 16384); the T45 critic
 rides the main-turn cap already. See
 `docs/LEARNING-SYSTEM.md` §16.
+`feedback_max_facts` (env `PRIMECORTEX_FEEDBACK_MAX_FACTS`,
+default 5) caps facts stored from one passed reflection;
+`env_facts_max` (env `PRIMECORTEX_ENV_FACTS_MAX`, default 12)
+and `env_facts_tokens` (env `PRIMECORTEX_ENV_FACTS_TOKENS`,
+default 1200) bound injected environment facts per turn.
+One-off results are refused by the durability gate
+(`one_off_result`). See `docs/LEARNING-SYSTEM.md` §15 (T56).
