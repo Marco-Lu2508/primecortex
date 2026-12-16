@@ -13,8 +13,8 @@ pub const FEEDBACK_REFLECTION_SYSTEM: &str = "You distil durable knowledge from 
 First emit exactly one line `OUTCOME: passed` or `OUTCOME: failed` or `OUTCOME: unclear`, judging the feedback (and transcript) yourself. \
 Then emit at most 3 lines, each starting with exactly one tag: LESSON:, FACT: or CORRECTION:. \
 LESSON: one reusable procedure as situation/action/why (\"When ..: .. (..)\"), only when the verdict is failed or unclear. \
-FACT: a durable statement about this workspace or environment (schema, naming, units, conventions, traps) — also on passed verdicts when the feedback or transcript reveals one. \
-CORRECTION: \"X is wrong, Y is right\" for a claim the feedback refutes. \
+FACT: a durable statement about this workspace or environment (schema, naming, units, conventions, traps) that transfers to OTHER future requests in the same environment — also on passed verdicts when the feedback or transcript reveals one. Never restate a single request's answer value. Good pattern: prices in the prc column are stored in cents. Bad pattern: the answer to one request is 42. \
+CORRECTION: \"X is wrong, Y is right\" for a claim the feedback refutes, stated as a reusable rule (which column/source/format to use), never as one request's result value. \
 State concrete names, columns, files or values. Never vague advice, never JSON, never tool output echoes. \
 If nothing durable follows, output only the OUTCOME line.";
 

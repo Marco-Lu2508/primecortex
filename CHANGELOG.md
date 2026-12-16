@@ -4,6 +4,16 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Facts that transfer (W6 T56).** A generic durability gate
+  refuses one-off result facts/corrections (`one_off_result`
+  ledger reason; mixed texts keep only the reusable clause),
+  the reflection prompt requires transfer to other requests,
+  duplicate facts merge with confidence reinforcement
+  (0.5 to 0.9), and injection capacity rises to 12 facts in
+  ~1200 tokens ranked by relevance x confidence x recency
+  (`feedback_max_facts` / `env_facts_max` / `env_facts_tokens`).
+  On the 20 live facts: 9 refused, 9 kept, 2 mixed.
+
 - **Side calls survive reasoning models (W6 T55).** Every side
   call (feedback reflection, reflect, distill, compaction,
   profile, playbook/ExpeL, skills, titles, auto-review) now

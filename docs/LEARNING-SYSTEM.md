@@ -1344,3 +1344,29 @@ retry at 2x (cap 16384) when completion is empty at >=90% of
 the cap or finish = length, traced as
 `side_call_budget_exhausted`. Main turns keep
 `max_output_tokens` (default 16384); the T45 critic rides it.
+
+### Durability gate, merge and capacity (T56)
+
+Live store audit (40 questions): half the facts were one-off
+results ("0.13 for Question 17 is wrong, 0.12 is right") taking
+injection slots from durable schema knowledge. A generic
+durability gate (`fact_durability`) now refuses fact/correction
+texts whose content is only a result value tied to one specific
+request — a request reference (question/item/task/request +
+number, or compact `Q<digits>`) plus a value/answer, bare
+wrong/right value contrasts, scoped-answer and computed-value
+framings — UNLESS the text carries reusable shape (identifiers,
+units, structure language). Mixed texts keep only the reusable
+clause at a clean boundary (`, and `/`; `/`, with `/`: `).
+Refusals ledger with reason `one_off_result`. On the 20 real
+facts: 9 refused, 9 kept, 2 mixed (rule clause kept).
+
+Duplicate facts in the same scope merge (token Jaccard ≥ 0.7
+over identifiers + same polarity): confidence reinforces
+0.5 → 0.65 → 0.8 (cap 0.9) and the session is recorded.
+Capacity: ≤5 facts per passed reflection (`feedback_max_facts`),
+≤3 per type otherwise; injection default 12 facts
+(`env_facts_max`), ~1200-token budget (`env_facts_tokens`),
+ranked by relevance × confidence × recency. The reflection
+prompt now requires FACT/CORRECTION to transfer to other
+future requests and names one good and one bad pattern.

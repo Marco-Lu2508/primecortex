@@ -15,6 +15,8 @@ pub mod discovered_shape;
 pub mod discovered_structure;
 pub mod discovered_write;
 pub mod distill;
+pub mod fact_durability;
+pub mod fact_merge;
 pub mod feedback_config;
 pub mod feedback_facts;
 pub mod feedback_prefix;

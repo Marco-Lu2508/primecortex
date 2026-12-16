@@ -273,6 +273,7 @@ pub use guards::{
 };
 use learning::*;
 pub(crate) use lessons::discovered_guard::guard_discovered_text;
+pub use lessons::fact_durability::{DurabilityVerdict, gate_fact_durability};
 pub use lessons::feedback_config::FeedbackReflectionMode;
 pub use lessons::feedback_store::apply_feedback_reflection;
 pub use lessons::holdout::{
