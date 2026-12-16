@@ -113,16 +113,19 @@ pub(crate) fn build_agent(
     } else {
         tools
     };
-    let sync_approver =
-        approver_for_with_remember(flags.agent.approve_all, flags.agent.deny_gated, Some(data.clone()));
+    let sync_approver = approver_for_with_remember(
+        flags.agent.approve_all,
+        flags.agent.deny_gated,
+        Some(data.clone()),
+    );
     // Headless approvals (T25 item 2): when no interactive approver
     // can ask (explicit `--deny-gated`, or stdin is not a terminal),
     // attach no approver at all. The approval outcome is unchanged
     // (still denied), but the turn loop now returns the headless
     // denial text that tells the model not to retry, instead of a
     // generic not-approved error it can loop on.
-    let headless_approvals =
-        !flags.agent.approve_all && (flags.agent.deny_gated || !primecortex_cli::stdin_is_terminal());
+    let headless_approvals = !flags.agent.approve_all
+        && (flags.agent.deny_gated || !primecortex_cli::stdin_is_terminal());
     let registry_for_auto = Arc::clone(&tools);
     let fallback_sync = Arc::clone(&sync_approver);
     let mut agent = Agent::new(provider, tools, agent_cfg)

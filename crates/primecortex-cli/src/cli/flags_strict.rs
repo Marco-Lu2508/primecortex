@@ -468,7 +468,10 @@ mod strict_parse_tests {
         // Legacy `daemon start --heartbeat "id|prompt|secs"` routes
         // to daemon_heartbeats; numeric stays the interval.
         let f = parse_flags_inner(&args(&["--heartbeat", "probe|ping|3600"])).expect("legacy hb");
-        assert_eq!(f.schedule.daemon_heartbeats, vec!["probe|ping|3600".to_owned()]);
+        assert_eq!(
+            f.schedule.daemon_heartbeats,
+            vec!["probe|ping|3600".to_owned()]
+        );
         assert_eq!(f.schedule.heartbeat, None);
         let f = parse_flags_inner(&args(&["--heartbeat", "30"])).expect("numeric hb");
         assert_eq!(f.schedule.heartbeat, Some(30));

@@ -22,7 +22,10 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
     let workdir = cwd(&flags);
     let token = primecortex_cli::web::web_token_from_env();
-    let mut web_cfg = with_self_refine(agent_config(flags.agent.reasoning.as_deref()), flags.agent.self_refine);
+    let mut web_cfg = with_self_refine(
+        agent_config(flags.agent.reasoning.as_deref()),
+        flags.agent.self_refine,
+    );
     attach_learning(
         &mut web_cfg,
         &flags,
@@ -73,7 +76,8 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         primecortex_orchestrate::open_assistant_store(&dir)
             .map_err(|e| anyhow::anyhow!("open assistants store: {e}"))?,
     );
-    let depth = flags.agent
+    let depth = flags
+        .agent
         .delegation_depth
         .unwrap_or_else(primecortex_cli::web::delegation_depth_from_env);
     let skills_root = skills_dir(&dir);
@@ -81,7 +85,8 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let auth_mgr = Arc::new(primecortex_cli::web::auth::AuthManager::from_env());
     let has_auth = token.is_some() || auth_mgr.is_auth_required(None);
     let port = flags.web.port.unwrap_or(8765);
-    let host = flags.web
+    let host = flags
+        .web
         .host
         .clone()
         .unwrap_or_else(|| primecortex_cli::web::web_default_bind().to_owned());

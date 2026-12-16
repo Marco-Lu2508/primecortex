@@ -102,7 +102,8 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             // A manual `--score` alone NEVER promotes verified anymore;
             // with `--force-unverified` it promotes as active-unverified,
             // marked in front matter.
-            let name = flags.common
+            let name = flags
+                .common
                 .positional
                 .first()
                 .cloned()
@@ -278,7 +279,8 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let name = flags.common
+            let name = flags
+                .common
                 .positional
                 .first()
                 .cloned()
@@ -389,7 +391,8 @@ pub(crate) async fn cmd_skills(args: &[String]) -> anyhow::Result<()> {
             // skills, plus cwd AGENTS.md/SOUL.md/CLAUDE.md with
             // --context. Exit 1 when any high finding exists, else 0.
             // This is a pattern linter, NOT an antivirus verdict.
-            let target = flags.common
+            let target = flags
+                .common
                 .positional
                 .first()
                 .cloned()

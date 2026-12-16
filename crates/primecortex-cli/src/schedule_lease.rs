@@ -75,25 +75,23 @@ impl FileJobStore {
     ) -> anyhow::Result<bool> {
         let key = format!("lease/{job_id}/{slot}");
         let ttl_chrono = chrono::Duration::from_std(ttl).unwrap_or_default();
-        let won = self.db.write(|tx| {
-            match tx.get("meta", key.as_bytes()) {
-                Ok(Some(bytes)) => {
-                    let text: String = serde_json::from_slice(&bytes).unwrap_or_default();
-                    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&text) {
-                        let age = claimed_at.signed_duration_since(parsed.with_timezone(&chrono::Utc));
-                        if age < ttl_chrono {
-                            return Ok(false);
-                        }
+        let won = self.db.write(|tx| match tx.get("meta", key.as_bytes()) {
+            Ok(Some(bytes)) => {
+                let text: String = serde_json::from_slice(&bytes).unwrap_or_default();
+                if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&text) {
+                    let age = claimed_at.signed_duration_since(parsed.with_timezone(&chrono::Utc));
+                    if age < ttl_chrono {
+                        return Ok(false);
                     }
-                    tx.put_json("meta", key.as_bytes(), &claimed_at.to_rfc3339())?;
-                    Ok(true)
                 }
-                Ok(None) => {
-                    tx.put_json("meta", key.as_bytes(), &claimed_at.to_rfc3339())?;
-                    Ok(true)
-                }
-                Err(e) => Err(e),
+                tx.put_json("meta", key.as_bytes(), &claimed_at.to_rfc3339())?;
+                Ok(true)
             }
+            Ok(None) => {
+                tx.put_json("meta", key.as_bytes(), &claimed_at.to_rfc3339())?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
         });
         won.map_err(|e| anyhow::anyhow!("slot claim for {job_id}@{slot}: {e}"))
     }
@@ -194,7 +192,10 @@ pub(crate) fn claim_due_slots(
 pub(crate) async fn fire_heartbeat_claimed(
     cfg: &TickerConfig,
     now: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<(Option<FiredHeartbeat>, Option<chrono::DateTime<chrono::Utc>>)> {
+) -> anyhow::Result<(
+    Option<FiredHeartbeat>,
+    Option<chrono::DateTime<chrono::Utc>>,
+)> {
     let Some(heartbeat) = &cfg.heartbeat else {
         return Ok((None, None));
     };
@@ -204,9 +205,7 @@ pub(crate) async fn fire_heartbeat_claimed(
     if let Some(store) = &cfg.previous_tick_store {
         let anchor = cfg
             .heartbeat_last
-            .map(|t| {
-                t + chrono::Duration::from_std(heartbeat.interval).unwrap_or_default()
-            })
+            .map(|t| t + chrono::Duration::from_std(heartbeat.interval).unwrap_or_default())
             .map_or_else(|| "first".to_owned(), |d| d.to_rfc3339());
         let won = store.claim_slot(
             &format!("heartbeat:{}", heartbeat.id),

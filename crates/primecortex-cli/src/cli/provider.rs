@@ -49,7 +49,8 @@ pub(crate) const ROUTING_FILE_NAME: &str = "routing.toml";
 /// Where the routing config for this invocation comes from (for
 /// doctor/error messages).
 pub(crate) fn routing_source(flags: &Flags) -> Option<PathBuf> {
-    flags.common
+    flags
+        .common
         .config
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_CONFIG").map(PathBuf::from))
@@ -68,7 +69,8 @@ pub(crate) fn routing_source(flags: &Flags) -> Option<PathBuf> {
 ///   role resolution fails (unknown provider/wire) → loud `Err`
 ///   naming the file. Never a silent fake.
 pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<RoutingConfig>> {
-    let named_explicit = flags.common.config.is_some() || env_nonempty("PRIMECORTEX_CONFIG").is_some();
+    let named_explicit =
+        flags.common.config.is_some() || env_nonempty("PRIMECORTEX_CONFIG").is_some();
     let Some(path) = routing_source(flags) else {
         return Ok(None);
     };
@@ -115,7 +117,9 @@ pub(crate) fn load_routing_config(flags: &Flags) -> anyhow::Result<Option<Routin
 /// smoke check into live paid calls, and a broken data-dir routing
 /// file never breaks `--fake`.
 pub(crate) fn fake_wins(flags: &Flags) -> bool {
-    flags.common.fake && flags.common.config.is_none() && env_nonempty("PRIMECORTEX_CONFIG").is_none()
+    flags.common.fake
+        && flags.common.config.is_none()
+        && env_nonempty("PRIMECORTEX_CONFIG").is_none()
 }
 
 /// Per-role `reasoning_effort` from the invocation's routing config
@@ -273,14 +277,16 @@ pub(crate) fn apply_env_overrides(cfg: &mut RoutingConfig) {
 /// The Compactor resolves through the same registry as the worker
 /// (fallback chain ends at the worker route). `None` = disabled.
 pub(crate) fn build_compactor(flags: &Flags) -> Option<Arc<primecortex_core::Compactor>> {
-    let budget = flags.agent
+    let budget = flags
+        .agent
         .max_context_tokens
         .or_else(|| env_nonempty("PRIMECORTEX_MAX_CONTEXT_TOKENS").and_then(|v| v.parse().ok()))
         .unwrap_or(0);
     if budget == 0 {
         return None;
     }
-    let keep_recent = flags.agent
+    let keep_recent = flags
+        .agent
         .keep_recent
         .or_else(|| env_nonempty("PRIMECORTEX_KEEP_RECENT").and_then(|v| v.parse().ok()))
         .unwrap_or(6);

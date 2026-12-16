@@ -274,7 +274,8 @@ pub(crate) fn build_acp_server(
     // the compactor budget: flag, else env). Without this the
     // server's size stays 0 on the binary path and `usage_update`
     // is never sent; with it, the notification carries real numbers.
-    let context_window_tokens = flags.agent
+    let context_window_tokens = flags
+        .agent
         .max_context_tokens
         .or_else(|| env_nonempty("PRIMECORTEX_MAX_CONTEXT_TOKENS").and_then(|v| v.parse().ok()))
         .unwrap_or(0);
@@ -500,7 +501,10 @@ pub(crate) fn resolve_reasoning_effort(
 
 pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
     let mut cfg = with_self_refine(
-        agent_config_for(flags.agent.reasoning.as_deref(), flags.agent.personality.as_deref()),
+        agent_config_for(
+            flags.agent.reasoning.as_deref(),
+            flags.agent.personality.as_deref(),
+        ),
         flags.agent.self_refine,
     );
     // --profile (else env, else rich) is the single flags wiring

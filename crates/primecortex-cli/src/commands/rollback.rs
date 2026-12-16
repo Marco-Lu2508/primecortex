@@ -43,10 +43,14 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    let session_id = flags.cmd
-        .session
-        .clone()
-        .or_else(|| flags.common.positional.first().filter(|_| !flags.cmd.latest).cloned());
+    let session_id = flags.cmd.session.clone().or_else(|| {
+        flags
+            .common
+            .positional
+            .first()
+            .filter(|_| !flags.cmd.latest)
+            .cloned()
+    });
     // `--latest` without a session: newest checkpoint across sessions.
     if flags.cmd.latest && flags.cmd.session.is_none() {
         let root = Path::new(&cwd).join(primecortex_core::CHECKPOINT_ROOT);
@@ -106,7 +110,8 @@ pub(crate) async fn cmd_rollback(args: &[String]) -> anyhow::Result<()> {
             .map(|m| m.id)
             .ok_or_else(|| anyhow::anyhow!("no checkpoints for session {session}"))?
     } else {
-        flags.common
+        flags
+            .common
             .positional
             .iter()
             .find(|p| **p != session)

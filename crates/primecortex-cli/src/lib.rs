@@ -27,19 +27,19 @@ pub mod integrations;
 /// Telegram surface (`primecortex telegram`): long-poll gateway with
 /// a mandatory chat-id allowlist, one agent turn per allowed message.
 pub mod telegram;
-/// Interactive terminal UI (`primecortex tui`): pure state machine,
-/// thin ratatui rendering, async runtime wiring. See `tui::state`.
-pub mod tui;
 /// Shared sink helper stripping transient base64 vision blobs
 /// before session histories are persisted (E19).
 pub mod transient_strip;
+/// Interactive terminal UI (`primecortex tui`): pure state machine,
+/// thin ratatui rendering, async runtime wiring. See `tui::state`.
+pub mod tui;
 pub use transient_strip::{strip_transient_vision_blobs, strip_vision_blob_from_value};
-/// Web surface (`primecortex web`): axum server with embedded UI,
-/// session/chat SSE API and `/v1/*` OpenAI-compatible endpoints.
-pub mod web;
 /// Scheduler slot leases + persisted heartbeat anchor (F5):
 /// exactly-once firing of due slots across concurrent tickers.
 pub mod schedule_lease;
+/// Web surface (`primecortex web`): axum server with embedded UI,
+/// session/chat SSE API and `/v1/*` OpenAI-compatible endpoints.
+pub mod web;
 
 /// File name of the SQLite session database inside the data dir.
 pub const SESSION_DB_NAME: &str = "primecortex.chat.db";

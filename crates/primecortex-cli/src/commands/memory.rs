@@ -340,9 +340,9 @@ pub(crate) async fn cmd_memory_async(args: &[String]) -> anyhow::Result<()> {
 pub(crate) fn reflection_index_arg(raw: Option<&str>) -> Result<usize, String> {
     match raw {
         None => Ok(0),
-        Some(s) => s
-            .parse::<usize>()
-            .map_err(|_| format!("invalid reflection index {s:?} (expected a non-negative integer)")),
+        Some(s) => s.parse::<usize>().map_err(|_| {
+            format!("invalid reflection index {s:?} (expected a non-negative integer)")
+        }),
     }
 }
 
@@ -355,10 +355,18 @@ pub(crate) async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(rest)?;
     let dir = data_dir(&flags);
     let store = open_session_store(&dir)?;
-    let session_id = flags.cmd
+    let session_id = flags
+        .cmd
         .session
         .clone()
-        .or_else(|| flags.common.positional.first().filter(|_| sub == "list").cloned())
+        .or_else(|| {
+            flags
+                .common
+                .positional
+                .first()
+                .filter(|_| sub == "list")
+                .cloned()
+        })
         .unwrap_or_default();
     let limit = flags.cmd.limit.unwrap_or(20).min(100);
     let reflections = store
@@ -383,13 +391,14 @@ pub(crate) async fn cmd_reflect(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "show" => {
-            let n: usize = match reflection_index_arg(flags.common.positional.first().map(String::as_str)) {
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("{e}");
-                    std::process::exit(2);
-                }
-            };
+            let n: usize =
+                match reflection_index_arg(flags.common.positional.first().map(String::as_str)) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
             let Some(r) = reflections.get(n) else {
                 eprintln!(
                     "reflection index {n} out of range ({} stored)",

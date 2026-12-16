@@ -42,7 +42,8 @@ pub(crate) fn cmd_bench_score(args: &[String]) -> anyhow::Result<()> {
         Ok(b) => b,
         Err(e) => exit2(&e),
     };
-    let tools_raw: Vec<String> = flags.bench
+    let tools_raw: Vec<String> = flags
+        .bench
         .tools
         .as_deref()
         .map(|t| {

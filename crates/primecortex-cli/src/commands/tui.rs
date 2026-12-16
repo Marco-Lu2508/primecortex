@@ -257,7 +257,8 @@ pub(crate) async fn cmd_tui(args: &[String]) -> anyhow::Result<()> {
         }
     }
 
-    let profile = if flags.agent.profile.is_some() || env_nonempty("PRIMECORTEX_PROFILE").is_some() {
+    let profile = if flags.agent.profile.is_some() || env_nonempty("PRIMECORTEX_PROFILE").is_some()
+    {
         profile_or_exit2(&flags)
     } else {
         HarnessProfile::Smart

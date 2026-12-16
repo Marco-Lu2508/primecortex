@@ -24,7 +24,12 @@ async fn two_tickers_one_store_fire_slot_once() {
     let dir = temp_dir("lease");
     let reg = open_job_registry(&dir).expect("registry");
     let job = reg
-        .create(NewJob::new("every-sec", "* * * * * *", "UTC", "tick prompt"))
+        .create(NewJob::new(
+            "every-sec",
+            "* * * * * *",
+            "UTC",
+            "tick prompt",
+        ))
         .await
         .expect("create job");
     let now = t0() + chrono::Duration::seconds(45);
@@ -57,7 +62,11 @@ async fn two_tickers_one_store_fire_slot_once() {
     .await
     .expect("ticker b");
     assert_eq!(fired_a.len(), 1, "first ticker fires: {fired_a:?}");
-    assert_eq!(fired_b.len(), 0, "second ticker must not re-fire: {fired_b:?}");
+    assert_eq!(
+        fired_b.len(),
+        0,
+        "second ticker must not re-fire: {fired_b:?}"
+    );
     let runs = reg.runs_for(&job.id).await.expect("runs");
     assert_eq!(runs.len(), 1, "exactly one recorded run: {runs:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -71,10 +80,19 @@ fn claim_slot_blocks_until_ttl_expires() {
     let b = FileJobStore::load(&path).expect("b");
     let ttl = Duration::from_secs(60);
     assert!(a.claim_slot("job", "slot", t0(), ttl).expect("claim 1"));
-    assert!(!b.claim_slot("job", "slot", t0(), ttl).expect("claim 2 blocked"));
+    assert!(
+        !b.claim_slot("job", "slot", t0(), ttl)
+            .expect("claim 2 blocked")
+    );
     let later = t0() + chrono::Duration::seconds(61);
-    assert!(b.claim_slot("job", "slot", later, ttl).expect("reclaim after ttl"));
-    assert!(b.claim_slot("job", "other", later, ttl).expect("other slot free"));
+    assert!(
+        b.claim_slot("job", "slot", later, ttl)
+            .expect("reclaim after ttl")
+    );
+    assert!(
+        b.claim_slot("job", "other", later, ttl)
+            .expect("other slot free")
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

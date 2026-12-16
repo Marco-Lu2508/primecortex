@@ -37,11 +37,11 @@ pub use items::{
     THEME_ITEMS, TuiMcpItem, TuiMemoryItem, TuiPluginItem, TuiProviderItem, TuiScheduleItem,
     TuiSkillItem,
 };
+pub(crate) use transcript::byte_index_of_char;
 pub use transcript::{compact_json, messages_to_lines};
 pub use types::{
     Effect, Focus, Key, ModalKind, MouseKind, PendingApproval, PendingUndo, TranscriptLine,
 };
-pub(crate) use transcript::byte_index_of_char;
 
 /// Overall TUI state.
 #[derive(Debug, Clone)]

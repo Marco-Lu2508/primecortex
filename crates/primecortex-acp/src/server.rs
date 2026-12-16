@@ -5492,7 +5492,8 @@ mod tests {
         let seen = seen_max.lock().expect("seen lock");
         assert!(!seen.is_empty(), "provider saw at least one request");
         assert!(
-            seen.iter().all(|m| *m == Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS)),
+            seen.iter()
+                .all(|m| *m == Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS)),
             "every request carries the default output cap: {seen:?}"
         );
     }

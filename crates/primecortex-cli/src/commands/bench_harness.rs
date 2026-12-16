@@ -88,7 +88,8 @@ fn append_rows_jsonl(path: &Path, rows: &[primecortex_eval::BenchRow]) -> anyhow
 pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     let flags = parse_flags(args)?;
     let bank_path = bank_dir(&flags);
-    let out_dir: PathBuf = flags.cmd
+    let out_dir: PathBuf = flags
+        .cmd
         .out
         .as_ref()
         .map(PathBuf::from)
@@ -150,7 +151,8 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
     // default Smart, so a default bench measures what users get.
     // Every row note stamps `profile=<name>`.
     let profile = profile_or_exit2(&flags);
-    let spend_file: PathBuf = flags.bench
+    let spend_file: PathBuf = flags
+        .bench
         .spend_file
         .as_ref()
         .map(PathBuf::from)
@@ -160,8 +162,12 @@ pub(crate) async fn cmd_bench_harness(args: &[String]) -> anyhow::Result<()> {
         Err(e) => exit2(&e),
     };
     let summary = primecortex_eval::summarise_spend(&spend_rows);
-    let cap = flags.bench.budget_usd.or_else(primecortex_eval::budget_cap_usd);
-    let model_label = flags.common
+    let cap = flags
+        .bench
+        .budget_usd
+        .or_else(primecortex_eval::budget_cap_usd);
+    let model_label = flags
+        .common
         .model
         .clone()
         .or_else(|| env_nonempty("PRIMECORTEX_MODEL"))

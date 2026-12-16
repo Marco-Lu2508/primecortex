@@ -26,7 +26,8 @@ fn trust_target(args: &[String]) -> Result<(PathBuf, PathBuf, bool), String> {
         );
     }
     let data = data_dir(&flags);
-    let ws = flags.common
+    let ws = flags
+        .common
         .positional
         .first()
         .map(PathBuf::from)

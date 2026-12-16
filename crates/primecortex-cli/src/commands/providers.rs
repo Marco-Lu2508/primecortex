@@ -120,7 +120,8 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
                 );
                 std::process::exit(2);
             };
-            let base_url = flags.cmd
+            let base_url = flags
+                .cmd
                 .base_url
                 .clone()
                 .or_else(|| flags.common.positional.get(1).cloned())
@@ -130,8 +131,13 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
                 std::process::exit(2);
             }
             let api_key = flags.common.positional.get(2).cloned().unwrap_or_default();
-            let model = flags.common.model.clone().unwrap_or_else(|| "default".to_owned());
-            let wire_str = flags.common
+            let model = flags
+                .common
+                .model
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            let wire_str = flags
+                .common
                 .positional
                 .get(3)
                 .map(String::as_str)
@@ -177,7 +183,8 @@ pub(crate) fn cmd_providers(args: &[String], direct_connect: bool) -> anyhow::Re
             if let Some(custom) = cfg.custom_providers.get(&slug_norm).cloned() {
                 cfg.active_provider = Some(custom.id.clone());
                 cfg.active_model = Some(
-                    flags.common
+                    flags
+                        .common
                         .model
                         .clone()
                         .unwrap_or_else(|| custom.default_model.clone()),

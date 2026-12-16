@@ -486,7 +486,8 @@ pub(crate) fn peel_local_flags(
 /// Resolved routing role for this invocation (`--role`, else
 /// `$PRIMECORTEX_ROLE`, else Worker).
 pub(crate) fn flags_role(flags: &Flags) -> ModelRole {
-    flags.common
+    flags
+        .common
         .role
         .as_deref()
         .and_then(ModelRole::parse)
@@ -499,7 +500,10 @@ pub(crate) fn flags_role(flags: &Flags) -> ModelRole {
 }
 
 pub(crate) fn data_dir(flags: &Flags) -> PathBuf {
-    resolve_data_dir(flags.common.data_dir.as_deref(), data_dir_from_env().as_deref())
+    resolve_data_dir(
+        flags.common.data_dir.as_deref(),
+        data_dir_from_env().as_deref(),
+    )
 }
 
 pub(crate) fn cwd(flags: &Flags) -> String {

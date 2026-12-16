@@ -287,7 +287,10 @@ pub(crate) async fn cmd_goal(args: &[String]) -> anyhow::Result<()> {
             });
             let agent = Agent::new(provider, tools, cfg)
                 .with_sink(sink)
-                .with_approver(approver_for(flags.agent.approve_all, flags.agent.deny_gated))
+                .with_approver(approver_for(
+                    flags.agent.approve_all,
+                    flags.agent.deny_gated,
+                ))
                 // Code Mode gate (A3): attached after the approver so
                 // inner codemode.execute calls run through it.
                 .with_codemode_gate(session.id.to_string());

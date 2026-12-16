@@ -159,8 +159,11 @@ pub(crate) async fn cmd_discord(args: &[String]) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let user_allowlist = match env_nonempty("PRIMECORTEX_DISCORD_ALLOWED_USERS") {
         Some(raw) => Some(
-            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.web.allow_any_sender)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            primecortex_cli::gateways::parse_allowlist_gated(
+                Some(&raw),
+                flags.web.allow_any_sender,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
         ),
         None => None,
     };
@@ -200,8 +203,11 @@ pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let user_allowlist = match env_nonempty("PRIMECORTEX_SLACK_ALLOWED_USERS") {
         Some(raw) => Some(
-            primecortex_cli::gateways::parse_allowlist_gated(Some(&raw), flags.web.allow_any_sender)
-                .map_err(|e| anyhow::anyhow!("{e}"))?,
+            primecortex_cli::gateways::parse_allowlist_gated(
+                Some(&raw),
+                flags.web.allow_any_sender,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
         ),
         None => None,
     };
@@ -219,7 +225,11 @@ pub(crate) async fn cmd_slack(args: &[String]) -> anyhow::Result<()> {
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let host = flags.web.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = flags
+        .web
+        .host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
     let port = flags.web.port.unwrap_or(8766);
     let bind = format!("{host}:{port}");
     let driver = build_gateway_driver(flags, &dir, tools, provider, store);
@@ -297,7 +307,11 @@ pub(crate) async fn cmd_nextcloud_talk(args: &[String]) -> anyhow::Result<()> {
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let host = flags.web.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = flags
+        .web
+        .host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
     let port = flags.web.port.unwrap_or(8768);
     let bind = format!("{host}:{port}");
     let driver = build_gateway_driver(flags, &dir, tools, provider, store);
@@ -336,7 +350,11 @@ pub(crate) async fn cmd_whatsapp(args: &[String]) -> anyhow::Result<()> {
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;
-    let host = flags.web.host.clone().unwrap_or_else(|| "127.0.0.1".to_owned());
+    let host = flags
+        .web
+        .host
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1".to_owned());
     let port = flags.web.port.unwrap_or(8767);
     let bind = format!("{host}:{port}");
     let driver = build_gateway_driver(flags, &dir, tools, provider, store);
@@ -466,7 +484,8 @@ pub(crate) async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
             Ok(())
         }
         "get" => {
-            let id = flags.common
+            let id = flags
+                .common
                 .positional
                 .first()
                 .cloned()
@@ -493,7 +512,10 @@ pub(crate) async fn cmd_handoff(args: &[String]) -> anyhow::Result<()> {
             let workdir = cwd(&flags);
             let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
             let (tools, _mcp) = registry_with_mcp(&dir).await?;
-            let cfg = with_self_refine(agent_config(flags.agent.reasoning.as_deref()), flags.agent.self_refine);
+            let cfg = with_self_refine(
+                agent_config(flags.agent.reasoning.as_deref()),
+                flags.agent.self_refine,
+            );
             let pid = std::process::id();
             let mut handled = 0usize;
             eprintln!(

@@ -131,7 +131,8 @@ pub(crate) async fn cmd_refine(args: &[String]) -> anyhow::Result<()> {
             cwd: cwd.clone(),
         }));
     }
-    let focus = flags.cmd
+    let focus = flags
+        .cmd
         .focus
         .clone()
         .unwrap_or_else(|| flags.common.positional.join(" "));
