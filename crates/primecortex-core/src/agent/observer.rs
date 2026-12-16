@@ -128,20 +128,23 @@ pub struct ToolCallFacts {
     pub target_path: String,
 }
 
-/// Facts about one finished independent-review pass (W6 T45):
-/// the critic verdict and its accounting, delivered via
-/// [`TurnObserver::on_review_finished`]. Fires once per critic
-/// round that ran; skipped reviews ride `TurnOutcome::review`.
+/// Facts about one finished independent-review pass (W6 T45),
+/// delivered via [`TurnObserver::on_review_finished`]; skipped
+/// reviews ride `TurnOutcome::review` instead.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewFacts {
     /// `ok` or `issues` (malformed replies count as `ok`).
     pub verdict: String,
-    /// Number of issues found (0..=3).
-    pub issues: usize,
-    /// Provider-reported critic tokens (prompt + completion).
+    /// Findings (empty unless `verdict == "issues"`).
+    pub issues: Vec<super::critic::ReviewIssue>,
+    /// Provider-reported critic tokens (total + prompt/completion halves).
     pub tokens: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
     /// Whether the diff section was truncated to the budget.
     pub truncated: bool,
+    /// Critic failure cause (`provider_error`/`cancelled`); `""` clean.
+    pub skipped_reason: String,
 }
 
 /// Live events of one turn, for transports that stream to a host.

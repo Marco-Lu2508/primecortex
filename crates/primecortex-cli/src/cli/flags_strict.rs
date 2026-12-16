@@ -31,6 +31,8 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "host",
     "out",
     "self-refine",
+    "review",
+    "review-rounds",
     "delegation-depth",
     "config",
     "max-context-tokens",
@@ -121,6 +123,7 @@ pub(crate) fn validate_flag_values(args: &[String]) -> anyhow::Result<()> {
             | "--limit"
             | "--max-concurrent"
             | "--self-refine"
+            | "--review-rounds"
             | "--max-context-tokens"
             | "--max-output-tokens"
             | "--keep-recent"

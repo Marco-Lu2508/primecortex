@@ -428,6 +428,23 @@ async fn run_one(
     }
     row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens));
     row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens));
+    // W6 T45: critic spend is not a main-loop step, so fold the
+    // review facts' prompt/completion split into the row totals
+    // (bench token totals include the critic, like session usage).
+    let review_prompt: u64 = records
+        .iter()
+        .flat_map(|r| &r.reviews)
+        .map(|rev| rev.prompt_tokens)
+        .sum();
+    let review_completion: u64 = records
+        .iter()
+        .flat_map(|r| &r.reviews)
+        .map(|rev| rev.completion_tokens)
+        .sum();
+    row.input_tokens = row.input_tokens.map(|b| b.saturating_add(review_prompt));
+    row.output_tokens = row
+        .output_tokens
+        .map(|b| b.saturating_add(review_completion));
     let mut note_parts: Vec<String> = Vec::new();
     let runaway_text = match &outcome {
         Ok(Ok(out)) => runaway_note(&out.runaway),
@@ -582,6 +599,12 @@ pub(crate) fn live_cost_usd(
         cost += input * price_in / 1_000_000.0
             + output * price_out / 1_000_000.0
             + cache * cache_rate / 1_000_000.0;
+        // W6 T45: critic spend prices at its own split (prompt at
+        // the input rate, completion at the output rate).
+        for rev in &r.reviews {
+            cost += rev.prompt_tokens as f64 * price_in / 1_000_000.0
+                + rev.completion_tokens as f64 * price_out / 1_000_000.0;
+        }
     }
     cost.is_finite().then_some(cost)
 }
@@ -612,6 +635,7 @@ mod tests {
             config_hash: String::new(),
             served_provider: String::new(),
             served_model: String::new(),
+            reviews: Vec::new(),
         }
     }
 

@@ -6,7 +6,6 @@
 //! never reach the critic, so a confident wrong answer cannot
 //! talk it out of a real defect (arXiv 2611.05662).
 
-use primecortex_types::{ContentPart, Message, Role};
 use serde::{Deserialize, Serialize};
 
 /// Review gate at final-answer acceptance: `off` never runs the
@@ -87,6 +86,11 @@ pub struct ReviewTrace {
     /// Provider-reported critic-call tokens (prompt + completion);
     /// `0` when the critic did not run or reported none.
     pub tokens: u64,
+    /// Prompt-token half of [`Self::tokens`] (bench rows sum the
+    /// split, so the critic's spend lands in the right column).
+    pub prompt_tokens: u64,
+    /// Completion-token half of [`Self::tokens`].
+    pub completion_tokens: u64,
     /// Whether the diff section was truncated to the token budget.
     pub truncated: bool,
     /// Skip cause; `""` when the critic ran.
@@ -100,6 +104,8 @@ impl Default for ReviewTrace {
             verdict: "off".to_owned(),
             issues: Vec::new(),
             tokens: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
             truncated: false,
             skipped_reason: "off".to_owned(),
         }
@@ -117,6 +123,8 @@ impl ReviewTrace {
                 "file": i.file, "problem": i.problem, "evidence": i.evidence,
             })).collect::<Vec<_>>(),
             "tokens": self.tokens,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
             "truncated": self.truncated,
             "skipped_reason": self.skipped_reason,
         })
@@ -257,9 +265,11 @@ pub fn truncate_to_token_budget(text: &str, budget_tokens: usize) -> (String, bo
         return (text.to_owned(), false);
     }
     let kept: String = text.chars().take(max_chars).collect();
-    (format!("{kept}\n[review diff truncated at ~{budget_tokens} tokens]"), true)
+    (
+        format!("{kept}\n[review diff truncated at ~{budget_tokens} tokens]"),
+        true,
+    )
 }
-
 
 pub use super::critic_request::{
     build_critic_request, has_json_object, parse_critic_verdict, render_revision_note, trace_event,

@@ -187,7 +187,10 @@ pub(super) fn turn_change_facts(history: &[Message]) -> TurnChangeFacts {
                             }
                         }
                     }
-                    pending.insert(id.clone(), (name.clone(), arguments.clone(), is_shell_like(name)));
+                    pending.insert(
+                        id.clone(),
+                        (name.clone(), arguments.clone(), is_shell_like(name)),
+                    );
                 }
                 ContentPart::ToolResult {
                     tool_call_id,
@@ -232,7 +235,9 @@ fn is_fs_change(name: &str) -> bool {
     )
 }
 
-fn envelope_object(content: &serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+fn envelope_object(
+    content: &serde_json::Value,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     match content {
         serde_json::Value::Object(map) => Some(map.clone()),
         serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
@@ -243,7 +248,9 @@ fn envelope_object(content: &serde_json::Value) -> Option<serde_json::Map<String
 }
 
 fn envelope_exit_code(content: &serde_json::Value) -> Option<i64> {
-    envelope_object(content)?.get("exit_code").and_then(|v| v.as_i64())
+    envelope_object(content)?
+        .get("exit_code")
+        .and_then(|v| v.as_i64())
 }
 
 /// stdout when present (else stderr, else the stringified

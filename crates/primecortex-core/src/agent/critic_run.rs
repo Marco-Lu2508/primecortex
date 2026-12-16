@@ -7,9 +7,9 @@ use primecortex_types::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::critic::{
-    ChangedFile, DEFAULT_REVIEW_DIFF_TOKEN_BUDGET, ReviewDecision, ReviewTrace, ReviewVerdict,
-    TurnChangeFacts, build_critic_request, has_json_object, parse_critic_verdict,
-    render_revision_note, review_decision, CRITIC_SYSTEM_PROMPT, MAX_REVIEW_ROUNDS,
+    CRITIC_SYSTEM_PROMPT, ChangedFile, DEFAULT_REVIEW_DIFF_TOKEN_BUDGET, MAX_REVIEW_ROUNDS,
+    ReviewDecision, ReviewTrace, ReviewVerdict, TurnChangeFacts, build_critic_request,
+    has_json_object, parse_critic_verdict, render_revision_note, review_decision,
 };
 use super::*;
 
@@ -63,20 +63,32 @@ pub(super) async fn run_critic(
     // Fresh context by construction: ONLY the built request
     // (task + diffs + commands) — never the solver's history,
     // system prompt, or prose.
-    let before = usage.usage().total();
-    let spent = |usage: &UsageAccounting| usage.usage().total().saturating_sub(before);
+    let before = usage.usage();
+    // (total, prompt, completion) spent by the critic call.
+    let spent = |usage: &UsageAccounting| {
+        let now = usage.usage();
+        (
+            now.total().saturating_sub(before.total()),
+            now.prompt_tokens.saturating_sub(before.prompt_tokens),
+            now.completion_tokens
+                .saturating_sub(before.completion_tokens),
+        )
+    };
     let reply = match agent
         .collect_model_text(messages, ctx, cancel, CRITIC_SYSTEM_PROMPT, usage)
         .await
     {
         Ok(Some(text)) => text,
         Ok(None) => {
+            let (tokens, prompt_tokens, completion_tokens) = spent(usage);
             return (
                 ReviewVerdict::Ok,
                 ReviewTrace {
                     verdict: "ok".to_owned(),
                     issues: Vec::new(),
-                    tokens: spent(usage),
+                    tokens,
+                    prompt_tokens,
+                    completion_tokens,
                     truncated,
                     skipped_reason: "cancelled".to_owned(),
                 },
@@ -84,12 +96,15 @@ pub(super) async fn run_critic(
         }
         Err(e) => {
             eprintln!("primecortex: review critic failed, accepting answer: {e}");
+            let (tokens, prompt_tokens, completion_tokens) = spent(usage);
             return (
                 ReviewVerdict::Ok,
                 ReviewTrace {
                     verdict: "ok".to_owned(),
                     issues: Vec::new(),
-                    tokens: spent(usage),
+                    tokens,
+                    prompt_tokens,
+                    completion_tokens,
                     truncated,
                     skipped_reason: "provider_error".to_owned(),
                 },
@@ -100,18 +115,23 @@ pub(super) async fn run_critic(
     if matches!(verdict, ReviewVerdict::Ok) && !has_json_object(&reply) {
         eprintln!("primecortex: review critic reply malformed, accepting answer");
     }
+    let (tokens, prompt_tokens, completion_tokens) = spent(usage);
     let trace = match &verdict {
         ReviewVerdict::Ok => ReviewTrace {
             verdict: "ok".to_owned(),
             issues: Vec::new(),
-            tokens: spent(usage),
+            tokens,
+            prompt_tokens,
+            completion_tokens,
             truncated,
             skipped_reason: String::new(),
         },
         ReviewVerdict::Issues(issues) => ReviewTrace {
             verdict: "issues".to_owned(),
             issues: issues.clone(),
-            tokens: spent(usage),
+            tokens,
+            prompt_tokens,
+            completion_tokens,
             truncated,
             skipped_reason: String::new(),
         },
@@ -119,94 +139,129 @@ pub(super) async fn run_critic(
     (verdict, trace)
 }
 
-/// What the acceptance hook in `turn.rs` should do next.
-pub(super) enum ReviewStep {
-    /// Accept the current answer with this trace; the bool is a
-    /// budget hit during a critic call (the turn reports
-    /// `budget_exhausted`, never a revision).
-    Accept(ReviewTrace, bool),
-    /// Findings were injected into history: run one more agent
-    /// round (the loop's `continue`).
-    Revise,
+/// Turn-scoped review state (W6 T45): the turn-start snapshot,
+/// the last review trace, completed revision count and the
+/// critic budget-hit flag, plus the fixed call context (cwd,
+/// session, cancel token, task text) the critic needs.
+pub(super) struct ReviewTurnState {
+    pub snapshot: critic_facts::TurnSnapshot,
+    pub trace: ReviewTrace,
+    pub revisions: usize,
+    pub budget_hit: bool,
+    cwd: String,
+    session_id: String,
+    cancel: CancellationToken,
+    task: String,
 }
 
-/// The review decision + critic rounds at final-answer
-/// acceptance (W6 T45 §2–4). `history` is mutated only on
-/// `Revise` (the system-style findings note). Critic tokens fold
-/// into `usage`/`folded` exactly like Self-Refine sub-calls.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn review_step(
-    agent: &Agent,
-    history: &mut Vec<Message>,
-    ctx: &ToolContext,
-    cancel: &CancellationToken,
-    task: &str,
-    snapshot: &critic_facts::TurnSnapshot,
-    usage: &mut UsageAccounting,
-    folded: &mut Usage,
-) -> ReviewStep {
-    let facts = gather_review_facts(history, snapshot);
-    let evidence = agent.turn_verification(history);
-    match review_decision(agent.cfg.review, &facts.facts, evidence, true, false) {
-        ReviewDecision::Skip(reason) => {
-            return ReviewStep::Accept(
-                ReviewTrace {
-                    verdict: reason.to_owned(),
-                    skipped_reason: reason.to_owned(),
-                    ..ReviewTrace::default()
-                },
-                false,
-            );
+impl ReviewTurnState {
+    /// Fresh state for one turn.
+    pub(super) fn new(ctx: &ToolContext, cancel: &CancellationToken, task: &str) -> Self {
+        Self {
+            snapshot: critic_facts::TurnSnapshot::new(&ctx.cwd),
+            trace: ReviewTrace::default(),
+            revisions: 0,
+            budget_hit: false,
+            cwd: ctx.cwd.clone(),
+            session_id: ctx.session_id.clone(),
+            cancel: cancel.clone(),
+            task: task.to_owned(),
         }
-        ReviewDecision::Run => {}
     }
-    let rounds = agent.cfg.review_rounds.clamp(1, MAX_REVIEW_ROUNDS);
-    let mut done = 0usize;
-    loop {
-        let (verdict, trace) = run_critic(agent, ctx, cancel, task, &facts, usage).await;
-        done += 1;
-        if let Some(observer) = &agent.observer {
-            observer.on_review_finished(&ReviewFacts {
-                verdict: trace.verdict.clone(),
-                issues: trace.issues.len(),
-                tokens: trace.tokens,
-                truncated: trace.truncated,
-            });
+}
+
+/// Snapshot the turn-start content of every path a mutating
+/// fs/git call in this batch may change (first sighting wins;
+/// non-fs tools resolve to no paths). Called in Phase 1, before
+/// any dispatch of the batch.
+pub(super) fn note_review_baseline(
+    snapshot: &mut critic_facts::TurnSnapshot,
+    call: &primecortex_types::ToolCall,
+) {
+    for p in crate::checkpoint::affected_paths(&call.name, &call.arguments) {
+        snapshot.note_path(&p);
+    }
+}
+
+impl Agent {
+    /// Review at final-answer acceptance (W6 T45 §2–4), called
+    /// once per clean finish from the acceptance site (which
+    /// guarantees a clean stop; the live cancel token is
+    /// re-checked here). Returns `true` when findings were
+    /// injected and the loop must run one more round. With
+    /// `review_rounds = 1` one critic pass may trigger one
+    /// revision and the post-revision acceptance never re-runs
+    /// the critic (the `issues` trace is kept); `rounds = 2`
+    /// allows a second critic→revision cycle. Critic tokens
+    /// fold into `usage`/`folded` like Self-Refine sub-calls.
+    pub(super) async fn review_at_acceptance(
+        &self,
+        history: &mut Vec<Message>,
+        state: &mut ReviewTurnState,
+        usage: &mut UsageAccounting,
+        folded: &mut Usage,
+    ) -> bool {
+        if state.cancel.is_cancelled() || self.cfg.review == ReviewMode::Off {
+            return false;
         }
-        let budget_hit = agent.record_turn_usage(&usage.usage(), folded);
-        match verdict {
-            ReviewVerdict::Ok => return ReviewStep::Accept(trace, budget_hit),
-            ReviewVerdict::Issues(issues) => {
-                if budget_hit || done >= rounds {
-                    return ReviewStep::Accept(trace, budget_hit);
+        let rounds = self.cfg.review_rounds.clamp(1, MAX_REVIEW_ROUNDS);
+        if state.revisions >= rounds && state.trace.verdict == "issues" {
+            return false; // cycles exhausted: accept, keep the trace
+        }
+        let facts = gather_review_facts(history, &state.snapshot);
+        match review_decision(
+            self.cfg.review,
+            &facts.facts,
+            self.turn_verification(history),
+            true,
+            false,
+        ) {
+            ReviewDecision::Skip(reason) => {
+                if state.revisions == 0 {
+                    state.trace = ReviewTrace {
+                        verdict: reason.to_owned(),
+                        skipped_reason: reason.to_owned(),
+                        ..ReviewTrace::default()
+                    };
                 }
-                history.push(Message::system(render_revision_note(&issues)));
-                return ReviewStep::Revise;
+                false
+            }
+            ReviewDecision::Run => {
+                let ctx = ToolContext {
+                    cwd: state.cwd.clone(),
+                    session_id: state.session_id.clone(),
+                };
+                let task = state.task.clone();
+                let cancel = state.cancel.clone();
+                let (verdict, critic_trace) =
+                    run_critic(self, &ctx, &cancel, &task, &facts, usage).await;
+                if let Some(observer) = &self.observer {
+                    observer.on_review_finished(&ReviewFacts {
+                        verdict: critic_trace.verdict.clone(),
+                        issues: critic_trace.issues.clone(),
+                        tokens: critic_trace.tokens,
+                        prompt_tokens: critic_trace.prompt_tokens,
+                        completion_tokens: critic_trace.completion_tokens,
+                        truncated: critic_trace.truncated,
+                        skipped_reason: critic_trace.skipped_reason.clone(),
+                    });
+                }
+                let hit = self.record_turn_usage(&usage.usage(), folded);
+                state.budget_hit |= hit;
+                state.trace = critic_trace;
+                match verdict {
+                    ReviewVerdict::Ok => false,
+                    ReviewVerdict::Issues(issues) => {
+                        if hit || state.revisions >= rounds {
+                            false
+                        } else {
+                            state.revisions += 1;
+                            history.push(Message::system(render_revision_note(&issues)));
+                            true
+                        }
+                    }
+                }
             }
         }
-    }
-}
-
-/// Acceptance entry point for the turn loop: `Some(trace)` =
-/// accept with this trace (a budget hit folds into
-/// `budget_hit`); `None` = findings injected, run another round.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn review_at_acceptance(
-    agent: &Agent,
-    history: &mut Vec<Message>,
-    ctx: &ToolContext,
-    cancel: &CancellationToken,
-    task: &str,
-    snapshot: &critic_facts::TurnSnapshot,
-    usage: &mut UsageAccounting,
-    folded: &mut Usage,
-    budget_hit: &mut bool,
-) -> Option<ReviewTrace> {
-    match review_step(agent, history, ctx, cancel, task, snapshot, usage, folded).await {
-        ReviewStep::Accept(trace, hit) => {
-            *budget_hit |= hit;
-            Some(trace)
-        }
-        ReviewStep::Revise => None,
     }
 }

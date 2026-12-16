@@ -133,6 +133,14 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.agent.self_refine = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--review" => {
+                i += 1;
+                flags.agent.review = args.get(i).cloned();
+            }
+            "--review-rounds" => {
+                i += 1;
+                flags.agent.review_rounds = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--delegation-depth" => {
                 i += 1;
                 flags.agent.delegation_depth = args.get(i).and_then(|v| v.parse().ok());
@@ -346,6 +354,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.cmd.out = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--self-refine=") {
                     flags.agent.self_refine = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--review=") {
+                    flags.agent.review = Some(v.to_owned());
+                } else if let Some(v) = other.strip_prefix("--review-rounds=") {
+                    flags.agent.review_rounds = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--delegation-depth=") {
                     flags.agent.delegation_depth = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--config=") {

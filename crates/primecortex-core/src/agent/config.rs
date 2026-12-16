@@ -181,20 +181,16 @@ pub struct AgentConfig {
     /// Hard-capped at [`MAX_SELF_REFINE_ROUNDS`]; see
     /// [`Agent::run_turn_cancellable`].
     pub self_refine_rounds: usize,
-    /// Fresh-context independent review at final-answer acceptance
-    /// (W6 T45): `off|auto|on`, default `auto`. The critic sees
-    /// only the task, the changed files (unified diffs) and the
-    /// executed commands — never the agent's prose. See
-    /// [`super::critic::review_decision`] for the exact trigger
-    /// rule. CLI: `--review`, env `PRIMECORTEX_REVIEW`, routing
-    /// config `review`, harness.json `review`.
+    /// Fresh-context independent review (W6 T45): `off|auto|on`,
+    /// default `auto`; the critic sees only task + diffs +
+    /// commands, never agent prose. Trigger:
+    /// [`super::critic::review_decision`]. CLI `--review`, env
+    /// `PRIMECORTEX_REVIEW`, config/harness.json `review`.
     pub review: super::critic::ReviewMode,
-    /// Review rounds per turn: after an `issues` verdict the
-    /// findings are injected and the agent gets one more round;
-    /// `2` allows a second critic pass after that revision.
-    /// Default 1, hard-capped at [`super::critic::MAX_REVIEW_ROUNDS`]
-    /// (2). CLI: `--review-rounds`, env `PRIMECORTEX_REVIEW_ROUNDS`,
-    /// routing config `review_rounds`, harness.json `review_rounds`.
+    /// Review rounds (W6 T45): critic→revision cycles per turn,
+    /// default 1, hard-capped at
+    /// [`super::critic::MAX_REVIEW_ROUNDS`] (2). CLI
+    /// `--review-rounds`, env `PRIMECORTEX_REVIEW_ROUNDS`.
     pub review_rounds: usize,
     /// Run post-turn learning (reflection/profile/ExpeL) in a spawned
     /// task instead of inline: the user never waits for the Reviewer.
@@ -445,13 +441,11 @@ pub struct ConfigHashInputs {
     /// Per-call output cap ([`AgentConfig::max_output_tokens`]);
     /// `None` hashes as JSON `null`.
     pub max_output_tokens: Option<u32>,
-    /// Fresh-context review mode ([`AgentConfig::review`], W6
-    /// T45): it changes whether a traced turn pays for a critic
-    /// call and may run a revision round, so it is part of the
-    /// canonical preimage like every other acceptance knob.
+    /// Fresh-context review mode + rounds (W6 T45): they change
+    /// whether a traced turn pays for a critic call and may run
+    /// revision rounds, so both are canonical-preimage knobs.
     pub review: super::critic::ReviewMode,
-    /// Review rounds ([`AgentConfig::review_rounds`]): how many
-    /// critic→revision cycles a traced turn may run.
+    /// Review rounds (see `review`).
     pub review_rounds: usize,
 }
 

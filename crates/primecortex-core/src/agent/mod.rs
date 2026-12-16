@@ -87,6 +87,17 @@
 //! calls is classified `quiet_stop` — `finished_cleanly` is `false`
 //! for it, so reflection/ExpeL pool it as failure, never success.
 //!
+//! Independent review (W6 T45): at a clean final acceptance in a
+//! workspace-changing turn, one fresh-context critic call (same
+//! model, no tools) judges only the task, the changed files'
+//! unified diffs (turn-start snapshots, truncated) and the
+//! executed commands — never the agent's prose. `issues`
+//! inject one system-style note and one more agent round;
+//! `AgentConfig::review` (`off|auto|on`, default `auto` with
+//! verified/answer-only skips) and `review_rounds` (1..=2) gate
+//! it. See [`critic::review_decision`] for the exact rule.
+//!
+//!
 //! Costly successes (pc12): a verified clean success that still
 //! cost real signal — steps over the task-class p50 (or ≥15 without
 //! usable history), a recovered tool error, a user correction at

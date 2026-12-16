@@ -32,6 +32,11 @@ the CLI/TUI (`primecortex` binary) is the secondary surface. The ACP driver
 5. Approved tools run; results are appended as `Tool` messages.
 6. Repeat until the model stops or the step budget ends. Compaction shrinks
    long histories before the next turn.
+7. At a clean final acceptance in a workspace-changing turn, an
+   independent fresh-context critic (task + diffs + executed
+   commands only, never the agent's prose) may review the change;
+   on `issues` the findings are injected and the agent gets one
+   more round (see `docs/CONFIG.md` §Independent review).
 
 ## Learning loop (the differentiator)
 

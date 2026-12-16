@@ -129,7 +129,10 @@ pub fn render_revision_note(issues: &[ReviewIssue]) -> String {
     );
     for issue in issues {
         if issue.file.is_empty() {
-            note.push_str(&format!("- {} (evidence: {})\n", issue.problem, issue.evidence));
+            note.push_str(&format!(
+                "- {} (evidence: {})\n",
+                issue.problem, issue.evidence
+            ));
         } else {
             note.push_str(&format!(
                 "- {}: {} (evidence: {})\n",

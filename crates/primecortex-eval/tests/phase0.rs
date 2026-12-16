@@ -65,6 +65,7 @@ fn trace(session_id: &str, step: u64, tools: &[&str]) -> TurnTraceRecord {
         config_hash: "cfg".to_owned(),
         served_provider: String::new(),
         served_model: String::new(),
+        reviews: Vec::new(),
     }
 }
 

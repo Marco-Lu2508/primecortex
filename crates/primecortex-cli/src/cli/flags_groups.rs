@@ -42,6 +42,14 @@ pub(crate) struct AgentFlags {
     pub(crate) auto_review: bool,
     /// Self-Refine rounds (`--self-refine N`, core option; clamped 0..=8).
     pub(crate) self_refine: Option<usize>,
+    /// Fresh-context review (`--review off|auto|on`, W6 T45);
+    /// raw string, parsed by `ReviewMode::parse` (unknown =
+    /// no opinion). Env `PRIMECORTEX_REVIEW`, routing-config /
+    /// harness.json `review` keys below it.
+    pub(crate) review: Option<String>,
+    /// Review rounds (`--review-rounds N`, W6 T45; clamped 1..=2).
+    /// Env `PRIMECORTEX_REVIEW_ROUNDS`, config `review_rounds`.
+    pub(crate) review_rounds: Option<usize>,
     /// Learning opt-in (`--learning`): attaches reflections/profile/
     /// playbook/skills. Default off (T9); also via
     /// `PRIMECORTEX_LEARNING=1` or routing-config `learning = true`.

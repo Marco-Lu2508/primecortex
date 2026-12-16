@@ -5241,7 +5241,8 @@ mod tests {
                 stall_would_abort: false,
                 budget_exhausted: false,
                 persist_error: false,
-                runaway: primecortex_core::RunawayTelemetry::default(), ..Default::default()
+                runaway: primecortex_core::RunawayTelemetry::default(),
+                ..Default::default()
             }
         }
         // Unit mapping: every native label lands inside the ACP enum.
