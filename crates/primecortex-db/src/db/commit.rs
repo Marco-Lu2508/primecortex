@@ -424,37 +424,41 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
         // and slowed scans. Trailing ascending put runs to a
         // fresh unobserved table take the collect bulk-build
         // instead of per-op inserts.
-        let ops = std::mem::take(&mut frame.ops);
-        let plan = crate::state::State::build_index_plan(
-            ops.iter().map(|fop| &fop.op),
-            &frame.locs,
+        let mut ops = std::mem::take(&mut frame.ops);
+        // Leading system-table ops (new-table registrations) apply
+        // first, in order; the trailing run's shape is judged only
+        // after they land (the observed gate needs the table name
+        // registration creates). A trailing ascending put run to a
+        // fresh unobserved table takes the collect bulk-build and
+        // never builds an index plan for its ops at all.
+        let lead = ops
+            .iter()
+            .position(|fop| fop.op.table_id != crate::state::SYSTEM_TABLE_ID)
+            .unwrap_or(ops.len());
+        let lead_plan = crate::state::State::build_index_plan(
+            ops[..lead].iter().map(|fop| &fop.op),
+            &frame.locs[..lead],
             seg_idx,
             frame.frame_offset,
             frame.len as u64,
             shared.options.inline_max,
         );
-        let mut iter = ops.into_iter().zip(frame.locs.iter().copied());
-        let mut first: Option<(FrameOp, OpLoc)> = None;
-        for (fop, loc) in iter.by_ref() {
-            if fop.op.table_id == crate::state::SYSTEM_TABLE_ID {
-                apply_one_owned_deferred(
-                    shared,
-                    &mut inner,
-                    fop,
-                    loc,
-                    seg_idx,
-                    frame.frame_offset,
-                    frame.len as u64,
-                );
-            } else {
-                first = Some((fop, loc));
-                break;
-            }
+        let lead_ops: Vec<FrameOp> = ops.drain(..lead).collect();
+        for (fop, loc) in lead_ops.into_iter().zip(frame.locs[..lead].iter().copied()) {
+            apply_one_owned_deferred(
+                shared,
+                &mut inner,
+                fop,
+                loc,
+                seg_idx,
+                frame.frame_offset,
+                frame.len as u64,
+            );
         }
-        let mut plan = plan;
-        if let Some(first_pair) = first {
-            let mut rest: Vec<(FrameOp, OpLoc)> = std::iter::once(first_pair).chain(iter).collect();
-            let tid = rest[0].0.op.table_id;
+        inner.state.apply_index_plan(lead_plan);
+        if !ops.is_empty() {
+            let rest_locs = &frame.locs[lead..];
+            let tid = ops[0].op.table_id;
             let unobserved = !inner.observed_tables.contains(&tid)
                 && inner
                     .state
@@ -462,20 +466,19 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
                     .is_none_or(|name| !inner.observed_names.contains(name));
             let bulk_shape = unobserved
                 && inner.state.data.get(&tid).is_none_or(|map| map.is_empty())
-                && rest.iter().all(|(fop, _)| {
+                && ops.iter().all(|fop| {
                     fop.op.kind == crate::codec::frame::OpKind::Put
                         && fop.op.table_id == tid
                         && fop.op.value.is_some()
                 })
-                && rest
-                    .windows(2)
-                    .all(|pair| pair[0].0.op.key < pair[1].0.op.key);
+                && ops.windows(2).all(|pair| pair[0].op.key < pair[1].op.key);
             let mut handled = false;
             if bulk_shape {
                 // Move ops out of their FrameOp wrappers (pre-images
                 // are None for unobserved puts; see the gate above).
-                let plain: Vec<(crate::codec::frame::Op, OpLoc)> = std::mem::take(&mut rest)
+                let plain: Vec<(crate::codec::frame::Op, OpLoc)> = std::mem::take(&mut ops)
                     .into_iter()
+                    .zip(rest_locs.iter().copied())
                     .map(|(fop, loc)| (fop.op, loc))
                     .collect();
                 // Pre-checks above mirror the State validation, so
@@ -491,12 +494,6 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
                     Ok(()) => {
                         handled = true;
                         inner.state.index_from_map(tid);
-                        plan.retain(|step| {
-                            !matches!(
-                                step,
-                                crate::state::IndexPlan::Insert(t, _, _) if *t == tid
-                            )
-                        });
                     }
                     Err(plain_ops) => {
                         handled = true;
@@ -519,7 +516,15 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
                 }
             }
             if !handled {
-                for (fop, loc) in rest {
+                let plan = crate::state::State::build_index_plan(
+                    ops.iter().map(|fop| &fop.op),
+                    rest_locs,
+                    seg_idx,
+                    frame.frame_offset,
+                    frame.len as u64,
+                    shared.options.inline_max,
+                );
+                for (fop, loc) in ops.into_iter().zip(rest_locs.iter().copied()) {
                     apply_one_owned_deferred(
                         shared,
                         &mut inner,
@@ -530,9 +535,9 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
                         frame.len as u64,
                     );
                 }
+                inner.state.apply_index_plan(plan);
             }
         }
-        inner.state.apply_index_plan(plan);
         inner.state.last_txid = frame.txid;
         inner.appended_since_snapshot += frame.len as u64;
         inner.state.applied_segment = seg_idx;
