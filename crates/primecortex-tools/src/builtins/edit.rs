@@ -8,6 +8,7 @@
 use super::path::{
     atomic_write, optional_bool, relative_display, required_string, resolve_confined_no_git,
 };
+use super::write_preview::{content_preview, count_lines, edited_region, is_binary_content};
 
 /// Hard cap on the file size `fs.edit` reads into memory (same
 /// 16 MiB order as `fs.read`'s metadata gate), checked before any
@@ -28,7 +29,10 @@ impl Tool for EditFileTool {
             description: "Edit a workspace file atomically. Pass `old_string` + `new_string` \
                  (unique match, or `replace_all: true`) OR an atomic `edits` list of \
                  `{old_string, new_string}` patches applied in sequence. Falls back to unique \
-                 trimmed-line indentation matching when an exact match is missing."
+                 trimmed-line indentation matching when an exact match is missing. The result \
+                 carries `content_preview` (first ≤240 chars of the real file content after \
+                 the edit), `lines`, and `edited_region` (the replaced span ±1 line), so no \
+                 follow-up read is needed to verify the edit."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -136,7 +140,7 @@ impl Tool for EditFileTool {
             }
         })?;
 
-        let mut current = original;
+        let mut current = original.clone();
         let mut total_replacements = 0usize;
         for (old_string, new_string) in &patches {
             let (next, replaced) =
@@ -153,6 +157,10 @@ impl Tool for EditFileTool {
             "path": relative_display(&base, &full),
             "replacements": total_replacements,
             "bytes": current.len(),
+            "content_preview": content_preview(current.as_bytes()),
+            "lines": count_lines(current.as_bytes()),
+            "binary": is_binary_content(current.as_bytes()),
+            "edited_region": edited_region(&original, &current),
         })))
     }
 }

@@ -7,6 +7,7 @@
 //! result.
 
 use super::path::{atomic_write, relative_display, required_string, resolve_confined_no_git};
+use super::write_preview::{content_preview, count_lines, is_binary_content};
 use crate::{Tool, ToolContext};
 use async_trait::async_trait;
 use primecortex_types::{Result, ToolDefinition, ToolOutput};
@@ -21,7 +22,10 @@ impl Tool for WriteFileTool {
             name: "fs.write".to_owned(),
             description:
                 "Write UTF-8 text content to a file inside the workspace, creating parent \
-                 directories as needed. Existing files are replaced atomically."
+                 directories as needed. Existing files are replaced atomically. The result \
+                 carries `content_preview` (the first ≤240 chars of the real file content \
+                 after the write, `null` with `binary: true` for binary content) and \
+                 `lines`, so no follow-up read is needed to verify the write."
                     .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -51,6 +55,9 @@ impl Tool for WriteFileTool {
             "path": relative_display(&base, &full),
             "bytes": bytes,
             "created": !existed,
+            "content_preview": content_preview(content.as_bytes()),
+            "lines": count_lines(content.as_bytes()),
+            "binary": is_binary_content(content.as_bytes()),
         })))
     }
 }
@@ -159,6 +166,83 @@ mod tests {
             );
         }
         assert!(!dir.join(".git/config").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_result_carries_self_verifying_preview_and_lines() {
+        let dir = temp_cwd("preview");
+        let tool = WriteFileTool;
+        let content = "first line\nsecond héllo line\nthird\n";
+        let out = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"path": "a.txt", "content": content}),
+            )
+            .await
+            .expect("write must succeed");
+        assert_eq!(out.content["content_preview"], serde_json::json!(content));
+        assert_eq!(out.content["lines"], serde_json::json!(3));
+        assert_eq!(out.content["binary"], serde_json::json!(false));
+
+        // Over the 240-char cap: first 240 chars plus the cut marker,
+        // char-boundary safe on multi-byte content.
+        let long = "é".repeat(300);
+        let out = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"path": "b.txt", "content": long}),
+            )
+            .await
+            .expect("write must succeed");
+        let preview = out.content["content_preview"]
+            .as_str()
+            .expect("preview text");
+        assert_eq!(preview.chars().count(), 241, "{preview:?}");
+        assert!(preview.ends_with('…'), "{preview:?}");
+        assert_eq!(out.content["lines"], serde_json::json!(1));
+
+        // Binary-safe: a NUL byte yields a null preview flagged binary.
+        let out = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({"path": "c.bin", "content": "a\u{0}b\nline2\n"}),
+            )
+            .await
+            .expect("write must succeed");
+        assert_eq!(out.content["content_preview"], serde_json::Value::Null);
+        assert_eq!(out.content["binary"], serde_json::json!(true));
+        assert_eq!(out.content["lines"], serde_json::json!(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn edit_result_carries_preview_lines_and_edited_region() {
+        use super::super::edit::EditFileTool;
+        let dir = temp_cwd("editpreview");
+        std::fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\ndelta\n").expect("fixture");
+        let tool = EditFileTool;
+        let out = tool
+            .run(
+                &ctx(&dir),
+                serde_json::json!({
+                    "path": "a.txt", "old_string": "beta", "new_string": "BETA2"
+                }),
+            )
+            .await
+            .expect("edit must succeed");
+        let expected = "alpha\nBETA2\ngamma\ndelta\n";
+        assert_eq!(out.content["content_preview"], serde_json::json!(expected));
+        assert_eq!(out.content["lines"], serde_json::json!(4));
+        assert_eq!(out.content["binary"], serde_json::json!(false));
+        // Edited region = replaced span ±1 line (lines 1..=3 here).
+        let region = out.content["edited_region"]
+            .as_str()
+            .expect("edited region text");
+        assert!(region.contains("alpha"), "region:\n{region}");
+        assert!(region.contains("BETA2"), "region:\n{region}");
+        assert!(region.contains("gamma"), "region:\n{region}");
+        assert!(!region.contains("delta"), "region:\n{region}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
