@@ -17,6 +17,7 @@ pub mod bank_validate;
 pub mod guard;
 pub mod learning;
 pub mod routes;
+pub mod runaway_note;
 pub mod runner;
 pub mod schema;
 pub mod score;

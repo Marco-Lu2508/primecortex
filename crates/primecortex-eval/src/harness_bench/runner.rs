@@ -16,6 +16,7 @@
 //! none, never estimated.
 
 use super::bank::{HarnessBank, HarnessTask, TaskKind};
+use super::runaway_note::{runaway_note, runaway_note_from_records};
 use super::schema::{
     BenchRow, SCHEMA_VERSION, format_tools_note, git_sha_and_source, host_cpu_label, now_unix,
 };
@@ -135,41 +136,6 @@ fn profile_note(opts: &RunBankOpts) -> String {
 /// present on every row this runner emits.
 fn approval_note(opts: &RunBankOpts) -> String {
     format!("approval={}", opts.approval.as_str())
-}
-
-/// Runaway-output telemetry fragment (W5 T33): per-turn guard
-/// counters from the turn outcome, present on every row that ran
-/// a turn. Lets the orchestrator characterize runaway steps
-/// (cap hits, length finishes, degenerate aborts, recoveries).
-fn runaway_note(runaway: &primecortex_core::RunawayTelemetry) -> String {
-    format!(
-        "max_step_output_tokens={}; finish_length={}; degenerate_aborts={}; \
-         truncation_recoveries={}",
-        runaway.max_step_output_tokens,
-        runaway.finish_length,
-        runaway.degenerate_aborts,
-        runaway.truncation_recoveries
-    )
-}
-
-/// [`runaway_note`] fallback for rows with no outcome (turn error
-/// or timeout kill): max/finish counts derive from the trace
-/// records; abort/recovery counters are not observable without
-/// the outcome and stay 0 (never fabricated).
-fn runaway_note_from_records(records: &[crate::trace::TurnTraceRecord]) -> String {
-    let max_step = records
-        .iter()
-        .filter_map(|r| r.output_tokens)
-        .max()
-        .unwrap_or(0);
-    let finish_length = records
-        .iter()
-        .filter(|r| matches!(r.finish_reason.as_str(), "length" | "max_tokens"))
-        .count();
-    format!(
-        "max_step_output_tokens={max_step}; finish_length={finish_length}; \
-         degenerate_aborts=0; truncation_recoveries=0"
-    )
 }
 
 /// `git_src=build|cwd-head|unknown` fragment for row notes: which
@@ -447,33 +413,22 @@ async fn run_one(
     row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens));
     row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens));
     let mut note_parts: Vec<String> = Vec::new();
-    let (tools_run, loop_guard_stopped, turn_ok, runaway_text) = match &outcome {
+    let runaway_text = match &outcome {
+        Ok(Ok(out)) => runaway_note(&out.runaway),
+        _ => runaway_note_from_records(&records),
+    };
+    let (tools_run, loop_guard_stopped, turn_ok) = match &outcome {
         Ok(Ok(out)) => {
             row.steps = Some(u64::try_from(out.steps).unwrap_or(u64::MAX));
-            (
-                out.tools_run.clone(),
-                out.loop_guard_stopped,
-                true,
-                runaway_note(&out.runaway),
-            )
+            (out.tools_run.clone(), out.loop_guard_stopped, true)
         }
         Ok(Err(e)) => {
             note_parts.push(format!("turn error: {e}"));
-            (
-                executed_tools_from_history(&history),
-                false,
-                false,
-                runaway_note_from_records(&records),
-            )
+            (executed_tools_from_history(&history), false, false)
         }
         Err(_) => {
             note_parts.push(format!("turn timeout after {}s", task.timeout_secs));
-            (
-                executed_tools_from_history(&history),
-                false,
-                false,
-                runaway_note_from_records(&records),
-            )
+            (executed_tools_from_history(&history), false, false)
         }
     };
     // Formatted before `tools_run` moves into the trace info below.
@@ -623,31 +578,6 @@ mod tests {
             finish_reason: "stop".into(),
             config_hash: String::new(),
         }
-    }
-
-    #[test]
-    fn runaway_note_renders_outcome_counters_and_record_fallback() {
-        // W5 T33: outcome counters render verbatim into the row note.
-        let telemetry = primecortex_core::RunawayTelemetry {
-            max_step_output_tokens: 16384,
-            finish_length: 2,
-            degenerate_aborts: 1,
-            truncation_recoveries: 1,
-        };
-        assert_eq!(
-            runaway_note(&telemetry),
-            "max_step_output_tokens=16384; finish_length=2; degenerate_aborts=1; \
-             truncation_recoveries=1"
-        );
-        // No-outcome fallback derives max/finish from records only.
-        let mut cut = record(Some(10), Some(4200), None, None);
-        cut.finish_reason = "length".into();
-        let plain = record(Some(10), Some(900), None, None);
-        assert_eq!(
-            runaway_note_from_records(&[plain, cut]),
-            "max_step_output_tokens=4200; finish_length=1; degenerate_aborts=0; \
-             truncation_recoveries=0"
-        );
     }
 
     #[test]

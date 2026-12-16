@@ -113,7 +113,10 @@ async fn length_text_recovers_and_continues_concisely() {
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2, "recovered once");
     assert!(out.text.contains("continued concisely"), "{out:?}");
     assert!(out.finished_cleanly, "{out:?}");
-    assert!(!out.output_truncated && !out.degenerate_output, "{out:?}");
+    assert!(
+        !out.runaway.output_truncated && !out.runaway.degenerate_output,
+        "{out:?}"
+    );
     assert_eq!(out.runaway.finish_length, 1, "{out:?}");
     assert_eq!(out.runaway.truncation_recoveries, 1, "{out:?}");
     assert_eq!(out.runaway.max_step_output_tokens, 16384, "{out:?}");

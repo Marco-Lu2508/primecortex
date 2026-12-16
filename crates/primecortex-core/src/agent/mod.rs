@@ -224,6 +224,8 @@ mod lessons;
 mod observer;
 mod outcome;
 mod runaway;
+mod runaway_step;
+mod runaway_stop;
 mod turn;
 mod turn_setup;
 mod vision;
@@ -275,6 +277,8 @@ pub use runaway::{
     MAX_TRUNCATION_RECOVERIES, RunawayTelemetry, estimate_aborted_tokens, is_length_finish,
     truncated_continuation_text, truncated_tool_call_text,
 };
+use runaway_step::{DegenerateGuards, RunawayStepState, corrective_system};
+use runaway_stop::RunawayArgs;
 use vision::{promote_latest_tool_vision_to_media, prune_old_tool_vision_urls};
 
 #[cfg(test)]

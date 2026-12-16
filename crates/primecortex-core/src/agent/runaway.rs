@@ -67,6 +67,12 @@ pub struct RunawayTelemetry {
     /// Length-truncation recoveries applied this turn (bounded by
     /// [`MAX_TRUNCATION_RECOVERIES`]).
     pub truncation_recoveries: u32,
+    /// Turn stopped as `output_truncated`: the recovery bound was
+    /// exhausted by repeated length finishes (T33).
+    pub output_truncated: bool,
+    /// Turn stopped as `degenerate_output`: streamed output
+    /// degenerated twice in one step (T33).
+    pub degenerate_output: bool,
 }
 
 impl RunawayTelemetry {

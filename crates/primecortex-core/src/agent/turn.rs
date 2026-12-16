@@ -152,10 +152,7 @@ impl Agent {
         // searches activated since turn start.
         let mut consecutive_tool_searches: usize = 0;
         let turn_initial_tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
-        // Runaway-output telemetry (W5 T33): counters threaded into
-        // every outcome below; the guard itself lives in
-        // `runaway.rs`, its streaming/recovery wiring here.
-        let mut runaway = RunawayTelemetry::default();
+        let mut rstate = RunawayStepState::default();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -176,9 +173,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: false,
                     persist_error,
-                    output_truncated: false,
-                    degenerate_output: false,
-                    runaway,
+                    runaway: rstate.runaway,
                 });
             }
             // Live mid-turn user steering: drain any messages queued while
@@ -346,10 +341,6 @@ impl Agent {
                 tokio::task::JoinHandle<(primecortex_types::ToolOutput, std::time::Duration)>;
             const MAX_MID_STREAM_RETRIES: u32 = 2;
             let mut stream_attempt: u32 = 0;
-            // Degenerate retry (T33): at most one corrective retry
-            // per step; a second trip stops the turn honestly.
-            let mut degenerate_retry_done = false;
-            let mut degenerate_stop = false;
             let (
                 turn_text,
                 calls,
@@ -370,11 +361,7 @@ impl Agent {
                 // Retries are rare, so rebuilding there is cheaper than
                 // cloning on the common path.
                 let req = CompletionRequest {
-                    system: if degenerate_retry_done {
-                        format!("{system}\n\n{DEGENERATE_CORRECTIVE_NOTE}")
-                    } else {
-                        system.clone()
-                    },
+                    system: corrective_system(&system, rstate.retry_done()),
                     messages: build_request_messages(
                         history,
                         paged_request_history.as_ref(),
@@ -434,9 +421,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            output_truncated: false,
-                            degenerate_output: false,
-                            runaway,
+                            runaway: rstate.runaway,
                         });
                     }
                 };
@@ -464,12 +449,7 @@ impl Agent {
                 let mut stream_last_sig = last_call_sig.clone();
                 let mut stream_repeats = repeats;
                 let mut retry_this_stream = false;
-                // Degenerate-repetition guard (T33), one detector
-                // per channel; reset per attempt.
-                let mut text_guard = DegenerateGuard::default();
-                let mut thinking_guard = DegenerateGuard::default();
-                let mut thinking_chars = 0usize;
-                let mut degenerate_trip: Option<usize> = None;
+                let mut guards = DegenerateGuards::default();
                 while let Some(event) = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
@@ -505,24 +485,12 @@ impl Agent {
                     usage.observe(&event);
                     match event {
                         ProviderEvent::TextDelta(t) => {
-                            if let Some(observer) = &self.observer {
-                                observer.on_text_delta(&t);
-                            }
-                            turn_text.push_str(&t);
-                            if let Some(keep_in_buffer) = text_guard.observe(&t) {
-                                let prefix =
-                                    turn_text.len().saturating_sub(text_guard.buffer_len());
-                                degenerate_trip = Some(prefix + keep_in_buffer);
+                            if self.observe_text_delta(&t, &mut turn_text, &mut guards) {
                                 break;
                             }
                         }
                         ProviderEvent::ThinkingDelta(t) => {
-                            if let Some(observer) = &self.observer {
-                                observer.on_thinking_delta(&t);
-                            }
-                            thinking_chars += t.chars().count();
-                            if thinking_guard.observe(&t).is_some() {
-                                degenerate_trip = Some(turn_text.len());
+                            if self.observe_thinking_delta(&t, &mut guards) {
                                 break;
                             }
                         }
@@ -674,36 +642,9 @@ impl Agent {
                         }
                     }
                 }
-                if let Some(keep) = degenerate_trip {
-                    // Abort this stream: speculative dispatches from
-                    // the aborted attempt never land, the degenerate
-                    // tail is discarded (prefix kept on a stop,
-                    // whole attempt replaced on the one retry), and
-                    // the aborted partial is folded into usage as a
-                    // chars/4 estimate so turn/session budgets count
-                    // it (T33 item 5) — no Done will ever arrive.
-                    for h in speculative_handles.drain(..).flatten() {
-                        h.abort();
-                    }
-                    let discarded =
-                        turn_text.get(keep..).map_or(0, |s| s.chars().count()) + thinking_chars;
-                    let estimate = estimate_aborted_tokens(discarded);
-                    if estimate > 0 {
-                        usage.observe(&ProviderEvent::Done {
-                            finish_reason: String::new(),
-                            prompt_tokens: None,
-                            completion_tokens: Some(estimate),
-                        });
-                    }
-                    runaway.degenerate_aborts += 1;
-                    turn_text.truncate(keep.min(turn_text.len()));
-                    calls.clear();
-                    if !degenerate_retry_done {
-                        degenerate_retry_done = true;
-                        retry_this_stream = true;
-                    } else {
-                        degenerate_stop = true;
-                    }
+                if guards.tripped() {
+                    rstate.apply_trip(&guards, &mut speculative_handles, &mut usage, &mut calls);
+                    retry_this_stream = !rstate.degenerate_stop();
                 }
                 if retry_this_stream {
                     continue;
@@ -735,12 +676,7 @@ impl Agent {
             // Token budget (item 2): fold this model call's usage
             // into the session ledger and check the caps NOW — after
             // every model call, before any tool of this step runs.
-            // Runaway telemetry (T33): reported step output max and
-            // length finishes, counted before any stop path below.
-            runaway.note_step_output(step_output_tokens);
-            if saw_done && is_length_finish(&finish_reason) {
-                runaway.finish_length += 1;
-            }
+            rstate.note(step_output_tokens, saw_done, &finish_reason);
             let budget_hit = self.record_turn_usage(&usage.usage(), &mut folded_usage);
 
             // Model call finished: hand over to hooks before any tool runs.
@@ -825,9 +761,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: false,
                     persist_error,
-                    output_truncated: false,
-                    degenerate_output: false,
-                    runaway,
+                    runaway: rstate.runaway,
                 });
             }
 
@@ -897,151 +831,29 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: true,
                     persist_error,
-                    output_truncated: false,
-                    degenerate_output: false,
-                    runaway,
+                    runaway: rstate.runaway,
                 });
             }
 
-            if degenerate_stop {
-                // Second degenerate trip in this step (T33): stop
-                // honestly. The kept prefix is already in history;
-                // calls were cleared with the aborted attempt.
-                persist_error |= self.notify_sink(history, ctx, step + 1);
-                self.reflect_after_turn(
-                    history,
-                    ctx,
-                    crate::reflect::TurnSignal {
-                        finished_cleanly: false,
-                        cancelled: false,
-                        steps_exhausted: false,
-                        tool_errors: turn_tool_error,
-                        tools_executed: tools_run.len(),
-                        loop_guard_stopped: false,
-                        quiet_stop: false,
-                        explicit_outcome: self.cfg.explicit_outcome_signal,
-                        user_correction,
-                        steps: step + 1,
-                        loop_guard_nudged,
-                        recovered_tool_error,
-                        task_p50_steps: None,
-                        verification: self.turn_verification(history),
-                    },
-                    &injected_memory_ids,
-                    &active_playbook_ids,
-                    &lesson_state.rendered,
-                    &lesson_call_log,
-                )
-                .await;
-                return Ok(TurnOutcome {
-                    text: all_text,
-                    tools_run,
-                    steps: step + 1,
-                    finished_cleanly: false,
-                    usage: self.fold_subagent_usage(usage.usage()),
-                    cancelled: false,
-                    self_refine_rounds: 0,
-                    quiet_stop: false,
-                    loop_guard_stopped: false,
-                    stall_aborted: false,
-                    stall_would_nudge,
-                    stall_would_abort,
-                    budget_exhausted: false,
-                    persist_error,
-                    output_truncated: false,
-                    degenerate_output: true,
-                    runaway,
-                });
-            }
-
-            if saw_done && is_length_finish(&finish_reason) {
-                // Length-truncation recovery (T33 item 2), bounded
-                // to MAX_TRUNCATION_RECOVERIES per turn. A batch
-                // cut inside tool calls is NEVER executed (speculative
-                // handles aborted, every call closed with the split
-                // hint); plain text is kept and nudged to continue.
-                let exhausted = runaway.truncation_recoveries >= MAX_TRUNCATION_RECOVERIES;
-                if !calls.is_empty() {
-                    for h in speculative_handles.into_iter().flatten() {
-                        h.abort();
-                    }
-                    for call in &calls {
-                        history.push(Message {
-                            role: Role::Tool,
-                            content: vec![ContentPart::ToolResult {
-                                tool_call_id: call.id.clone(),
-                                name: call.name.clone(),
-                                content: serde_json::json!({
-                                    "error": truncated_tool_call_text(
-                                        &call.name,
-                                        step_output_tokens,
-                                        self.cfg.max_output_tokens,
-                                    )
-                                }),
-                                is_error: true,
-                            }],
-                        });
-                    }
-                    if !exhausted {
-                        runaway.truncation_recoveries += 1;
-                        continue;
-                    }
-                } else if !exhausted {
-                    runaway.truncation_recoveries += 1;
-                    history.push(Message::user(truncated_continuation_text(
-                        step_output_tokens,
-                        self.cfg.max_output_tokens,
-                    )));
-                    continue;
+            if rstate.degenerate_stop() || (saw_done && is_length_finish(&finish_reason)) {
+                if let Some(out) = self
+                    .runaway_aftermath(RunawayArgs {
+                        turn: (history, ctx, step, rstate.degenerate_stop()),
+                        outcome: (all_text.clone(), tools_run.clone(), &usage, persist_error),
+                        length: (calls, speculative_handles, step_output_tokens),
+                        signal: (turn_tool_error, user_correction),
+                        recovered: (loop_guard_nudged, recovered_tool_error),
+                        attribution: (&injected_memory_ids, &active_playbook_ids),
+                        lessons: (&lesson_state, &lesson_call_log),
+                        stall: (stall_would_nudge, stall_would_abort),
+                        runaway: &mut rstate.runaway,
+                    })
+                    .await
+                {
+                    return Ok(out);
                 }
-                // Recoveries exhausted: stop honestly, text kept.
-                persist_error |= self.notify_sink(history, ctx, step + 1);
-                self.reflect_after_turn(
-                    history,
-                    ctx,
-                    crate::reflect::TurnSignal {
-                        finished_cleanly: false,
-                        cancelled: false,
-                        steps_exhausted: false,
-                        tool_errors: turn_tool_error,
-                        tools_executed: tools_run.len(),
-                        loop_guard_stopped: false,
-                        quiet_stop: false,
-                        explicit_outcome: self.cfg.explicit_outcome_signal,
-                        user_correction,
-                        steps: step + 1,
-                        loop_guard_nudged,
-                        recovered_tool_error,
-                        task_p50_steps: None,
-                        verification: self.turn_verification(history),
-                    },
-                    &injected_memory_ids,
-                    &active_playbook_ids,
-                    &lesson_state.rendered,
-                    &lesson_call_log,
-                )
-                .await;
-                return Ok(TurnOutcome {
-                    text: all_text,
-                    tools_run,
-                    steps: step + 1,
-                    finished_cleanly: false,
-                    usage: self.fold_subagent_usage(usage.usage()),
-                    cancelled: false,
-                    self_refine_rounds: 0,
-                    quiet_stop: false,
-                    loop_guard_stopped: false,
-                    stall_aborted: false,
-                    stall_would_nudge,
-                    stall_would_abort,
-                    budget_exhausted: false,
-                    persist_error,
-                    output_truncated: true,
-                    degenerate_output: false,
-                    runaway,
-                });
+                continue;
             }
-
             if calls.is_empty() {
                 // Clean ONLY on a canonical terminal stop that was
                 // actually signalled: a missing Done (stream EOF /
@@ -1228,9 +1040,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: refine_budget_hit,
                     persist_error,
-                    output_truncated: false,
-                    degenerate_output: false,
-                    runaway,
+                    runaway: rstate.runaway,
                 });
             }
 
@@ -1706,9 +1516,7 @@ impl Agent {
                         stall_would_abort,
                         budget_exhausted: false,
                         persist_error,
-                        output_truncated: false,
-                        degenerate_output: false,
-                        runaway,
+                        runaway: rstate.runaway,
                     });
                 }
                 match &prepared[idx] {
@@ -1911,9 +1719,7 @@ impl Agent {
                                 stall_would_abort,
                                 budget_exhausted: false,
                                 persist_error,
-                                output_truncated: false,
-                                degenerate_output: false,
-                                runaway,
+                                runaway: rstate.runaway,
                             });
                         }
                         for (item, (output, executed, tool_latency)) in run.iter().zip(outputs) {
@@ -2060,9 +1866,7 @@ impl Agent {
                                             stall_would_abort,
                                             budget_exhausted: false,
                                             persist_error,
-                                            output_truncated: false,
-                                            degenerate_output: false,
-                                            runaway,
+                                            runaway: rstate.runaway,
                                         });
                                     }
                                     if approved {
@@ -2164,9 +1968,7 @@ impl Agent {
                                 stall_would_abort,
                                 budget_exhausted: false,
                                 persist_error,
-                                output_truncated: false,
-                                degenerate_output: false,
-                                runaway,
+                                runaway: rstate.runaway,
                             });
                         }
                         self.finish_tool_result(
@@ -2278,9 +2080,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            output_truncated: false,
-                            degenerate_output: false,
-                            runaway,
+                            runaway: rstate.runaway,
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -2319,9 +2119,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            output_truncated: false,
-                            degenerate_output: false,
-                            runaway,
+                            runaway: rstate.runaway,
                         });
                     }
                 }
@@ -2425,9 +2223,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
-                            output_truncated: false,
-                            degenerate_output: false,
-                            runaway,
+                            runaway: rstate.runaway,
                         });
                     }
                 }
@@ -2478,9 +2274,7 @@ impl Agent {
             stall_would_abort,
             budget_exhausted: false,
             persist_error,
-            output_truncated: false,
-            degenerate_output: false,
-            runaway,
+            runaway: rstate.runaway,
         })
     }
 }

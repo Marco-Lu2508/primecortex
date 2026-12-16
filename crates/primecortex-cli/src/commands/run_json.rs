@@ -196,8 +196,6 @@ mod tests {
             stall_would_abort: false,
             budget_exhausted: false,
             persist_error: false,
-            output_truncated: false,
-            degenerate_output: false,
             runaway: primecortex_core::RunawayTelemetry::default(),
         }
     }
@@ -259,7 +257,7 @@ mod tests {
         out.runaway.finish_length = 2;
         out.runaway.degenerate_aborts = 1;
         out.runaway.truncation_recoveries = 1;
-        out.output_truncated = true;
+        out.runaway.output_truncated = true;
         let done = json_done_value(&out, "sess-7");
         assert_eq!(done["finish_reason"], "output_truncated");
         assert_eq!(done["max_step_output_tokens"], 16384);
