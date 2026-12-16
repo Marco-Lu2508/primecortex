@@ -10,6 +10,8 @@ use primecortex_types::Message;
 use super::super::*;
 use super::discovered::DiscoveredFacts;
 
+pub(crate) use super::discovered_contrast::contrast_for;
+
 /// Caller-supplied contrast facts for one auto lesson (T44 item 3):
 /// `(a)` in-turn recovery (a failing attempt followed by a success
 /// of the same intent — the T35/T37 detector shape),
@@ -199,7 +201,7 @@ pub(crate) fn why_of(_facts: &DiscoveredFacts, contrast: ContrastInput, steps: u
         kinds.push("recovered in-turn");
     }
     if contrast.costly_shortcut {
-        kinds.push("costly success over p50");
+        kinds.push("exploration cost over direct route");
     }
     if kinds.is_empty() {
         format!("discovered in {steps} steps")
@@ -239,38 +241,4 @@ pub(crate) fn structure_for(
         structure.add_contrast(primecortex_memory::CONTRAST_COSTLY_SHORTCUT);
     }
     structure
-}
-
-/// Contrast facts for one written lesson (T44 item 3a/b):
-/// (a) in-turn recovery — a failing attempt followed by a success
-/// of the same intent (the detectors already established this for
-/// FailedRetry/VerifyRetry facts; for Exploration facts a recovered
-/// tool error from the turn signal is the same shape);
-/// (b) costly shortcut — the turn itself was costly per
-/// `costly_success_reasons` (steps over p50 / recovered error).
-#[must_use]
-pub(crate) fn contrast_for(
-    facts: &DiscoveredFacts,
-    signal: &crate::reflect::TurnSignal,
-) -> ContrastInput {
-    use super::discovered::DiscoveredKind;
-    let in_turn_recovery = matches!(
-        facts.kind,
-        DiscoveredKind::FailedRetry | DiscoveredKind::VerifyRetry
-    ) || signal.recovered_tool_error;
-    // (b) costly shortcut: the trajectory contains the shortcut
-    // path (this fact IS the compressed path) and the turn was
-    // costly — steps above the scope p50. The p50 lives on the
-    // signal (resolved by the post-turn pass); the verified-success
-    // requirement of `costly_success_reasons` is NOT applied here:
-    // discovered lessons exist precisely on turns without checker
-    // evidence (T32), so the step comparison is the gate.
-    let costly_shortcut = match signal.task_p50_steps {
-        Some(p50) => signal.steps > p50,
-        None => signal.steps >= crate::reflect::COSTLY_SUCCESS_FALLBACK_MIN_STEPS,
-    };
-    ContrastInput {
-        in_turn_recovery,
-        costly_shortcut,
-    }
 }

@@ -219,22 +219,27 @@ pub(crate) fn guard_discovered_text(text: &str, final_answer: &str, cwd: &str) -
 }
 
 fn slot_answer_value(token: &str) -> String {
-    // Whole-token role slot: the token IS the value (numbers,
-    // codes, names), so the role names what was there. A digit
-    // run gets the year/n slot; anything else the value slot.
-    // Punctuation around the token is preserved.
+    // Whole-token role slot (T51): only a TYPED parameter may
+    // slot — a digit run (year/n) or an id-like token (letters +
+    // digits -> the value slot). An ordinary word that happens
+    // to equal an answer value is PROSE: dropping the token
+    // (keeping surrounding punctuation) preserves the sentence
+    // instead of replacing a word with a placeholder.
     let (lead, core, trail) = token_core(token);
     if core.is_empty() {
         return token.to_owned();
     }
-    let slotted = if core.len() == 4 && core.bytes().all(|b| b.is_ascii_digit()) {
-        "<year from the task>".to_owned()
-    } else if core.bytes().all(|b| b.is_ascii_digit()) {
-        "<n from the task>".to_owned()
-    } else {
-        "<value from the task>".to_owned()
-    };
-    format!("{lead}{slotted}{trail}")
+    if core.len() == 4 && core.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{lead}<year from the task>{trail}");
+    }
+    if core.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("{lead}<n from the task>{trail}");
+    }
+    // Id-like or ordinary word matching an answer value: DROP
+    // the token (keep the punctuation frame). An untyped slot is
+    // never emitted here (T51) — the validator refuses it, and a
+    // dropped value keeps the sentence readable.
+    format!("{lead}{trail}")
 }
 
 fn guard_discovered_text_inner(
@@ -265,7 +270,15 @@ fn guard_discovered_text_inner(
                         && !v.chars().all(|c| c.is_ascii_digit()))
             })
         {
-            tokens.push(slot_answer_value(&sanitized));
+            if sanitized.contains('/') || sanitized.contains("://") {
+                // Path/URL token: slot digit runs in place.
+                tokens.push(primecortex_memory::generalise_lesson_text(
+                    &sanitized,
+                    task_prompt,
+                ));
+            } else {
+                tokens.push(slot_answer_value(&sanitized));
+            }
         } else {
             tokens.push(sanitized);
         }
@@ -279,7 +292,14 @@ fn guard_discovered_text_inner(
     }
     // T35: the shared quality validator is the last gate (raw
     // tool output, JSON echoes, tool chains, plumbing-only).
-    if !primecortex_memory::lessons_quality::validate_lesson_text(&capped).passed {
+    let verdict = primecortex_memory::lessons_quality::validate_lesson_text(&capped);
+    if std::env::var("PC_GUARD_PROBE").is_ok() {
+        eprintln!(
+            "GUARD3: {capped:?} => {} / {}",
+            verdict.passed, verdict.reason
+        );
+    }
+    if !verdict.passed {
         return None;
     }
     Some(capped)

@@ -180,12 +180,27 @@ fn ignored_and_harmful_classification() {
 fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
     let (memory, lesson_id) = store_with_ci_lesson();
     let sessions = SessionStore::in_memory().expect("sessions");
+    // T51: helpful requires a real without-lesson baseline
+    // (>=2 verdicted sessions where the lesson was NOT rendered);
+    // the task-p50 fallback no longer classifies. Seed two
+    // baseline sessions at 10 steps, then two verdicts at 5.
+    for (sid, steps) in [("promo-base-a", 10i64), ("promo-base-b", 10)] {
+        memory
+            .put_session_verdict(&primecortex_memory::SessionVerdictRow {
+                session_id: sid.to_owned(),
+                passed: true,
+                steps: Some(steps),
+                rendered_lesson_ids: Vec::new(),
+                recorded_at: 1_699_999_900 + steps,
+            })
+            .expect("baseline verdict");
+    }
     for n in 0..2 {
         let sid = format!("promo-{n}");
         sessions
             .record_turn_injections(&[inject_row(&sid, &lesson_id, true)])
             .expect("record");
-        // No baselines yet: task-p50 fallback = 10, steps 5 <= 10.
+        // Baseline = 10 (seeded above), steps 5 <= 10 -> helpful.
         let calls = vec!["shell.run {\"command\":\"./ci/test.sh --fast\"}".to_owned()];
         record_session_verdict(
             &memory,

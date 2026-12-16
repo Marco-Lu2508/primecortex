@@ -34,6 +34,14 @@ pub fn junk_verdict_reason(text: &str) -> Option<&'static str> {
     {
         return Some("redacted_value_placeholder");
     }
+    // T51 cause 3: an UNTYPED role slot (`<value from the task>`)
+    // means generalisation replaced prose it could not type —
+    // refuse into the ledger rather than store it. Typed slots
+    // (`<year from the task>`, `<id from the task>`, `<n ...>`)
+    // stay.
+    if crate::lesson_slots::has_untyped_value_slot(text) {
+        return Some("untyped_value_slot");
+    }
     let lower_retry = text.to_ascii_lowercase();
     let is_retry_lesson = lower_retry.contains("retry") || lower_retry.contains("try again");
     if is_retry_lesson

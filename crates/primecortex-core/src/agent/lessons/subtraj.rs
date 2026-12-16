@@ -619,10 +619,12 @@ pub(in crate::agent) fn attribute_rendered_lessons(
             later,
         ) || lesson_followed(&lesson.text, &lesson.exclude, later);
         let _ = guard.record_injection_outcome(&lesson.id, followed, outcome);
-        // T46: mirror into the utility keyspace with the
-        // efficiency-aware classification (in-turn verified
-        // success stays a valid pass signal; baseline = task-p50).
-        let baseline = signal.task_p50_steps.filter(|p| *p > 0).map(|p| p as f64);
+        // T46 mirror (T51 cause 4): NO baseline here — the
+        // task-p50 mixes sessions that had the lesson. The
+        // without-lesson baseline is used only by the external
+        // verdict path; in-turn, a failed-verified outcome still
+        // classifies harmful/ignored on outcome alone.
+        let baseline: Option<f64> = None;
         let steps_i = i64::try_from(signal.steps).ok();
         let _ = guard.record_lesson_verdict_outcome(
             &lesson.id,
