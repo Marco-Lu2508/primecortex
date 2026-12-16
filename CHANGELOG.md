@@ -4,6 +4,21 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Browser efficiency round 2 (W5 T34): `browser.wait`/`wait_for` gained
+visible-text `change: true` waits (delta vs call-start text incl.
+same-origin frames, `stable_ms` stability window default 300/max 5000,
+`ignore_selector` exclusion) so unknown delayed content arrives in one
+call; `network_idle` now means no in-flight CDP Network request for
+the quiet window (readyState only as a labelled fallback,
+`idle_via_events`). New `browser.find`: bounded same-origin BFS site
+search (GET only, ≤25 pages/≤3 hops/≤5 matches, guard+consent parity
+with `browser.open`, read-only flags), added to the Smart URL prefetch
+(schema 1683 chars ≈420 tokens). Repeated opens of an unchanged page
+return the cached digest (≤8/session, hash-revalidated, cleared on
+click/fill/submit/cua). Tool/prompt guidance now prefers digest and
+`follow_link` URLs, `browser.find` and `browser.run` over coordinate
+clicks (`browser.cua` = canvas/non-DOM fallback). Details: `docs/BROWSER.md`.
+
 Runaway output guard (W5 T33): model calls now carry a default
 per-call output cap of 16384 tokens (`--max-output-tokens`,
 `PRIMECORTEX_MAX_OUTPUT_TOKENS`, routing-config

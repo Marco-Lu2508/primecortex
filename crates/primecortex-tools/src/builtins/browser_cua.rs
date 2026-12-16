@@ -1183,7 +1183,10 @@ impl Tool for BrowserCuaTool {
                 bounded extraction) or `browser.wait` for delayed content, instead of \
                 step-by-step open/snapshot/click polling. `browser.open` results carry a \
                 bounded digest (text, links, forms, frames) to pick the next action from. \
-                Use `browser.cua` when you need AX-index targets, drags, uploads, or screenshots.\\n\
+                Prefer following a digest/`follow_link` URL, `browser.find` (bounded \
+                same-origin site search) or one `browser.run` call over coordinate clicks; \
+                use `browser.cua` only as the fallback for canvas or non-DOM UIs, AX-index \
+                targets, drags, uploads, or screenshots.\\n\
                 - **STAY IN THE UI:** Complete interactive tasks, forms, and workflows directly via `browser.cua` \
                 without trying to reverse-engineer internal site APIs with `browser.eval`, and keep commentary minimal.\\n\
                 - **CONFIRMATION POLICY:** Cookie/GDPR consent banners are never auto-accepted: \
@@ -1384,6 +1387,7 @@ impl Tool for BrowserCuaTool {
 
             let arc = lookup_web_browser("shared")?;
             let mut sess = arc.lock().await;
+            sess.clear_digest_cache();
 
             match kind {
                 "open" | "goto" => {

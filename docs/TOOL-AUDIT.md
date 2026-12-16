@@ -86,6 +86,7 @@ Summen unten (AUDIT-Snapshot 2026-12-15).
 | browser.cua | browser_cua.rs:1119 | ja | ja | 6 | ja (Rich) | 6895 (≈1724) | 🟢 keep |
 | browser.eval | browser_session.rs:2261 | ja | ja | 2 | ja (Rich) | 423 (≈106) | 🟢 keep |
 | browser.fetch | browser_cdp.rs:122 | nein | nein | 13 | ja (Rich) | 1201 (≈300) | 🟢 keep |
+| browser.find | browser_session/find.rs | nein | nein | 5 | ja (Rich+Smart-Prefetch) | 1683 (≈420) | 🟢 keep |
 | browser.open | browser_session.rs:2004 | ja | nein | 5 | ja (Rich) | 1312 (≈328) | 🟢 keep |
 | browser.open_profile | browser_session.rs:2095 | ja | ja | 4 | ja (Rich) | 812 (≈203) | 🟢 keep |
 | browser.run | browser_session/run.rs | ja | ja | 30 | ja (Rich+Smart-Prefetch) | 2069 (≈517) | 🟢 keep |
@@ -244,11 +245,15 @@ Meinung ohne Messung (die Eval-Ablation dazu ist Phase 3.5).
 > tokens). The W3 T15 note below is the previous recount.
 > Sync note (W5 T31, 2026-12-16): `browser.run` (mutates, approval-gated
 > like `browser.cua`) and `browser.wait` (read-only bounded poll) added —
-> 53 builtins, pinned by `builtin_registry_names_are_unique` (53) and
-> `browser_surface_is_the_consolidated_ten`. AUDIT recount: 45.235 chars
+> 53 builtins, pinned by `builtin_registry_names_are_unique` (54 since T34) and
+> `browser_surface_is_the_consolidated_eleven`. AUDIT recount: 45.235 chars
 > total (desc+params). Guards are shared with the single tools (navigation
 > allowlist, consent policy, irreversible-label gate, redaction); see
 > `docs/BROWSER.md` for the digest budgets and the Smart URL-turn prefetch
+> (W5 T34 sync: `browser.find` added — read-only GET-only same-origin
+> search, `mutates: false`, no approval, Smart-prefetch; serialized
+> schema 1 683 chars ≈ 420 tokens. `browser.wait` gained `change` +
+> honest event-based `network_idle` flags)
 > (8 browser tools, 14.599 chars, still ≈30.636 chars deferred vs Rich).
 > Sync note (W3 T15, 2026-12-15): total recount done — 49 builtins, sums above
 > (desc 16.241 + params 22.670 = 38.911 chars ≈ 9.728 tokens; Minimal-10 subset
