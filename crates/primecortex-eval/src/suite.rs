@@ -2509,7 +2509,9 @@ fn trace_guidance_text(excerpt: &str) -> String {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        if !action.is_empty() && !actions.contains(&action) { actions.push(action); }
+        if !action.is_empty() && !actions.contains(&action) {
+            actions.push(action);
+        }
     }
     if actions.is_empty() {
         return excerpt.to_owned();
