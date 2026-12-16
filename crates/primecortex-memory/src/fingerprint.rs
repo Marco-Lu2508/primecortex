@@ -239,61 +239,7 @@ pub fn fingerprint_scope_matches(scope: &str, probe: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let facts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("pc-t32-fp-{tag}-{}-{facts}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        dir
-    }
-
-    #[test]
-    fn same_structure_two_temp_dirs_hash_equal() {
-        let a = temp_dir("a");
-        let b = temp_dir("b");
-        for name in ["seed", "prompt.txt", ".keep"] {
-            std::fs::write(a.join(name), "").expect("write a");
-            std::fs::write(b.join(name), "").expect("write b");
-        }
-        assert_eq!(workspace_scope(&a), workspace_scope(&b));
-        // Different structure (one extra top-level entry) differs.
-        std::fs::write(b.join("extra.txt"), "").expect("write extra");
-        assert_ne!(workspace_scope(&a), workspace_scope(&b));
-        let _ = std::fs::remove_dir_all(&a);
-        let _ = std::fs::remove_dir_all(&b);
-    }
-
-    #[test]
-    fn web_fingerprint_ignores_port_and_numeric_ids() {
-        let one = web_scope("http://127.0.0.1:8912/items/42?x=1", "Order Board");
-        let two = web_scope("http://localhost:7901/items/777", "order board!");
-        assert_eq!(one, two, "port/host/id/title-punct must not matter");
-        assert_ne!(
-            web_scope("http://127.0.0.1:8912/items/42", "Order Board"),
-            web_scope("http://127.0.0.1:8912/cart/42", "Order Board"),
-            "different path pattern must differ"
-        );
-        assert_ne!(
-            web_scope("http://h:1/items/42", "Order Board"),
-            web_scope("http://h:1/items/42", "Cart Summary"),
-            "different title tokens must differ"
-        );
-    }
-
-    #[test]
-    fn path_only_probe_matches_full_scope_on_path_component() {
-        let full = web_scope("http://127.0.0.1:8912/a/b", "Some Title");
-        let probe = web_path_probe("http://other-host:1234/a/b");
-        assert!(fingerprint_scope_matches(&full, &probe));
-        let other = web_path_probe("http://other-host:1234/a/c");
-        assert!(!fingerprint_scope_matches(&full, &other));
-        let wrong_title = web_scope("http://h/a/b", "Other Title");
-        assert!(!fingerprint_scope_matches(&full, &wrong_title));
-    }
-}
+pub use crate::subject::{
+    is_structure_scope, is_subject_scope, parse_subject_scope, structure_scope_matches,
+    subject_probe, subject_scope, subject_scope_matches, workspace_subjects,
+};

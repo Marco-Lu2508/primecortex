@@ -14,6 +14,7 @@ pub mod lessons;
 pub mod playbook;
 pub mod rank;
 pub mod store;
+pub mod subject;
 
 pub use expel::{
     INSIGHT_START_COUNT, InsightOp, apply_insight_op, extract_insight_from_pair, pool_add,
@@ -38,6 +39,10 @@ pub use rank::{
     sigmoid_bm25_params, tag_overlap, text_polarity, texts_contradict, utility_update,
 };
 pub use store::{DEDUP_BOOST, MemoryStore, REINFORCE_STEP};
+pub use subject::{
+    is_structure_scope, is_subject_scope, parse_subject_scope, structure_scope_matches,
+    subject_probe, subject_scope, subject_scope_matches, workspace_subjects,
+};
 
 pub use playbook::{
     PLAYBOOK_DISTILL_MAX_TOKENS, PLAYBOOK_MAX_CHARS, PLAYBOOK_MAX_ENTRIES, PlaybookEntry,

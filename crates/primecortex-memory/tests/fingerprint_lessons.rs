@@ -4,7 +4,9 @@
 //! temp dirs, normalized-text dedupe, the per-scope cap, and
 //! agent-reported provenance (public API only).
 
-use primecortex_memory::fingerprint::{web_path_probe, web_scope, workspace_scope};
+use primecortex_memory::fingerprint::{
+    subject_probe, subject_scope, web_path_probe, web_scope, workspace_scope, workspace_subjects,
+};
 use primecortex_memory::lessons::{Lesson, LessonProvenance};
 use primecortex_memory::{MAX_LESSONS_PER_SCOPE, MemoryStore};
 
@@ -85,6 +87,122 @@ fn web_fingerprint_probe_ignores_port() {
 }
 
 #[test]
+fn web_full_probe_requires_title_match() {
+    // T32 review item 3: a full web probe (path + title) must not
+    // serve across different titles, and must serve across ports
+    // when path pattern and title tokens match.
+    let store = MemoryStore::in_memory().expect("store");
+    let scope = web_scope("http://127.0.0.1:8912/items/42", "Order Board");
+    store
+        .upsert_lesson(&lesson(
+            "When opening the order board page, use `browser.open` on the items path directly",
+            &scope,
+        ))
+        .expect("write web lesson");
+    let same = web_scope("http://localhost:7001/items/99?x=1", "order board!");
+    assert_eq!(
+        store.lessons_for_fingerprint(&same).expect("q").len(),
+        1,
+        "same path pattern + title tokens, different port: served"
+    );
+    let diff_title = web_scope("http://localhost:7001/items/99", "Cart Summary");
+    assert!(
+        store
+            .lessons_for_fingerprint(&diff_title)
+            .expect("q2")
+            .is_empty(),
+        "same path, different title: not served"
+    );
+}
+
+#[test]
+fn subject_lesson_served_when_subject_exists_in_new_workspace() {
+    // T32 review item 2: a lesson about subject `tool`, written in
+    // a {tool, cities.csv} workspace, serves in {tool, words.txt}
+    // (subject exists, structure differs) and not in
+    // {other, words.txt} (subject absent).
+    #[cfg(unix)]
+    fn make_exec(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perm = std::fs::metadata(path).expect("meta").permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(path, perm).expect("chmod");
+    }
+    #[cfg(not(unix))]
+    fn make_exec(_path: &std::path::Path) {}
+
+    let a = temp_dir("subj-a");
+    let b = temp_dir("subj-b");
+    let c = temp_dir("subj-c");
+    for (dir, subj, data) in [
+        (&a, "tool", "cities.csv"),
+        (&b, "tool", "words.txt"),
+        (&c, "other", "words.txt"),
+    ] {
+        std::fs::write(dir.join(subj), "#!/bin/sh\n").expect("subject script");
+        make_exec(&dir.join(subj));
+        std::fs::write(dir.join(data), "x").expect("data file");
+    }
+    let fp_a = workspace_scope(&a).expect("fp a");
+    let fp_b = workspace_scope(&b).expect("fp b");
+    assert_ne!(fp_a, fp_b, "structures differ (cities.csv vs words.txt)");
+
+    let store = MemoryStore::in_memory().expect("store");
+    let scope = subject_scope("tool", Some(&fp_a));
+    store
+        .upsert_lesson(&lesson(
+            "When `./tool` fails, retry it with the changed arguments `./tool --format=json` instead",
+            &scope,
+        ))
+        .expect("write subject lesson");
+
+    // Served in b via the subject probe (tool exists there).
+    let subjects_b = workspace_subjects(&b);
+    assert!(
+        subjects_b.iter().any(|s| s == "tool"),
+        "subjects b: {subjects_b:?}"
+    );
+    let hits_b = store
+        .lessons_for_fingerprint(&subject_probe("tool"))
+        .expect("query b");
+    assert_eq!(hits_b.len(), 1, "subject present in new workspace: served");
+
+    // Not served in c: no `tool` subject there, fp differs too.
+    let subjects_c = workspace_subjects(&c);
+    assert!(
+        !subjects_c.iter().any(|s| s == "tool"),
+        "subjects c: {subjects_c:?}"
+    );
+    for probe in subjects_c.iter().map(|s| subject_probe(s)) {
+        assert!(
+            store
+                .lessons_for_fingerprint(&probe)
+                .expect("query c")
+                .is_empty(),
+            "subject absent: not served ({probe})"
+        );
+    }
+    assert!(
+        store
+            .lessons_for_fingerprint(&fp_b)
+            .expect("query fp b")
+            .is_empty(),
+        "different structure fp alone must not serve a subject lesson"
+    );
+    // Exact-fp probe from a's own structure still serves (precision).
+    assert_eq!(
+        store
+            .lessons_for_fingerprint(&fp_a)
+            .expect("query fp a")
+            .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+    let _ = std::fs::remove_dir_all(&c);
+}
+
+#[test]
 fn dedupe_by_normalized_text_and_scope() {
     let store = MemoryStore::in_memory().expect("store");
     let first = store
@@ -156,5 +274,35 @@ fn agent_reported_provenance_admitted_and_quarantined_on_verified_failure() {
             .expect("query")
             .is_empty(),
         "quarantined lesson must not be retrieved"
+    );
+}
+
+#[test]
+fn same_structure_two_temp_dirs_hash_equal() {
+    let a = temp_dir("fp-a");
+    let b = temp_dir("fp-b");
+    for name in ["seed", "prompt.txt", ".keep"] {
+        std::fs::write(a.join(name), "").expect("write a");
+        std::fs::write(b.join(name), "").expect("write b");
+    }
+    assert_eq!(workspace_scope(&a), workspace_scope(&b));
+    std::fs::write(b.join("extra.txt"), "").expect("write extra");
+    assert_ne!(workspace_scope(&a), workspace_scope(&b));
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+}
+
+#[test]
+fn web_fingerprint_ignores_port_and_numeric_ids() {
+    let one = web_scope("http://127.0.0.1:8912/items/42?x=1", "Order Board");
+    let two = web_scope("http://localhost:7901/items/777", "order board!");
+    assert_eq!(one, two, "port/host/id/title-punct must not matter");
+    assert_ne!(
+        web_scope("http://127.0.0.1:8912/items/42", "Order Board"),
+        web_scope("http://127.0.0.1:8912/cart/42", "Order Board")
+    );
+    assert_ne!(
+        web_scope("http://h:1/items/42", "Order Board"),
+        web_scope("http://h:1/items/42", "Cart Summary")
     );
 }

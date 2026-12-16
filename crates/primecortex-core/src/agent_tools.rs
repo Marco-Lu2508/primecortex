@@ -286,9 +286,29 @@ impl Tool for MemoryAddTool {
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd)))
-                .unwrap_or_default();
+                .map(|s| {
+                    if primecortex_memory::is_structure_scope(s) {
+                        s.to_owned()
+                    } else if !s.starts_with('/') && !s.contains("://") {
+                        // A relative subject path (`tool`, `ci/test.sh`):
+                        // store as a subject scope, precision-tagged
+                        // with the current workspace fingerprint.
+                        primecortex_memory::subject_scope(
+                            s,
+                            primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd))
+                                .as_deref(),
+                        )
+                    } else {
+                        // Absolute/URL scopes would pin the lesson to
+                        // one temp instance — fall back to structure.
+                        primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd))
+                            .unwrap_or_default()
+                    }
+                })
+                .unwrap_or_else(|| {
+                    primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd))
+                        .unwrap_or_default()
+                });
             let trigger = primecortex_memory::lessons::LessonTrigger::parse(
                 arguments
                     .get("trigger")

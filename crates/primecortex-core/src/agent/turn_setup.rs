@@ -710,18 +710,26 @@ impl Agent {
         }
         // T32 fingerprint point (turn start, before any tool runs):
         // lessons scoped to this turn's *structure* ride the first
-        // request — workspace fingerprint from the cwd listing and,
-        // for URL turns, the path-only web probe. Separate query
-        // (`lessons_for_fingerprint`) so global/path lessons keep
-        // their existing prompt-path behaviour unchanged.
+        // request — the workspace fingerprint probe first (exact
+        // structure, precision tier), then subject probes for each
+        // executable subject present in this workspace (top level
+        // and one directory deep, capped). Web lessons are NOT
+        // probed here (path-only matching is over-broad); they
+        // serve at observation time after the first successful
+        // browser.open/browser.run result (see after_turn).
+        // Separate query (`lessons_for_fingerprint`) so global/path
+        // lessons keep their existing prompt-path behaviour.
         let structure =
             crate::agent::lessons::discovered::TurnStructure::at_turn_start(&ctx.cwd, &user_text);
         let mut fp_probes: Vec<String> = Vec::new();
         if !structure.workspace_scope.is_empty() {
             fp_probes.push(structure.workspace_scope.clone());
         }
-        if !structure.web_path_probe.is_empty() {
-            fp_probes.push(structure.web_path_probe.clone());
+        for subject in primecortex_memory::workspace_subjects(std::path::Path::new(&ctx.cwd))
+            .into_iter()
+            .take(32)
+        {
+            fp_probes.push(primecortex_memory::subject_probe(&subject));
         }
         if !fp_probes.is_empty() {
             self.inject_lessons_for_scope(

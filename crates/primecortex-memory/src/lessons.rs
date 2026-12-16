@@ -724,13 +724,11 @@ fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
 /// exact same scope semantics the store retrieves with.
 #[must_use]
 pub fn scope_matches(scope_glob: &str, path: &str) -> bool {
-    // T32 structure fingerprints: an `fpws:`/`fpweb:` pattern (or a
-    // fingerprint probe path) matches only via the fingerprint
+    // T32 structure fingerprints/subjects: an `fpws:`/`fpweb:` or
+    // `subj:` pattern (or probe) matches only via the structure
     // predicate — never as a filename/segment glob.
-    if crate::fingerprint::is_fingerprint_scope(scope_glob)
-        || crate::fingerprint::is_fingerprint_scope(path)
-    {
-        return crate::fingerprint::fingerprint_scope_matches(scope_glob, path);
+    if crate::subject::is_structure_scope(scope_glob) || crate::subject::is_structure_scope(path) {
+        return crate::subject::structure_scope_matches(scope_glob, path);
     }
     let pattern = normalize_path(scope_glob);
     if pattern.is_empty() {
@@ -1020,34 +1018,52 @@ impl MemoryStore {
         Ok(load_all_lessons(self)?.len())
     }
 
-    /// Fingerprint-scoped retrieval (T32): lessons whose
-    /// `scope_glob` is a structure fingerprint matching `probe`
-    /// (see [`crate::fingerprint`]), ranked like
-    /// [`Self::lessons_for_scope`]. Non-fingerprint lessons never
-    /// match here (global-scope lessons included) — this query is
-    /// the turn-start structure probe, kept separate so ordinary
-    /// path queries keep their existing semantics. `force` lessons
-    /// match any probe (pc24 exemption); quarantined lessons are
-    /// excluded (force exempt); probation lessons are included and
-    /// flagged for the caller to gate.
+    /// Structure-scoped retrieval (T32): lessons whose `scope_glob`
+    /// is a structure fingerprint (`fpws:`/`fpweb:`) or a subject
+    /// scope (`subj:…`, see [`crate::subject`]) matching `probe`,
+    /// ranked like [`Self::lessons_for_scope`] with one precision
+    /// tier: lessons whose embedded fingerprint component equals
+    /// an `fpws:` probe rank before subject-only matches.
+    /// Non-structure lessons never match here (global-scope
+    /// lessons included) — this query is the turn-start structure
+    /// probe, kept separate so ordinary path queries keep their
+    /// existing semantics. `force` lessons match any probe (pc24
+    /// exemption); quarantined lessons are excluded (force
+    /// exempt); probation lessons are included and flagged for
+    /// the caller to gate.
     pub fn lessons_for_fingerprint(&self, probe: &str) -> Result<Vec<Lesson>> {
+        fn fp_tier(lesson: &Lesson, probe: &str) -> u8 {
+            if lesson.scope_glob == probe {
+                return 0;
+            }
+            if let Some((_, Some(fp))) = crate::subject::parse_subject_scope(&lesson.scope_glob)
+                && fp == probe
+            {
+                return 0;
+            }
+            1
+        }
         let now = chrono::Utc::now().timestamp();
         let mut matched: Vec<Lesson> = load_all_lessons(self)?
             .into_iter()
             .filter(|l| l.force || !l.quarantined)
             .filter(|l| {
                 l.force
-                    || (crate::fingerprint::is_fingerprint_scope(&l.scope_glob)
-                        && crate::fingerprint::fingerprint_scope_matches(&l.scope_glob, probe))
+                    || (crate::subject::is_structure_scope(&l.scope_glob)
+                        && crate::subject::structure_scope_matches(&l.scope_glob, probe))
             })
             .collect();
         matched.sort_by(|a, b| {
-            b.rank_score(now)
-                .partial_cmp(&a.rank_score(now))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            fp_tier(a, probe)
+                .cmp(&fp_tier(b, probe))
+                .then_with(|| {
+                    b.rank_score(now)
+                        .partial_cmp(&a.rank_score(now))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| b.injections.cmp(&a.injections))
                 .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.id.cmp(&a.id))
         });
         Ok(matched)
     }
