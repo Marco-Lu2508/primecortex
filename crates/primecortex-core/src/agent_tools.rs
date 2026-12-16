@@ -263,69 +263,11 @@ impl Tool for MemoryAddTool {
             .store
             .lock()
             .map_err(|_| PrimeCortexError::Storage("memory store lock poisoned".into()))?;
-        // T32 agentic lesson path: kind=lesson ALSO writes the
-        // injectable lesson record into this same store (the turn's
-        // attached learning store — the tool is registered with the
-        // same `Arc<Mutex<MemoryStore>>` the agent injects from),
-        // guarded like discovered lessons and scoped by structure
-        // fingerprint unless the caller named a scope. Written
-        // BEFORE the entry so a refused lesson (secret/specificity/
-        // cap) leaves nothing behind.
         let mut lesson_id: Option<String> = None;
         if kind == MemoryKind::Lesson {
-            let guarded =
-                crate::agent::guard_discovered_text(text, "", &ctx.cwd).ok_or_else(|| {
-                    PrimeCortexError::InvalidInput(
-                        "memory.add lesson refused: text carries a secret or is empty after \
-                         sanitizing paths/ports"
-                            .into(),
-                    )
-                })?;
-            let scope_glob = arguments
-                .get("scope_glob")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    if primecortex_memory::is_structure_scope(s) {
-                        s.to_owned()
-                    } else if !s.starts_with('/') && !s.contains("://") {
-                        // A relative subject path (`tool`, `ci/test.sh`):
-                        // store as a subject scope, precision-tagged
-                        // with the current workspace fingerprint.
-                        primecortex_memory::subject_scope(
-                            s,
-                            primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd))
-                                .as_deref(),
-                        )
-                    } else {
-                        // Absolute/URL scopes would pin the lesson to
-                        // one temp instance — fall back to structure.
-                        primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd))
-                            .unwrap_or_default()
-                    }
-                })
-                .unwrap_or_else(|| {
-                    primecortex_memory::workspace_scope(std::path::Path::new(&ctx.cwd))
-                        .unwrap_or_default()
-                });
-            let trigger = primecortex_memory::lessons::LessonTrigger::parse(
-                arguments
-                    .get("trigger")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("task_start"),
-            );
-            let mut lesson = primecortex_memory::lessons::Lesson::new(
-                guarded,
-                primecortex_memory::lessons::LessonProvenance::agent_reported(
-                    ctx.session_id.clone(),
-                    ctx.session_id.clone(),
-                    chrono::Utc::now().timestamp(),
-                ),
-            );
-            lesson.scope_glob = scope_glob;
-            lesson.trigger = trigger;
-            lesson_id = Some(guard.upsert_lesson(&lesson)?);
+            lesson_id = Some(crate::memory_lesson::write_lesson_record(
+                &guard, ctx, &arguments, text,
+            )?);
         }
         let id = guard.upsert(&entry)?;
         let mut out = serde_json::json!({
@@ -1235,57 +1177,6 @@ mod tests {
             )
             .await;
         assert!(ok.is_ok(), "within-caps memory.add still works: {ok:?}");
-    }
-
-    // T32: memory.add kind=lesson writes an injectable lesson record
-    // into the same store (agent-reported provenance, guarded,
-    // trigger-scoped), and a secret-bearing lesson is refused whole.
-    #[tokio::test]
-    async fn memory_add_lesson_writes_lesson_record() {
-        let mem = Arc::new(Mutex::new(MemoryStore::in_memory().expect("mem")));
-        let tool = MemoryAddTool {
-            store: Arc::clone(&mem),
-        };
-        let out = tool
-            .run(
-                &ctx(),
-                serde_json::json!({
-                    "text": "When `deploytool` stalls, retry it with `--timeout 30` flags directly",
-                    "kind": "lesson",
-                    "trigger": "task_start",
-                }),
-            )
-            .await
-            .expect("lesson add");
-        assert!(
-            out.content["lesson_id"].as_str().is_some(),
-            "lesson id reported: {out:?}"
-        );
-        {
-            let guard = mem.lock().expect("lock");
-            assert_eq!(guard.count_lessons().expect("count"), 1);
-            let lessons = guard.all_lessons().expect("lessons");
-            assert!(lessons[0].provenance.agent_reported);
-            assert!(!lessons[0].provenance.verified_outcome);
-            assert_eq!(
-                lessons[0].trigger,
-                primecortex_memory::lessons::LessonTrigger::TaskStart
-            );
-        }
-
-        let secret = "Ab3d".repeat(10);
-        let err = tool
-            .run(
-                &ctx(),
-                serde_json::json!({
-                    "text": format!("When `deploytool` runs, pass {secret} as the value here"),
-                    "kind": "lesson",
-                }),
-            )
-            .await;
-        assert!(err.is_err(), "secret-bearing lesson must be refused");
-        let guard = mem.lock().expect("lock");
-        assert_eq!(guard.count_lessons().expect("count"), 1, "nothing written");
     }
 
     #[test]

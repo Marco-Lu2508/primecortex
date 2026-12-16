@@ -50,6 +50,26 @@ impl TurnStructure {
             web_path_probe,
         }
     }
+
+    /// Turn-start structure probes in serving order: the exact
+    /// workspace fingerprint first (precision tier), then a
+    /// subject probe per executable subject present in `cwd`
+    /// (cap 32). Web lessons are not probed here — they serve
+    /// at observation time (see `lessons::web_inject`).
+    #[must_use]
+    pub fn probes(&self, cwd: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if !self.workspace_scope.is_empty() {
+            out.push(self.workspace_scope.clone());
+        }
+        for subject in primecortex_memory::workspace_subjects(std::path::Path::new(cwd))
+            .into_iter()
+            .take(32)
+        {
+            out.push(primecortex_memory::subject_probe(&subject));
+        }
+        out
+    }
 }
 
 /// First `http://`/`https://` URL token in `text`, if any.

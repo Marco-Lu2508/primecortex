@@ -141,10 +141,6 @@ pub const LESSON_PROBATION_MIN_INJECTIONS: i64 = 20;
 /// (90 days): probation lessons nobody ever injected must not
 /// accumulate without bound.
 pub const LESSON_TTL_SECS: i64 = 90 * 24 * 60 * 60;
-/// Hard cap on lessons per scope glob (T32 anti-junk): an insert that
-/// would exceed it is refused with `InvalidInput` naming the scope.
-/// Replaces by id never grow the count and stay allowed.
-pub const MAX_LESSONS_PER_SCOPE: usize = 50;
 /// Minimum Jaccard similarity (over normalized-signature tokens) for a
 /// non-exact error-signature match to count as a near match.
 pub const LESSON_ERROR_NEAR_JACCARD: f64 = 0.6;
@@ -412,13 +408,9 @@ pub struct LessonProvenance {
     /// deserializing as `false`.
     #[serde(default)]
     pub sub_trajectory: bool,
-    /// True iff the model itself saved this lesson mid-turn via
-    /// `memory.add` (kind `lesson`, T32 agentic path): no episode
-    /// verified it, so `verified_outcome` stays `false` and the
-    /// store admits the row through this flag instead (specificity
-    /// gate and attribution/quarantine still apply in full).
-    /// `#[serde(default)]` keeps pre-T32 serialized provenances
-    /// deserializing as `false`.
+    /// True iff the model saved this lesson via `memory.add`
+    /// (T32): admitted by the store through this flag instead of
+    /// verified evidence. Serde-default `false` for old rows.
     #[serde(default)]
     pub agent_reported: bool,
 }
@@ -459,27 +451,6 @@ impl LessonProvenance {
             verified_outcome: false,
             sub_trajectory: true,
             agent_reported: false,
-        }
-    }
-
-    /// Provenance for a lesson the model saved mid-turn via
-    /// `memory.add` (T32): `verified_outcome` and `sub_trajectory`
-    /// stay `false` — no episode evidence backs it — and the store
-    /// admits the row through the `agent_reported` flag (see
-    /// [`MemoryStore::upsert_lesson`]).
-    #[must_use]
-    pub fn agent_reported(
-        trace_ref: impl Into<String>,
-        source_session: impl Into<String>,
-        created_at: i64,
-    ) -> Self {
-        Self {
-            trace_ref: trace_ref.into(),
-            source_session: source_session.into(),
-            created_at,
-            verified_outcome: false,
-            sub_trajectory: false,
-            agent_reported: true,
         }
     }
 }
@@ -646,7 +617,7 @@ fn generate_lesson_id(text: &str) -> String {
 }
 
 /// All stored lessons (id order), after the freshness check.
-fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
+pub(crate) fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
     let rows = store
         .db_handle()
         .scan_prefix(T_LESSONS, b"")
@@ -845,28 +816,11 @@ impl MemoryStore {
                 )));
             }
         }
-        // T32 anti-junk (new rows only — a replace by id keeps its
-        // identity and never grows the scope): dedupe by normalized
-        // text + scope, and cap lessons per scope. The scan runs
-        // before the write transaction; concurrent handles on the
-        // same file can race the count by the in-flight write, which
-        // the documented cap tolerates (it is a junk bound, not a
-        // security invariant).
-        if lesson.id.trim().is_empty() {
-            let all = load_all_lessons(self)?;
-            let normalized_new = crate::rank::normalize_text(&lesson.text);
-            if let Some(dup) = all.iter().find(|l| {
-                l.scope_glob == scope_glob && crate::rank::normalize_text(&l.text) == normalized_new
-            }) {
-                return Ok(dup.id.clone());
-            }
-            let in_scope = all.iter().filter(|l| l.scope_glob == scope_glob).count();
-            if in_scope >= MAX_LESSONS_PER_SCOPE {
-                return Err(PrimeCortexError::InvalidInput(format!(
-                    "lesson refused: scope {scope_glob:?} already holds \
-                     {MAX_LESSONS_PER_SCOPE} lessons (per-scope cap)"
-                )));
-            }
+        if lesson.id.trim().is_empty()
+            && let Some(existing_id) =
+                crate::lessons_scope::new_lesson_antijunk(self, &lesson.text, &scope_glob)?
+        {
+            return Ok(existing_id);
         }
         let id = if lesson.id.trim().is_empty() {
             generate_lesson_id(&lesson.text)
@@ -1002,69 +956,6 @@ impl MemoryStore {
         if opts.limit > 0 {
             matched.truncate(opts.limit);
         }
-        Ok(matched)
-    }
-
-    /// Every stored lesson (id order), after the freshness check.
-    /// The honest whole-store view behind counters and audits —
-    /// unlike [`Self::lessons_for_scope`], no scope filter applies.
-    pub fn all_lessons(&self) -> Result<Vec<Lesson>> {
-        load_all_lessons(self)
-    }
-
-    /// Number of stored lessons in **all** scopes (T32 honest
-    /// counter). `0` on an empty store.
-    pub fn count_lessons(&self) -> Result<usize> {
-        Ok(load_all_lessons(self)?.len())
-    }
-
-    /// Structure-scoped retrieval (T32): lessons whose `scope_glob`
-    /// is a structure fingerprint (`fpws:`/`fpweb:`) or a subject
-    /// scope (`subj:…`, see [`crate::subject`]) matching `probe`,
-    /// ranked like [`Self::lessons_for_scope`] with one precision
-    /// tier: lessons whose embedded fingerprint component equals
-    /// an `fpws:` probe rank before subject-only matches.
-    /// Non-structure lessons never match here (global-scope
-    /// lessons included) — this query is the turn-start structure
-    /// probe, kept separate so ordinary path queries keep their
-    /// existing semantics. `force` lessons match any probe (pc24
-    /// exemption); quarantined lessons are excluded (force
-    /// exempt); probation lessons are included and flagged for
-    /// the caller to gate.
-    pub fn lessons_for_fingerprint(&self, probe: &str) -> Result<Vec<Lesson>> {
-        fn fp_tier(lesson: &Lesson, probe: &str) -> u8 {
-            if lesson.scope_glob == probe {
-                return 0;
-            }
-            if let Some((_, Some(fp))) = crate::subject::parse_subject_scope(&lesson.scope_glob)
-                && fp == probe
-            {
-                return 0;
-            }
-            1
-        }
-        let now = chrono::Utc::now().timestamp();
-        let mut matched: Vec<Lesson> = load_all_lessons(self)?
-            .into_iter()
-            .filter(|l| l.force || !l.quarantined)
-            .filter(|l| {
-                l.force
-                    || (crate::subject::is_structure_scope(&l.scope_glob)
-                        && crate::subject::structure_scope_matches(&l.scope_glob, probe))
-            })
-            .collect();
-        matched.sort_by(|a, b| {
-            fp_tier(a, probe)
-                .cmp(&fp_tier(b, probe))
-                .then_with(|| {
-                    b.rank_score(now)
-                        .partial_cmp(&a.rank_score(now))
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| b.injections.cmp(&a.injections))
-                .then_with(|| b.last_used_at.cmp(&a.last_used_at))
-                .then_with(|| a.id.cmp(&a.id))
-        });
         Ok(matched)
     }
 

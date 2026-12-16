@@ -11,6 +11,7 @@ pub mod expel;
 pub mod fingerprint;
 pub mod graph;
 pub mod lessons;
+pub mod lessons_scope;
 pub mod playbook;
 pub mod rank;
 pub mod store;
@@ -28,8 +29,9 @@ pub use graph::{Relation, RelationKind};
 pub use lessons::{
     InjectionOutcome, LESSON_ERROR_NEAR_JACCARD, LESSON_PROBATION_MIN_INJECTIONS,
     LESSON_PRUNE_MIN_INJECTIONS, LESSON_RECENCY_HALF_LIFE_SECS, LESSON_RECENCY_WEIGHT,
-    LESSON_TTL_SECS, Lesson, LessonProvenance, LessonTrigger, MAX_LESSONS_PER_SCOPE, ScopeOptions,
+    LESSON_TTL_SECS, Lesson, LessonProvenance, LessonTrigger, ScopeOptions,
 };
+pub use lessons_scope::MAX_LESSONS_PER_SCOPE;
 pub use rank::{
     FusionMode, RankWeights, RecallQuery, ScoreParts, ScoredEntry, contradiction_decay_factor,
     cosine_similarity, decay_factor, effective_confidence, entity_boost, entity_match_weight,

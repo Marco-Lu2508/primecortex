@@ -13,6 +13,7 @@ pub mod context;
 pub mod guardrails;
 pub mod harness;
 pub mod hooks;
+mod memory_lesson;
 pub mod paging;
 pub mod profile;
 pub mod redact;
