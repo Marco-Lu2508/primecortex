@@ -69,6 +69,13 @@ fn validator_keeps_valid_agent_and_path_lessons() {
             "valid lesson must pass: {text} -> {verdict:?}"
         );
     }
+    // Outside path lessons, a backticked code snippet carrying
+    // `;` is a convention statement (the eval oracle shape for
+    // fam-missing-registration), not a garbled command item.
+    let snippet = "A new module file counts only when `src/lib.rs` also declares it \
+                   with `pub mod <name>;` in this crate.";
+    let verdict = validate_lesson_text(snippet);
+    assert!(verdict.passed, "code snippet lesson must pass: {verdict:?}");
 }
 
 #[test]

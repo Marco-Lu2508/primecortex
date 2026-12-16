@@ -16,9 +16,9 @@
 //! 5. no meta-tool subjects (T37): any token naming a
 //!    bookkeeping tool (`memory.*`, `skill.*`, `todo.*`, … —
 //!    the catalogue in [`crate::lesson_hygiene`]);
-//! 6. no garbled command items (T37): a backticked list item
-//!    carrying `;`/`---` fragments or a lone leading flag, or a
-//!    bare `---` fragment token anywhere;
+//! 6. no garbled command items (T37): in a workspace path
+//!    lesson, a backticked item carrying `;`/`---` fragments or
+//!    a lone leading flag; a bare `---` fragment token anywhere;
 //! 7. no output-only path lessons (T37): a workspace path
 //!    lesson ("go directly to …" / "short path …") naming an
 //!    output-stem file (`answer.txt`, …) the agent itself
@@ -184,9 +184,12 @@ pub fn validate_lesson_text(text: &str) -> LessonQualityVerdict {
     }
     let path_lesson = crate::lesson_hygiene::is_workspace_path_lesson(text);
     for item in crate::lesson_hygiene::backticked_items(text) {
-        if crate::lesson_hygiene::command_item_problem(&item).is_some()
-            || (path_lesson && crate::lesson_hygiene::path_item_is_garbled(&item))
-        {
+        // T37 command hygiene is scoped to workspace path
+        // lessons: there, an item must be one complete command.
+        // Outside them a backticked snippet may legitimately
+        // carry `;` (a Rust `pub mod <name>;` line in a
+        // convention lesson) or be a lone changed flag.
+        if path_lesson && crate::lesson_hygiene::path_item_is_garbled(&item) {
             return verdict("garbled_command_item");
         }
     }

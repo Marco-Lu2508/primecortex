@@ -86,6 +86,14 @@ fn flag_is_plumbing(flag: &str) -> bool {
 /// added/changed. `None` when the change is only a program
 /// re-run, a value/code edit, or plumbing flags.
 pub(super) fn shell_interface_shape(fail_command: &str, ok_command: &str) -> Option<String> {
+    // A garbled program token (`./tool;`, a lone flag) is not a
+    // procedure worth teaching (T37 item 2, generation side).
+    let program = program_token(ok_command);
+    if program.starts_with('-')
+        || primecortex_memory::lesson_hygiene::command_item_problem(&program).is_some()
+    {
+        return None;
+    }
     let fail_flags = command_flags(fail_command);
     let added: Vec<String> = command_flags(ok_command)
         .into_iter()

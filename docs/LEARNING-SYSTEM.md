@@ -1029,7 +1029,12 @@ on its own — flags never merge across segments (`cat
 --format=json` wearing the tool's flag is gone), and segments
 that are `;`/`---` fragments or lone flags drop. If no
 informative item remains, nothing is written. The template
-re-filters its items through the same check.
+re-filters its items through the same check. The garbled-item
+validator rule is scoped to workspace path lessons: a
+backticked code snippet carrying `;` in a convention lesson
+(a Rust `pub mod <name>;` line) is code, not a fragment —
+patterns (a)/(b) instead refuse garbled program tokens at
+generation time.
 
 **No meta-tool lessons.** Patterns (a) and (c) never produce a
 lesson whose subject is a bookkeeping tool. The catalogue

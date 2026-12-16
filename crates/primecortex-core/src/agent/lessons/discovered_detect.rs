@@ -176,6 +176,11 @@ pub(crate) fn detect_discovered(history: &[Message], cwd: &str) -> Vec<Discovere
             {
                 let ok_command = arg_command(pass.arguments);
                 let token = program_token(&ok_command);
+                if token.starts_with('-')
+                    || primecortex_memory::lesson_hygiene::command_item_problem(&token).is_some()
+                {
+                    continue;
+                }
                 out.push(DiscoveredFacts {
                     kind: DiscoveredKind::VerifyRetry,
                     tool: fail.name.to_owned(),
