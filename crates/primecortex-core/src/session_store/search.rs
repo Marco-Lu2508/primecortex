@@ -52,8 +52,34 @@ pub(crate) fn message_search_text(message: &Message) -> String {
 /// the first matched term (expanded to whole lines), falling back to
 /// the head of the text. The old FTS snippet capped at 16 tokens —
 /// this window is comparable in spirit (a few lines around the hit).
+/// Lowercase copy of `text` whose byte offsets are identical to `text`:
+/// a char whose lowercase form has a different UTF-8 length (e.g. `İ`,
+/// whose lowercase is two chars) is kept as is. Indices found in the copy
+/// are therefore always char boundaries of the original as well — the
+/// plain `to_lowercase()` copy broke that and made slicing `text` panic.
+fn offset_preserving_lowercase(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mut lower = c.to_lowercase();
+        match (lower.next(), lower.next()) {
+            (Some(l), None) if l.len_utf8() == c.len_utf8() => out.push(l),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Largest char boundary of `s` that is `<= i` (clamped to `s.len()`).
+fn floor_char_boundary(s: &str, i: usize) -> usize {
+    let mut i = i.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
-    let lower = text.to_lowercase();
+    let lower = offset_preserving_lowercase(text);
     let mut best: Option<(usize, usize)> = None; // (byte idx, term len)
     for term in terms {
         if let Some(idx) = lower.find(term.as_str())
@@ -66,8 +92,11 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
         return text.trim_end_matches('\n').chars().take(240).collect();
     };
     // Expand to whole lines around the hit.
-    let start = text[..idx.min(text.len())].rfind('\n').map_or(0, |p| p + 1);
-    let window_end = (idx + 200).min(text.len());
+    let start = text[..floor_char_boundary(text, idx)]
+        .rfind('\n')
+        .map_or(0, |p| p + 1);
+    // `idx + 200` can land inside a multi-byte char (e.g. `♣`, 3 bytes).
+    let window_end = floor_char_boundary(text, idx + 200);
     let mut end = text[..window_end].rfind('\n').unwrap_or(window_end);
     if end <= start {
         end = window_end;
@@ -76,7 +105,7 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
     // Wrap every case-insensitive occurrence of every term in […] —
     // matches on the lowercased copy, applied to the original text so
     // casing is preserved.
-    let lower_snippet = snippet.to_lowercase();
+    let lower_snippet = offset_preserving_lowercase(&snippet);
     let mut marked: Vec<(usize, usize)> = Vec::new();
     for term in terms {
         if term.is_empty() {
@@ -240,5 +269,32 @@ impl SessionStore {
         });
         hits.truncate(limit);
         Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use super::highlight_snippet;
+
+    /// Regression (CL-Bench poker prompts): the 200-byte window ended
+    /// inside `♣` and `text[..window_end]` panicked ("end byte index 214
+    /// is not a char boundary"), which crashed every `primecortex run`
+    /// whose session history contained card suits.
+    #[test]
+    fn window_end_inside_multibyte_char_does_not_panic() {
+        for pad in 0..6 {
+            let text = format!("hand {}{}", "x".repeat(pad), "♣♦♥♠".repeat(80));
+            let out = highlight_snippet(&text, &["hand".to_owned()]);
+            assert!(out.starts_with("[hand]"), "{out}");
+        }
+    }
+
+    /// A char whose lowercase has another byte length (`İ` → `i̇`) before
+    /// the hit used to shift every index found in the lowercased copy.
+    #[test]
+    fn length_changing_lowercase_keeps_offsets_valid() {
+        let text = format!("İİİ Wert {} ende", "ü".repeat(150));
+        let out = highlight_snippet(&text, &["wert".to_owned()]);
+        assert!(out.contains("[Wert]"), "{out}");
     }
 }
