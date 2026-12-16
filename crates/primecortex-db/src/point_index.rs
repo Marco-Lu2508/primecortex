@@ -113,11 +113,21 @@ impl PointLoc {
     }
 }
 
-/// One point-index entry: inline values are duplicated as owned
-/// bytes (mirroring copies once, at index-build time after the
-/// ordered maps are built; reads clone them straight back, no
-/// locks or syscalls); file-backed values store only their
-/// [`PointLoc`]. Entries deliberately clone plain `Vec` bytes:
+/// Largest inline value the point index duplicates as owned
+/// bytes; anything larger stores only a [`PointLoc`] (T1I
+/// review: measured point_get/RSS at 20/200/2048 B — ≤64 B clone
+/// reads stay lock/syscall-free and cheap, while duplicating
+/// 200 B bulk values cost +200 B/key live heap (bulk1m index
+/// delta +362 B/key → ~+162 with locators) for no measured
+/// point_get gain once the value cache admits locator reads).
+pub const POINT_INLINE_MAX_BYTES: usize = 64;
+
+/// One point-index entry: small inline values are duplicated as
+/// owned bytes (mirroring copies once, at index-build time after
+/// the ordered maps are built; reads clone them straight back,
+/// no locks or syscalls); larger inline values and file-backed
+/// values store only their [`PointLoc`]. Entries deliberately
+/// clone plain `Vec` bytes:
 /// converting to `Arc` during apply/replay added per-op
 /// alloc/free churn that measurably scattered the tree heap
 /// layout and regressed scans ~2x (interleaved A/B, T1I).
@@ -130,12 +140,16 @@ pub enum PointEntry {
 }
 
 impl PointEntry {
-    /// Entry mirroring `value_ref` (clones inline bytes).
+    /// Entry mirroring `value_ref`: inline bytes up to
+    /// [`POINT_INLINE_MAX_BYTES`] clone as owned bytes; larger
+    /// values (and all file-backed values) store only a locator.
     #[must_use]
     pub fn from_ref(value_ref: &ValueRef) -> Self {
         match value_ref {
-            ValueRef::Inline { bytes, .. } => Self::Inline(bytes.clone()),
-            ValueRef::File { .. } => Self::Loc(PointLoc::from_ref(value_ref)),
+            ValueRef::Inline { bytes, .. } if bytes.len() <= POINT_INLINE_MAX_BYTES => {
+                Self::Inline(bytes.clone())
+            }
+            _ => Self::Loc(PointLoc::from_ref(value_ref)),
         }
     }
 }

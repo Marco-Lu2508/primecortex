@@ -182,7 +182,7 @@ pub(super) fn replay_scanned(
             ops,
             locs,
         } = frame;
-        let plan = crate::state::State::build_index_plan(
+        let plan = state.build_index_plan(
             ops.iter(),
             &locs,
             idx,

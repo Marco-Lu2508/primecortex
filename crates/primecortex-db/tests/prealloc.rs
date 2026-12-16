@@ -186,3 +186,56 @@ fn ahead_window_crossing_keeps_zero_tail() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn alternating_handles_crossing_windows_reopen_cleanly() {
+    // Two handles on one directory alternate commits across
+    // zero-ahead window boundaries (1 MiB segments = 1 MiB
+    // windows). Each handle's cached allocation mark lags the
+    // peer's appends; generation-start alignment must keep
+    // every value readable and tails zero after reopen.
+    let dir = temp_dir("alternating");
+    let segment_bytes = 1024 * 1024;
+    let db_a = Db::open(&dir, opts(segment_bytes)).unwrap();
+    let db_b = Db::open(&dir, opts(segment_bytes)).unwrap();
+    let expected = |i: u64| vec![(i % 251) as u8 + 1; 200];
+    for round in 0..26u64 {
+        for (db, prefix) in [(&db_a, "a"), (&db_b, "b")] {
+            let lo = round * 100;
+            db.write(|tx| {
+                for i in lo..lo + 100 {
+                    let key = format!("{prefix}{i:05}");
+                    tx.put("t", key.as_bytes(), &expected(i))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    drop(db_a);
+    drop(db_b);
+    let segs = segment_files(&dir);
+    assert!(segs.len() >= 2, "rotation happened: {}", segs.len());
+    for seg in &segs {
+        let data = std::fs::read(seg).unwrap();
+        let end = logical_end(seg) as usize;
+        assert!(
+            data[end..].iter().all(|b| *b == 0),
+            "nonzero byte past logical end in {}",
+            seg.display()
+        );
+    }
+    let db = Db::open(&dir, opts(segment_bytes)).unwrap();
+    for prefix in ["a", "b"] {
+        for i in 0..2600u64 {
+            let key = format!("{prefix}{i:05}");
+            assert_eq!(
+                db.get("t", key.as_bytes()).unwrap().as_deref(),
+                Some(expected(i).as_slice()),
+                "key {key}"
+            );
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

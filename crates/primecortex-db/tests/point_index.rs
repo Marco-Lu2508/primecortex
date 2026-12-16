@@ -89,7 +89,7 @@ fn point_index_mirrors_model_across_assembly_paths() {
     model.insert("beta".to_string(), BTreeMap::new());
     let tables = ["alpha", "beta"];
     let groups = ["a", "b", "c"];
-    let sizes = [10usize, 600, 5000];
+    let sizes = [10usize, 200, 600, 5000];
     let mut rng = Rng(0xC0FF_EE11_2233_4455);
     let mut iter = 0u64;
 
@@ -102,7 +102,7 @@ fn point_index_mirrors_model_across_assembly_paths() {
             let key = format!("{group}/{i:04}").into_bytes();
             match rng.below(10) {
                 0..=5 => {
-                    let size = sizes[rng.below(3) as usize];
+                    let size = sizes[rng.below(4) as usize];
                     let value = value_for(*iter, i, size);
                     db.put(table, &key, &value).unwrap();
                     model.get_mut(table).unwrap().insert(key, value);

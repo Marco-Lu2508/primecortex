@@ -4,7 +4,7 @@
 //! maintenance deferred, phase 2 replays the plan onto the index.
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
-use crate::point_index::{IndexPlan, PointEntry, PointLoc};
+use crate::point_index::{IndexPlan, POINT_INLINE_MAX_BYTES, PointEntry, PointLoc};
 use crate::state::State;
 
 impl State {
@@ -19,6 +19,7 @@ impl State {
     /// values into the plan would double its transient memory
     /// for no correctness gain.
     pub(crate) fn build_index_plan<'a>(
+        &self,
         ops: impl Iterator<Item = &'a Op>,
         locs: &[OpLoc],
         seg_idx: usize,
@@ -26,6 +27,9 @@ impl State {
         frame_len: u64,
         inline_max: usize,
     ) -> Vec<IndexPlan> {
+        if self.point_index_pending {
+            return Vec::new();
+        }
         const PLAN_INLINE_CAP_BYTES: usize = 128 * 1024 * 1024;
         let mut plan = Vec::new();
         let mut inline_bytes = 0usize;
@@ -36,7 +40,7 @@ impl State {
                     let entry = if capped {
                         None
                     } else if let Some(value) = &op.value {
-                        if value.len() <= inline_max {
+                        if value.len() <= inline_max.min(POINT_INLINE_MAX_BYTES) {
                             inline_bytes = inline_bytes.saturating_add(value.len());
                             if inline_bytes > PLAN_INLINE_CAP_BYTES {
                                 capped = true;

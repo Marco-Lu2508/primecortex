@@ -75,6 +75,26 @@ pub(crate) fn zero_write(file: &mut File, offset: u64, len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Reconcile a handle's zero-written high-water mark with the
+/// logical end after catching up peer appends (T1I review):
+/// peer leaders zero windows ahead as they cross them, but
+/// this handle's in-memory mark does not move, so without
+/// alignment the next local commit re-zeroes a peer-zeroed
+/// window (up to 8 MiB of writes under the file lock). Raise
+/// the mark to the window boundary at or past `logical_end`;
+/// zero-writing behind the logical end is never needed for
+/// correctness (the bytes read as zeroes either way), so a
+/// peer that did not zero (older binary) only forfeits the
+/// optimisation. No-op for append-grown segments.
+#[must_use]
+pub(crate) fn align_allocated(allocated: u64, logical_end: u64, segment_bytes: u64) -> u64 {
+    let window = prealloc_window(segment_bytes);
+    if window == 0 || logical_end <= allocated {
+        return allocated;
+    }
+    logical_end.div_ceil(window) * window
+}
+
 /// Zero-write segment blocks ahead of the logical end so frame
 /// writes land in already-allocated blocks (see the `segment`
 /// module doc for the measured `fdatasync` cost this avoids).
@@ -121,4 +141,24 @@ pub(crate) fn ensure_zero_ahead(
     }
     *allocated = target;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::align_allocated;
+
+    #[test]
+    fn align_raises_mark_past_peer_appended_logical_end() {
+        let mib = 1024 * 1024;
+        // Peer appended into the second window: mark jumps to its end.
+        assert_eq!(align_allocated(8 * mib, 9 * mib, 64 * mib), 16 * mib);
+        // Exact boundary: mark stays (next crossing zeroes ahead).
+        assert_eq!(align_allocated(8 * mib, 8 * mib, 64 * mib), 8 * mib);
+        // Logical end behind the mark (own writes): unchanged.
+        assert_eq!(align_allocated(8 * mib, 3 * mib, 64 * mib), 8 * mib);
+        // Append-grown: no windows, unchanged.
+        assert_eq!(align_allocated(5, 9, 0), 5);
+        // Small segments: window = segment size.
+        assert_eq!(align_allocated(0, 1500, 1024), 2048);
+    }
 }

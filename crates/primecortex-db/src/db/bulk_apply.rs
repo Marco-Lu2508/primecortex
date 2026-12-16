@@ -135,7 +135,7 @@ pub(crate) fn apply_one_frame(
         None
     };
     if let Some(tid) = bulk_tid {
-        let lead_plan = crate::state::State::build_index_plan(
+        let lead_plan = inner.state.build_index_plan(
             ops[..lead].iter().map(|fop| &fop.op),
             &frame.locs[..lead],
             seg_idx,
@@ -195,7 +195,7 @@ pub(crate) fn apply_one_frame(
             }
         }
     } else {
-        let plan = crate::state::State::build_index_plan(
+        let plan = inner.state.build_index_plan(
             ops.iter().map(|fop| &fop.op),
             &frame.locs,
             seg_idx,

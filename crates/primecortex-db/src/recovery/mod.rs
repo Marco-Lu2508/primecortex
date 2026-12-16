@@ -271,6 +271,15 @@ fn load_inner(
         Some((state, applied, offset)) => (state, applied, offset),
         None => (State::new(&manifest.segments), 0, 0),
     };
+    if !snapshot_loaded {
+        // Full replay defers the point-index build to the first
+        // read (T1I review): maintenance paths skip while pending
+        // and replay pays decode + ordered inserts only, instead
+        // of per-frame plan clones + hash inserts (+47% replay
+        // open measured). Snapshot-loaded states are already
+        // pending from `parse_snapshot`.
+        state.point_index_pending = true;
+    }
     if options.repair && snapshot_loaded && !read_only {
         // Repair verifies every segment, including the ones a
         // snapshot covers: fast open is lazy (hint-covered damage

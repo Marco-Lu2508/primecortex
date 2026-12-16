@@ -292,6 +292,13 @@ fn write_and_apply(
                 shared.options.segment_bytes,
             ))
         });
+        // Peer processes append under the same lock between our
+        // generations; their leaders already zeroed the windows
+        // they crossed, but our cached mark did not move — align
+        // it past the caught-up logical end so this commit does
+        // not re-zero a peer-zeroed window under the file lock.
+        allocated =
+            crate::prealloc::align_allocated(allocated, cur_len, shared.options.segment_bytes);
         let hook = shared.hook();
         // Contiguous run of frame bytes in `write_buf` not yet
         // written (no-hook path batches one write per segment;

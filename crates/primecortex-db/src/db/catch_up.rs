@@ -392,7 +392,7 @@ fn apply_peer_frame(
     // Two-phase point-index maintenance (T1I): plan first, apply
     // deferred, replay plan after the loop (see
     // `State::apply_index_plan`).
-    let plan = crate::state::State::build_index_plan(
+    let plan = inner.state.build_index_plan(
         ops.iter(),
         &locs,
         seg_idx,
@@ -475,6 +475,10 @@ fn reload(shared: &DbShared, inner: &mut DbInner, group: &mut GroupInner) -> Res
         None
     };
     inner.state = outcome.state;
+    shared.point_index_pending.store(
+        inner.state.point_index_pending,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     inner.manifest = outcome.manifest;
     inner.appended_since_snapshot = outcome.bytes_since_snapshot;
     inner.last_snapshot_size = outcome.snapshot_size;

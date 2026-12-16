@@ -101,6 +101,10 @@ pub(crate) fn compact_locked(shared: &DbShared, inner: &mut DbInner) -> Result<(
     // Point of no return: swap in-memory state and drop stale caches
     // (segment indexes/offsets changed meaning).
     inner.state = candidate;
+    shared.point_index_pending.store(
+        inner.state.point_index_pending,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     inner.manifest = new_manifest;
     shared.cache.clear();
     shared.clear_verified_frames();

@@ -11,7 +11,7 @@ use std::ops::Bound;
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
 use crate::segment::SegmentMeta;
 
-pub use crate::point_index::{FastMap, PointEntry, PointLoc};
+pub use crate::point_index::{FastMap, POINT_INLINE_MAX_BYTES, PointEntry, PointLoc};
 
 /// Table id of the system table mapping names to ids.
 pub const SYSTEM_TABLE_ID: u64 = 0;
@@ -139,11 +139,13 @@ pub struct State {
     /// `data` for O(1) point lookups (T1I: a random `BTreeMap`
     /// descent over 200k keys measured ~1.1 us vs ~0.2 us for a
     /// hash probe on the bench host, which capped `point_get`
-    /// near 2x SQLite). Inline values are duplicated as owned
-    /// bytes (cloned once when an entry is built, after the
-    /// ordered maps; reads clone them directly); file-backed
-    /// values store only a copy-only [`PointLoc`] and read back
-    /// through the verified-frame path. Maintained at every
+    /// near 2x SQLite). Inline values up to
+    /// [`POINT_INLINE_MAX_BYTES`] are duplicated as owned bytes
+    /// (cloned once when an entry is built, after the ordered
+    /// maps; reads clone them directly); larger inline values
+    /// and file-backed values store only a copy-only
+    /// [`PointLoc`] and read back through the verified-frame
+    /// path. Maintained at every
     /// `data` mutation site (`apply_op_owned`, `apply_hint_op`,
     /// `remove_key`) and rebuilt wholesale where state maps are
     /// assembled directly (snapshot parse, hint-apply undo,
