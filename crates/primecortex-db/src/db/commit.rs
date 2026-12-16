@@ -12,7 +12,7 @@
 //! A frame never straddles segment rotation (rotate before writing;
 //! oversized frames get their own segment).
 
-use super::apply::apply_one_owned;
+use super::apply::apply_one_owned_deferred;
 use super::rotate::{ensure_zero_ahead, rollback, rotate, write_at};
 use super::{Db, DbShared, GroupInner, OverlayMap, PreparedFrame};
 use crate::codec::frame::{OpRef, encode_frame_into_iter};
@@ -421,10 +421,23 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
             continue;
         };
         // Drain ops: apply moves keys/values into the index
-        // instead of cloning them a second time.
+        // instead of cloning them a second time. Two-phase point
+        // index maintenance (T1I): collect the index plan first
+        // (key clones batched), apply ops to the ordered maps,
+        // then replay the plan — interleaving index allocations
+        // with tree allocations scattered the tree heap layout
+        // and slowed scans.
         let ops = std::mem::take(&mut frame.ops);
+        let plan = crate::state::State::build_index_plan(
+            ops.iter().map(|fop| &fop.op),
+            &frame.locs,
+            seg_idx,
+            frame.frame_offset,
+            frame.len as u64,
+            shared.options.inline_max,
+        );
         for (fop, loc) in ops.into_iter().zip(frame.locs.iter().copied()) {
-            apply_one_owned(
+            apply_one_owned_deferred(
                 shared,
                 &mut inner,
                 fop,
@@ -434,6 +447,7 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
                 frame.len as u64,
             );
         }
+        inner.state.apply_index_plan(plan);
         inner.state.last_txid = frame.txid;
         inner.appended_since_snapshot += frame.len as u64;
         inner.state.applied_segment = seg_idx;

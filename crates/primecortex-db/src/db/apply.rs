@@ -93,18 +93,26 @@ impl DbShared {
     }
 }
 
-/// Invalidate the value cache for one replaced ref (inline refs
-/// are never cached).
+/// Invalidate the value cache for one replaced ref. Both ref
+/// kinds are invalidated (T1I): inline-origin values can be
+/// cache-admitted through point-index locator reads even though
+/// their ordered-map refs are inline.
 fn invalidate_ref(shared: &DbShared, value_ref: &ValueRef) {
-    if let ValueRef::File {
-        segment,
-        offset,
-        len,
-        ..
-    } = value_ref
-    {
-        shared.cache.invalidate(&(*segment, *offset, *len));
-    }
+    let key = match value_ref {
+        ValueRef::File {
+            segment,
+            offset,
+            len,
+            ..
+        } => (*segment, *offset, *len),
+        ValueRef::Inline {
+            bytes,
+            segment,
+            offset,
+            ..
+        } => (*segment, *offset, bytes.len() as u64),
+    };
+    shared.cache.invalidate(&key);
 }
 
 /// Apply one owned op to state (maintainer notification, index
@@ -112,7 +120,8 @@ fn invalidate_ref(shared: &DbShared, value_ref: &ValueRef) {
 /// holds the state write lock. Notification runs before the op
 /// is consumed (maintainers observe the same values as before);
 /// the observed-table gate still skips name resolution entirely
-/// for plain KV tables.
+/// for plain KV tables. The point index is maintained inline;
+/// frame-granular callers use [`apply_one_owned_deferred`].
 pub(crate) fn apply_one_owned(
     shared: &DbShared,
     inner: &mut super::DbInner,
@@ -121,6 +130,35 @@ pub(crate) fn apply_one_owned(
     seg_idx: usize,
     frame_offset: u64,
     frame_len: u64,
+) {
+    apply_one_owned_inner(shared, inner, fop, loc, seg_idx, frame_offset, frame_len, true);
+}
+
+/// Like [`apply_one_owned`] but defers point-index maintenance
+/// to a [`crate::state::State::apply_index_plan`] replay after
+/// the frame (two-phase frame apply; see the `point_index`
+/// field doc in `state`).
+pub(crate) fn apply_one_owned_deferred(
+    shared: &DbShared,
+    inner: &mut super::DbInner,
+    fop: FrameOp,
+    loc: crate::codec::frame::OpLoc,
+    seg_idx: usize,
+    frame_offset: u64,
+    frame_len: u64,
+) {
+    apply_one_owned_inner(shared, inner, fop, loc, seg_idx, frame_offset, frame_len, false);
+}
+
+fn apply_one_owned_inner(
+    shared: &DbShared,
+    inner: &mut super::DbInner,
+    fop: FrameOp,
+    loc: crate::codec::frame::OpLoc,
+    seg_idx: usize,
+    frame_offset: u64,
+    frame_len: u64,
+    maintain_index: bool,
 ) {
     let table_id = fop.op.table_id;
     // Fast path: with no maintainers registered anywhere, skip both
@@ -140,14 +178,25 @@ pub(crate) fn apply_one_owned(
     if observed && let Some(name) = inner.state.table_name(table_id).map(str::to_string) {
         shared.notify(inner, &name, &fop);
     }
-    let outcome = inner.state.apply_op_owned(
-        fop.op,
-        &loc,
-        seg_idx,
-        frame_offset,
-        frame_len,
-        shared.options.inline_max,
-    );
+    let outcome = if maintain_index {
+        inner.state.apply_op_owned(
+            fop.op,
+            &loc,
+            seg_idx,
+            frame_offset,
+            frame_len,
+            shared.options.inline_max,
+        )
+    } else {
+        inner.state.apply_op_owned_deferred(
+            fop.op,
+            &loc,
+            seg_idx,
+            frame_offset,
+            frame_len,
+            shared.options.inline_max,
+        )
+    };
     if let Some(old) = &outcome.replaced {
         invalidate_ref(shared, old);
     }

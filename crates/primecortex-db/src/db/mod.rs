@@ -280,7 +280,7 @@ pub struct DbShared {
     /// straight to their bytes (a frame must not be re-CRC'd per
     /// value — group frames can hold thousands). Cleared when the
     /// segment layout changes (compaction swap, reload).
-    pub verified_frames: Mutex<std::collections::HashSet<(usize, u64, u64)>>,
+    pub verified_frames: Mutex<std::collections::HashSet<(usize, u64, u64), std::hash::BuildHasherDefault<FastHasher>>>,
     /// `LOCK` file handle for inter-process locking.
     pub lock_file: File,
     /// Shared commit-sequence mapping (`COMMITSEQ`), when the
@@ -933,7 +933,7 @@ impl Db {
             writer_gate: Mutex::new(()),
             gen_cond: std::sync::Condvar::new(),
             cache: ShardedCache::new(options.cache_bytes),
-            verified_frames: Mutex::new(std::collections::HashSet::new()),
+            verified_frames: Mutex::new(std::collections::HashSet::default()),
             seq_file,
             seq_seen_epoch: AtomicU64::new(seq_seen.map_or(0, |(epoch, _)| epoch)),
             seq_seen_seq: AtomicU64::new(seq_seen.map_or(0, |(_, seq)| seq)),

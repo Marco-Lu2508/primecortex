@@ -9,7 +9,10 @@
 //! `head` is most-recently-used, `tail` is the eviction victim.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Mutex;
+
+use crate::db::FastHasher;
 
 /// Cache key: `(segment_index, value_offset, value_len)`.
 pub type CacheKey = (usize, u64, u64);
@@ -36,7 +39,7 @@ pub struct ValueCache {
     capacity_bytes: u64,
     bytes: u64,
     nodes: Vec<Option<Node>>,
-    index: HashMap<CacheKey, usize>,
+    index: HashMap<CacheKey, usize, BuildHasherDefault<FastHasher>>,
     head: Option<usize>,
     tail: Option<usize>,
     free: Vec<usize>,
@@ -51,7 +54,7 @@ impl ValueCache {
             capacity_bytes: capacity_bytes as u64,
             bytes: 0,
             nodes: Vec::new(),
-            index: HashMap::new(),
+            index: HashMap::default(),
             head: None,
             tail: None,
             free: Vec::new(),

@@ -7,11 +7,13 @@
 //! times and measurably regressed inline scans).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::fs::File;
 
 mod group;
 use group::BatchGroup;
 
+use super::FastHasher;
 use super::DbShared;
 use crate::error::{Error, Result};
 use crate::state::{State, ValueRef};
@@ -150,9 +152,9 @@ impl DbShared {
             }
         }
         // Verified-frame membership for the pending frames, one lock.
-        let needed: HashSet<FrameKey> =
+        let needed: HashSet<FrameKey, BuildHasherDefault<FastHasher>> =
             groups.iter().map(|(k, _)| *k).filter(|k| k.2 > 0).collect();
-        let mut verified: HashSet<FrameKey> = {
+        let mut verified: HashSet<FrameKey, BuildHasherDefault<FastHasher>> = {
             let set = self
                 .verified_frames
                 .lock()
