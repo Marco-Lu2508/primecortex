@@ -11,8 +11,10 @@ use super::state::StoredSessionMeta;
 
 impl SessionStore {
     /// Insert or replace one session row and its full transcript in
-    /// ONE transaction (meta + messages + deletes past the new end).
-    /// `updated_at` is refreshed to now unless already newer.
+    /// ONE transaction (meta + changed message rows + deletes past
+    /// the new end; unchanged message rows are not re-put —
+    /// E3/E17 delta save). `updated_at` is refreshed to now unless
+    /// already newer.
     pub fn save(&self, session: &Session, messages: &[Message]) -> Result<()> {
         let now = chrono::Utc::now().timestamp();
         let updated = session.updated_at.max(now);
@@ -61,10 +63,21 @@ impl SessionStore {
             tx.put_json(T_META, &meta_key(&id), &meta).map_err(db_err)?;
             let prefix = session_prefix(&id);
             let old_count = tx.count_prefix(T_MESSAGES, &prefix).map_err(db_err)?;
+            // E3/E17 delta save: still ONE transaction (meta +
+            // changed message rows + tail deletes commit or roll
+            // back together), but only rows whose stored bytes
+            // differ are re-put. Positional byte comparison makes
+            // reorders/edits just the changed positions; rows past
+            // the new end are deleted below. A crash during the
+            // frame write therefore still leaves exactly the old
+            // or the new transcript, never a mixture.
             for (seq, payload) in payloads.iter().enumerate() {
                 let seq = u64::try_from(seq).unwrap_or(u64::MAX);
-                tx.put(T_MESSAGES, &message_key(&id, seq), payload)
-                    .map_err(db_err)?;
+                let key = message_key(&id, seq);
+                let current = tx.get(T_MESSAGES, &key).map_err(db_err)?;
+                if current.as_deref() != Some(payload.as_slice()) {
+                    tx.put(T_MESSAGES, &key, payload).map_err(db_err)?;
+                }
             }
             for seq in payloads.len()..old_count {
                 let seq = u64::try_from(seq).unwrap_or(u64::MAX);
@@ -250,7 +263,11 @@ impl SessionStore {
                 .map_err(db_err)?;
             tx.delete_prefix(T_INJECTIONS, &session_prefix(&sid))
                 .map_err(db_err)?;
-            let reflections = tx.scan_prefix(T_REFLECTIONS, b"").map_err(db_err)?;
+            // LEARN-13: session-indexed (only this session's rows
+            // are decoded), not a whole-table scan.
+            let reflections = tx
+                .index_scan(T_REFLECTIONS, "session", sid.as_bytes())
+                .map_err(db_err)?;
             for (key, bytes) in reflections {
                 let row: super::state::StoredReflection = serde_json::from_slice(&bytes)
                     .map_err(|e| PrimeCortexError::Storage(format!("reflection decode: {e}")))?;

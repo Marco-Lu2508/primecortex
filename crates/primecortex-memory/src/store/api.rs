@@ -145,7 +145,26 @@ pub(crate) fn define_tables(db: &Db) -> Result<()> {
     .map_err(db_err)?;
     db.define(TableDef::new(T_ENTITY_LINKS).with_index(IndexDef::new("entry", extract_link_entry)))
         .map_err(db_err)?;
-    db.define(TableDef::new(T_LESSONS)).map_err(db_err)?;
+    db.define(
+        TableDef::new(T_LESSONS)
+            .with_index(IndexDef::new(
+                crate::lessons_index::IDX_SCOPE_EXACT,
+                crate::lessons_index::extract_scope_exact,
+            ))
+            .with_index(IndexDef::new(
+                crate::lessons_index::IDX_SCOPE_BUCKET,
+                crate::lessons_index::extract_scope_bucket,
+            ))
+            .with_index(IndexDef::new(
+                crate::lessons_index::IDX_ERROR_EXACT,
+                crate::lessons_index::extract_error_exact,
+            ))
+            .with_index(IndexDef::new(
+                crate::lessons_index::IDX_ERROR_TOKEN,
+                crate::lessons_index::extract_error_token,
+            )),
+    )
+    .map_err(db_err)?;
     db.define(TableDef::new(T_COUNTERS)).map_err(db_err)?;
     Ok(())
 }
@@ -239,7 +258,10 @@ impl MemoryStore {
             legacy_path: Some(path.to_path_buf()),
             tmp_dir: None,
         };
-        store.prune_expired_lessons_on_open()?;
+        // LEARN-13/E5 retention on file-backed open: lesson
+        // prune + caps + the decay_stale caller (see
+        // `store::retention` for cadence and caps).
+        store.run_open_retention()?;
         Ok(store)
     }
 

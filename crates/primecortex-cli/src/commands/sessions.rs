@@ -79,6 +79,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
     // only and never reaches the shared parser.
     let mut max_depth: Option<usize> = None;
     let mut grep_role: Option<String> = None;
+    let mut with_ledger = false;
     let mut rest_owned: Vec<String> = Vec::with_capacity(rest.len());
     let mut rest_iter = rest.iter().peekable();
     while let Some(arg) = rest_iter.next() {
@@ -102,6 +103,8 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             && let Some(value) = arg.strip_prefix("--role=")
         {
             grep_role = Some(value.to_owned());
+        } else if sub == "purge" && arg == "--with-ledger" {
+            with_ledger = true;
         } else {
             rest_owned.push(arg.clone());
         }
@@ -158,6 +161,10 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
             store.delete(id).map_err(|e| anyhow::anyhow!("{e}"))?;
             println!("deleted {id}");
             Ok(())
+        }
+        "purge" => {
+            let id = required_session_id(&flags, "usage: sessions purge <id> --with-ledger");
+            super::sessions_purge::cmd_sessions_purge(&store, id, with_ledger)
         }
         "fork" => {
             let id = required_session_id(&flags, "usage: sessions fork <id> [--at N]");
@@ -401,7 +408,7 @@ pub(crate) fn cmd_sessions(args: &[String]) -> anyhow::Result<()> {
         }
         other => {
             eprintln!(
-                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]"
+                "unknown sessions subcommand: {other}\nusage: primecortex sessions list|show <id>|resume <id>|fork <id> [--at N]|delete <id>|purge <id> --with-ledger|export <id> [--format md|jsonl|transcript-json]|grep \"<query>\" [--limit N] [--role user|assistant|system|tool]|tree [--max-depth N]|ledger <id> [--limit N]|verify <id>|replay <id> [--limit N]"
             );
             std::process::exit(2);
         }

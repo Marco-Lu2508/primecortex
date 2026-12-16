@@ -96,6 +96,12 @@ impl<'a> Tx<'a> {
         let id = match self.resolve(table) {
             Some(id) => id,
             None => {
+                // E20: a read-only handle may resolve existing
+                // tables (index registration on open) but never
+                // creates one.
+                if self.shared.options.read_only {
+                    return Err(Error::Unsupported("read-only database handle".into()));
+                }
                 // DB-12: never allocate u64::MAX (incrementing past
                 // it would wrap); crafted/system state can push the
                 // allocator to the top legitimately only by filling
@@ -246,6 +252,9 @@ impl<'a> Tx<'a> {
 
     /// Insert or replace a value (creating the table on first write).
     pub fn put(&mut self, table: &str, key: &[u8], value: &[u8]) -> Result<()> {
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         let tid = self.ensure_table(table)?;
         // The pre-image is consumed only by maintainer
         // notification, which apply gates on the observed sets
@@ -299,6 +308,9 @@ impl<'a> Tx<'a> {
 
     /// Delete one key; returns whether a visible value existed.
     pub fn delete(&mut self, table: &str, key: &[u8]) -> Result<bool> {
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         let Some(tid) = self.resolve(table) else {
             return Ok(false);
         };
@@ -319,6 +331,9 @@ impl<'a> Tx<'a> {
 
     /// Delete every visible key with `prefix`; returns the count removed.
     pub fn delete_prefix(&mut self, table: &str, prefix: &[u8]) -> Result<u64> {
+        if self.shared.options.read_only {
+            return Err(Error::Unsupported("read-only database handle".into()));
+        }
         let Some(tid) = self.resolve(table) else {
             return Ok(0);
         };

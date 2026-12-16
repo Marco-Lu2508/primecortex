@@ -638,7 +638,7 @@ pub(crate) fn load_all_lessons(store: &MemoryStore) -> Result<Vec<Lesson>> {
 
 /// Normalize a candidate path for glob matching: forward slashes, no
 /// leading `./` or `/`.
-fn normalize_path(raw: &str) -> String {
+pub(crate) fn normalize_path(raw: &str) -> String {
     let mut p = raw.trim().replace('\\', "/");
     while let Some(rest) = p.strip_prefix("./") {
         p = rest.to_owned();
@@ -720,7 +720,7 @@ pub fn scope_matches(scope_glob: &str, path: &str) -> bool {
 }
 
 /// Deduplicated whitespace tokens of a normalized error signature.
-fn error_tokens(normalized: &str) -> Vec<String> {
+pub(crate) fn error_tokens(normalized: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for token in normalized.split_whitespace() {
         if !out.iter().any(|t| t == token) {
@@ -954,12 +954,19 @@ impl MemoryStore {
     /// (Wave 4) are excluded here too — force lessons exempt.
     pub fn lessons_for_scope_opts(&self, path: &str, opts: &ScopeOptions) -> Result<Vec<Lesson>> {
         let now = chrono::Utc::now().timestamp();
-        let mut matched: Vec<Lesson> = load_all_lessons(self)?
-            .into_iter()
-            .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
-            .filter(|l| l.force || scope_matches(&l.scope_glob, path))
-            .filter(|l| l.force || opts.include_probation || !l.probation)
-            .collect();
+        // LEARN-13: bucket-index candidates only (exact filters
+        // below unchanged); whole-store fallback when the index
+        // is unavailable on this handle.
+        let candidates = crate::lessons_index::fetch_scope_candidates(self, path)?;
+        let mut matched: Vec<Lesson> = match candidates {
+            Some(c) => c,
+            None => load_all_lessons(self)?,
+        }
+        .into_iter()
+        .filter(|l| l.force || (!l.quarantined && !l.is_demoted()))
+        .filter(|l| l.force || scope_matches(&l.scope_glob, path))
+        .filter(|l| l.force || opts.include_probation || !l.probation)
+        .collect();
         matched.sort_by(|a, b| {
             crate::lessons_quality::lesson_rank_tier(a)
                 .cmp(&crate::lessons_quality::lesson_rank_tier(b))
@@ -1007,7 +1014,14 @@ impl MemoryStore {
         let now = chrono::Utc::now().timestamp();
         let query_tokens = error_tokens(&query);
         let mut hits: Vec<(u8, f64, Lesson)> = Vec::new();
-        for lesson in load_all_lessons(self)? {
+        // LEARN-13: exact/token/force index candidates only;
+        // whole-store fallback when unavailable.
+        let candidates = crate::lessons_index::fetch_error_candidates(self, &query)?;
+        let pool = match candidates {
+            Some(c) => c,
+            None => load_all_lessons(self)?,
+        };
+        for lesson in pool {
             if (lesson.quarantined || lesson.is_demoted()) && !lesson.force {
                 continue;
             }
@@ -1213,7 +1227,7 @@ impl MemoryStore {
     /// injection count. Returns how many lessons were deleted.
     pub fn prune_lessons_at(&self, now: i64) -> Result<usize> {
         let cutoff = now - LESSON_TTL_SECS;
-        write_tx(self.db_handle(), |tx| {
+        let mut removed = write_tx(self.db_handle(), |tx| {
             let rows = tx.scan_prefix(T_LESSONS, b"").map_err(db_err)?;
             let mut removed = 0usize;
             for (key, bytes) in rows {
@@ -1227,7 +1241,11 @@ impl MemoryStore {
                 }
             }
             Ok(removed)
-        })
+        })?;
+        // LEARN-13 global cap (lowest-ranked non-force evict):
+        // part of every prune, hence part of every open.
+        removed += self.enforce_lesson_cap(crate::store::retention::MAX_LESSONS)?;
+        Ok(removed)
     }
 }
 

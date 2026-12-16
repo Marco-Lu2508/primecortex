@@ -20,6 +20,9 @@
 //! `delete` cascades meta, messages, injections, reflections and
 //! the wire mapping in one transaction; ledger rows are retained
 //! for audit (a later `ledger_verify` needs the session row again).
+//! Retention decision (E5): retained by default across session
+//! delete; `purge_ledger` (CLI: `sessions purge <id>
+//! --with-ledger`) removes them explicitly and deliberately.
 
 pub mod api;
 pub mod audit;
@@ -48,6 +51,7 @@ pub use holdout::{
 };
 pub use media_policy::{MediaPolicy, strip_media_for_storage};
 pub use power::{holdout_decision, holdout_power_check};
+pub use reflections::MAX_REFLECTIONS_PER_SESSION;
 pub use report::{HoldoutReport, holdout_report};
 pub use state::{
     ActionAuditRow, INJECTION_PROVENANCE_HEURISTIC, INJECTION_PROVENANCE_MODEL,
@@ -58,3 +62,6 @@ pub use state::{
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod delta_tests;

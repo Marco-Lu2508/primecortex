@@ -753,7 +753,11 @@ pub fn pool_add_with_signature(
         }
     }
     entry.importance = Some(if success { 5 } else { 8 });
-    store.upsert(&entry)
+    let id = store.upsert(&entry)?;
+    // LEARN-13 pool retention: oldest pool entries evict past
+    // the cap in the same call that grows the pool.
+    store.enforce_pool_cap(crate::store::retention::MAX_POOL_ENTRIES)?;
+    Ok(id)
 }
 
 /// Extract one insight from a success/failure pair for `task`.

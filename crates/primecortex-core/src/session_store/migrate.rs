@@ -10,8 +10,9 @@
 //! the legacy file onto the backup path. Any failure before the
 //! rename leaves the legacy file untouched and the marker at
 //! `"copying"`, and fails closed with a `Storage` error naming the
-//! backup path. A `SQLite format 3` header keeps its backup, starts
-//! a fresh db and warns loudly (no SQLite importer in this task).
+//! backup path. A `SQLite format 3` header fails closed the
+//! same way (E4: no SQLite importer; never a silent fresh start
+//! over existing data — move the file aside for an empty store).
 
 use primecortex_db::{Db, Key, Options};
 use primecortex_types::PrimeCortexError;
@@ -259,22 +260,17 @@ fn migrate_legacy(db: &Db, legacy_path: &Path) -> Result<()> {
         return Ok(());
     }
     if bytes.starts_with(b"SQLite format 3\0") {
-        tracing::warn!(
-            "legacy SQLite session file {} not imported (no SQLite importer); \
-             bytes preserved at {} and a fresh cortexdb store started",
+        // E4: no SQLite importer exists. Fail closed like
+        // corrupt legacy input instead of silently discarding
+        // the data behind a fresh empty store: the backup copy
+        // above preserves the bytes, the original stays in
+        // place, and the operator (or a future importer) decides.
+        return Err(PrimeCortexError::Storage(format!(
+            "legacy SQLite session file {} is not imported (no SQLite importer); {}; \
+             refusing to start fresh over existing data — move the file aside to start an empty store",
             legacy_path.display(),
-            backup.display()
-        );
-        write_marker(
-            db,
-            &MigrationMarker {
-                source_header: "sqlite".to_owned(),
-                phase: "done".to_owned(),
-                counts: BTreeMap::new(),
-            },
-        )?;
-        finish_rename(legacy_path, &backup);
-        return Ok(());
+            backup_note(&backup)
+        )));
     }
     let Some(rest) = bytes.strip_prefix(STORE_MAGIC.as_bytes()) else {
         return Err(PrimeCortexError::Storage(format!(

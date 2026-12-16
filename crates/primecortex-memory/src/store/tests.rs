@@ -976,7 +976,10 @@ mod v2_tests {
     }
 
     #[test]
-    fn legacy_sqlite_file_is_backed_up_and_store_starts_clean() {
+    fn legacy_sqlite_file_fails_closed_with_backup() {
+        // E4: no SQLite importer; open fails closed naming the
+        // backup, original left byte-identical in place (never
+        // a silent fresh start). Moving it aside opens fresh.
         let dir = std::env::temp_dir().join(format!("pc-legacy-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
@@ -984,12 +987,21 @@ mod v2_tests {
         let mut legacy = b"SQLite format 3\0".to_vec();
         legacy.extend_from_slice(b" ... rest of an old-format file ...");
         std::fs::write(&path, &legacy).expect("write legacy file");
-        let store = MemoryStore::open(&path).expect("open over legacy file");
-        assert_eq!(store.len().expect("len"), 0, "foreign file starts clean");
+        let err = match MemoryStore::open(&path) {
+            Ok(_) => panic!("sqlite legacy must fail closed"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("not imported"), "{err}");
         let bak = std::path::PathBuf::from(format!("{}.pre-cortexdb.bak", path.display()));
         assert!(bak.exists(), "legacy bytes preserved at {}", bak.display());
         assert_eq!(std::fs::read(&bak).expect("read bak"), legacy);
-        // And the fresh store is fully writable + persistent.
+        assert_eq!(
+            std::fs::read(&path).expect("read legacy"),
+            legacy,
+            "original untouched on fail-closed"
+        );
+        std::fs::remove_file(&path).expect("move aside");
+        let store = MemoryStore::open(&path).expect("fresh open after moving aside");
         store
             .upsert(&entry(
                 MemoryKind::Fact,

@@ -89,6 +89,31 @@ impl SessionStore {
         Ok(verify_ledger_chain(&entries[..entries.len().min(100_000)]))
     }
 
+    /// Explicitly purge every ledger row of one session
+    /// (E5): the deliberate counterpart to the delete-default
+    /// of retaining rows for the audit chain. Works whether the
+    /// session still exists or was already deleted. This breaks
+    /// the per-session audit chain by design — afterwards
+    /// `ledger_verify` on a live session sees an empty chain,
+    /// and orphaned rows are gone for good. Returns rows removed.
+    pub fn purge_ledger(&self, session: SessionId) -> Result<usize> {
+        let sid = session.to_string();
+        write_tx(&self.db, |tx| {
+            let rows = tx
+                .index_scan(T_LEDGER, "session_id", sid.as_bytes())
+                .map_err(db_err)?;
+            let mut removed = 0usize;
+            for (key, bytes) in rows {
+                let entry = decode_entry(&bytes)?;
+                if entry.session_id == sid {
+                    tx.delete(T_LEDGER, &key).map_err(db_err)?;
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
     /// All ledger rows of one session in seq order (index scan).
     pub(crate) fn session_ledger(&self, session_id: &str) -> Result<Vec<LedgerEntry>> {
         let rows = self

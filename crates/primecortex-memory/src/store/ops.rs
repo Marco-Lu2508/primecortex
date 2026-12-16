@@ -7,8 +7,8 @@ use primecortex_provider::embeddings::Embedder;
 use primecortex_types::{MemoryEntry, PrimeCortexError, Result};
 
 use super::api::{
-    MemoryStore, T_ENTITY_LINKS, T_ENTRIES, T_LESSONS, T_RELATIONS, db_err, entry_key,
-    put_seq_counter_tx, relation_key, seq_counter_tx, write_tx,
+    MemoryStore, T_ENTITY_LINKS, T_ENTRIES, T_RELATIONS, db_err, entry_key, put_seq_counter_tx,
+    relation_key, seq_counter_tx, write_tx,
 };
 use super::state::{REINFORCE_STEP, StoredMemoryEntry, StoredRelation};
 use super::upsert::{decode_entry, decode_relation, put_relation_tx, upsert_inner_tx};
@@ -23,23 +23,10 @@ impl MemoryStore {
     /// file-backed open after migration. Returns the count pruned.
     pub(crate) fn prune_expired_lessons_on_open(&self) -> Result<usize> {
         let now = chrono::Utc::now().timestamp();
-        let cutoff = now - crate::lessons::LESSON_TTL_SECS;
-        let pruned = write_tx(&self.db, |tx| {
-            let rows = tx.scan_prefix(T_LESSONS, b"").map_err(db_err)?;
-            let mut count = 0usize;
-            for (key, bytes) in rows {
-                let lesson: crate::lessons::Lesson = serde_json::from_slice(&bytes)
-                    .map_err(|e| PrimeCortexError::Storage(format!("lesson decode: {e}")))?;
-                let expired = lesson.injections == 0 && lesson.last_used_at < cutoff;
-                let negative = lesson.injections >= crate::lessons::LESSON_PRUNE_MIN_INJECTIONS
-                    && lesson.harmful > lesson.helpful;
-                if expired || negative {
-                    tx.delete(T_LESSONS, &key).map_err(db_err)?;
-                    count += 1;
-                }
-            }
-            Ok(count)
-        })?;
+        // LEARN-13: one implementation of the TTL +
+        // negative-attribution rules (plus the global lesson
+        // cap in `prune_lessons_at`).
+        let pruned = self.prune_lessons_at(now)?;
         if pruned > 0 {
             tracing::info!("pruned {pruned} expired lesson(s) on memory open");
         }

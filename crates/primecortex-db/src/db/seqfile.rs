@@ -53,7 +53,16 @@ pub(crate) struct SeqFile {
     // Kept alive so the mapping's backing file handle stays open
     // for the mapping's lifetime on Windows.
     _file: File,
-    map: memmap2::MmapMut,
+    map: SeqMap,
+}
+
+/// Mutable (writer) or immutable (read-only open) mapping. Loads
+/// work on both; stores only ever run on the mutable variant
+/// (publishers hold the exclusive lock; a read-only handle never
+/// publishes — store entry points are no-ops on the read variant).
+enum SeqMap {
+    Mut(memmap2::MmapMut),
+    Read(memmap2::Mmap),
 }
 
 impl std::fmt::Debug for SeqFile {
@@ -83,11 +92,38 @@ impl SeqFile {
         // SAFETY (memmap2 owns the mapping lifetime in `Self`; the
         // file handle is retained alongside it above).
         let map = unsafe { memmap2::MmapMut::map_mut(&file).ok()? };
-        Some(Self { _file: file, map })
+        Some(Self {
+            _file: file,
+            map: SeqMap::Mut(map),
+        })
+    }
+
+    /// Open the existing sequence file read-only (E20): no file is
+    /// created or sized, and the mapping is immutable. `None` when
+    /// the file is absent or mapping fails — the handle then falls
+    /// back to full catch-up checks, exactly as a writer without
+    /// sequence support does.
+    pub(crate) fn open_readonly(dir: &Path) -> Option<Self> {
+        let file = std::fs::File::open(dir.join(SEQ_FILE_NAME)).ok()?;
+        if file.metadata().ok()?.len() < SEQ_FILE_LEN as u64 {
+            return None;
+        }
+        // SAFETY (memmap2 owns the mapping lifetime in `Self`; the
+        // file handle is retained alongside it above). The mapping
+        // is read-only and slots are only loaded through it.
+        let map = unsafe { memmap2::Mmap::map(&file).ok()? };
+        Some(Self {
+            _file: file,
+            map: SeqMap::Read(map),
+        })
     }
 
     fn slot(&self, index: usize) -> &AtomicU64 {
-        let ptr = self.map.as_ptr().wrapping_add(index * 8) as *const AtomicU64;
+        let base = match &self.map {
+            SeqMap::Mut(map) => map.as_ptr(),
+            SeqMap::Read(map) => map.as_ptr(),
+        };
+        let ptr = base.wrapping_add(index * 8) as *const AtomicU64;
         // SAFETY: the mapping is page-aligned, so slots at byte
         // offsets 0 and 8 are 8-byte aligned; the file is sized to
         // a full page before mapping and never truncated while
@@ -112,6 +148,12 @@ impl SeqFile {
     /// stores from two writers cannot interleave. Stores go
     /// seg/len first and epoch/seq last (see module doc).
     pub(crate) fn store_full(&self, epoch: u64, seq: u64, seg: u64, seg_len: u64) {
+        // Read-only handles never publish (callers hold the
+        // exclusive lock, which a read-only handle never takes);
+        // storing through an immutable mapping would fault.
+        if matches!(self.map, SeqMap::Read(_)) {
+            return;
+        }
         self.slot(SEG_SLOT).store(seg, Ordering::Release);
         self.slot(SEG_LEN_SLOT).store(seg_len, Ordering::Release);
         self.slot(SEQ_SLOT).store(seq, Ordering::Release);
@@ -151,6 +193,11 @@ impl SeqFile {
     /// Advance the epoch (layout changed without a new commit),
     /// keeping `seq`. Returns the stored pair.
     pub(crate) fn bump_epoch(&self, seq: u64, seg: u64, seg_len: u64) -> (u64, u64) {
+        if matches!(self.map, SeqMap::Read(_)) {
+            // Unreachable on a read-only handle (see `store_full`);
+            // report the observed pair without storing.
+            return self.load();
+        }
         let (epoch, _) = self.load();
         let pair = (epoch.wrapping_add(1), seq);
         self.store_full(pair.0, pair.1, seg, seg_len);

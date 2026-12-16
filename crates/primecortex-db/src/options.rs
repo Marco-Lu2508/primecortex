@@ -103,6 +103,18 @@ pub struct Options {
     /// snapshots after they land. Explicit `compact()`/`snapshot()`
     /// always run regardless.
     pub auto_compact: bool,
+    /// Open read-only (E20): the database directory must already
+    /// exist; the open takes a shared `LOCK` instead of the
+    /// exclusive one, creates and modifies no file (no `LOCK` /
+    /// `COMMITSEQ` creation, no `MANIFEST` rebuild or store, no
+    /// torn-tail truncation, no `COMMITSEQ` reset), and every
+    /// mutating operation (`write` puts/deletes,
+    /// `flush`, `snapshot`, `compact`, creating a table) returns
+    /// [`crate::Error::Unsupported`]. Reads catch up with peer
+    /// commits through the read-only reload path. `repair` is
+    /// ignored in this mode (recovery never truncates). Multiple
+    /// read-only opens may coexist with one writer.
+    pub read_only: bool,
     /// Byte budget per automatic (soft-watermark) compaction run:
     /// only closed segments at least 25% dead are rewritten, worst
     /// first, until the cumulative rewritten segment bytes would
@@ -127,6 +139,7 @@ impl std::fmt::Debug for Options {
             .field("compact_hard_bytes", &self.compact_hard_bytes)
             .field("writer_throttle_ms", &self.writer_throttle_ms)
             .field("auto_compact", &self.auto_compact)
+            .field("read_only", &self.read_only)
             .field("compact_max_bytes_per_run", &self.compact_max_bytes_per_run)
             .finish()
     }
@@ -147,6 +160,7 @@ impl Default for Options {
             compact_hard_bytes: 256 * 1024 * 1024,
             writer_throttle_ms: 2,
             auto_compact: true,
+            read_only: false,
             compact_max_bytes_per_run: 32 * 1024 * 1024,
         }
     }
@@ -248,6 +262,15 @@ impl Options {
     #[must_use]
     pub fn compact_max_bytes_per_run(mut self, value: u64) -> Self {
         self.compact_max_bytes_per_run = value;
+        self
+    }
+
+    /// Open read-only: no file is created or modified and every
+    /// write returns [`crate::Error::Unsupported`] (see the
+    /// `read_only` field docs).
+    #[must_use]
+    pub fn read_only(mut self, value: bool) -> Self {
+        self.read_only = value;
         self
     }
 }

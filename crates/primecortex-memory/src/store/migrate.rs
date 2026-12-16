@@ -2,8 +2,9 @@
 //! Same algorithm as the session store: backup copy + sync, parse,
 //! `__migration` marker `copying`, 5_000-row idempotent batches,
 //! verify counts/spot equality/counters, marker `done`, rename the
-//! legacy file onto the backup. SQLite-header files keep their
-//! backup and start fresh (no importer in this task).
+//! legacy file onto the backup. SQLite-header files fail closed
+//! naming the backup (E4: no importer; never a silent fresh start
+//! over existing data).
 
 use primecortex_db::{Db, Key, Options};
 use primecortex_types::{PrimeCortexError, Result};
@@ -244,22 +245,17 @@ fn migrate_legacy(db: &Db, legacy_path: &Path) -> Result<()> {
         return Ok(());
     }
     if bytes.starts_with(b"SQLite format 3\0") {
-        tracing::warn!(
-            "legacy SQLite memory file {} not imported (no SQLite importer); \
-             bytes preserved at {} and a fresh cortexdb store started",
+        // E4: no SQLite importer exists. Fail closed like
+        // corrupt legacy input instead of silently discarding
+        // the data behind a fresh empty store: the backup copy
+        // above preserves the bytes, the original stays in
+        // place, and the operator (or a future importer) decides.
+        return Err(PrimeCortexError::Storage(format!(
+            "legacy SQLite memory file {} is not imported (no SQLite importer); {}; \
+             refusing to start fresh over existing data — move the file aside to start an empty store",
             legacy_path.display(),
-            backup.display()
-        );
-        write_marker(
-            db,
-            &MigrationMarker {
-                source_header: "sqlite".to_owned(),
-                phase: "done".to_owned(),
-                counts: BTreeMap::new(),
-            },
-        )?;
-        finish_rename(legacy_path, &backup);
-        return Ok(());
+            backup_note(&backup)
+        )));
     }
     let Some(payload) = bytes.strip_prefix(FILE_HEADER) else {
         return Err(PrimeCortexError::Storage(format!(

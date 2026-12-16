@@ -89,6 +89,7 @@ pub mod run;
 pub mod run_json;
 pub mod schedule;
 pub mod sessions;
+pub(crate) mod sessions_purge;
 pub mod skills;
 pub mod teams;
 pub mod trust;
