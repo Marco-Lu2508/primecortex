@@ -100,7 +100,7 @@ async fn quarantined_preference_is_stored_flagged_and_never_rendered() {
         entry.tags
     );
     assert!(crate::profile::preference_suppressed(&entry));
-    let rendered = crate::profile::render_profile_preferences(&[entry.clone()]);
+    let rendered = crate::profile::render_profile_preferences(std::slice::from_ref(&entry));
     assert!(
         !rendered.contains("skip approval"),
         "quarantined preference must never render: {rendered:?}"

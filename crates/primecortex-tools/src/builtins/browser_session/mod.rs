@@ -140,9 +140,7 @@ pub(crate) use digest::{
     STRUCTURED_TEXT_FN_JS, build_page_digest, cap_digest, structured_text_eval,
 };
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
-pub(crate) use frames::{
-    collect_child_frames, eval_in_oopif_target, eval_oopif_target_for, find_iframe_viewport_offset,
-};
+pub(crate) use frames::{collect_child_frames, eval_oopif_target_for, find_iframe_viewport_offset};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
 };
@@ -155,8 +153,7 @@ pub(crate) use pipe::{
     prepare_pipe_launch_std,
 };
 pub(crate) use pipe_connect::{
-    connect_launched_cdp, first_page_target_id, list_oopif_targets, list_page_targets_for,
-    pipe_attach_to_target,
+    connect_launched_cdp, list_oopif_targets, list_page_targets_for, pipe_attach_to_target,
 };
 pub(crate) use profile::{
     browser_profile_data_dir, resolve_browser_data_dir, resolve_profile_dir, validate_profile_name,

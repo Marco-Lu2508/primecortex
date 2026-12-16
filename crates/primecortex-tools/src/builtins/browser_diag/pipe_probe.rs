@@ -2,6 +2,8 @@
 //! `Browser.getVersion` handshake counterpart of the TCP
 //! `/json/version` wait in `poll.rs`, with the same exit-aware,
 //! stderr-classified failure contract.
+#![cfg(unix)]
+
 use super::capture::StderrCapture;
 use super::classify::classify_chromium_stderr;
 use primecortex_types::{PrimeCortexError, Result};

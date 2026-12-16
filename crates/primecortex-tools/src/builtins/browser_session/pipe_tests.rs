@@ -4,6 +4,7 @@
 //! real Chromium participates; the fake peer is a small Python
 //! script speaking the same NUL-delimited JSON protocol.
 
+use super::super::pipe_connect::first_page_target_id;
 use super::cdp_transport_from_value;
 use crate::builtins::browser_session::*;
 use std::sync::{Arc, Mutex};
@@ -84,6 +85,7 @@ fn first_page_target_id_picks_first_page_entry() {
 /// Fake Chromium: answers the pipe handshake, a flattened-session
 /// `Runtime.evaluate`, and one screencast frame event; exits when
 /// the parent closes fd 3 (EOF).
+#[cfg(unix)]
 const FAKE_PEER_PY: &str = r#"
 import os, json
 r = os.fdopen(3, 'rb', buffering=0)

@@ -65,7 +65,7 @@ pub(crate) async fn probe_chromium_binary_diag(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let (mut pipe_parent, pipe_child_ends) = if kind.is_pipe() {
+    let (pipe_parent, pipe_child_ends) = if kind.is_pipe() {
         match prepare_pipe_launch_std(&mut cmd) {
             Ok(pair) => pair,
             Err(e) => {
@@ -110,7 +110,7 @@ pub(crate) async fn probe_chromium_binary_diag(
             wait_for_version_diag(&mut child, &capture, port, budget, "doctor").await
         }
         #[cfg(unix)]
-        CdpTransport::Pipe => match pipe_parent.take() {
+        CdpTransport::Pipe => match pipe_parent {
             Some(parent) => {
                 probe_pipe_version(&mut child, &capture, parent, budget, "doctor").await
             }
@@ -119,9 +119,12 @@ pub(crate) async fn probe_chromium_binary_diag(
             )),
         },
         #[cfg(not(unix))]
-        CdpTransport::Pipe => Err(PrimeCortexError::Tool(
-            "doctor: pipe transport is unavailable on this platform".into(),
-        )),
+        CdpTransport::Pipe => {
+            let _ = &pipe_parent;
+            Err(PrimeCortexError::Tool(
+                "doctor: pipe transport is unavailable on this platform".into(),
+            ))
+        }
     };
     let elapsed = started.elapsed();
     let snapshot = capture.snapshot();

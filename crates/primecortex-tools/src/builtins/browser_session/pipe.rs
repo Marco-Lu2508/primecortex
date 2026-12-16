@@ -234,9 +234,9 @@ fn nul_split_stream(
     })
 }
 
+#[cfg(unix)]
 impl CdpConn {
     /// Spawn a CDP connection over a pipe transport's parent ends.
-    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_pipe(
         read: tokio::net::UnixStream,
