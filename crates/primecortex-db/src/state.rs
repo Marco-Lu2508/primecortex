@@ -5,45 +5,18 @@
 //! and encoded record length so per-segment live/dead counters stay exact
 //! enough for stats and (later) compaction triggers.
 
-use std::collections::{BTreeMap, HashMap};
-use std::hash::BuildHasherDefault;
+use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use crate::codec::frame::{HEADER_LEN, Op, OpKind, OpLoc};
-use crate::db::FastHasher;
 use crate::segment::SegmentMeta;
 
-/// Per-table maps keyed with the fast non-cryptographic hasher
-/// (see [`FastHasher`]): table names/ids and user keys here are
-/// developer- or workload-chosen identifiers where hash-flooding
-/// only slows the caller's own operations (the maps still resolve
-/// collisions by equality), while SipHash measured as a per-op
-/// cost on apply and lookup paths (T1I).
-pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub use crate::point_index::{FastMap, PointEntry, PointLoc};
 
 /// Table id of the system table mapping names to ids.
 pub const SYSTEM_TABLE_ID: u64 = 0;
 /// Name of the system table.
 pub const SYSTEM_TABLE_NAME: &str = "__tables";
-
-/// One point-index update collected before a frame is applied
-/// (phase 0 of the two-phase frame apply, see
-/// [`State::apply_index_plan`]). Put steps carry the cloned
-/// entry when the frame's total inline bytes fit the plan cap
-/// (see [`State::build_index_plan`]); otherwise entries are
-/// derived from the post-frame ordered maps at replay time.
-/// Inline plan entries hold plain clones, inserted as-is at
-/// replay (no conversion churn in the apply/replay allocation
-/// pattern — see [`PointEntry`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum IndexPlan {
-    /// Insert/refresh `key`'s entry (`None` = derive at replay).
-    Insert(u64, Vec<u8>, Option<PointEntry>),
-    /// Drop `key`'s entry.
-    Remove(u64, Vec<u8>),
-    /// Drop every entry whose key starts with the prefix.
-    Prefix(u64, Vec<u8>),
-}
 
 /// Where a value lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,104 +78,6 @@ impl ValueRef {
         match self {
             Self::Inline { bytes, .. } => Some(bytes),
             Self::File { .. } => None,
-        }
-    }
-}
-
-/// Copy-only locator for one value's bytes inside its segment
-/// frame: the point index ([`State::point_index`]) stores these
-/// instead of cloned refs, so maintaining the index copies no
-/// value bytes (inline values included) and inserts allocate
-/// only the key. Both ref variants carry every field; for inline
-/// refs `len` is the byte length.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PointLoc {
-    /// Index into [`State::segments`].
-    pub segment: usize,
-    /// Absolute offset of the value bytes in the segment file.
-    pub offset: u64,
-    /// Value length in bytes.
-    pub len: u64,
-    /// Absolute offset of the containing frame header.
-    pub frame_offset: u64,
-    /// Total containing frame length including the 12-byte header.
-    pub frame_len: u64,
-}
-
-impl PointLoc {
-    /// Locator for `value_ref`'s bytes.
-    #[must_use]
-    pub fn from_ref(value_ref: &ValueRef) -> Self {
-        match value_ref {
-            ValueRef::Inline {
-                bytes,
-                segment,
-                offset,
-                frame_offset,
-                frame_len,
-                ..
-            } => Self {
-                segment: *segment,
-                offset: *offset,
-                len: bytes.len() as u64,
-                frame_offset: *frame_offset,
-                frame_len: *frame_len,
-            },
-            ValueRef::File {
-                segment,
-                offset,
-                len,
-                frame_offset,
-                frame_len,
-                ..
-            } => Self {
-                segment: *segment,
-                offset: *offset,
-                len: *len,
-                frame_offset: *frame_offset,
-                frame_len: *frame_len,
-            },
-        }
-    }
-
-    /// This locator as a file-backed ref (for materialization
-    /// through the verified-frame read path).
-    #[must_use]
-    pub fn to_file_ref(&self) -> ValueRef {
-        ValueRef::File {
-            segment: self.segment,
-            offset: self.offset,
-            len: self.len,
-            record_len: 0,
-            frame_offset: self.frame_offset,
-            frame_len: self.frame_len,
-        }
-    }
-}
-
-/// One point-index entry: inline values are duplicated as owned
-/// bytes (mirroring copies once, at index-build time after the
-/// ordered maps are built; reads clone them straight back, no
-/// locks or syscalls); file-backed values store only their
-/// [`PointLoc`]. Entries deliberately clone plain `Vec` bytes:
-/// converting to `Arc` during apply/replay added per-op
-/// alloc/free churn that measurably scattered the tree heap
-/// layout and regressed scans ~2x (interleaved A/B, T1I).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PointEntry {
-    /// Inline value bytes (≤ the writer's `inline_max`).
-    Inline(Vec<u8>),
-    /// Segment locator for a file-backed value.
-    Loc(PointLoc),
-}
-
-impl PointEntry {
-    /// Entry mirroring `value_ref` (clones inline bytes).
-    #[must_use]
-    pub fn from_ref(value_ref: &ValueRef) -> Self {
-        match value_ref {
-            ValueRef::Inline { bytes, .. } => Self::Inline(bytes.clone()),
-            ValueRef::File { .. } => Self::Loc(PointLoc::from_ref(value_ref)),
         }
     }
 }
@@ -374,247 +249,14 @@ impl State {
         self.data.get(&table_id)?.get(key)
     }
 
-    /// Point-index entry for `(table_id, key)`, when indexed.
-    /// Point reads use this first and fall back to [`Self::get_ref`]
-    /// on a miss (see the `point_index` field doc).
-    #[must_use]
-    pub fn point_entry(&self, table_id: u64, key: &[u8]) -> Option<&PointEntry> {
-        self.point_index.get(&table_id)?.get(key)
-    }
-
-    /// Insert (or replace) one point-index entry, cloning the key
-    /// and mirroring the ref. Paired with the `data` insert at
-    /// every mutation site (see the `point_index` field doc).
-    fn index_insert(&mut self, table_id: u64, key: &[u8], value_ref: &ValueRef) {
-        if self.point_index_pending {
-            return;
-        }
-        self.point_index
-            .entry(table_id)
-            .or_default()
-            .insert(key.to_vec(), PointEntry::from_ref(value_ref));
-    }
-
-    /// Drop one point-index entry (paired with `data` removal).
-    fn index_remove(&mut self, table_id: u64, key: &[u8]) {
-        if self.point_index_pending {
-            return;
-        }
-        if let Some(inner) = self.point_index.get_mut(&table_id) {
-            inner.remove(key);
-        }
-    }
-
-    /// Rebuild the point index wholesale from `data`. Used where
-    /// state maps are assembled directly rather than through the
-    /// apply paths (snapshot parse, hint-apply undo, compaction
-    /// candidates): rare paths where a full rebuild is cheaper
-    /// than tracking individual mutations.
-    pub(crate) fn rebuild_point_index(&mut self) {
-        self.point_index.clear();
-        for (tid, map) in &self.data {
-            let mut inner: FastMap<Vec<u8>, PointEntry> =
-                HashMap::with_capacity_and_hasher(map.len(), BuildHasherDefault::default());
-            for (key, value_ref) in map {
-                inner.insert(key.clone(), PointEntry::from_ref(value_ref));
-            }
-            self.point_index.insert(*tid, inner);
-        }
-        self.point_index_pending = false;
-    }
-
-    /// Collect the point-index updates for one frame's ops, in
-    /// op order (phase 0 of the two-phase frame apply; see
-    /// [`Self::apply_index_plan`]). Allocations made here (key
-    /// clones, and inline-entry byte clones while under the cap)
-    /// are batched before the frame's ordered-map inserts so
-    /// tree allocations stay contiguous. Frames whose inline
-    /// put bytes exceed the cap fall back to key-only steps
-    /// (entries derived at replay): cloning a whole huge frame's
-    /// values into the plan would double its transient memory
-    /// for no correctness gain.
-    pub(crate) fn build_index_plan<'a>(
-        ops: impl Iterator<Item = &'a Op>,
-        locs: &[OpLoc],
-        seg_idx: usize,
-        frame_offset: u64,
-        frame_len: u64,
-        inline_max: usize,
-    ) -> Vec<IndexPlan> {
-        const PLAN_INLINE_CAP_BYTES: usize = 128 * 1024 * 1024;
-        let mut plan = Vec::new();
-        let mut inline_bytes = 0usize;
-        let mut capped = false;
-        for (op, loc) in ops.zip(locs.iter()) {
-            match op.kind {
-                OpKind::Put => {
-                    let entry = if capped {
-                        None
-                    } else if let Some(value) = &op.value {
-                        if value.len() <= inline_max {
-                            inline_bytes = inline_bytes.saturating_add(value.len());
-                            if inline_bytes > PLAN_INLINE_CAP_BYTES {
-                                capped = true;
-                                None
-                            } else {
-                                Some(PointEntry::Inline(value.clone()))
-                            }
-                        } else {
-                            Some(PointEntry::Loc(PointLoc {
-                                segment: seg_idx,
-                                offset: frame_offset
-                                    + HEADER_LEN
-                                    + loc.value_offset.unwrap_or_default(),
-                                len: value.len() as u64,
-                                frame_offset,
-                                frame_len,
-                            }))
-                        }
-                    } else {
-                        None
-                    };
-                    plan.push(IndexPlan::Insert(op.table_id, op.key.clone(), entry));
-                }
-                OpKind::Delete => plan.push(IndexPlan::Remove(op.table_id, op.key.clone())),
-                OpKind::DeletePrefix => {
-                    plan.push(IndexPlan::Prefix(op.table_id, op.key.clone()));
-                }
-            }
-        }
-        if capped {
-            for step in &mut plan {
-                if let IndexPlan::Insert(_, _, entry) = step {
-                    *entry = None;
-                }
-            }
-        }
-        plan
-    }
-
-    /// Replay a frame's [`Self::build_index_plan`] onto the point
-    /// index (phase 2), after the ops were applied to `data` with
-    /// [`Self::apply_op_owned_deferred`] (phase 1). Insert steps
-    /// without a pre-cloned entry derive it from the post-frame
-    /// `data` ref: if a later op in the same frame overwrote or
-    /// deleted the key, derivation yields the final value (or
-    /// nothing), and the later Remove/Prefix steps in plan order
-    /// clear any intermediate entry — replaying the plan in op
-    /// order converges to the post-frame index exactly.
-    pub(crate) fn apply_index_plan(&mut self, plan: Vec<IndexPlan>) {
-        if self.point_index_pending {
-            return;
-        }
-        for step in plan {
-            match step {
-                IndexPlan::Insert(tid, key, entry) => {
-                    let entry = entry.or_else(|| {
-                        self.data
-                            .get(&tid)
-                            .and_then(|map| map.get(&key))
-                            .map(PointEntry::from_ref)
-                    });
-                    if let Some(entry) = entry {
-                        self.point_index.entry(tid).or_default().insert(key, entry);
-                    }
-                }
-                IndexPlan::Remove(tid, key) => self.index_remove(tid, &key),
-                IndexPlan::Prefix(tid, prefix) => {
-                    if let Some(inner) = self.point_index.get_mut(&tid) {
-                        let keys: Vec<Vec<u8>> = inner
-                            .keys()
-                            .filter(|k| k.starts_with(&prefix))
-                            .cloned()
-                            .collect();
-                        for key in keys {
-                            inner.remove(&key);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Bulk-apply a frame's trailing puts by collecting them into
-    /// a fresh ordered map (T1I). Valid only when every op is a
-    /// put to the same non-system table, keys strictly ascend,
-    /// values are present, and the table map is absent/empty —
-    /// the shape of bulk loads and seed writes. `collect` bulk-
-    /// builds the tree (measured ~100 ns/op vs ~240 ns for
-    /// sequential inserts on the bench host). Returns the ops
-    /// back untouched on any mismatch (validation completes
-    /// before any mutation). The caller owns the observed-table
-    /// gate (maintainer notification needs per-op apply) and
-    /// installs the point index afterwards via
-    /// [`Self::index_from_map`].
-    pub(crate) fn try_apply_bulk_puts(
-        &mut self,
-        ops: Vec<(Op, OpLoc)>,
-        seg_idx: usize,
-        frame_offset: u64,
-        frame_len: u64,
-        inline_max: usize,
-    ) -> Result<(), Vec<(Op, OpLoc)>> {
-        let Some((first, _)) = ops.first() else {
-            return Ok(());
-        };
-        let tid = first.table_id;
-        if tid == SYSTEM_TABLE_ID {
-            return Err(ops);
-        }
-        let mut prev: Option<&[u8]> = None;
-        for (op, _) in &ops {
-            if op.kind != OpKind::Put || op.table_id != tid || op.value.is_none() {
-                return Err(ops);
-            }
-            if let Some(p) = prev
-                && !(p < op.key.as_slice())
-            {
-                return Err(ops);
-            }
-            prev = Some(&op.key);
-        }
-        if self.data.get(&tid).is_some_and(|map| !map.is_empty()) {
-            return Err(ops);
-        }
-        let mut live = 0u64;
-        let map: BTreeMap<Vec<u8>, ValueRef> = ops
-            .into_iter()
-            .map(|(op, loc)| {
-                live += loc.record_len;
-                let value = op.value.unwrap_or_default();
-                let value_ref =
-                    Self::make_ref_owned(value, &loc, seg_idx, frame_offset, frame_len, inline_max);
-                (op.key, value_ref)
-            })
-            .collect();
-        self.data.insert(tid, map);
-        self.adjust_live(seg_idx, live as i64);
-        Ok(())
-    }
-
-    /// (Re)build one table's point-index inner map from its
-    /// ordered map, with exact capacity (bulk collect path).
-    pub(crate) fn index_from_map(&mut self, tid: u64) {
-        if self.point_index_pending {
-            return;
-        }
-        if let Some(map) = self.data.get(&tid) {
-            let inner: FastMap<Vec<u8>, PointEntry> = map
-                .iter()
-                .map(|(key, value_ref)| (key.clone(), PointEntry::from_ref(value_ref)))
-                .collect();
-            self.point_index.insert(tid, inner);
-        }
-    }
-
-    fn adjust_live(&mut self, segment: usize, delta: i64) {
+    pub(crate) fn adjust_live(&mut self, segment: usize, delta: i64) {
         if let Some(meta) = self.segments.get_mut(segment) {
             meta.live_bytes =
                 (i64::try_from(meta.live_bytes).unwrap_or(i64::MAX) + delta).max(0) as u64;
         }
     }
 
-    fn make_ref_owned(
+    pub(crate) fn make_ref_owned(
         value: Vec<u8>,
         loc: &OpLoc,
         segment: usize,
@@ -646,21 +288,6 @@ impl State {
 
     fn remove_key(&mut self, table_id: u64, key: &[u8]) -> Option<ValueRef> {
         self.remove_key_inner(table_id, key, true)
-    }
-
-    fn remove_key_inner(
-        &mut self,
-        table_id: u64,
-        key: &[u8],
-        maintain_index: bool,
-    ) -> Option<ValueRef> {
-        let old = self.data.get_mut(&table_id)?.remove(key)?;
-        if maintain_index {
-            self.index_remove(table_id, key);
-        }
-        let (seg, len) = (old.segment(), old.record_len());
-        self.adjust_live(seg, -(len as i64));
-        Some(old)
     }
 
     /// Apply one op to the state by reference (clones payloads into
@@ -706,90 +333,6 @@ impl State {
         inline_max: usize,
     ) -> ApplyOutcome {
         self.apply_op_owned_inner(op, loc, seg_idx, frame_offset, frame_len, inline_max, true)
-    }
-
-    /// Like [`Self::apply_op_owned`] but without point-index
-    /// maintenance (the caller replays a
-    /// [`Self::build_index_plan`] afterwards).
-    pub(crate) fn apply_op_owned_deferred(
-        &mut self,
-        op: Op,
-        loc: &OpLoc,
-        seg_idx: usize,
-        frame_offset: u64,
-        frame_len: u64,
-        inline_max: usize,
-    ) -> ApplyOutcome {
-        self.apply_op_owned_inner(op, loc, seg_idx, frame_offset, frame_len, inline_max, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_op_owned_inner(
-        &mut self,
-        op: Op,
-        loc: &OpLoc,
-        seg_idx: usize,
-        frame_offset: u64,
-        frame_len: u64,
-        inline_max: usize,
-        maintain_index: bool,
-    ) -> ApplyOutcome {
-        match op.kind {
-            OpKind::Put => {
-                let Some(value) = op.value else {
-                    return ApplyOutcome {
-                        replaced: None,
-                        replaced_prefix: Vec::new(),
-                    };
-                };
-                if op.table_id == SYSTEM_TABLE_ID {
-                    self.register_system_entry(&op.key, &value);
-                }
-                let new_ref =
-                    Self::make_ref_owned(value, loc, seg_idx, frame_offset, frame_len, inline_max);
-                if maintain_index {
-                    self.index_insert(op.table_id, &op.key, &new_ref);
-                }
-                let map = self.data.entry(op.table_id).or_default();
-                let replaced = map.insert(op.key, new_ref);
-                if let Some(old) = &replaced {
-                    let (seg, len) = (old.segment(), old.record_len());
-                    self.adjust_live(seg, -(len as i64));
-                }
-                self.adjust_live(seg_idx, loc.record_len as i64);
-                ApplyOutcome {
-                    replaced,
-                    replaced_prefix: Vec::new(),
-                }
-            }
-            OpKind::Delete => {
-                let replaced = self.remove_key_inner(op.table_id, &op.key, maintain_index);
-                ApplyOutcome {
-                    replaced,
-                    replaced_prefix: Vec::new(),
-                }
-            }
-            OpKind::DeletePrefix => {
-                let keys: Vec<Vec<u8>> = match self.data.get(&op.table_id) {
-                    Some(map) => map
-                        .range::<[u8], _>((Bound::Included(op.key.as_slice()), Bound::Unbounded))
-                        .take_while(|(k, _)| k.starts_with(&op.key))
-                        .map(|(k, _)| k.clone())
-                        .collect(),
-                    None => Vec::new(),
-                };
-                let mut replaced_prefix = Vec::with_capacity(keys.len());
-                for key in &keys {
-                    if let Some(old) = self.remove_key_inner(op.table_id, key, maintain_index) {
-                        replaced_prefix.push(old);
-                    }
-                }
-                ApplyOutcome {
-                    replaced: None,
-                    replaced_prefix,
-                }
-            }
-        }
     }
 
     /// Materialize one current value from a ref (for replay capture).
@@ -910,7 +453,7 @@ impl State {
         }
     }
 
-    fn register_system_entry(&mut self, name_bytes: &[u8], value: &[u8]) {
+    pub(crate) fn register_system_entry(&mut self, name_bytes: &[u8], value: &[u8]) {
         let Ok(name) = std::str::from_utf8(name_bytes) else {
             return;
         };

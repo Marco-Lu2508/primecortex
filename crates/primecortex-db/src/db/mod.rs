@@ -8,6 +8,7 @@
 
 pub mod admin;
 pub mod apply;
+pub mod bulk_apply;
 pub mod catch_up;
 pub mod commit;
 pub mod read;

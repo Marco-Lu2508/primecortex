@@ -12,12 +12,12 @@
 //! A frame never straddles segment rotation (rotate before writing;
 //! oversized frames get their own segment).
 
-use super::apply::apply_one_owned_deferred;
-use super::rotate::{ensure_zero_ahead, rollback, rotate, write_at};
-use super::{Db, DbShared, FrameOp, GroupInner, OverlayMap, PreparedFrame};
-use crate::codec::frame::{OpLoc, OpRef, encode_frame_into_iter};
+use super::rotate::{rollback, rotate};
+use super::{Db, DbShared, GroupInner, OverlayMap, PreparedFrame};
+use crate::codec::frame::{OpRef, encode_frame_into_iter};
 use crate::error::{Error, Result};
 use crate::options::Durability;
+use crate::prealloc::{ensure_zero_ahead, write_at};
 
 /// Maximum estimated encoded bytes per commit generation.
 pub(crate) const GROUP_MAX_BYTES: usize = 1024 * 1024;
@@ -288,7 +288,7 @@ fn write_and_apply(
         // as zeroes either way, and `fdatasync` still syncs any
         // allocation a frame write itself causes).
         let mut allocated = allocated_seed.unwrap_or_else(|| {
-            cur_len.max(crate::segment::prealloc_window(
+            cur_len.max(crate::prealloc::prealloc_window(
                 shared.options.segment_bytes,
             ))
         });
@@ -337,7 +337,7 @@ fn write_and_apply(
                 cur_len = 0;
                 // Creation zero-wrote and synced the new
                 // segment's first window (see `create_segment_file`).
-                allocated = crate::segment::prealloc_window(shared.options.segment_bytes);
+                allocated = crate::prealloc::prealloc_window(shared.options.segment_bytes);
             }
             frame.seg_name = cur_seg.clone();
             frame.frame_offset = cur_len;
@@ -415,144 +415,9 @@ fn apply_frames(shared: &DbShared, frames: &mut [PreparedFrame]) {
         let Some(&seg_idx) = inner.state.seg_index.get(&frame.seg_name) else {
             continue;
         };
-        // Drain ops: apply moves keys/values into the index
-        // instead of cloning them a second time. Two-phase point
-        // index maintenance (T1I): collect the index plan first
-        // (key clones batched), apply ops to the ordered maps,
-        // then replay the plan — interleaving index allocations
-        // with tree allocations scattered the tree heap layout
-        // and slowed scans. Trailing ascending put runs to a
-        // fresh unobserved table take the collect bulk-build
-        // instead of per-op inserts.
-        let mut ops = std::mem::take(&mut frame.ops);
-        // Leading system-table ops (new-table registrations) come
-        // first in every frame this writer encodes. Judge the
-        // trailing run's bulk shape BEFORE building any index
-        // plan: the observed gate reads the new table's name from
-        // its registration op in the lead (a fresh table id cannot
-        // be in `observed_tables` yet — ids are never reused — and
-        // an unknown name falls back to per-op apply). Non-bulk
-        // frames then follow the plain two-phase order (full
-        // plan, all ops, plan replay); bulk frames never build a
-        // plan for their trailing ops at all. Collect bulk-build
-        // only for very large frames: below 250k ops per-op apply
-        // measured equal end-to-end (the bulk row is 1M puts).
-        let lead = ops
-            .iter()
-            .position(|fop| fop.op.table_id != crate::state::SYSTEM_TABLE_ID)
-            .unwrap_or(ops.len());
-        let bulk_tid: Option<u64> = if ops.len() - lead >= 250_000 {
-            let tid = ops[lead].op.table_id;
-            let registered_name = ops[..lead].iter().find_map(|fop| {
-                if fop.op.table_id == crate::state::SYSTEM_TABLE_ID
-                    && fop.op.value.as_deref() == Some(tid.to_le_bytes().as_slice())
-                {
-                    std::str::from_utf8(&fop.op.key).ok()
-                } else {
-                    None
-                }
-            });
-            let unobserved = !inner.observed_tables.contains(&tid)
-                && match inner.state.table_name(tid).or(registered_name) {
-                    Some(name) => !inner.observed_names.contains(name),
-                    None => false,
-                };
-            let shape_ok = unobserved
-                && inner.state.data.get(&tid).is_none_or(|map| map.is_empty())
-                && ops[lead..].iter().all(|fop| {
-                    fop.op.kind == crate::codec::frame::OpKind::Put
-                        && fop.op.table_id == tid
-                        && fop.op.value.is_some()
-                })
-                && ops[lead..]
-                    .windows(2)
-                    .all(|pair| pair[0].op.key < pair[1].op.key);
-            shape_ok.then_some(tid)
-        } else {
-            None
-        };
-        if let Some(tid) = bulk_tid {
-            let lead_plan = crate::state::State::build_index_plan(
-                ops[..lead].iter().map(|fop| &fop.op),
-                &frame.locs[..lead],
-                seg_idx,
-                frame.frame_offset,
-                frame.len as u64,
-                shared.options.inline_max,
-            );
-            let lead_ops: Vec<FrameOp> = ops.drain(..lead).collect();
-            for (fop, loc) in lead_ops.into_iter().zip(frame.locs[..lead].iter().copied()) {
-                apply_one_owned_deferred(
-                    shared,
-                    &mut inner,
-                    fop,
-                    loc,
-                    seg_idx,
-                    frame.frame_offset,
-                    frame.len as u64,
-                );
-            }
-            inner.state.apply_index_plan(lead_plan);
-            // Move ops out of their FrameOp wrappers (pre-images
-            // are None for unobserved puts; see the gate above).
-            let plain: Vec<(crate::codec::frame::Op, OpLoc)> = std::mem::take(&mut ops)
-                .into_iter()
-                .zip(frame.locs[lead..].iter().copied())
-                .map(|(fop, loc)| (fop.op, loc))
-                .collect();
-            // Pre-checks above mirror the State validation, so this
-            // succeeds; the Err arm reconstructs plain FrameOps
-            // rather than dropping the run.
-            match inner.state.try_apply_bulk_puts(
-                plain,
-                seg_idx,
-                frame.frame_offset,
-                frame.len as u64,
-                shared.options.inline_max,
-            ) {
-                Ok(()) => {
-                    inner.state.index_from_map(tid);
-                }
-                Err(plain_ops) => {
-                    for (op, loc) in plain_ops {
-                        apply_one_owned_deferred(
-                            shared,
-                            &mut inner,
-                            super::FrameOp {
-                                op,
-                                old: None,
-                                removed: Vec::new(),
-                            },
-                            loc,
-                            seg_idx,
-                            frame.frame_offset,
-                            frame.len as u64,
-                        );
-                    }
-                }
-            }
-        } else {
-            let plan = crate::state::State::build_index_plan(
-                ops.iter().map(|fop| &fop.op),
-                &frame.locs,
-                seg_idx,
-                frame.frame_offset,
-                frame.len as u64,
-                shared.options.inline_max,
-            );
-            for (fop, loc) in ops.into_iter().zip(frame.locs.iter().copied()) {
-                apply_one_owned_deferred(
-                    shared,
-                    &mut inner,
-                    fop,
-                    loc,
-                    seg_idx,
-                    frame.frame_offset,
-                    frame.len as u64,
-                );
-            }
-            inner.state.apply_index_plan(plan);
-        }
+        // Bulk-shape judging + collect/two-phase apply (T1I)
+        // lives in `bulk_apply`; this loop tracks position only.
+        super::bulk_apply::apply_one_frame(shared, &mut inner, frame, seg_idx);
         inner.state.last_txid = frame.txid;
         inner.appended_since_snapshot += frame.len as u64;
         inner.state.applied_segment = seg_idx;

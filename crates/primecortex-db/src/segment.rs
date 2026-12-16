@@ -16,7 +16,7 @@
 //! preallocation window (see [`prealloc_window`]) and syncs it, and
 //! the commit writer zero-writes further windows ahead of the
 //! logical end as it approaches them (see
-//! `db::rotate::ensure_zero_ahead`). Measured reason: writing a
+//! `prealloc::ensure_zero_ahead`). Measured reason: writing a
 //! frame into a sparse hole makes the commit's `fdatasync` carry
 //! block-allocation (extent) metadata in its journal transaction
 //! (~350 us at 20 KB on the bench host, growing with frame size),
@@ -65,28 +65,6 @@ pub fn parse_segment_name(name: &str) -> Option<(u64, u64)> {
     Some((generation.parse().ok()?, seq.parse().ok()?))
 }
 
-/// Maximum zero-written allocation window at the head of a newly
-/// created segment (and per ahead-step the writer maintains). The
-/// window caps the zero-write + sync cost paid at segment creation
-/// (open/rotation/compaction) regardless of `segment_bytes`; the
-/// writer extends it in steps as the logical end approaches.
-pub(crate) const PREALLOC_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Zero-written allocation window for a segment of
-/// `segment_bytes` preallocated length (0 = append-grown, no
-/// window). See the module doc for why the blocks must be
-/// *written* (not just reserved via `set_len`/`fallocate`):
-/// unwritten extents convert at frame-write time and charge the
-/// same allocation metadata to that commit's `fdatasync`.
-#[must_use]
-pub(crate) fn prealloc_window(segment_bytes: u64) -> u64 {
-    if segment_bytes == 0 {
-        0
-    } else {
-        segment_bytes.min(PREALLOC_WINDOW_BYTES)
-    }
-}
-
 /// Create a new segment file at full preallocated length `bytes`
 /// (`0` = append-grown, no preallocation) and return its handle
 /// positioned at offset 0. The first [`prealloc_window`] bytes are
@@ -97,7 +75,7 @@ pub(crate) fn prealloc_window(segment_bytes: u64) -> u64 {
 /// On Unix the file is created `0600`. Every segment creation site
 /// goes through here.
 pub(crate) fn create_segment_file(dir: &Path, name: &str, bytes: u64) -> Result<std::fs::File> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Seek, SeekFrom};
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -108,14 +86,8 @@ pub(crate) fn create_segment_file(dir: &Path, name: &str, bytes: u64) -> Result<
     let mut file = opts.open(dir.join(name))?;
     if bytes > 0 {
         file.set_len(bytes)?;
-        let window = prealloc_window(bytes);
-        let mut done = 0u64;
-        let zeros = vec![0u8; 1024 * 1024];
-        while done < window {
-            let take = ((window - done) as usize).min(zeros.len());
-            file.write_all(&zeros[..take])?;
-            done += take as u64;
-        }
+        let window = crate::prealloc::prealloc_window(bytes);
+        crate::prealloc::zero_write(&mut file, 0, window)?;
         file.seek(SeekFrom::Start(0))?;
     }
     file.sync_all()?;
