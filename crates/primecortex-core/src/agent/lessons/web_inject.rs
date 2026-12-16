@@ -95,13 +95,31 @@ impl Agent {
         let Ok(ranked) = guard.lessons_for_fingerprint(&scope) else {
             return;
         };
-        let Some(lesson) = ranked.into_iter().find(|l| {
-            matches!(
-                l.trigger,
+        // T35 read-time filter: pre-gate junk never renders at
+        // observation time either; skips are counted once.
+        let mut picked = None;
+        for lesson in ranked {
+            if !matches!(
+                lesson.trigger,
                 primecortex_memory::LessonTrigger::TaskStart
                     | primecortex_memory::LessonTrigger::FirstTouch
-            )
-        }) else {
+            ) {
+                continue;
+            }
+            if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
+                injection_plan.push((
+                    "lesson".to_owned(),
+                    lesson.id.clone(),
+                    i64::try_from(lesson.text.chars().count() + 3).unwrap_or(i64::MAX),
+                    "store:invalid_skipped".to_owned(),
+                    false,
+                ));
+                continue;
+            }
+            picked = Some(lesson);
+            break;
+        }
+        let Some(lesson) = picked else {
             return;
         };
         if state.rendered.len() >= LESSON_INJECTION_TOP_K {

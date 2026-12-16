@@ -11,6 +11,8 @@ pub mod discovered_write;
 pub mod distill;
 pub mod holdout;
 pub mod inject;
+#[cfg(test)]
+mod invalid_tests;
 pub mod signatures;
 pub mod subtraj;
 pub mod web_inject;

@@ -235,4 +235,25 @@ impl MemoryStore {
             Ok(current)
         })
     }
+
+    /// Delete every stored lesson whose text fails
+    /// [`validate_lesson_text`] (T35 read-time cleanup for
+    /// pre-gate stores; `force` rows included), returning the
+    /// removed rows in store order. One transaction.
+    pub fn prune_invalid_lessons(&self) -> Result<Vec<Lesson>> {
+        write_tx(self.db_handle(), |tx| {
+            let rows = tx.scan_prefix(T_LESSONS, b"").map_err(db_err)?;
+            let mut removed: Vec<Lesson> = Vec::new();
+            for (key, bytes) in rows {
+                let lesson: Lesson = serde_json::from_slice(&bytes).map_err(|e| {
+                    primecortex_types::PrimeCortexError::Storage(format!("lesson decode: {e}"))
+                })?;
+                if !validate_lesson_text(&lesson.text).passed {
+                    tx.delete(T_LESSONS, &key).map_err(db_err)?;
+                    removed.push(lesson);
+                }
+            }
+            Ok(removed)
+        })
+    }
 }

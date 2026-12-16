@@ -179,6 +179,8 @@ pub(crate) struct Flags {
     pub(crate) auto_review: bool,
     /// Lesson scope filter (`memory lessons --scope GLOB`).
     pub(crate) scope: Option<String>,
+    /// Delete validator-failing lessons (`memory lessons --prune-invalid`).
+    pub(crate) prune_invalid: bool,
 }
 
 pub(crate) fn parse_flags(args: &[String]) -> anyhow::Result<Flags> {
@@ -354,6 +356,7 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 flags.scope = args.get(i).cloned();
             }
             "--latest" => flags.latest = true,
+            "--prune-invalid" => flags.prune_invalid = true,
             "--learning" => flags.learning = true,
             "--force" => flags.force = true,
             "--external" => flags.external = true,

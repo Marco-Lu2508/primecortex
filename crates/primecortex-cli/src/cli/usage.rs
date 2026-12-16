@@ -84,7 +84,7 @@ pub(crate) const USAGE: &str = "usage: primecortex <command> [options]\n\
   setup|onboard [--data-dir DIR]                 (guided 4-step setup wizard: provider, GitHub, MCP presets, theme)\n\
   github status|connect [PAT]|disconnect         (connect GitHub token + Official Remote GitHub MCP)\n\
   mcp list|catalog|install|add|remove|tools|serve (manage MCP servers in <data-dir>/mcp.toml or expose built-ins over stdio)\n\
-  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force]|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
+  memory recall \"<query>\" [--limit N]|add [--kind fact|preference|lesson|procedure|insight] \"<text>\"|lessons [--scope GLOB] [--json] [--limit N] [--force] [--prune-invalid]|list|reflect [--force]|insight add|edit|upvote|downvote <id>\n\
   reflect list [--session ID]|show <n>   (episodic reflection buffer, newest first; positional = session id or --session)\n\
   learning report [--data-dir DIR] [--json]   (holdout arms + report/decision + injection stats from the stores; read-only)\n\
   playbook list|show <id>|prune|curate   (ACE evolving playbook: heading/bullet/helpful/harmful; curate = curator cycle over fresh lessons)\n\

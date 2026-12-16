@@ -946,7 +946,11 @@ discovered, sub-trajectory, pair-distilled, costly-success and
 agent-reported (`memory.add`) — passes
 `primecortex_memory::lessons_quality::validate_lesson_text` at
 `upsert_lesson` (checked after the discovered guard and in the
-distillation grounding gate as well). Rules: 20..=600 chars; no
+distillation grounding gate as well). The same validator runs
+at read time: the serving collectors (turn-start/first-touch,
+on-failure, observation-time web) skip stored lessons that fail
+it — including pre-gate and `force` rows — log each skip as
+`store:invalid_skipped`, and never render them. Rules: 20..=600 chars; no
 `→ ok:`/`→ error:` result echoes; no JSON object literals; no
 tool-name chains (`a.b -> c.d`); no `(keys: …)` list made only
 of plumbing keys; at least three alphabetic words. Sub-trajectory
@@ -977,6 +981,9 @@ lessons table across all scopes — id, scope, trigger,
 provenance (`agent`/`verified`/`auto`), injections,
 helpful/harmful, probation, text — with `--scope GLOB`,
 `--json`, `--limit N` (and `--force` retention prune);
+validator-failing rows are marked `invalid=true` and
+`--prune-invalid` deletes them (count printed, removed rows
+reported under `--json`);
 insights and kind=lesson entries list in their own sections.
 The CLI store opener prefers the CLI layout
 (`primecortex.memory.db`) and falls back to the bench layout

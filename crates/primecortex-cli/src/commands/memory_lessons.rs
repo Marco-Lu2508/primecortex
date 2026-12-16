@@ -89,6 +89,7 @@ pub(crate) fn lessons_value(
             "unhelpful_injections": l.unhelpful_injections,
             "probation": l.probation,
             "quarantined": l.quarantined,
+            "invalid": !primecortex_memory::lessons_quality::validate_lesson_text(&l.text).passed,
             "text": l.text,
         })).collect::<Vec<_>>(),
         "insights": insights.iter().map(|e| serde_json::json!({
@@ -138,6 +139,9 @@ pub(crate) fn render_lessons_text(
         if l.is_demoted() {
             out.push_str(" demoted=true");
         }
+        if !primecortex_memory::lessons_quality::validate_lesson_text(&l.text).passed {
+            out.push_str(" invalid=true");
+        }
         out.push('\n');
         for line in l.text.lines() {
             out.push_str(&format!("    {line}\n"));
@@ -166,7 +170,7 @@ pub(crate) fn render_lessons_text(
 }
 
 /// `primecortex memory lessons [--scope GLOB] [--json]
-/// [--limit N] [--force]`.
+/// [--limit N] [--force] [--prune-invalid]`.
 pub(crate) fn run_lessons(
     store: &primecortex_memory::MemoryStore,
     flags: &Flags,
@@ -179,11 +183,38 @@ pub(crate) fn run_lessons(
     }
     let limit = flags.limit.unwrap_or(20).min(100);
     let scope = flags.scope.as_deref();
+    // T35: --prune-invalid deletes validator-failing rows
+    // (pre-gate stores) before listing; text mode prints the
+    // count, JSON reports the removed rows under
+    // `pruned_invalid`/`pruned_invalid_count`.
+    let pruned = if flags.prune_invalid {
+        let removed = store
+            .prune_invalid_lessons()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !flags.json {
+            println!("pruned {} invalid lesson(s)", removed.len());
+        }
+        removed
+    } else {
+        Vec::new()
+    };
     if flags.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&lessons_value(store, scope, limit)?)?
-        );
+        let mut value = lessons_value(store, scope, limit)?;
+        if flags.prune_invalid {
+            value["pruned_invalid_count"] = serde_json::json!(pruned.len());
+            value["pruned_invalid"] = serde_json::json!(
+                pruned
+                    .iter()
+                    .map(|l| serde_json::json!({
+                        "id": l.id,
+                        "scope": l.scope_glob,
+                        "trigger": l.trigger.as_str(),
+                        "text": l.text,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         print!("{}", render_lessons_text(store, scope, limit)?);
     }
@@ -217,6 +248,15 @@ mod tests {
         );
         auto.scope_glob = "app/**".to_owned();
         store.upsert_lesson(&auto).expect("auto lesson");
+        // Pre-T35 junk row (force bypasses the write validator):
+        // listing must mark it invalid=true.
+        let mut junk = Lesson::new(
+            "fs.edit app/textutil.py \u{2192} ok: {\"bytes\":111,\"path\":\"app/textutil.py\"}",
+            primecortex_memory::LessonProvenance::sub_trajectory("s1", "s1", 1_700_000_300),
+        );
+        junk.scope_glob = "app/**".to_owned();
+        junk.force = true;
+        store.upsert_lesson(&junk).expect("junk lesson");
         let insight = MemoryEntry::new(
             MemoryKind::Insight,
             "prefer structured output from the widget tool here".to_owned(),
@@ -243,6 +283,7 @@ mod tests {
             "table fields: {text}"
         );
         assert!(text.contains("provenance=auto"), "auto label: {text}");
+        assert!(text.contains("invalid=true"), "junk row marked: {text}");
         assert!(text.contains("insights (expeL):"), "{text}");
         assert!(text.contains("memory entries (kind=lesson):"), "{text}");
         assert!(text.contains("prefer structured output"), "{text}");
@@ -261,7 +302,15 @@ mod tests {
         );
         let value = lessons_value(&store, None, 20).expect("json");
         let lessons = value["lessons"].as_array().expect("lessons array");
-        assert_eq!(lessons.len(), 2, "table rows: {value}");
+        assert_eq!(lessons.len(), 3, "table rows: {value}");
+        assert_eq!(
+            lessons
+                .iter()
+                .filter(|l| l["invalid"].as_bool() == Some(true))
+                .count(),
+            1,
+            "exactly the junk row is invalid: {value}"
+        );
         assert_eq!(value["insights"].as_array().expect("insights").len(), 1);
         assert_eq!(
             value["lesson_entries"].as_array().expect("entries").len(),

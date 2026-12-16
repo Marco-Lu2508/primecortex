@@ -149,6 +149,18 @@ impl Agent {
                 if !seen.insert(lesson.id.clone()) {
                     continue;
                 }
+                // T35 read-time filter: pre-gate junk never
+                // renders (force rows included); counted once.
+                if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
+                    injection_plan.push((
+                        "lesson".to_owned(),
+                        lesson.id.clone(),
+                        i64::try_from(lesson.text.chars().count() + 3).unwrap_or(i64::MAX),
+                        "store:invalid_skipped".to_owned(),
+                        false,
+                    ));
+                    continue;
+                }
                 // LEARN-2: the triggering path itself matching the
                 // scope defeats staleness (fresh-workspace transfer);
                 // genuinely gone scopes still log store:stale.
@@ -257,6 +269,17 @@ impl Agent {
                 continue;
             }
             if !seen.insert(lesson.id.clone()) {
+                continue;
+            }
+            // T35 read-time filter (see the scope collector).
+            if !primecortex_memory::lessons_quality::validate_lesson_text(&lesson.text).passed {
+                injection_plan.push((
+                    "lesson".to_owned(),
+                    lesson.id.clone(),
+                    i64::try_from(lesson.text.chars().count() + 3).unwrap_or(i64::MAX),
+                    "store:invalid_skipped".to_owned(),
+                    false,
+                ));
                 continue;
             }
             if !lesson.force && lesson_scope_is_stale(&lesson.scope_glob, cwd) {
