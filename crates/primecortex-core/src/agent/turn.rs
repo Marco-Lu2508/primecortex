@@ -152,6 +152,7 @@ impl Agent {
         // searches activated since turn start.
         let mut consecutive_tool_searches: usize = 0;
         let turn_initial_tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
+        let mut rstate = RunawayStepState::default();
 
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
@@ -172,6 +173,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: false,
                     persist_error,
+                    runaway: rstate.runaway,
                 });
             }
             // Live mid-turn user steering: drain any messages queued while
@@ -359,7 +361,7 @@ impl Agent {
                 // Retries are rare, so rebuilding there is cheaper than
                 // cloning on the common path.
                 let req = CompletionRequest {
-                    system: system.clone(),
+                    system: corrective_system(&system, rstate.retry_done()),
                     messages: build_request_messages(
                         history,
                         paged_request_history.as_ref(),
@@ -419,6 +421,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
+                            runaway: rstate.runaway,
                         });
                     }
                 };
@@ -446,6 +449,7 @@ impl Agent {
                 let mut stream_last_sig = last_call_sig.clone();
                 let mut stream_repeats = repeats;
                 let mut retry_this_stream = false;
+                let mut guards = DegenerateGuards::default();
                 while let Some(event) = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
@@ -481,14 +485,13 @@ impl Agent {
                     usage.observe(&event);
                     match event {
                         ProviderEvent::TextDelta(t) => {
-                            if let Some(observer) = &self.observer {
-                                observer.on_text_delta(&t);
+                            if self.observe_text_delta(&t, &mut turn_text, &mut guards) {
+                                break;
                             }
-                            turn_text.push_str(&t);
                         }
                         ProviderEvent::ThinkingDelta(t) => {
-                            if let Some(observer) = &self.observer {
-                                observer.on_thinking_delta(&t);
+                            if self.observe_thinking_delta(&t, &mut guards) {
+                                break;
                             }
                         }
                         ProviderEvent::ThoughtSignature {
@@ -639,6 +642,10 @@ impl Agent {
                         }
                     }
                 }
+                if guards.tripped() {
+                    rstate.apply_trip(&guards, &mut speculative_handles, &mut usage, &mut calls);
+                    retry_this_stream = !rstate.degenerate_stop();
+                }
                 if retry_this_stream {
                     continue;
                 }
@@ -669,6 +676,7 @@ impl Agent {
             // Token budget (item 2): fold this model call's usage
             // into the session ledger and check the caps NOW — after
             // every model call, before any tool of this step runs.
+            rstate.note(step_output_tokens, saw_done, &finish_reason);
             let budget_hit = self.record_turn_usage(&usage.usage(), &mut folded_usage);
 
             // Model call finished: hand over to hooks before any tool runs.
@@ -753,6 +761,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: false,
                     persist_error,
+                    runaway: rstate.runaway,
                 });
             }
 
@@ -822,9 +831,29 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: true,
                     persist_error,
+                    runaway: rstate.runaway,
                 });
             }
 
+            if rstate.degenerate_stop() || (saw_done && is_length_finish(&finish_reason)) {
+                if let Some(out) = self
+                    .runaway_aftermath(RunawayArgs {
+                        turn: (history, ctx, step, rstate.degenerate_stop()),
+                        outcome: (all_text.clone(), tools_run.clone(), &usage, persist_error),
+                        length: (calls, speculative_handles, step_output_tokens),
+                        signal: (turn_tool_error, user_correction),
+                        recovered: (loop_guard_nudged, recovered_tool_error),
+                        attribution: (&injected_memory_ids, &active_playbook_ids),
+                        lessons: (&lesson_state, &lesson_call_log),
+                        stall: (stall_would_nudge, stall_would_abort),
+                        runaway: &mut rstate.runaway,
+                    })
+                    .await
+                {
+                    return Ok(out);
+                }
+                continue;
+            }
             if calls.is_empty() {
                 // Clean ONLY on a canonical terminal stop that was
                 // actually signalled: a missing Done (stream EOF /
@@ -1011,6 +1040,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: refine_budget_hit,
                     persist_error,
+                    runaway: rstate.runaway,
                 });
             }
 
@@ -1486,6 +1516,7 @@ impl Agent {
                         stall_would_abort,
                         budget_exhausted: false,
                         persist_error,
+                        runaway: rstate.runaway,
                     });
                 }
                 match &prepared[idx] {
@@ -1688,6 +1719,7 @@ impl Agent {
                                 stall_would_abort,
                                 budget_exhausted: false,
                                 persist_error,
+                                runaway: rstate.runaway,
                             });
                         }
                         for (item, (output, executed, tool_latency)) in run.iter().zip(outputs) {
@@ -1834,6 +1866,7 @@ impl Agent {
                                             stall_would_abort,
                                             budget_exhausted: false,
                                             persist_error,
+                                            runaway: rstate.runaway,
                                         });
                                     }
                                     if approved {
@@ -1935,6 +1968,7 @@ impl Agent {
                                 stall_would_abort,
                                 budget_exhausted: false,
                                 persist_error,
+                                runaway: rstate.runaway,
                             });
                         }
                         self.finish_tool_result(
@@ -2046,6 +2080,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
+                            runaway: rstate.runaway,
                         });
                     }
                     Prepared::CancelFrom { call_idx } => {
@@ -2084,6 +2119,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
+                            runaway: rstate.runaway,
                         });
                     }
                 }
@@ -2187,6 +2223,7 @@ impl Agent {
                             stall_would_abort,
                             budget_exhausted: false,
                             persist_error,
+                            runaway: rstate.runaway,
                         });
                     }
                 }
@@ -2237,6 +2274,7 @@ impl Agent {
             stall_would_abort,
             budget_exhausted: false,
             persist_error,
+            runaway: rstate.runaway,
         })
     }
 }

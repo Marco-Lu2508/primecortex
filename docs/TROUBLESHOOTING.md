@@ -150,3 +150,38 @@ stop by pid and remove: the profile dirs are ephemeral scratch
 (`primecortex-browser-*` / `primecortex-web-browser-*` under the
 temp dir); persistent named profiles live under the data dir's
 `browser-profiles/` and are not scratch.
+
+## Turn stops with `output_truncated` or `degenerate_output`
+
+Symptom: a turn ends without a clean finish and the outcome /
+JSON `done` event reports `finish_reason` `output_truncated` or
+`degenerate_output` (the bench row note shows the underlying
+counters: `max_step_output_tokens`, `finish_length=<n>`,
+`degenerate_aborts=<n>`, `truncation_recoveries=<n>`).
+
+Meaning:
+
+- `output_truncated`: model steps kept hitting the per-call
+  output cap (default 16384 tokens; `--max-output-tokens` /
+  `PRIMECORTEX_MAX_OUTPUT_TOKENS` / routing-config
+  `max_output_tokens` override it, `0` = provider default — see
+  `docs/CONFIG.md`). The first two length finishes per turn are
+  recovered automatically: a batch truncated inside tool calls
+  is never executed (the model is told to split large writes
+  into smaller calls), and partial plain text is kept with a
+  nudge to continue concisely. When a third step also hits the
+  cap, the turn stops honestly instead of looping.
+- `degenerate_output`: streamed output degenerated into
+  repetition (same 4-word phrase, same line, or a long character
+  run — thresholds in `docs/CONFIG.md`) twice in one step. The
+  first trip aborts the stream, discards the degenerate tail,
+  and retries the step once with a corrective note; the second
+  trip stops the turn. Partial text before the repetition start
+  is kept in the transcript.
+
+Fixes: raise `--max-output-tokens` if legitimate single calls
+need more room (or set `0` for the provider default); if the
+same prompt degenerates repeatedly, shorten the task or split
+large writes into smaller tool calls — the recovery message in
+the transcript names the cut size (`your output was cut at N
+tokens`).

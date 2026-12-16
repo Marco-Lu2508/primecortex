@@ -66,6 +66,12 @@ pub struct TurnOutcome {
     /// of losing a successful turn to a sink error. `false` when no
     /// sink is attached or the sink accepted the turn.
     pub persist_error: bool,
+    /// Runaway-output telemetry for this turn (W5 T33): max
+    /// reported step output, length finishes, degenerate aborts,
+    /// truncation recoveries and the `output_truncated` /
+    /// `degenerate_output` stop flags. Rendered into bench row
+    /// notes and `primecortex run --mode json` done events by hosts.
+    pub runaway: RunawayTelemetry,
 }
 
 impl TurnOutcome {
@@ -76,6 +82,10 @@ impl TurnOutcome {
             "cancelled"
         } else if self.budget_exhausted {
             "budget_exhausted"
+        } else if self.runaway.output_truncated {
+            "output_truncated"
+        } else if self.runaway.degenerate_output {
+            "degenerate_output"
         } else if self.loop_guard_stopped {
             "loop_guard"
         } else if self.stall_aborted {

@@ -95,7 +95,12 @@ fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
     assert_eq!(default.reasoning_effort, "high");
     assert_eq!(default.budget.max_turn_tokens, None);
     assert_eq!(default.budget.max_session_tokens, None);
-    assert_eq!(default.max_output_tokens, None);
+    // W5 T33: default per-call output cap (was provider default).
+    assert_eq!(
+        default.max_output_tokens,
+        Some(DEFAULT_MAX_OUTPUT_TOKENS),
+        "documented default cap"
+    );
     // Budget/effort/output-cap knobs flip the hash too.
     let mut m = inputs();
     m.budget_max_turn_tokens = Some(1_000);

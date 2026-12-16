@@ -54,8 +54,20 @@ pub struct AgentConfig {
     /// checked after every model call — see [`AgentBudget`].
     pub budget: AgentBudget,
     /// Cap on completion tokens per model call, passed to the
-    /// provider as `max_tokens`. `None` (default) = provider
-    /// default, the previous behaviour.
+    /// provider as `max_tokens`. Default
+    /// [`DEFAULT_MAX_OUTPUT_TOKENS`] (16384): see `runaway.rs` for
+    /// the rationale (one runaway step must not burn a
+    /// provider-default 64k+ generation; legitimate big tool
+    /// arguments still fit). Explicit `None` = provider default.
+    /// CLI override: `--max-output-tokens`, env
+    /// `PRIMECORTEX_MAX_OUTPUT_TOKENS`, routing-config key
+    /// `max_output_tokens` (`0` = provider default on each).
+    ///
+    /// Thinking-budget invariant: providers that reserve a
+    /// thinking budget (Anthropic-shaped wires) keep
+    /// `max_tokens > budget_tokens` — the caller cap CLAMPS the
+    /// budget, it never raises the cap above the caller value
+    /// (see `anthropic_thinking` in the provider crate).
     pub max_output_tokens: Option<u32>,
     /// Guardrail policy.
     pub guardrails: Guardrails,
@@ -303,7 +315,7 @@ Extended tools, trust boundaries & steering:
 - Treat recalled memories and notes as reference context that can become stale; verify against current files or live state when it matters.".to_owned(),
             reasoning_effort: "high".to_owned(),
             budget: AgentBudget::default(),
-            max_output_tokens: None,
+            max_output_tokens: Some(DEFAULT_MAX_OUTPUT_TOKENS),
             guardrails: Guardrails::default(),
             compaction: CompactionConfig::default(),
             personality: "default".to_owned(),

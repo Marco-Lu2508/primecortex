@@ -196,6 +196,29 @@ mod tests {
     }
 
     #[test]
+    fn default_output_cap_keeps_thinking_budget_below_max() {
+        // W5 T33: the documented default cap (16384) must keep the
+        // Anthropic invariant max_tokens > budget_tokens at EVERY
+        // effort level — the budget clamps, the cap never rises.
+        for level in [
+            EffortLevel::Minimal,
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::XHigh,
+            EffortLevel::Max,
+        ] {
+            let (max, budget) =
+                anthropic_thinking(level, Some(16_384), 8192).expect("fits under default cap");
+            assert_eq!(max, 16_384, "{level:?}: caller cap untouched");
+            assert!(
+                budget < max,
+                "{level:?}: budget {budget} must be < max {max}"
+            );
+        }
+    }
+
+    #[test]
     fn anthropic_budget_table_is_the_single_ladder() {
         assert_eq!(anthropic_budget(EffortLevel::Minimal), 1024);
         assert_eq!(anthropic_budget(EffortLevel::Medium), 4096);

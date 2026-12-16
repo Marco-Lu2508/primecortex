@@ -4,6 +4,26 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Runaway output guard (W5 T33): model calls now carry a default
+per-call output cap of 16384 tokens (`--max-output-tokens`,
+`PRIMECORTEX_MAX_OUTPUT_TOKENS`, routing-config
+`max_output_tokens`; `0`/`None` = provider default), down from an
+unbounded provider default that produced single 66k-token steps
+in live bank rows. Length finishes recover instead of ending the
+turn: truncated tool batches are never executed (split-large-writes
+hint), partial text is kept and nudged to continue, at most 2
+recoveries per turn, then an honest `output_truncated` stop. A
+streaming repetition guard (4-word n-gram >10 in 400 words, line
+>10 in 40 lines, 128-char / 256-whitespace runs) aborts degenerate
+streams, discards the tail, retries once with a corrective note,
+then stops as `degenerate_output`; aborted partial output folds
+into token budgets (chars/4). Per-turn counters
+(`max_step_output_tokens`, `finish_length`, `degenerate_aborts`,
+`truncation_recoveries`) ride the turn outcome into bench row
+notes and `run --mode json` done events. Responses-wire
+`incomplete`/`max_output_tokens` now maps to the canonical
+`length` finish. Details: `docs/CONFIG.md`.
+
 Batch output order restored (CLI-34 follow-up): `primecortex batch`
 again writes JSONL records in input order — a record is streamed
 as soon as it and all earlier-index records have completed, with

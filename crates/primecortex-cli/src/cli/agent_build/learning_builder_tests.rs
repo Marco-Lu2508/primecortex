@@ -312,3 +312,51 @@ fn learning_precedence_and_config_key_pure() {
     assert!(!learning_enabled_from(false, false, false, Some(false)));
     assert!(!learning_enabled_from(false, false, false, None));
 }
+
+#[test]
+fn max_output_tokens_precedence_flag_env_config_default() {
+    // W5 T33 resolution: flag > env > config > core default;
+    // 0/none/off on any layer = provider default (None).
+    assert_eq!(max_output_tokens_from_value(Some("4096")), Some(Some(4096)));
+    assert_eq!(max_output_tokens_from_value(Some("0")), Some(None));
+    assert_eq!(max_output_tokens_from_value(Some("none")), Some(None));
+    assert_eq!(max_output_tokens_from_value(Some("OFF")), Some(None));
+    assert_eq!(max_output_tokens_from_value(Some("junk")), None);
+    assert_eq!(max_output_tokens_from_value(None), None);
+    assert_eq!(
+        max_output_tokens_from_config_text("max_output_tokens = 8192\n"),
+        Some(Some(8192))
+    );
+    assert_eq!(
+        max_output_tokens_from_config_text("max_output_tokens = 0\n"),
+        Some(None)
+    );
+    assert_eq!(max_output_tokens_from_config_text("other = 1\n"), None);
+    // Precedence.
+    assert_eq!(
+        resolve_max_output_tokens(Some(1024), Some(Some(2048)), Some(Some(4096))),
+        Some(1024)
+    );
+    assert_eq!(
+        resolve_max_output_tokens(Some(0), Some(Some(2048)), None),
+        None
+    );
+    assert_eq!(
+        resolve_max_output_tokens(None, Some(None), Some(Some(4096))),
+        None
+    );
+    assert_eq!(
+        resolve_max_output_tokens(None, None, Some(Some(4096))),
+        Some(4096)
+    );
+    assert_eq!(
+        resolve_max_output_tokens(None, None, None),
+        Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS)
+    );
+    // Flag parses in both forms.
+    let flags =
+        parse_flags(&["--max-output-tokens".to_owned(), "512".to_owned()]).expect("space form");
+    assert_eq!(flags.max_output_tokens, Some(512));
+    let flags = parse_flags(&["--max-output-tokens=768".to_owned()]).expect("equals form");
+    assert_eq!(flags.max_output_tokens, Some(768));
+}

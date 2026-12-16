@@ -14,6 +14,7 @@ mod lessons;
 mod parallel_security;
 mod perf_probe;
 mod refine;
+mod runaway;
 mod smart_search;
 mod speculative;
 mod stall;

@@ -215,6 +215,13 @@ pub(crate) fn learning_from_config(flags: &Flags) -> Option<bool> {
     learning_from_config_text(&text)
 }
 
+mod output_cap;
+
+#[cfg(test)]
+pub(crate) use output_cap::{
+    max_output_tokens_from_config_text, max_output_tokens_from_value, resolve_max_output_tokens,
+};
+
 /// Effective learning mode for one invocation (T9 opt-in):
 /// `--learning` flag > `PRIMECORTEX_LEARNING` env (explicit on or
 /// off) > routing-config `learning` key > off. Pure precedence over
@@ -443,6 +450,7 @@ pub(crate) fn agent_config_for(
         reasoning_effort: reasoning,
         personality,
         self_refine_rounds,
+        max_output_tokens: output_cap::env_or_default(),
         // Env profile as the global default for helper paths that
         // build configs without Flags (TUI factory, ACP). Unknown
         // env values fall back to rich HERE; the validated commands
@@ -489,6 +497,7 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
         env_nonempty("PRIMECORTEX_REASONING").as_deref(),
         route_reasoning_effort(flags, flags_role(flags)).as_deref(),
     );
+    cfg.max_output_tokens = output_cap::max_output_tokens_for_flags(flags);
     cfg
 }
 

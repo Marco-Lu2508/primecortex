@@ -16,6 +16,7 @@
 //! none, never estimated.
 
 use super::bank::{HarnessBank, HarnessTask, TaskKind};
+use super::runaway_note::{runaway_note, runaway_note_from_records};
 use super::schema::{
     BenchRow, SCHEMA_VERSION, format_tools_note, git_sha_and_source, host_cpu_label, now_unix,
 };
@@ -412,6 +413,10 @@ async fn run_one(
     row.input_tokens = sum_tokens(records.iter().map(|r| r.input_tokens));
     row.output_tokens = sum_tokens(records.iter().map(|r| r.output_tokens));
     let mut note_parts: Vec<String> = Vec::new();
+    let runaway_text = match &outcome {
+        Ok(Ok(out)) => runaway_note(&out.runaway),
+        _ => runaway_note_from_records(&records),
+    };
     let (tools_run, loop_guard_stopped, turn_ok) = match &outcome {
         Ok(Ok(out)) => {
             row.steps = Some(u64::try_from(out.steps).unwrap_or(u64::MAX));
@@ -483,6 +488,7 @@ async fn run_one(
         note_parts.push(err);
     }
     note_parts.push(approval_note(opts));
+    note_parts.push(runaway_text);
     note_parts.push(row_fragments_text);
     if !note_parts.is_empty() {
         row.note = Some(note_parts.join("; "));
