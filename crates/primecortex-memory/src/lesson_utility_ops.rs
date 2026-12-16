@@ -221,6 +221,31 @@ impl MemoryStore {
         })
     }
 
+    /// Record the reviewer-judged outcome on the verdict row
+    /// (T54, reporting only): never touches utility counters.
+    /// `None` judgment clears nothing (first judgment wins).
+    pub fn set_judged_outcome(&self, session_id: &str, judged: Option<bool>) -> Result<()> {
+        let Some(judged) = judged else {
+            return Ok(());
+        };
+        write_tx(self.db_handle(), |tx| {
+            let Some(bytes) = tx
+                .get(T_SESSION_VERDICTS, &entry_key(session_id))
+                .map_err(db_err)?
+            else {
+                return Ok(());
+            };
+            let mut row: SessionVerdictRow = serde_json::from_slice(&bytes)
+                .map_err(|e| PrimeCortexError::Storage(format!("session verdict decode: {e}")))?;
+            if row.judged_outcome.is_none() {
+                row.judged_outcome = Some(judged);
+                tx.put_json(T_SESSION_VERDICTS, &entry_key(session_id), &row)
+                    .map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Persist one session verdict row (the idempotency marker).
     /// Returns `false` when a verdict already exists.
     pub fn put_session_verdict(&self, row: &SessionVerdictRow) -> Result<bool> {

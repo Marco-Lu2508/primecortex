@@ -88,7 +88,7 @@ async fn four_session_drift_e2e() {
         &sessions,
         "drift-1",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(3),
             feedback: Some("Wrong: expected the cents column.".to_owned()),
             needs_reflection: false,
@@ -109,7 +109,7 @@ async fn four_session_drift_e2e() {
         &sessions,
         "drift-2",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(3),
             feedback: Some("Unit wrong.".to_owned()),
             needs_reflection: false,
@@ -161,7 +161,7 @@ async fn four_session_drift_e2e() {
         &sessions,
         "drift-3",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(4),
             feedback: Some("Schema changed last week.".to_owned()),
             needs_reflection: false,
@@ -220,7 +220,7 @@ async fn four_session_drift_e2e() {
         &sessions,
         "drift-junk",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(1),
             feedback: Some("bad".to_owned()),
             needs_reflection: false,

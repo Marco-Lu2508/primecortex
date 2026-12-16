@@ -250,5 +250,7 @@ environment fact / correction) into the stores. Precedence
 `PRIMECORTEX_FEEDBACK_REFLECTION` env > routing-config
 `feedback_reflection = "auto|on|off"` > harness.json
 `feedback_reflection` (top-level or nested `mode`) > core
-default `auto` (reflect on failed verdicts; passed verdicts
-need `--needs-reflection`). See `docs/LEARNING-SYSTEM.md` §15.
+default `auto` (reflect on failed/unknown-outcome verdicts;
+passed verdicts need `--needs-reflection`; `--outcome unknown`
+records free-text-only feedback with counters untouched). See
+`docs/LEARNING-SYSTEM.md` §15.

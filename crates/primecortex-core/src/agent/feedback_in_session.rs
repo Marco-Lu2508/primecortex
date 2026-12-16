@@ -48,11 +48,11 @@ pub(super) async fn apply_in_session_feedback(
         true,
     )
     .await;
-    if let Some((items, tokens)) = reviewed
+    if let Some((judged, items, tokens)) = reviewed
         && let Ok(guard) = store.lock()
     {
         let _ = crate::agent::lessons::feedback_store::store_feedback_items(
-            &guard, session_id, cwd, &items, tokens,
+            &guard, session_id, cwd, &items, tokens, judged,
         );
     }
 }

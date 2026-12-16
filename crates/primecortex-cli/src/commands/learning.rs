@@ -25,7 +25,7 @@ pub(crate) async fn cmd_learning_verdict(args: &[String]) -> anyhow::Result<()> 
     let sessions = open_session_store(&dir)?;
     let memory = open_memory_store(&dir)?;
     let verdict = primecortex_core::SessionVerdict {
-        passed: parsed.passed,
+        outcome: parsed.outcome,
         steps: parsed.steps,
         feedback: parsed.feedback.clone(),
         needs_reflection: parsed.needs_reflection,
@@ -55,9 +55,11 @@ pub(crate) async fn cmd_learning_verdict(args: &[String]) -> anyhow::Result<()> 
     )
     .await;
     println!(
-        "verdict recorded for session {}: passed={} steps={} lessons={}",
+        "verdict recorded for session {}: outcome={} steps={} lessons={}",
         parsed.session_id,
-        parsed.passed,
+        parsed
+            .outcome
+            .map_or("unknown", |b| if b { "passed" } else { "failed" }),
         parsed
             .steps
             .map_or_else(|| "unknown".to_owned(), |s| s.to_string()),

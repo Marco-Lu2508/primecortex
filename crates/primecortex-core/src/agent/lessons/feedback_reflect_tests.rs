@@ -90,7 +90,7 @@ async fn failed_verdict_writes_typed_items_and_fact_injects_next() {
         &sessions,
         "sess-1",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(4),
             feedback: Some("Wrong column: expected total_cents.".to_owned()),
             needs_reflection: false,
@@ -156,7 +156,7 @@ async fn passed_without_flag_skips_and_off_writes_nothing() {
         &sessions,
         "sess-ok",
         &SessionVerdict {
-            passed: true,
+            outcome: Some(true),
             steps: Some(2),
             feedback: Some("Correct.".to_owned()),
             needs_reflection: false,
@@ -175,7 +175,7 @@ async fn passed_without_flag_skips_and_off_writes_nothing() {
         &sessions,
         "sess-off",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(2),
             feedback: Some("Wrong.".to_owned()),
             needs_reflection: true,
@@ -208,7 +208,7 @@ async fn correction_supersedes_older_fact() {
         &sessions,
         "sess-old",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(3),
             feedback: Some("Wrong.".to_owned()),
             needs_reflection: false,
@@ -233,7 +233,7 @@ async fn correction_supersedes_older_fact() {
         &sessions,
         "sess-new",
         &SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(3),
             feedback: Some("Schema changed.".to_owned()),
             needs_reflection: false,

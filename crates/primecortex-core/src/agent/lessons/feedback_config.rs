@@ -39,16 +39,29 @@ impl FeedbackReflectionMode {
         }
     }
 
-    /// Trigger rule (T53 item 2, explicit flags only — no keyword
-    /// guessing): `off` never; `on` whenever feedback is present;
-    /// `auto` on a failed verdict, or when the caller set
-    /// `needs_reflection`.
+    /// Trigger rule (T53 item 2 + T54 item 3, explicit flags
+    /// only — no keyword guessing): `off` never; `on` whenever
+    /// feedback is present; `auto` on a failed or UNKNOWN
+    /// verdict (`outcome == None`, with feedback), or when the
+    /// caller set `needs_reflection`. Passed verdicts reflect
+    /// only via the flag (facts-from-successes rides `on`/`flag`).
     #[must_use]
-    pub const fn triggers(self, passed: bool, needs_reflection: bool, has_feedback: bool) -> bool {
+    pub fn triggers_outcome(
+        self,
+        outcome: Option<bool>,
+        needs_reflection: bool,
+        has_feedback: bool,
+    ) -> bool {
         match self {
             Self::Off => false,
             Self::On => has_feedback || needs_reflection,
-            Self::Auto => !passed || needs_reflection,
+            Self::Auto => outcome != Some(true) || needs_reflection,
         }
+    }
+
+    /// Boolean-outcome trigger (pre-T54 callers/tests).
+    #[must_use]
+    pub fn triggers(self, passed: bool, needs_reflection: bool, has_feedback: bool) -> bool {
+        self.triggers_outcome(Some(passed), needs_reflection, has_feedback)
     }
 }

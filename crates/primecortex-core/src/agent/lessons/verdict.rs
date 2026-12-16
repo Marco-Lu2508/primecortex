@@ -14,8 +14,9 @@ use crate::session_store::SessionStore;
 /// One external verdict: did the session pass, in how many steps?
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionVerdict {
-    /// External pass/fail judgement.
-    pub passed: bool,
+    /// Caller-reported outcome; `None` = unknown (T54: free-text
+    /// feedback without a structured grade — counters untouched).
+    pub outcome: Option<bool>,
     /// Steps consumed (`None` = unknown).
     pub steps: Option<i64>,
     /// External feedback text (T53; capped to 4 KB at the store
@@ -116,7 +117,8 @@ pub fn record_session_verdict(
     // if classification below stops early.
     let marker = primecortex_memory::SessionVerdictRow {
         session_id: session_id.to_owned(),
-        passed: verdict.passed,
+        passed: verdict.outcome,
+        judged_outcome: None,
         steps: verdict.steps,
         rendered_lesson_ids: rendered_ids.clone(),
         feedback: verdict
@@ -134,7 +136,14 @@ pub fn record_session_verdict(
     }
     let mut classified: Vec<(String, LessonOutcomeClass)> = Vec::new();
     let mut followed_flags: Vec<(String, bool)> = Vec::new();
-    for lesson_id in &rendered_ids {
+    // T54: unknown outcome touches NO utility counters (the
+    // reviewer may judge later for reporting only).
+    let rendered_ids: &[String] = if verdict.outcome.is_none() {
+        &[]
+    } else {
+        &rendered_ids
+    };
+    for lesson_id in rendered_ids {
         let Some(lesson) = memory.get_lesson(lesson_id)? else {
             continue;
         };
@@ -152,7 +161,7 @@ pub fn record_session_verdict(
         let class = memory.record_lesson_verdict_outcome(
             lesson_id,
             followed,
-            Some(verdict.passed),
+            verdict.outcome,
             verdict.steps,
             baseline,
             now,

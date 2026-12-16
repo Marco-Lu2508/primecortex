@@ -1306,3 +1306,24 @@ In-session form (generic, caller-owned): a continued session
 `Feedback (passed=false steps=9): <text>` — or `run --feedback
 "<text>"`, which prepends that block — runs the same
 verdict + reflection path at the end of that turn.
+
+### Unknown-outcome verdicts (T54)
+
+Many feedback sources give only free text ("CORRECT! …",
+"INCORRECT … the right answer is …") with no structured
+grade. `learning verdict --session <id> --feedback <text>`
+(without `--passed`/`--failed`) or the explicit
+`--outcome unknown` spelling records outcome = unknown:
+utility counters are NOT touched (tri-state `None`, T52), and
+the reflection runs under `auto`/`on` with
+`External verdict: unknown — judge from the feedback`. The
+reviewer contract gains a leading `OUTCOME: passed|failed|unclear`
+line (never counted as an item): `failed` (or unclear) stores
+lessons/facts/corrections as before; `passed` stores FACT
+lines only (facts-from-successes, same gates, cap 3) and
+nothing else durable. The judgment is recorded on the verdict
+row (`judged_outcome`, reporting only) and NEVER feeds the
+T46/T52 utility counters — it is unverified. Conflicting
+spellings (`--passed --failed`, `--passed --outcome unknown`)
+exit 2. The in-session `Feedback (passed=...)` prefix stays
+binary; unknown outcomes enter through the verdict CLI/library.

@@ -51,10 +51,11 @@ fn verdict_moves_helpful_and_is_idempotent() {
         memory
             .put_session_verdict(&primecortex_memory::SessionVerdictRow {
                 session_id: sid.to_owned(),
-                passed: true,
+                passed: Some(true),
                 steps: Some(steps),
                 rendered_lesson_ids: Vec::new(),
                 feedback: None,
+                judged_outcome: None,
                 recorded_at: 1_700_000_000 + steps,
             })
             .expect("baseline verdict");
@@ -68,7 +69,7 @@ fn verdict_moves_helpful_and_is_idempotent() {
         &sessions,
         "sess-1",
         SessionVerdict {
-            passed: true,
+            outcome: Some(true),
             steps: Some(6),
             feedback: None,
             needs_reflection: false,
@@ -102,7 +103,7 @@ fn verdict_moves_helpful_and_is_idempotent() {
         &sessions,
         "sess-1",
         SessionVerdict {
-            passed: true,
+            outcome: Some(true),
             steps: Some(6),
             feedback: None,
             needs_reflection: false,
@@ -132,10 +133,11 @@ fn ignored_and_harmful_classification() {
         memory
             .put_session_verdict(&primecortex_memory::SessionVerdictRow {
                 session_id: sid.to_owned(),
-                passed: true,
+                passed: Some(true),
                 steps: Some(steps),
                 rendered_lesson_ids: Vec::new(),
                 feedback: None,
+                judged_outcome: None,
                 recorded_at: 1_700_000_100 + steps,
             })
             .expect("baseline");
@@ -146,7 +148,7 @@ fn ignored_and_harmful_classification() {
         &sessions,
         "sess-fail",
         SessionVerdict {
-            passed: false,
+            outcome: Some(false),
             steps: Some(20),
             feedback: None,
             needs_reflection: false,
@@ -169,7 +171,7 @@ fn ignored_and_harmful_classification() {
         &sessions,
         "sess-slow",
         SessionVerdict {
-            passed: true,
+            outcome: Some(true),
             steps: Some(20),
             feedback: None,
             needs_reflection: false,
@@ -198,10 +200,11 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
         memory
             .put_session_verdict(&primecortex_memory::SessionVerdictRow {
                 session_id: sid.to_owned(),
-                passed: true,
+                passed: Some(true),
                 steps: Some(steps),
                 rendered_lesson_ids: Vec::new(),
                 feedback: None,
+                judged_outcome: None,
                 recorded_at: 1_699_999_900 + steps,
             })
             .expect("baseline verdict");
@@ -218,7 +221,7 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
             &sessions,
             &sid,
             SessionVerdict {
-                passed: true,
+                outcome: Some(true),
                 steps: Some(5),
                 feedback: None,
                 needs_reflection: false,
@@ -248,7 +251,7 @@ fn promotion_after_two_helpful_and_demotion_after_two_harmful() {
             &sessions,
             &sid,
             SessionVerdict {
-                passed: false,
+                outcome: Some(false),
                 steps: Some(9),
                 feedback: None,
                 needs_reflection: false,

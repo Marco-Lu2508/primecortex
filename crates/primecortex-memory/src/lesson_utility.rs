@@ -90,13 +90,36 @@ impl LessonUtility {
     }
 }
 
+/// Deserialize `passed` tolerating legacy plain `bool` rows,
+/// `null`, and a missing field (pre-T54 JSON).
+fn de_passed_legacy<'de, D>(d: D) -> std::result::Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Legacy {
+        Bool(bool),
+        Opt(Option<bool>),
+    }
+    Ok(match Option::<Legacy>::deserialize(d)? {
+        Some(Legacy::Bool(b)) => Some(b),
+        Some(Legacy::Opt(o)) => o,
+        None => None,
+    })
+}
+
 /// One external session verdict (idempotency + baseline store).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionVerdictRow {
     /// Session id the verdict belongs to.
     pub session_id: String,
-    /// Whether the session passed its external check.
-    pub passed: bool,
+    /// Caller-reported outcome (`None` = unknown, T54: free-text
+    /// feedback without a structured grade). Serde-default `None`
+    /// — pre-T54 rows stored a plain `bool`; the custom default
+    /// keeps old JSON (`true`/`false`) readable via `passed_legacy`.
+    #[serde(default, deserialize_with = "de_passed_legacy")]
+    pub passed: Option<bool>,
     /// Steps consumed (`None` = unknown, efficiency-neutral).
     pub steps: Option<i64>,
     /// Lesson ids rendered in this session (included rows).
@@ -106,6 +129,10 @@ pub struct SessionVerdictRow {
     /// keeps pre-T53 rows readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
+    /// Reviewer-judged outcome (`OUTCOME:` line, T54 reporting
+    /// only — never feeds utility counters, it is unverified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_outcome: Option<bool>,
     /// Unix seconds the verdict was recorded.
     pub recorded_at: i64,
 }

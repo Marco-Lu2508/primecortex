@@ -52,9 +52,10 @@ pub fn strip_verdict_feedback_args(args: &[String]) -> Vec<String> {
             "--feedback" | "--feedback-file" => {
                 i += 2;
             }
-            "--needs-reflection" | "--passed" | "--failed" | "--session" | "--steps" => {
+            "--needs-reflection" | "--passed" | "--failed" | "--session" | "--steps"
+            | "--outcome" => {
                 i += 1;
-                if args[i - 1] == "--session" || args[i - 1] == "--steps" {
+                if matches!(args[i - 1].as_str(), "--session" | "--steps" | "--outcome") {
                     i += 1;
                 }
             }
@@ -72,8 +73,8 @@ pub fn strip_verdict_feedback_args(args: &[String]) -> Vec<String> {
 pub(crate) struct VerdictArgs {
     /// Session id.
     pub session_id: String,
-    /// Passed flag.
-    pub passed: bool,
+    /// Caller outcome (`None` = unknown, T54).
+    pub outcome: Option<bool>,
     /// Steps, when reported.
     pub steps: Option<i64>,
     /// Feedback text (capped), when reported.
@@ -90,6 +91,17 @@ pub(crate) fn parse_verdict_args(
 ) -> std::result::Result<(VerdictArgs, Vec<String>), String> {
     let passed_flag = args.iter().any(|a| a == "--passed");
     let failed_flag = args.iter().any(|a| a == "--failed");
+    let unknown_flag = args.iter().any(|a| a == "--outcome");
+    let mut outcome_word: Option<String> = None;
+    if unknown_flag {
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i] == "--outcome" {
+                outcome_word = Some(args[i + 1].clone());
+            }
+            i += 1;
+        }
+    }
     let mut session_id: Option<String> = None;
     let mut steps: Option<i64> = None;
     let mut i = 0;
@@ -121,14 +133,21 @@ pub(crate) fn parse_verdict_args(
             );
         }
     };
-    if passed_flag == failed_flag {
-        return Err(
-            "pass exactly one of --passed / --failed\nusage: primecortex learning verdict \
-             --session <id> (--passed|--failed) [--steps N] [--feedback TEXT|\
-             --feedback-file PATH] [--needs-reflection] [--data-dir DIR]"
-                .to_owned(),
-        );
-    }
+    let outcome: Option<bool> = match (passed_flag, failed_flag, outcome_word.as_deref()) {
+        (true, false, None) => Some(true),
+        (false, true, None) => Some(false),
+        (false, false, Some("unknown")) => None,
+        (false, false, None) => None,
+        _ => {
+            return Err(
+                "pass exactly one of --passed / --failed / --outcome unknown\nusage: \
+                 primecortex learning verdict --session <id> (--passed|--failed|\
+                 --outcome unknown) [--steps N] [--feedback TEXT|--feedback-file PATH] \
+                 [--needs-reflection] [--data-dir DIR]"
+                    .to_owned(),
+            );
+        }
+    };
     if steps.is_some_and(|s| s < 0) {
         return Err("--steps must be >= 0".to_owned());
     }
@@ -137,7 +156,7 @@ pub(crate) fn parse_verdict_args(
     Ok((
         VerdictArgs {
             session_id,
-            passed: passed_flag,
+            outcome,
             steps,
             feedback,
             needs_reflection,
@@ -167,7 +186,7 @@ pub(crate) async fn run_verdict_reflection(
         crate::cli::agent_build::apply_feedback_resolution_pub(&mut probe, flags, Some(dir));
         probe.feedback_reflection
     };
-    if !mode.triggers(verdict.passed, verdict.needs_reflection, has_fb) {
+    if !mode.triggers_outcome(verdict.outcome, verdict.needs_reflection, has_fb) {
         return;
     }
     let reviewer = crate::cli::provider::pick_provider_for_review(flags);
