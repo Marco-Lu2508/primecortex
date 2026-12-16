@@ -217,15 +217,28 @@ struct DeferredLayer {
 /// All tools the agent may call, keyed by name, with an optional dynamic
 /// lazy/deferred layer that hides unactivated tool schemas & names from the model.
 ///
-/// Both layers are interior-shared (`Arc` + `RwLock`): cloning the
-/// registry (Code Mode holds a clone) shares the live maps, so tools
-/// registered into the original afterwards — eager MCP tools via
-/// `try_register` — are visible through every clone instead of being
-/// frozen out by a snapshot taken at clone time (TOOLS-16).
-#[derive(Clone, Default)]
+/// Clone semantics (TOOLS-16 follow-up): `Clone` is a snapshot copy of
+/// the eager tool map — per-turn/per-session clones (stateless web
+/// turns, subagent attach, codemode-gate rewiring) register tools into
+/// their copy without leaking into the long-lived base registry or
+/// sibling clones. The deferred layer stays shared (activation state
+/// is process-global by design). The one exception is Code Mode: it
+/// needs to see tools registered into its home registry *after* it was
+/// created (eager MCP tools), so codemode registration uses
+/// [`ToolRegistry::live_view`] instead of `clone`.
+#[derive(Default)]
 pub struct ToolRegistry {
     tools: Arc<RwLock<HashMap<String, Arc<dyn Tool>>>>,
     deferred: Arc<RwLock<DeferredLayer>>,
+}
+
+impl Clone for ToolRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            tools: Arc::new(RwLock::new(self.tools_read().clone())),
+            deferred: Arc::clone(&self.deferred),
+        }
+    }
 }
 
 impl ToolRegistry {
@@ -233,6 +246,21 @@ impl ToolRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A live view of this registry: shares the eager tool map (and
+    /// the deferred layer), so registrations into either registry are
+    /// visible through both. Reserved for Code Mode, whose tools must
+    /// discover tools registered into their home registry after the
+    /// codemode tools were created (TOOLS-16); every other caller
+    /// uses `clone()` (snapshot copy) so per-turn/per-session
+    /// registrations never leak across sessions.
+    #[must_use]
+    pub(crate) fn live_view(&self) -> Self {
+        Self {
+            tools: Arc::clone(&self.tools),
+            deferred: Arc::clone(&self.deferred),
+        }
     }
 
     fn tools_read(&self) -> std::sync::RwLockReadGuard<'_, HashMap<String, Arc<dyn Tool>>> {
@@ -734,14 +762,40 @@ mod tests {
     }
 
     #[test]
-    fn cloned_registry_shares_later_registrations() {
-        let mut reg = ToolRegistry::new();
-        reg.register(Arc::new(ReadFileTool));
-        let shared = reg.clone();
-        reg.register(Arc::new(WriteFileTool));
+    fn cloned_registry_is_an_independent_copy() {
+        // Regression (TOOLS-16 follow-up): `ToolRegistry::clone` must
+        // be a snapshot copy. Per-turn/per-session clones register
+        // tools (vault/a2a/subagent/codemode-gate rewiring) that must
+        // never leak into the long-lived base registry or sibling
+        // clones — with a shared map they leaked permanently, and a
+        // leaked gated codemode tool kept a finished turn's event
+        // sender alive so stateless A2A/OpenAI turns never completed.
+        // Only the Code Mode live view shares (see
+        // `codemode_sees_tools_registered_after_codemode_creation`).
+        let mut base = ToolRegistry::new();
+        base.register(Arc::new(ReadFileTool));
+        let mut copy_a = base.clone();
+        let copy_b = base.clone();
+
+        copy_a.register(Arc::new(WriteFileTool));
+        assert!(copy_a.get("fs.write").is_some());
         assert!(
-            shared.get("fs.write").is_some(),
-            "a clone must see tools registered into the original afterwards"
+            base.get("fs.write").is_none(),
+            "clone registration leaked into the original"
+        );
+        assert!(
+            copy_b.get("fs.write").is_none(),
+            "clone registration leaked into a sibling clone"
+        );
+
+        // Later registrations into the original are likewise
+        // invisible to an earlier copy (snapshot semantics).
+        base.try_register(Arc::new(WriteFileTool))
+            .expect("home registration after cloning");
+        assert!(base.get("fs.write").is_some());
+        assert!(
+            copy_b.get("fs.write").is_none(),
+            "earlier copy must stay a snapshot"
         );
     }
 }
