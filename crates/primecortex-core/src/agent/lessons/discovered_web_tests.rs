@@ -1,11 +1,9 @@
 //! T42 web-navigation proofs: a bench-shaped archive-shop turn
 //! (index -> 'Catalogue' -> 'Archive' -> year page, then writing
 //! the answer file) must teach exactly one navigation lesson on
-//! the current (T38 structured digest / T40 payload) result
-//! shapes, while T37's refusals keep holding. The realistic
-//! shapes matter: `browser.open` nests its digest under
-//! `digest.links`, `browser.run` under `extraction.digest`, and
-//! digest text is markdown-structured (`#`, `- `, `[button: ..]`).
+//! the current (T38 structured digest / T40 payload) shapes:
+//! `browser.open` nests `digest.links`, `browser.run` nests
+//! `extraction.digest`, and digest text is markdown-structured.
 
 use super::super::discovered_guard::guard_discovered_text;
 use super::super::discovered_links::links_of;
@@ -66,22 +64,22 @@ fn year_open(id: &str) -> Vec<Message> {
         "digest": digest("2019 prices", YEAR, "# 2019 prices\n4815 euros", serde_json::json!([])) }),
     )
 }
-fn catalogue_page() -> serde_json::Value {
-    digest(
-        "Catalogue",
-        CATALOGUE,
-        "# Catalogue\n- Archive",
-        serde_json::json!([{ "text": "Archive", "href": ARCHIVE }]),
-    )
-}
-fn archive_page() -> serde_json::Value {
-    digest(
-        "Archive",
-        ARCHIVE,
-        "# Archive\n- 2019\n- 2020",
-        serde_json::json!([{ "text": "2019", "href": YEAR },
-            { "text": "2020", "href": "http://127.0.0.1:8123/shop-2020.html" }]),
-    )
+fn archive_history() -> Vec<Message> {
+    let cat_page = serde_json::json!({ "title": "Catalogue", "url": CATALOGUE,
+        "text": "# Catalogue\n- Archive", "links": [{ "text": "Archive", "href": ARCHIVE }] });
+    let arch_page = serde_json::json!({ "title": "Archive", "url": ARCHIVE,
+        "text": "# Archive\n- 2019\n- 2020", "links": [{ "text": "2019", "href": YEAR },
+            { "text": "2020", "href": "http://127.0.0.1:8123/shop-2020.html" }] });
+    let mut h = vec![Message::user(format!(
+        "What is the listed price of the lamp? {INDEX}"
+    ))];
+    h.extend(index_open("c1"));
+    h.extend(run_open("c2", CATALOGUE, cat_page));
+    h.extend(run_open("c3", ARCHIVE, arch_page));
+    h.extend(year_open("c4"));
+    h.extend(tail(5));
+    h.push(answer(FINAL));
+    h
 }
 fn tail(n: usize) -> Vec<Message> {
     // Snapshot + find on the year page, then write/read the answer
@@ -90,17 +88,12 @@ fn tail(n: usize) -> Vec<Message> {
         &format!("c{n}"),
         "browser.snapshot",
         serde_json::json!({}),
-        serde_json::json!({ "session": "shared", "url": YEAR, "title": "2019 prices",
-            "refs": [], "text": "# 2019 prices\nThe listed price is 4815 euros." }),
+        serde_json::json!({ "url": YEAR, "title": "2019 prices", "refs": [],
+            "text": "# 2019 prices\nThe listed price is 4815 euros." }),
     );
-    out.extend(pair(
-        &format!("c{}", n + 1),
-        "browser.find",
-        serde_json::json!({ "query": "lamp" }),
-        serde_json::json!({ "session": "shared", "query": "lamp", "start_url": YEAR,
-            "visited": 1, "matches": [{ "url": YEAR, "title": "2019 prices",
-                "snippet": "lamp 4815", "depth": 0, "path": [YEAR] }] }),
-    ));
+    out.extend(pair(&format!("c{}", n + 1), "browser.find", serde_json::json!({ "query": "lamp" }),
+        serde_json::json!({ "query": "lamp", "start_url": YEAR, "visited": 1,
+            "matches": [{ "url": YEAR, "title": "2019 prices", "snippet": "lamp 4815", "depth": 0, "path": [YEAR] }] })));
     out.extend(pair(&format!("c{}", n + 2), "fs.write",
         serde_json::json!({ "path": "answer.txt", "content": "4815" }),
         serde_json::json!({ "path": "answer.txt", "bytes": 4, "preview": "4815", "verified": true })));
@@ -111,18 +104,6 @@ fn tail(n: usize) -> Vec<Message> {
         serde_json::json!({ "path": "answer.txt", "content": "4815" }),
     ));
     out
-}
-fn archive_history() -> Vec<Message> {
-    let mut h = vec![Message::user(format!(
-        "What is the listed price of the lamp? {INDEX}"
-    ))];
-    h.extend(index_open("c1"));
-    h.extend(run_open("c2", CATALOGUE, catalogue_page()));
-    h.extend(run_open("c3", ARCHIVE, archive_page()));
-    h.extend(year_open("c4"));
-    h.extend(tail(5));
-    h.push(answer(FINAL));
-    h
 }
 #[test]
 fn archive_turn_open_by_url_writes_one_navigation_lesson() {
@@ -160,12 +141,14 @@ fn archive_turn_multi_follow_in_one_run_names_both_links() {
         { "type": "follow_link", "text": "Archive" }, { "type": "extract", "kind": "digest" }]);
     let log = serde_json::json!([{ "type": "follow_link", "label": "Catalogue", "url": CATALOGUE },
         { "type": "follow_link", "label": "Archive", "url": ARCHIVE }]);
+    let arch_page = serde_json::json!({ "title": "Archive", "url": ARCHIVE,
+        "text": "# Archive\n- 2019", "links": [{ "text": "2019", "href": YEAR }] });
     h.extend(pair(
         "c2",
         "browser.run",
         serde_json::json!({ "actions": acts }),
         serde_json::json!({ "session": "shared", "url": ARCHIVE, "ok": true,
-            "actions": log, "extraction": { "kind": "digest", "digest": archive_page() } }),
+            "actions": log, "extraction": { "kind": "digest", "digest": arch_page } }),
     ));
     h.extend(year_open("c3"));
     h.extend(tail(4));

@@ -10,6 +10,7 @@ use primecortex_types::Message;
 
 use super::super::*;
 use super::discovered_detect::content_text;
+use super::discovered_hops::{heading_of, hops_of, href_matches, slug_link_text, url_of};
 use super::discovered_links::{links_of, local_path_pattern, render_link_text};
 use super::discovered_shape::title_from_text;
 use super::subtraj::{arg_command, subtraj_check_signal};
@@ -38,80 +39,19 @@ fn results_map(
     results
 }
 
-fn find_url_str(value: &serde_json::Value, depth: usize) -> Option<String> {
-    if depth > 4 {
-        return None;
-    }
-    match value {
-        serde_json::Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            (lower.starts_with("http://") || lower.starts_with("https://")).then(|| s.clone())
-        }
-        serde_json::Value::Array(items) => items.iter().find_map(|v| find_url_str(v, depth + 1)),
-        serde_json::Value::Object(map) => map.values().find_map(|v| find_url_str(v, depth + 1)),
-        _ => None,
-    }
-}
-
-fn url_of(arguments: &serde_json::Value, content: &serde_json::Value) -> Option<String> {
-    for key in ["url", "input", "href", "target"] {
-        if let Some(url) = arguments
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|s| s.contains("://"))
-        {
-            return Some(url.to_owned());
-        }
-    }
-    find_url_str(arguments, 0)
-        .or_else(|| {
-            content
-                .get("url")
-                .or_else(|| content.get("final_url"))
-                .and_then(|v| v.as_str())
-                .filter(|s| s.contains("://"))
-                .map(str::to_owned)
-        })
-        .or_else(|| find_url_str(content, 0))
-}
-
-/// Click/follow link text named by a call (browser.run action
-/// lists) or by its result (`follow_link` label).
-fn click_text_of(arguments: &serde_json::Value, content: &serde_json::Value) -> Option<String> {
-    fn scan(value: &serde_json::Value, depth: usize) -> Option<String> {
-        if depth > 5 {
-            return None;
-        }
-        match value {
-            serde_json::Value::Object(map) => {
-                let is_link_action = map
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|t| t == "follow_link" || t == "click");
-                if is_link_action {
-                    for key in ["text", "label", "name"] {
-                        if let Some(s) = map.get(key).and_then(|v| v.as_str())
-                            && !s.trim().is_empty()
-                        {
-                            return Some(s.trim().to_owned());
-                        }
-                    }
-                }
-                map.values().find_map(|v| scan(v, depth + 1))
-            }
-            serde_json::Value::Array(items) => items.iter().find_map(|v| scan(v, depth + 1)),
-            _ => None,
-        }
-    }
-    scan(arguments, 0).or_else(|| scan(content, 0))
-}
-
 /// Browser navigation chain of one turn slice, when the pages
 /// are connected by named links: `(shape, first browser tool)`.
-/// See module docs for the shape encoding.
+/// See module docs for the shape encoding. Every hop of every
+/// browser call counts (T42): a page visit opened by URL names
+/// its link from the hrefs collected on earlier pages, a link
+/// follow names it from the click, and a multi-action
+/// `browser.run` contributes one step per hop — browser visits
+/// are navigation inputs, unlike the written target file
+/// the T37 output-only rule rightly refuses in `workspace_shape`.
 fn browser_chain(history: &[Message], start: usize) -> Option<(String, String)> {
     let results = results_map(history, start);
     let mut links: Vec<(String, String)> = Vec::new();
+    let mut prev_links: Vec<(String, String)> = Vec::new();
     let mut head: Option<String> = None;
     let mut steps: Vec<String> = Vec::new();
     let mut first_tool: Option<String> = None;
@@ -139,32 +79,59 @@ fn browser_chain(history: &[Message], start: usize) -> Option<(String, String)> 
             if first_tool.is_none() {
                 first_tool = Some(name.clone());
             }
-            let dest = url_of(arguments, content);
-            let clicked = click_text_of(arguments, content);
-            if let Some(url) = &dest
-                && last_url.as_deref() != Some(url.as_str())
-            {
-                let pattern = local_path_pattern(url);
-                let link_text = clicked.or_else(|| {
-                    links
-                        .iter()
-                        .find(|(_, href)| !href.is_empty() && href == url)
-                        .map(|(t, _)| t.clone())
-                });
-                if head.is_none() {
-                    let title = title_from_text(&content_text(content));
-                    head = Some(if title.is_empty() {
-                        pattern.clone()
-                    } else {
-                        title.chars().take(40).collect()
-                    });
-                } else if let Some(link) = link_text {
-                    steps.push(render_link_text(&link));
-                }
-                last_pattern = Some(pattern);
-                last_url = Some(url.clone());
+            let mut hops = hops_of(arguments, content);
+            // Click-only hops (labelled entries without a URL)
+            // still end on the call's final URL: append it so
+            // the chain's path pattern is the final page.
+            let has_actions = content
+                .get("actions")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty());
+            if has_actions && hops.iter().any(|(url, _)| url.is_none()) {
+                hops.push((url_of(arguments, content), None));
             }
-            for pair in links_of(content) {
+            for (hop_url, hop_click) in &hops {
+                if let Some(url) = hop_url
+                    && last_url.as_deref() != Some(url.as_str())
+                {
+                    let pattern = local_path_pattern(url);
+                    let link_text = hop_click.clone().or_else(|| {
+                        links
+                            .iter()
+                            .find(|(_, href)| href_matches(href, url))
+                            .map(|(t, _)| t.clone())
+                    });
+                    let link_text = link_text.or_else(|| slug_link_text(&prev_links, url));
+                    if head.is_none() {
+                        let mut title = title_from_text(&content_text(content));
+                        if title.is_empty() {
+                            title = heading_of(content);
+                        }
+                        head = Some(if title.is_empty() {
+                            pattern.clone()
+                        } else {
+                            title.chars().take(40).collect()
+                        });
+                    } else if let Some(link) = link_text {
+                        let rendered = render_link_text(&link);
+                        if steps.last() != Some(&rendered) {
+                            steps.push(rendered);
+                        }
+                    }
+                    last_pattern = Some(pattern);
+                    last_url = Some(url.clone());
+                } else if let Some(click) = hop_click
+                    && head.is_some()
+                {
+                    let rendered = render_link_text(click);
+                    if steps.last() != Some(&rendered) {
+                        steps.push(rendered);
+                    }
+                }
+            }
+            let fresh = links_of(content);
+            prev_links = fresh.clone();
+            for pair in fresh {
                 if !links.contains(&pair) {
                     links.push(pair);
                 }
