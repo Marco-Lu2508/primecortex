@@ -10,7 +10,7 @@
 //! in-process cases assert the provider request itself carries
 //! the first turn, which stdout cannot show.
 
-use super::run::resolve_run_session;
+use super::run_session::resolve_run_session;
 use super::*;
 use primecortex_core::{Agent, AgentConfig};
 use primecortex_provider::{CompletionRequest, Provider, ProviderEvent};
