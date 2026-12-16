@@ -312,7 +312,7 @@ pub(crate) async fn launch_isolated_session(
         .await
         .unwrap_or_else(|| initial_url.unwrap_or_default());
     let arc = Arc::new(tokio::sync::Mutex::new(sess));
-    insert_browser_session(key, arc)?;
+    insert_browser_session(key, Arc::clone(&arc))?;
     let mut payload = serde_json::json!({
         "session": key,
         "url": current_url,
@@ -320,6 +320,12 @@ pub(crate) async fn launch_isolated_session(
         "stealth": stealth,
         "persistent_profile": profile_name.is_some(),
     });
+    {
+        let mut sess = arc.lock().await;
+        if let Some(digest) = build_page_digest(&mut sess).await {
+            payload["digest"] = digest;
+        }
+    }
     if let Some(name) = profile_name {
         payload["profile"] = serde_json::json!(name);
     }
