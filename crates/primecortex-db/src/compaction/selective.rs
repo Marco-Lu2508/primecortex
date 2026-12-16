@@ -315,7 +315,7 @@ fn write_selected_segments(
                 let value_offset = frame_offset + HEADER_LEN + loc.value_offset.unwrap_or_default();
                 let new_ref = if value.len() <= shared.options.inline_max {
                     ValueRef::Inline {
-                        bytes: value.clone().into(),
+                        bytes: value.clone(),
                         segment: cur_idx,
                         record_len: loc.record_len,
                         offset: value_offset,
