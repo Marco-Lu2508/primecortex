@@ -41,6 +41,22 @@ impl AgentBudget {
     }
 }
 
+/// Default per-turn token cap applied by the CLI and ACP agent
+/// builders when the caller left `max_turn_tokens` unset (A10/D1,
+/// T40-A): 2M provider-reported tokens (prompt + completion summed
+/// over every call of one turn) — far above a legitimate turn, low
+/// enough to stop a runaway loop that the step/loop guards miss.
+/// The core default stays `None` (unlimited) for embedders who set
+/// their own budgets; the shipped CLI/ACP surfaces never run
+/// uncapped.
+pub const DEFAULT_MAX_TURN_TOKENS: u64 = 2_000_000;
+
+/// Default per-session token cap applied by the CLI and ACP agent
+/// builders when the caller left `max_session_tokens` unset
+/// (A10/D1): 10M provider-reported tokens across all turns of one
+/// agent instance. See [`DEFAULT_MAX_TURN_TOKENS`].
+pub const DEFAULT_MAX_SESSION_TOKENS: u64 = 10_000_000;
+
 /// Runtime knobs for one agent instance.
 #[derive(Clone)]
 pub struct AgentConfig {

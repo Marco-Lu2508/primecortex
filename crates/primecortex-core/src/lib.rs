@@ -26,8 +26,10 @@ pub mod subagent;
 pub mod trust;
 
 pub use agent::{
-    Agent, AgentBudget, AgentCallGate, AgentConfig, Approver, AsyncApprover, DEFAULT_HOLDOUT_PCT,
-    DEFAULT_HOLDOUT_SALT, DEFAULT_MAX_OUTPUT_TOKENS, LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE,
+    Agent, AgentBudget, AgentCallGate, AgentConfig, Approver, AsyncApprover,
+    DEFAULT_HOLDOUT_PCT, DEFAULT_HOLDOUT_SALT, DEFAULT_MAX_OUTPUT_TOKENS,
+    DEFAULT_MAX_SESSION_TOKENS, DEFAULT_MAX_TURN_TOKENS,
+    LEARNED_CONTEXT_CHARS_PER_TOKEN_ESTIMATE,
     MAX_DYNAMIC_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_CHARS, MAX_LEARNED_CONTEXT_TOKEN_ESTIMATE,
     MAX_SELF_REFINE_ROUNDS, RunawayTelemetry, SharedAsyncApprover, SharedTurnObserver,
     TurnObserver, TurnOutcome, apply_holdout_assignment, assign_holdout_arm,

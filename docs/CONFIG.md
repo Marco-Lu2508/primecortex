@@ -96,3 +96,12 @@ cumulative provider-reported usage per turn/session and is
 checked after every model call, including guard retries and
 recoveries. `--max-context-tokens` bounds compaction context,
 not output; the two knobs are independent.
+
+The shipped CLI and ACP builders never run uncapped: when a
+budget field is unset they fill the documented defaults — 2M
+tokens per turn and 10M per session (the core library default
+stays unlimited for embedders who set their own budgets) — and
+unset per-call output caps resolve to 16384 tokens (see
+`--max-output-tokens` above). On the ACP surface an unset output
+cap therefore also resolves to 16384; pass an explicit cap in
+the agent config to choose differently.

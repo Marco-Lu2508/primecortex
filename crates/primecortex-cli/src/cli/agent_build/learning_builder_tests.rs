@@ -297,6 +297,42 @@ fn parse_flags_accepts_profile_forms() {
 }
 
 #[test]
+fn cli_builders_set_default_budgets_and_output_cap() {
+    // A10/D1 (T40-A): CLI-built agents carry the documented budget
+    // defaults (2M turn / 10M session) and the T33 output cap —
+    // never uncapped. Pure-field assertions on the builders.
+    let cfg = flags_agent_config(&Flags::default());
+    assert_eq!(
+        cfg.budget.max_turn_tokens,
+        Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS)
+    );
+    assert_eq!(
+        cfg.budget.max_session_tokens,
+        Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS)
+    );
+    assert_eq!(
+        cfg.max_output_tokens,
+        Some(primecortex_core::DEFAULT_MAX_OUTPUT_TOKENS)
+    );
+    // The helper path (web/daemon/tui factories via `agent_config`)
+    // carries the same budget defaults.
+    let helper = agent_config(None);
+    assert_eq!(
+        helper.budget.max_turn_tokens,
+        Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS)
+    );
+    // Explicit caller caps survive the fill (only unset fields fill).
+    let mut explicit = AgentConfig::default();
+    explicit.budget.max_turn_tokens = Some(123);
+    with_default_budgets(&mut explicit);
+    assert_eq!(explicit.budget.max_turn_tokens, Some(123));
+    assert_eq!(
+        explicit.budget.max_session_tokens,
+        Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS)
+    );
+}
+
+#[test]
 fn learning_precedence_and_config_key_pure() {
     // Config key parsing.
     assert_eq!(learning_from_config_text("learning = true\n"), Some(true));

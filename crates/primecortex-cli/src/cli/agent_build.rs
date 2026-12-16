@@ -424,6 +424,21 @@ pub(crate) fn profile_or_exit2(flags: &Flags) -> HarnessProfile {
     }
 }
 
+/// Fill unset token-budget fields with the documented CLI/ACP
+/// defaults (A10/D1, T40-A): turn 2M / session 10M provider-reported
+/// tokens (see `primecortex_core::DEFAULT_MAX_TURN_TOKENS`). Explicit
+/// caller caps are preserved; only `None` fields are filled, so a
+/// CLI-built agent never runs uncapped (mirrors the T33 output-cap
+/// resolution in `flags_agent_config`).
+pub(crate) fn with_default_budgets(cfg: &mut AgentConfig) {
+    if cfg.budget.max_turn_tokens.is_none() {
+        cfg.budget.max_turn_tokens = Some(primecortex_core::DEFAULT_MAX_TURN_TOKENS);
+    }
+    if cfg.budget.max_session_tokens.is_none() {
+        cfg.budget.max_session_tokens = Some(primecortex_core::DEFAULT_MAX_SESSION_TOKENS);
+    }
+}
+
 pub(crate) fn agent_config(reasoning_override: Option<&str>) -> AgentConfig {
     agent_config_for(reasoning_override, None)
 }
@@ -446,7 +461,7 @@ pub(crate) fn agent_config_for(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)
         .min(primecortex_core::MAX_SELF_REFINE_ROUNDS);
-    AgentConfig {
+    let mut cfg = AgentConfig {
         reasoning_effort: reasoning,
         personality,
         self_refine_rounds,
@@ -458,7 +473,11 @@ pub(crate) fn agent_config_for(
         profile: resolve_profile_from(None, env_nonempty("PRIMECORTEX_PROFILE").as_deref())
             .unwrap_or_default(),
         ..AgentConfig::default()
-    }
+    };
+    // A10/D1: CLI-built agents always carry the documented budget
+    // defaults (the core default stays unlimited for embedders).
+    with_default_budgets(&mut cfg);
+    cfg
 }
 
 /// One reasoning-effort precedence chain for every CLI surface
@@ -498,6 +517,10 @@ pub(crate) fn flags_agent_config(flags: &Flags) -> AgentConfig {
         route_reasoning_effort(flags, flags_role(flags)).as_deref(),
     );
     cfg.max_output_tokens = output_cap::max_output_tokens_for_flags(flags);
+    // A10/D1 (T40-A): documented budget defaults next to the T33
+    // output cap (idempotent — `agent_config_for` already filled
+    // them; explicit caller caps from anywhere upstream survive).
+    with_default_budgets(&mut cfg);
     cfg
 }
 
