@@ -80,8 +80,9 @@ pub struct TurnOutcome {
     /// The pristine [`super::critic::ReviewTrace::default`] means
     /// the critic never ran (mode `off`, no change, or the turn
     /// did not finish cleanly). Critic tokens are already folded
-    /// into [`Self::usage`].
-    pub review: super::critic::ReviewTrace,
+    /// into [`Self::usage`]. Boxed so outcomes stay small inside
+    /// downstream result enums.
+    pub review: Box<super::critic::ReviewTrace>,
 }
 
 impl TurnOutcome {

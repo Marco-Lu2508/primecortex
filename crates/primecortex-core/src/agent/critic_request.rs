@@ -147,11 +147,9 @@ pub fn render_revision_note(issues: &[ReviewIssue]) -> String {
 /// verdict, issues, tokens, truncated and skipped_reason.
 #[must_use]
 pub fn trace_event(trace: &ReviewTrace) -> serde_json::Value {
-    let mut event = serde_json::json!({ "type": "review" });
+    let mut event = trace.to_json();
     if let serde_json::Value::Object(map) = &mut event {
-        if let serde_json::Value::Object(fields) = trace.to_json() {
-            map.extend(fields);
-        }
+        map.insert("type".to_owned(), serde_json::json!("review"));
     }
     event
 }

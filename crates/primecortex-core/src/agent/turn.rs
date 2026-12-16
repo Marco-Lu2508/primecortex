@@ -1068,7 +1068,7 @@ impl Agent {
                     stall_would_abort,
                     budget_exhausted: refine_budget_hit || review_state.budget_hit,
                     persist_error,
-                    review: review_state.trace,
+                    review: Box::new(review_state.trace),
                     runaway: rstate.runaway,
                 });
             }

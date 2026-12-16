@@ -86,12 +86,10 @@ impl Provider for ReviewProvider {
                     },
                 )));
             }
-            Some(Reply::Text(text)) => {
-                if !text.is_empty() {
-                    events.push(Ok(ProviderEvent::TextDelta((*text).to_owned())));
-                }
+            Some(Reply::Text(text)) if !text.is_empty() => {
+                events.push(Ok(ProviderEvent::TextDelta((*text).to_owned())));
             }
-            None => {}
+            Some(Reply::Text(_)) | None => {}
         }
         events.push(Ok(ProviderEvent::Done {
             finish_reason: "stop".to_owned(),
