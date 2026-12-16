@@ -21,6 +21,7 @@
 //! residual risk (see the tool description).
 
 use super::browser_allowlist::{PrivateOriginAllowlist, resolve_browser_allowlist};
+use super::browser_session::normalize_browser_args;
 use super::path::truncate_middle;
 use super::scrubbed_env;
 use super::web_http::{guard_url_with_allowlist, parse_http_url};
@@ -158,6 +159,8 @@ async fn run_browser_fetch(
     allow_private: bool,
     private_allowlist: std::sync::Arc<PrivateOriginAllowlist>,
 ) -> Result<ToolOutput> {
+    let arguments =
+        normalize_browser_args("browser.fetch", &arguments, &["url", "timeout_seconds"])?;
     let url = super::path::required_string(&arguments, "url")?;
     let timeout_secs = super::path::optional_usize(&arguments, "timeout_seconds")?
         .unwrap_or(DEFAULT_TIMEOUT_SECS as usize)

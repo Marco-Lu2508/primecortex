@@ -32,7 +32,7 @@ impl Tool for BrowserOpenTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id)."},
+                    "session": {"type": "string", "description": "Optional browser session id (default: shared, created/reused by browser.open)."},
                     "url": {"type": "string", "description": "Optional initial http(s) URL to open."},
                     "profile_dir": {"type": "string", "description": "Rejected on browser.open; use browser.open_profile with a profile name for persistent logins."},
                     "stealth": {"type": "boolean", "description": "Inject stealth init script hiding navigator.webdriver (default: true)."}
@@ -47,6 +47,11 @@ impl Tool for BrowserOpenTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let arguments = normalize_browser_args(
+            "browser.open",
+            &arguments,
+            &["session", "url", "profile_dir", "stealth"],
+        )?;
         let explicit_session = optional_string(&arguments, "session")?.filter(|s| !s.is_empty());
         let explicit_profile =
             optional_string(&arguments, "profile_dir")?.filter(|s| !s.trim().is_empty());
@@ -94,6 +99,7 @@ impl Tool for BrowserOpenTool {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_owned();
+                    remember_last_browser_session(ctx, "shared");
                     return Ok(ToolOutput::ok(serde_json::json!({
                         "session": "shared", "url": url, "title": title,
                         "reused_shared": true, "cached_digest": true,
@@ -110,6 +116,7 @@ impl Tool for BrowserOpenTool {
                 private_allowlist,
             )
             .await?;
+            remember_last_browser_session(ctx, "shared");
             let mut consent: Option<ConsentReport> = None;
             let mut ax_state = String::new();
             let mut digest: Option<serde_json::Value> = None;
@@ -160,7 +167,7 @@ impl Tool for BrowserOpenTool {
             std::env::temp_dir().join(format!("primecortex-browser-{}-{port}", std::process::id()));
         std::fs::create_dir_all(&dir)
             .map_err(|e| PrimeCortexError::Tool(format!("browser.open mkdir temp profile: {e}")))?;
-        launch_isolated_session(
+        let out = launch_isolated_session(
             ctx,
             &key,
             stealth,
@@ -170,7 +177,9 @@ impl Tool for BrowserOpenTool {
             None,
             private_allowlist,
         )
-        .await
+        .await?;
+        remember_last_browser_session(ctx, &key);
+        Ok(out)
     }
 }
 
@@ -184,7 +193,7 @@ impl Tool for BrowserOpenProfileTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id)."},
+                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id; recorded as the turn's last-used session)."},
                     "profile": {"type": "string", "description": "Profile NAME (1-64 chars, [A-Za-z0-9_-]); mapped under the data dir's browser-profiles folder."},
                     "url": {"type": "string", "description": "Optional initial http(s) URL to open."},
                     "stealth": {"type": "boolean", "description": "Inject stealth init script hiding navigator.webdriver (default: true)."}
@@ -198,6 +207,11 @@ impl Tool for BrowserOpenProfileTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        let arguments = normalize_browser_args(
+            "browser.open_profile",
+            &arguments,
+            &["session", "profile", "url", "stealth"],
+        )?;
         let profile = required_string(&arguments, "profile")?;
         let name = validate_profile_name(&profile)?;
         let profile_dir = resolve_profile_dir(&browser_profile_data_dir(ctx), &name)?;
@@ -212,7 +226,7 @@ impl Tool for BrowserOpenProfileTool {
         }
         let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
-        launch_isolated_session(
+        let out = launch_isolated_session(
             ctx,
             &key,
             stealth,
@@ -222,7 +236,9 @@ impl Tool for BrowserOpenProfileTool {
             Some(&name),
             private_allowlist,
         )
-        .await
+        .await?;
+        remember_last_browser_session(ctx, &key);
+        Ok(out)
     }
 }
 
@@ -252,7 +268,7 @@ impl Tool for BrowserSnapshotTool {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string"},
+                    "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "max_refs": {"type": "integer", "description": "Max interactive refs (default 80, max 250)."},
                     "max_text_chars": {"type": "integer", "description": "Max visible text chars (default 8000, max 32000)."}
                 },
@@ -266,7 +282,12 @@ impl Tool for BrowserSnapshotTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
+        let arguments = normalize_browser_args(
+            "browser.snapshot",
+            &arguments,
+            &["session", "max_refs", "max_text_chars"],
+        )?;
+        let key = resolve_browser_session(ctx, &arguments)?;
         let max_refs = optional_usize(&arguments, "max_refs")?
             .unwrap_or(80)
             .min(250);

@@ -12,7 +12,9 @@
 //! bounded (default [`WAIT_DEFAULT_TIMEOUT_MS`], max
 //! [`WAIT_MAX_TIMEOUT_MS`]); a timeout reports `satisfied: false`.
 use super::netidle::net_is_idle;
-use super::wait_change::{clamp_stable_ms, wait_for_change};
+use super::wait_change::{
+    WAIT_NO_CHANGE_HINT, clamp_stable_ms, current_wait_digest, wait_for_change,
+};
 use super::*;
 use async_trait::async_trait;
 
@@ -22,6 +24,24 @@ pub(crate) const WAIT_DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub(crate) const WAIT_MAX_TIMEOUT_MS: u64 = 30_000;
 /// Poll cadence while waiting.
 pub(crate) const WAIT_POLL_MS: u64 = 75;
+
+/// Keys recognised by `browser.wait` and by a `wait_for` action in
+/// `browser.run` (`type`/`session` ride along on the action/tool
+/// envelopes; `ms` is the legacy timeout alias).
+pub(crate) const WAIT_ALLOWED_KEYS: &[&str] = &[
+    "session",
+    "text",
+    "selector",
+    "url_contains",
+    "url_changed",
+    "network_idle",
+    "change",
+    "stable_ms",
+    "ignore_selector",
+    "timeout_ms",
+    "ms",
+    "type",
+];
 
 /// One parsed wait condition set (all present conditions must hold).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -45,6 +65,11 @@ impl WaitCondition {
     /// `network_idle`, `change`, `stable_ms`, `ignore_selector`.
     /// At least one condition is required.
     pub(crate) fn from_value(args: &serde_json::Value) -> Result<Self> {
+        // Tolerant keys (W5 T36): `"change:"` / `" text "` parse as
+        // `change` / `text`; genuinely unknown keys still refuse.
+        let normalized = normalize_object_keys(args);
+        reject_unknown_browser_keys("browser.wait", &normalized, WAIT_ALLOWED_KEYS)?;
+        let args = &normalized;
         let cond = Self {
             text: optional_string(args, "text")?.filter(|s| !s.is_empty()),
             selector: optional_string(args, "selector")?.filter(|s| !s.is_empty()),
@@ -234,12 +259,12 @@ impl Tool for BrowserWaitTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "browser.wait".to_owned(),
-            description: "Wait (bounded, in ONE call) until the current page shows given text, a visible CSS selector, a URL substring, a URL change, a visible-text *change* since the wait started (`change: true`, then stable for `stable_ms` default 300 — returns the bounded new-text `delta`, ideal when the late content is unknown in advance; exclude ticking clocks with `ignore_selector`), or honest network idle (`network_idle`: no in-flight request for the `stable_ms` quiet window via CDP Network events, `readyState` only as a labelled fallback). Polling happens here, not in model steps: a delayed notice is one `browser.wait` plus one extraction, not a re-polling loop. Default timeout 10000 ms, maximum 30000 ms. Returns honest status: `satisfied` is false when the time ran out first. For multi-step flows prefer a single `browser.run` with a `wait_for` action."
+            description: "Wait (bounded, in ONE call) until the current page shows given text, a visible CSS selector, a URL substring, a URL change, a visible-text *change* since the wait started (`change: true`, then stable for `stable_ms` default 300 — returns the bounded new-text `delta`, ideal when the late content is unknown in advance; exclude ticking clocks with `ignore_selector`), or honest network idle (`network_idle`: no in-flight request for the `stable_ms` quiet window via CDP Network events, `readyState` only as a labelled fallback). Every result also carries the bounded current page `digest` (same caps as browser.open), so a timed-out wait still shows the page; a `change` timeout adds a `hint` that the text never changed during the wait (the content may already have been present before it). Polling happens here, not in model steps: a delayed notice is one `browser.wait` plus one extraction, not a re-polling loop. Default timeout 10000 ms, maximum 30000 ms. Returns honest status: `satisfied` is false when the time ran out first. For multi-step flows prefer a single `browser.run` with a `wait_for` action."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "session": {"type": "string", "description": "Optional browser session id (default: current agent session id)."},
+                    "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "text": {"type": "string", "description": "Wait until visible page text contains this."},
                     "selector": {"type": "string", "description": "Wait until this CSS selector matches a visible element."},
                     "url_contains": {"type": "string", "description": "Wait until the page URL contains this substring."},
@@ -259,7 +284,8 @@ impl Tool for BrowserWaitTool {
     }
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        let key = session_key(ctx, &arguments);
+        let arguments = normalize_browser_args("browser.wait", &arguments, WAIT_ALLOWED_KEYS)?;
+        let key = resolve_browser_session(ctx, &arguments)?;
         let cond = WaitCondition::from_value(&arguments)?;
         let timeout_ms =
             clamp_wait_timeout_ms(optional_usize(&arguments, "timeout_ms")?.map(|v| v as u64));
@@ -283,6 +309,13 @@ impl Tool for BrowserWaitTool {
         }
         if let Some(via) = outcome.idle_via_events {
             payload["idle_via_events"] = serde_json::json!(via);
+        }
+        // Every wait result shows the page (W5 T36): a timeout with
+        // an empty delta would otherwise send the model polling
+        // blind. A change timeout also names the likely cause.
+        payload["digest"] = current_wait_digest(&mut sess).await;
+        if cond.change && !outcome.satisfied {
+            payload["hint"] = serde_json::json!(WAIT_NO_CHANGE_HINT);
         }
         Ok(ToolOutput::ok(payload))
     }

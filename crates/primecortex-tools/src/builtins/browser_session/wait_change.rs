@@ -20,6 +20,24 @@ pub(crate) const CHANGE_MAX_TEXT_CHARS: usize = 50_000;
 /// Max chars in a returned text delta.
 pub(crate) const CHANGE_MAX_DELTA_CHARS: usize = 4_000;
 
+/// Hint for a `change` wait that timed out (W5 T36): the page text
+/// never changed during the wait, so the current text in `digest`
+/// is the useful signal — the content may already have been there
+/// before the wait started (e.g. already in the `browser.open`
+/// digest), and re-polling will not change that.
+pub(crate) const WAIT_NO_CHANGE_HINT: &str = "The page text did not change during the wait; \
+    the current text is included in `digest` — the content may already have been present \
+    before the wait.";
+
+/// Bounded current page digest for a wait result (same caps as the
+/// `browser.open` digest), falling back to an empty capped digest
+/// so every wait result carries the field.
+pub(crate) async fn current_wait_digest(sess: &mut BrowserSession) -> serde_json::Value {
+    build_page_digest(sess)
+        .await
+        .unwrap_or_else(|| cap_digest(serde_json::json!({})))
+}
+
 /// Clamp a requested stability window (default 300 ms, max 5000).
 /// An explicit `0` means "any first difference wins" and is kept.
 #[must_use]

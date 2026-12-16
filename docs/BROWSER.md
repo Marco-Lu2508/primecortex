@@ -29,6 +29,52 @@ or non-DOM UIs. `browser.run` stops at the first failure and returns
 per-action status plus a bounded final extraction; later actions
 are reported `not_executed`.
 
+## Default session (W5 T36)
+
+Every `browser.*` tool (open, run, wait, find, snapshot, cua,
+screenshot, close, eval, open_profile) shares one default-session
+resolver. Without `session`, a tool uses the turn's last-used
+browser session for that agent session (recorded by `browser.open`,
+`browser.open_profile` and every successful owned access), else a
+session registered under the agent session id, else the `"shared"`
+session, else a `NotFound` error naming `"shared"` — the session
+`browser.open` would create. An explicit `session` always wins.
+`browser.open` without `session` creates/reuses `"shared"` (as
+before) and records it; `browser.open_profile` without `session`
+launches under the agent session id and records that. Ownership
+is still enforced: resolving to a key never serves another agent
+session's browser.
+
+This fixes the live-trace mismatch on c5b003a, where
+`browser.open {url}` returned `reused_shared: true, session:
+"shared"` but the following calls defaulted to the agent session
+id and failed:
+
+```text
+browser.snapshot  -> browser session "a21d3849-…" not found (open one via browser.open …)
+browser.wait {change:true} -> browser session "cf112de4-…" not found
+```
+
+Argument keys are tolerant on every browser tool and on
+`browser.run`/`browser.cua` action objects: surrounding whitespace
+and trailing `:` are trimmed from keys before validation, so the
+live-trace object `{"change:": true, "text:": "Loading",
+"timeout_ms:": 30000, "type": "wait_for"}` parses as `change`,
+`text` and `timeout_ms`. Genuinely unknown keys are still rejected
+(with the allowed-key list; in `browser.run` the offending action
+halts the batch as `failed`).
+
+Every `browser.wait` result and every `wait_for` action entry in
+`browser.run` now also carries the bounded current page `digest`
+(same caps as the `browser.open` digest), satisfied or not. On a
+`change` timeout the result adds a `hint`: the page text did not
+change during the wait, and the content may already have been
+present before the wait — the trace case was
+`browser.wait {change:true, session:"shared", timeout_ms:30000}`
+returning `changed:false, delta:"", satisfied:false,
+waited_ms:30002` with no page text at all, even though the notice
+was already in the earlier `browser.open` digest.
+
 ## Digest budget (`browser.open` / extraction)
 
 The `digest` in an open result and the default `extract` result of
@@ -80,7 +126,11 @@ and returns when the text differs and then stays unchanged for
 `stable_ms` (default 300, max 5 000), or when the bounded timeout
 expires. The result carries the bounded new-text `delta`
 (≤ 4 000 chars, changed lines only), so content that was unknown
-in advance arrives in the same step. A ticking clock is excluded
+in advance arrives in the same step. Every wait result (and every
+`wait_for` action entry) also carries the bounded current page
+`digest`; on a `change` timeout it adds a `hint` that the page
+text did not change during the wait (W5 T36, see "Default
+session" above). A ticking clock is excluded
 with `ignore_selector`; without it, continuous change simply never
 stabilises and the wait times out honestly.
 

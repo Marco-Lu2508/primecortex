@@ -6,6 +6,7 @@
 //! every extracted string.
 use super::run_act::{Halt, StepOutcome, guard_navigation_url, spec_string};
 use super::wait::{WaitCondition, clamp_wait_timeout_ms, wait_for_condition};
+use super::wait_change::{WAIT_NO_CHANGE_HINT, current_wait_digest};
 use super::*;
 use super::{ActionGate, gate_click};
 
@@ -217,10 +218,14 @@ pub(crate) async fn exec_follow_link(
 /// `{"type":"wait_for", ...condition, "timeout_ms":...}` — the
 /// bounded [`wait_for_condition`] poll; a timeout halts the batch
 /// with honest `timeout` status (later actions `not_executed`).
+/// Every entry carries the bounded current page `digest` (W5
+/// T36); a `change` timeout also carries the no-change `hint`.
 pub(crate) async fn exec_wait_for(
     sess: &mut BrowserSession,
-    act: &serde_json::Value,
+    act_in: &serde_json::Value,
 ) -> StepOutcome {
+    let act_owned = normalize_object_keys(act_in);
+    let act = &act_owned;
     let cond = match WaitCondition::from_value(act) {
         Ok(c) => c,
         Err(e) => return failed("wait_for", e.to_string()),
@@ -236,32 +241,37 @@ pub(crate) async fn exec_wait_for(
             "type": "wait_for", "status": "satisfied",
             "waited_ms": outcome.waited_ms, "condition": cond.describe()
         });
+        entry["digest"] = current_wait_digest(sess).await;
+        if let Some(via) = outcome.idle_via_events {
+            entry["idle_via_events"] = serde_json::json!(via);
+        }
         let mut out = StepOutcome::done(entry.clone());
         if let Some(delta) = &outcome.delta {
             entry["delta"] = serde_json::json!(delta);
             entry["changed"] = serde_json::json!(true);
-            out.entry = entry.clone();
+            out.entry = entry;
             // Surface the late content for the same step when no
             // later `extract` action overwrites it.
             out.extraction = Some(serde_json::json!({ "kind": "text_delta", "text": delta }));
         }
-        if let Some(via) = outcome.idle_via_events {
-            entry["idle_via_events"] = serde_json::json!(via);
-            out.entry = entry;
-        }
         out
     } else {
-        StepOutcome::halted(
-            serde_json::json!({
-                "type": "wait_for", "status": "timeout",
-                "waited_ms": outcome.waited_ms, "timeout_ms": outcome.timeout_ms,
-                "condition": cond.describe()
-            }),
-            Halt::Failed(format!(
-                "wait_for timed out after {} ms: {}",
-                outcome.timeout_ms,
-                cond.describe()
-            )),
-        )
+        let mut entry = serde_json::json!({
+            "type": "wait_for", "status": "timeout",
+            "waited_ms": outcome.waited_ms, "timeout_ms": outcome.timeout_ms,
+            "condition": cond.describe()
+        });
+        entry["digest"] = current_wait_digest(sess).await;
+        let mut reason = format!(
+            "wait_for timed out after {} ms: {}",
+            outcome.timeout_ms,
+            cond.describe()
+        );
+        if cond.change {
+            entry["hint"] = serde_json::json!(WAIT_NO_CHANGE_HINT);
+            reason.push_str("; ");
+            reason.push_str(WAIT_NO_CHANGE_HINT);
+        }
+        StepOutcome::halted(entry, Halt::Failed(reason))
     }
 }
