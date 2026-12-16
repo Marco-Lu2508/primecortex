@@ -29,6 +29,13 @@ const STDERR_TRIM_TO: usize = 64 * 1024;
 /// Poll interval for `try_wait` loops.
 const POLL: Duration = Duration::from_millis(10);
 
+/// Upper bound for "the spawned binary answers / exits" waits in e2e
+/// tests. Waits return as soon as the condition holds, so a generous
+/// bound costs nothing on a healthy run; 10-15 s bounds failed on a
+/// loaded host (load avg > 15: ACP initialize answered after >15 s).
+#[allow(dead_code)]
+pub const PROC_DEADLINE: Duration = Duration::from_secs(60);
+
 /// A spawned child whose pipes are drained by background threads and
 /// which is killed + reaped on drop if still running.
 pub struct GuardedChild {

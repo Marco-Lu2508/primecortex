@@ -1006,7 +1006,7 @@ fn schedule_run_ticker_fires_and_persists_history() {
     #[cfg(not(unix))]
     {
         guard.kill_now();
-        let _ = guard.wait_timeout(Duration::from_secs(10));
+        let _ = guard.wait_timeout(common::PROC_DEADLINE);
     }
 
     // History persisted in schedule.cdb: poll through the public
@@ -1067,7 +1067,7 @@ fn serve_acp_flag_works_over_stdio() {
 
         // initialize must answer with agentInfo within the deadline.
         let answer = guard
-            .wait_for_line(|line| line.contains("agentInfo"), Duration::from_secs(15))
+            .wait_for_line(|line| line.contains("agentInfo"), common::PROC_DEADLINE)
             .unwrap_or_default();
         assert!(
             !answer.is_empty(),
@@ -1089,7 +1089,7 @@ fn serve_acp_flag_works_over_stdio() {
         );
 
         drop(stdin);
-        let status = guard.wait_timeout(Duration::from_secs(10));
+        let status = guard.wait_timeout(common::PROC_DEADLINE);
         assert!(
             status.is_some(),
             "serve/acp child did not exit on stdin EOF\n{}",
@@ -1581,7 +1581,7 @@ fn mcp_serve_answers_initialize_and_lists_tools() {
     stdin.flush().expect("flush");
 
     let init_answer = guard
-        .wait_for_line(|line| line.contains("\"id\":1"), Duration::from_secs(15))
+        .wait_for_line(|line| line.contains("\"id\":1"), common::PROC_DEADLINE)
         .unwrap_or_default();
     assert!(
         !init_answer.is_empty(),
@@ -1604,7 +1604,7 @@ fn mcp_serve_answers_initialize_and_lists_tools() {
     stdin.flush().expect("flush");
 
     let list_answer = guard
-        .wait_for_line(|line| line.contains("\"id\":2"), Duration::from_secs(15))
+        .wait_for_line(|line| line.contains("\"id\":2"), common::PROC_DEADLINE)
         .unwrap_or_default();
     assert!(
         !list_answer.is_empty(),
@@ -1619,7 +1619,7 @@ fn mcp_serve_answers_initialize_and_lists_tools() {
     }
 
     drop(stdin);
-    let status = guard.wait_timeout(Duration::from_secs(10));
+    let status = guard.wait_timeout(common::PROC_DEADLINE);
     assert!(
         status.is_some(),
         "mcp serve child did not exit on stdin EOF\n{}",
@@ -1875,7 +1875,7 @@ impl Drop for DaemonGuard {
         let mut cmd = prime_cmd(&self.data);
         cmd.args(["daemon", "stop"])
             .args(["--data-dir", self.data.to_str().expect("utf8 path")]);
-        let _ = common::try_output_timed(&mut cmd, Duration::from_secs(10));
+        let _ = common::try_output_timed(&mut cmd, common::PROC_DEADLINE);
         if common::pid_alive(pid) {
             common::signal_pid(pid, 15);
             for _ in 0..40 {
@@ -2660,7 +2660,7 @@ fn skills_extract_writes_inactive_candidate() {
             .write_all(b"[user] deploy the service\n[assistant] tagged the release and shipped it")
             .expect("write transcript");
     }
-    let out = guard.wait_output_timeout(Duration::from_secs(15));
+    let out = guard.wait_output_timeout(common::PROC_DEADLINE);
     assert!(
         out.status.success(),
         "extract stdin: {}",

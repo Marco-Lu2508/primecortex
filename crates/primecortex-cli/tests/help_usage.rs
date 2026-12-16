@@ -21,7 +21,7 @@ mod common;
 /// Per-case bound: a help invocation must exit at once. On timeout
 /// the guarded child is killed and reaped and the case fails with
 /// its args named (never a hung suite).
-const CASE_TIMEOUT: Duration = Duration::from_secs(10);
+const CASE_TIMEOUT: Duration = common::PROC_DEADLINE;
 
 /// Env vars removed so an ambient value can never point a (buggy,
 /// help-ignoring) handler at a real dir or make it call a network.
