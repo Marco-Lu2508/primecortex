@@ -2499,8 +2499,7 @@ fn injection_lesson_counts(facts: &[PilotInjectionFact]) -> (usize, usize) {
     (eligible.len(), included.len())
 }
 
-/// T35: excerpt → guidance at seeding (action prefixes only,
-/// never the `→ ok: …` result echo), for the shared validator.
+/// T35: excerpt → guidance at seeding (action prefixes only), for the shared validator.
 fn trace_guidance_text(excerpt: &str) -> String {
     let mut actions: Vec<String> = Vec::new();
     for line in excerpt.lines() {
@@ -2510,9 +2509,7 @@ fn trace_guidance_text(excerpt: &str) -> String {
             .unwrap_or_default()
             .trim()
             .to_owned();
-        if !action.is_empty() && !actions.contains(&action) {
-            actions.push(action);
-        }
+        if !action.is_empty() && !actions.contains(&action) { actions.push(action); }
     }
     if actions.is_empty() {
         return excerpt.to_owned();
