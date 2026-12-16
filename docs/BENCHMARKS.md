@@ -1286,3 +1286,46 @@ untouched — zero-ahead writes only already-zero bytes past
 the logical end, the point index is memory-only state, and
 hardware CRC32C produces identical digests (equivalence
 test on CPU-detected path vs slicing reference).
+
+### Memory cost of the point index (T1I review)
+
+Measured with a counting global allocator (live requested
+bytes) plus `VmRSS` from `/proc/self/status`, same probe
+source built against `7c2e656` and HEAD (scratch crate, not
+shipped). Datasets: 200k keys (`k%08d`), seeded in 5k-put
+txs (20 B / 2048 B values) or one 1M-put tx (200 B, bulk
+shape); Normal durability. Points: A = after seeding (same
+handle), B = after reopen, C = after first point get.
+Deltas are vs the empty-open baseline of the same run;
+bytes/key = live delta / keys.
+
+| dataset | point | base live (B/key) | head live (B/key) | head−base B/key | base RSS | head RSS |
+|---|---|---|---|---|---|---|
+| get20 (200k×20 B) | A seeded | 39,221,323 (196.1) | 64,158,349 (320.8) | +124.7 | 49,540 KiB | 81,036 KiB |
+| get20 | B reopened | 39,056,163 (195.3) | 63,993,189 (320.0) | +124.7 | 49,540 KiB | 88,364 KiB |
+| get2k (200k×2 KB) | A seeded | 45,367,622 (226.8) | 66,304,648 (331.5) | +104.7 | 145,232 KiB | 141,580 KiB |
+| get2k | B reopened (snapshot) | 19,840,325 (99.2) | 19,840,325 (99.2) | 0.0 (deferred) | 145,232 KiB | 141,580 KiB |
+| get2k | C after first get | 19,845,037 (99.2) | 40,782,055 (203.9) | +104.7 | 155,344 KiB | 151,692 KiB |
+| bulk1m (1M×200 B) | A seeded* | 589,284,508 (589.3) | 875,280,246 (875.3) | +286.0 | 859,988 KiB | 1,168,872 KiB |
+| bulk1m | B reopened | 375,284,347 (375.3) | 737,376,957 (737.4) | +362.1 | 536,412 KiB | 808,088 KiB |
+
+\* A for bulk1m retains the probe's own pre-generated value
+vecs (~200 MB, both binaries); B is the steady-state point
+the bench rows measure from. Live-allocation counts track
+the same story: head−base = +400,005 allocs for get20
+(2.00/key: key clone + inline value clone), +200,005 for
+get2k (1.00/key: key clone only — locators copy), +2,000,005
+for bulk1m at B (2.00/key). Decomposition of the bulk
++362 B/key (estimate): inline value clones 200 B/key +
+hash-table buckets/slack ~120–150 B/key + key clones ~9
+B/key requested. The deferral is visible at get2k B:
+byte-identical live totals (19,840,325) until the first
+get triggers the one-time rebuild (+20.9 MB). RSS includes
+glibc-retained freed heap and mmap'd segment pages, so it
+is the looser number (bulk B: RSS +271,676 KiB vs live
++362,092,610 B; get20 B: RSS +38,824 KiB vs live
++24,937,026 B). Live requested bytes are the tighter
+measure; both are reported so the trade-off is auditable.
+The point index roughly doubles steady-state heap for
+inline-heavy tables (bulk B: 375→737 MB) — that is the
+RAM price of the point_get ratios above.
