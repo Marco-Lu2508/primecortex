@@ -36,8 +36,8 @@ against the pipe path.
 |---|---|---:|---:|
 | `browser.open` | Ephemeral session (+ shared live browser), optional URL; result carries the AX `state` (shared path) and a bounded `digest` | yes | no |
 | `browser.open_profile` | Persistent named profile session | yes | yes |
-| `browser.snapshot` | AX refs (`@e1`…) + visible text of the current page | yes (consent-reject click possible) | no |
-| `browser.cua` | Human-like batched UI actions by AX index/coords/text/selector | yes | yes |
+| `browser.snapshot` | AX refs (`@e1`…) + visible text of the current page; same-origin `[frame …]` blocks inline in `text` plus a `frames` field when present | yes (consent-reject click possible) | no |
+| `browser.cua` | Human-like batched UI actions by AX index/coords/text/selector; the result also carries the bounded page `digest` (except on handoff/hard-error) | yes | yes |
 | `browser.run` | Ordered guarded actions in ONE call (≤ 12): `open`, `click` (text / role+name / selector), `fill`, `submit`, `wait_for`, `follow_link`, `extract` | yes | yes |
 | `browser.wait` | Bounded condition wait on the open page: `text`, `selector`, `url_contains`, `url_changed`, `network_idle`, or visible-text `change` (+ `stable_ms`, `ignore_selector`); default 10 000 ms, max 30 000 ms | no | no |
 | `browser.find` | Bounded same-origin site search (BFS over GET links, ≤ 25 pages / ≤ 3 hops); returns matches with snippets and link paths | no | no |
@@ -93,7 +93,12 @@ with defaults and the result carries
 so a corrupted key on a read-only call no longer costs a whole
 model step. Unknown keys on mutating actions/tools (click, fill,
 submit, open/goto navigation, `browser.cua`) still halt/error
-with the allowed-key list.
+with the allowed-key list. On `browser.run` the error names the
+allowed keys for that action type only (for example `click`:
+`type, text, role, name, label, selector, target`), never the
+union of every action's keys; the `actions` schema likewise
+documents `wait_for` `change`/`stable_ms`/`ignore_selector`/
+`timeout_ms` with one-line examples per action type.
 
 Every `browser.wait` result and every `wait_for` action entry in
 `browser.run` now also carries the bounded current page `digest`
@@ -121,7 +126,13 @@ The `digest` in an open result and the default `extract` result of
 All page-controlled strings are control-char redacted and the
 payload is marked `untrusted_page_content`. Table extraction is
 bounded separately (≤ 80 rows, ≤ 20 cells/row, ≤ 140 chars/cell);
-text/selector extraction ≤ 8 000 chars.
+text/selector extraction ≤ 8 000 chars. `browser.cua` results also
+carry this bounded `digest` after a successful batch (not on
+handoff or hard-error), so a click result names the next action
+without a follow-up snapshot; `browser.snapshot` inlines the same
+same-origin `[frame …]` blocks in its `text` and reports them in a
+`frames` field, and the `browser.open` `full` AX `state` appends
+them too, so `state`, `snapshot` and `digest` agree on iframes.
 
 ## Structured digest text (W5 T38)
 
@@ -172,7 +183,7 @@ Accepted values:
 
 | Value | Payload |
 |---|---|
-| `full` (default) | Today's payload, unchanged: AX `state` + bounded `digest` + the long `hint` (`browser.open` shared path) |
+| `full` (default) | Today's payload, unchanged: AX `state` + bounded `digest` + the long `hint` (`browser.open` shared path; the hint says to act on a complete digest directly, poll only for missing content) |
 | `lean` | `digest` only — no AX `state`, no `hint` — plus `url`/`title`/`session` and the safety fields `untrusted_page_content`, `captcha_detected`, `consent_banner` (when detected) and `warnings` (when present) |
 | `outline` | An AX-style outline string instead of the digest, no `hint` |
 | `full+hint`, `lean+hint`, `outline+hint` | The base shape plus a one-line hint (≤ 120 chars) emitted only when the page text is empty or whitespace; on `full` the short hint replaces the long one |
@@ -203,7 +214,9 @@ In `full` and `lean`, same-origin frame text is also inlined
 into `digest.text` at the frame's position, between the same
 `[frame <src-path>]` … `[/frame]` markers, in addition to
 `digest.frames`; the shared ≤ 2 000-char text cap still applies.
-Cross-origin frames are never inlined.
+Cross-origin frames are never inlined. In the `full` open shape the
+AX `state` appends the same frame blocks, and `browser.snapshot`
+carries them in `text` plus a `frames` field (W6 T59 parity).
 
 The default stays `full` in this branch; the default is switched
 only from measured live runs per shape.

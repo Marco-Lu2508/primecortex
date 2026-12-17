@@ -4,6 +4,21 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Browser step efficiency (W6 T59).** `browser.cua` results now
+  carry the bounded page `digest` after a successful batch (not on
+  handoff or hard-error), so no follow-up snapshot step is needed;
+  `browser.snapshot` inlines same-origin `[frame …]` blocks in its
+  `text` with a `frames` field, and the `browser.open` `full` AX
+  `state` appends the same blocks, so `state`/`snapshot`/`digest`
+  agree on iframes. The full open hint now says to act on a
+  complete digest directly (poll with `browser.wait {change:true}`
+  only when expected content is missing). The `browser.run`
+  `actions` schema documents `wait_for` `change`/`stable_ms`/
+  `ignore_selector`/`timeout_ms` with examples, and unknown-key
+  errors on `browser.run` actions name that action's allowed keys
+  instead of the full union (rejection stays strict).
+
+
 - **Sequence recency + drift demotion (W6 T58).** Recency is
   now per-scope sequence steps (BM25 + 0.5*exp(-age/20)), the
   4 most recent episodes always inject, facts/lessons show

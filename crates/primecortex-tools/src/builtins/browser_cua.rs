@@ -21,12 +21,12 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::browser_session::{
-    BrowserSession, attach_refs_by_name, detect_captcha_challenge, eval_oopif_target_for,
-    eval_string, find_iframe_viewport_offset, get_owned_session, handle_consent_banner,
-    human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
-    list_oopif_targets, lookup_web_browser, normalize_browser_args, normalize_object_keys,
-    resolve_browser_session_or_shared, web_browser_close_tab, web_browser_new_tab,
-    web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
+    BrowserSession, attach_refs_by_name, build_page_digest, detect_captcha_challenge,
+    eval_oopif_target_for, eval_string, find_iframe_viewport_offset, get_owned_session,
+    handle_consent_banner, human_click_opts, human_drag, human_move_mouse, human_scroll_at,
+    human_type, list_oopif_targets, lookup_web_browser, normalize_browser_args,
+    normalize_object_keys, resolve_browser_session_or_shared, web_browser_close_tab,
+    web_browser_new_tab, web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
 };
 
 /// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
@@ -2383,6 +2383,15 @@ impl Tool for BrowserCuaTool {
         }
         if let Some(ref msg) = hard_error {
             result["error"] = serde_json::json!(msg);
+        }
+        // W6 T59: carry the bounded page digest on success (never on
+        // handoff/hard-error) so a click result answers the next step
+        // without an extra snapshot.
+        if hard_error.is_none()
+            && handoff_reason.is_none()
+            && let Some(digest) = build_page_digest(&mut sess).await
+        {
+            result["digest"] = digest;
         }
         if !recent_errors.is_empty() {
             result["recent_errors"] = serde_json::json!(recent_errors);

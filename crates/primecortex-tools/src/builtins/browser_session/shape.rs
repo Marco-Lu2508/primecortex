@@ -30,7 +30,7 @@ pub(crate) const BROWSER_RESULT_SHAPE_ENV: &str = "PRIMECORTEX_BROWSER_RESULT_SH
 /// are also accepted).
 pub(crate) const BROWSER_RESULT_SHAPE_CONFIG_KEY: &str = "browser_result_shape";
 /// The long `browser.open` hint carried by the `full` shape.
-pub(crate) const FULL_OPEN_HINT: &str = "The bounded `digest` (text, links, forms, same-origin frames) usually names the next link or field directly — prefer following a digest link / `follow_link`, one `browser.run` call (open/click/fill/submit/wait_for/extract), `browser.wait {change:true}` for delayed content, or `browser.find` for bounded same-origin site search over step-by-step polling and coordinate clicks. Use AX `state` refs with `browser.cua` only as the fallback for canvas or non-DOM UIs.";
+pub(crate) const FULL_OPEN_HINT: &str = "If `digest` already answers the request, act on it directly without polling or snapshotting. Otherwise prefer following a digest link / `follow_link`, one `browser.run` call (open/click/fill/submit/wait_for/extract), `browser.wait {change:true}` only if expected content is missing, or `browser.find` for bounded same-origin site search. Use `browser.cua` with AX refs only for canvas or non-DOM UIs.";
 /// One-line hint for the `+hint` modifier, emitted only when the
 /// page text is empty or whitespace (≤ 120 chars).
 pub(crate) const SHORT_EMPTY_HINT: &str = "No visible page text yet; it may still be loading — try browser.wait {change:true} or re-open.";

@@ -17,6 +17,7 @@
 //! actions are `not_executed`.
 use super::run_act::{Halt, StepOutcome, exec_click, exec_open, guard_navigation_url};
 use super::run_act2::{exec_follow_link, exec_submit, exec_wait_for};
+use super::run_action_keys::action_key_error;
 use super::run_extract::exec_extract;
 use super::run_fill::exec_fill;
 use super::*;
@@ -79,7 +80,7 @@ impl Tool for BrowserRunTool {
                     "session": {"type": "string", "description": "Optional browser session id (default: the turn's last-used browser session, else the shared session from browser.open)."},
                     "actions": {
                         "type": "array",
-                        "description": "Ordered actions (1..=12). Types: open {url}, click {text|role+name|selector|target}, fill {selector|name|label|text, value}, submit {text|selector}, wait_for {text|selector|url_contains|url_changed|network_idle, timeout_ms}, follow_link {text}, extract {kind: text|selector|table|frames|digest, selector}.",
+                        "description": "Ordered actions (1..=12). Types: open {url}, click {text|role+name|selector|target} e.g. {\"type\":\"click\",\"text\":\"Accept\"}, fill {selector|name|label|text, value}, submit {text|selector}, wait_for {text|selector|url_contains|url_changed|network_idle|change, stable_ms, ignore_selector, timeout_ms} e.g. {\"type\":\"wait_for\",\"change\":true}, follow_link {text}, extract {kind: text|selector|table|frames|digest, selector} e.g. {\"type\":\"extract\",\"kind\":\"frames\"}.",
                         "items": {"type": "object", "properties": {
                             "type": {"type": "string", "enum": ["open", "click", "fill", "submit", "wait_for", "follow_link", "extract"]},
                             "url": {"type": "string"},
@@ -186,10 +187,13 @@ impl Tool for BrowserRunTool {
                 act,
                 RUN_ACTION_ALLOWED_KEYS,
             ) {
-                Err(e) if !read_only => StepOutcome::halted(
-                    serde_json::json!({"type": kind, "status": "failed", "error": e.to_string()}),
-                    Halt::Failed(e.to_string()),
-                ),
+                Err(e) if !read_only => {
+                    let msg = action_key_error(kind, act).unwrap_or_else(|| e.to_string());
+                    StepOutcome::halted(
+                        serde_json::json!({"type": kind, "status": "failed", "error": msg.clone()}),
+                        Halt::Failed(msg),
+                    )
+                }
                 _ => match kind {
                     "open" => exec_open(&mut sess, act, &private_allowlist).await,
                     "click" => exec_click(&mut sess, act).await,
