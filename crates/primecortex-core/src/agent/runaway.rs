@@ -23,8 +23,11 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 16_384;
 /// finish stops the turn honestly as `output_truncated`.
 pub const MAX_TRUNCATION_RECOVERIES: u32 = 2;
 
-/// Word n-gram length of the repetition detector (`n`).
-pub const DEGENERATE_WORD_NGRAM: usize = 4;
+/// Word n-gram length of the repetition detector (`n`). Eight words
+/// span beyond repeated structured-data key prefixes (e.g. JSON object
+/// records with distinct payloads) while still catching looping prose
+/// and repeated short cycles inside [`DEGENERATE_WORD_WINDOW`].
+pub const DEGENERATE_WORD_NGRAM: usize = 8;
 /// A word n-gram trips the detector when it occurs MORE than this
 /// many times inside [`DEGENERATE_WORD_WINDOW`] words (`K`).
 pub const DEGENERATE_WORD_REPEATS: usize = 10;
