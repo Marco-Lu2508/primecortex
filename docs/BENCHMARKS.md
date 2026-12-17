@@ -218,9 +218,125 @@ lessons in all scopes, and stamps
 
 <!-- RC2-RESULTS -->
 
+All numbers below were measured by the orchestrator on the release
+host (Intel Core Ultra 5 235U, 15 GB, Linux 6.8) and are reproducible
+with the scripts named in the methodology. "×" = speed-up versus the
+best SQLite configuration in the same run (higher is better). Raw
+per-row artifacts live in [`docs/benchmarks/rc2/`](benchmarks/rc2/).
+
+### CortexDB vs SQLite (T1J release tree `d32f94a`, unchanged in rc.2)
+
+CortexDB source has not changed since `1.0.0-rc.1` (`d32f94a`; base
+`a998bde`, 15 samples per arm, load1 1.13 / 2.26 / 3.35). Every
+head-vs-base shift lies inside overlapping min–max ranges. Raw
+summary: `bench/cortexdb-bench/results/ab-rc1-summary.json`.
+
+| Row | Size | Durability | CortexDB vs best SQLite |
+|---|---|---|---|
+| single_put | 20 B / 200 B / 2 KB / 20 KB | FULL (fsync per commit) | 1.63× / 1.75× / 1.78× / 1.55× |
+| single_put | 20 B / 200 B / 2 KB / 20 KB | NORMAL | 5.48× / 5.44× / 6.49× / 2.60× |
+| point_get | 20 B / 200 B / 2 KB / 20 KB | — | 3.54× / 2.08× / 1.92× / 1.73× |
+| prefix_scan_1k | 200 B | — | 1.63× |
+| bulk_tx | 200 B | NORMAL | 2.18× |
+| contention (8 writers) | — | NORMAL | 1.95× |
+| fts_top10 | — | — | 9.08× |
+| open_1m (1 M keys) | 200 B | snapshot / replay | 89.5 ms / 639 ms (no SQLite equivalent) |
+
+**No row is slower than SQLite.** Fresh-store disk footprint: 0.26 MB
+real disk (was 8.4 MB); torture ALL PASS on `d32f94a` (kill -9 50/50,
+power-cut 36/36, contention 1/1 and 8/8, fuzz 200/200).
+
+### Harness: Bank v3, live model, 3 runs (`8aaf68e`)
+
+Model `meta/muse-ember-1.1` through LutzRouter, profile `smart`,
+37 tasks × 3 runs, release code `8aaf68e` (code-identical to this tag
+except version strings). Hermes Agent ran the same tasks and model
+under `BENCHMARK-HERMES-ARM.md`.
+
+| Kind | Tasks × runs | PrimeCortex pass | PrimeCortex steps | PrimeCortex tokens / task | PrimeCortex wall / task | Hermes pass | Hermes steps | Hermes wall / task |
+|---|---|---|---|---|---|---|---|---|
+| **All** | 37 × 3 | **111/111** | **5.54** | 52.5k | **11.0 s** | 111/111 | 5.32 | 25.0 s |
+| artifact | 6 × 3 | 18/18 | **3.39** | 15.5k | 4.5 s | 18/18 | 3.56 | 11.1 s |
+| browser | 13 × 3 | 39/39 | **6.69** (rc.1: 7.26) | 67.9k | **18.7 s** | 39/39 | **6.15** | 36.1 s |
+| code | 7 × 3 | 21/21 | **6.05** | 63.0k | 10.5 s | 21/21 | 6.33 | 25.2 s |
+| shell | 11 × 3 | 33/33 | 5.03 | 47.9k | 5.7 s | 33/33 | **4.64** | 19.3 s |
+
+Hermes token counts were not reported by the Hermes arm.
+
+### Learning: persistent memory vs fresh, live model (own bank)
+
+Two-sided permutation test over instances 2–4 per single-binary pass
+set (each binary tested separately; no cross-version p-values).
+
+| Binary & pass set | Persist (steps) | Fresh (steps) | Δ steps | p (single binary) | Δ tokens |
+|---|---|---|---|---|---|
+| `8aaf68e` (this tree, 6 passes, 144/144) | 7.11 | 7.35 | −3.3 % | 0.558 | −2.8 % (56.4k vs 58.1k) |
+| … `8aaf68e` passes 1–3 / 4–6 | — | — | −7.7 % / +1.1 % | 0.237 / — | — |
+| `f60682a` (same learning code, pre-T59, 3 passes, 72/72) | 6.81 | 8.30 | **−17.9 %** | 0.039 | −22.1 % (54.4k vs 69.9k) |
+| `5857828` (W6 T52, 6 passes, 144/144) | 6.67 | 7.57 | **−12.0 %** | 0.036 | — |
+| `9820509` (W6 T51, 3 passes, 72/72) | 6.48 | 7.96 | **−18.6 %** | 0.023 | −23.8 % |
+
+On `8aaf68e` (6 passes): per-family steps `archive-shop` 8.22 vs 8.83
+(−6.9 %, p 0.295), `ci-test-command` 7.33 vs 7.11 (+3.1 %, p 0.832,
+pulled up by passes 5–6 `memory.recall`/`memory.forget` loops of
+13–18 steps), `json-flag-cli` 5.78 vs 6.11 (−5.5 %, p 0.396);
+instance-1 control (no memory yet) 8.17 vs 7.06. On `f60682a`, T55
+enabled live reflections on reasoning models for the first time
+(`reflections+1` written, 0 `harmful` demotions).
+
+### External continual learning: CL-Bench (`meta/muse-ember-1.1`)
+
+Non-Docker tasks on `default` schedules, PrimeCortex (`profile=smart`,
+feedback-carrying `--outcome unknown` verdicts + episodic exemplars +
+sequence recency) vs CL-Bench's in-context-learning baseline (`icl`,
+full history re-sent every turn).
+
+| Task | PrimeCortex binary | PC stateless → stateful (gain) | PC tokens | ICL stateless → stateful (gain) | ICL tokens |
+|---|---|---|---|---|---|
+| `database_exploration` (40 Q) | `e16c162` (3 runs, T57) | 7.07→14.33 (+7.27) · 6.80→18.93 (+12.13) · 7.27→21.33 (+14.07); mean **+11.16** | 2.81–3.79M | 4.13→23.13 (+19.00) · 4.00→22.13 (+18.13); mean **+18.57** | 15.79–17.06M |
+| `database_exploration` (40 Q) | `607daf5` (3 runs, T58) | 5.80→10.73 (+4.93) · 7.13→16.20 (+9.07, `R=0`) · 6.27→16.60 (+10.33, `R=4`); mean **+8.11** | 3.54–5.25M | (same ICL runs above) | 15.79–17.06M |
+| `cohort_studies` (20 Q) | `e16c162` (1 run) | 0.25 → **0.76** (**+0.51**) | 6.57M | −3.94 → −4.81 (−0.87) | 1.82M |
+| `exploitable_poker` (120 hands, 3 opponent types) | `607daf5` (1 run, `R=4`) | 98.6 → **314.0** (**+215.4**) · per-type 149.5 / 120.5 / 44.0 | **2.27M** | 13.9 → **786.0** (**+772.1**) · 780.5 / 4.0 / 1.5 | 23.00M |
+| `exploitable_poker` (`R=0` ablation) | `607daf5` (1 run, `R=0`) | 176.1 → 66.0 (−110.1) · 28.5 / 22.5 / 15.0 | 2.47M | — | — |
+| `blind_spectrum_monitoring` (90 scans, 3-stage drift) | `607daf5` (1 run) | 19.76 → 37.58 (+17.83) · stages [11.66, 13.58, 12.35] | 7.72M | 19.76 → **77.14** (**+57.38**) · stages [17.28, 30.00, 29.85] | **5.31M** |
+
 ## Where PrimeCortex is not ahead (1.0.0-rc.2)
 
 <!-- RC2-GAPS -->
+
+- **Browser steps (Bank v3):** **6.69** vs Hermes **6.15** on the
+  13 browser tasks (39/39 pass on both; gap halved from +1.11 in rc.1
+  to **+0.54**, wall time 18.7 s vs 36.1 s). Remaining gap concentrates
+  on `browser-iframe-note` (9.0 vs 4.7), `browser-slow-notice` (8.7 vs
+  5.7) and `browser-consent-notice` (6.7 vs 4.7), where the model
+  still emits suffixed nested keys (`textunique`, `kind trend`,
+  `ms_duration`) inside `browser.run`/`browser.cua` action objects.
+- **Shell steps (Bank v3):** 5.03 vs Hermes 4.64.
+- **Own learning track on `8aaf68e`:** 6-pass delta **−3.3 % (p = 0.558)**
+  was not significant (unlike `f60682a` −17.9 % p 0.039 and `5857828`
+  −12.0 % p 0.036): T59 sped up `fresh` on `archive-shop`, and
+  `ci-test-command` passes 5–6 hit 13–18-step `memory.recall`/
+  `memory.forget` loops in the persist arm.
+- **CL-Bench gaps:**
+  - `database_exploration` (+8.11 to +11.16 vs ICL +18.57, using ~1/5
+    the tokens) and `exploitable_poker` (+215.4 vs ICL +772.1, beating
+    ICL on opponent types B and C at ~1/10 the tokens) remain behind
+    ICL's raw-context exploitation.
+  - `blind_spectrum_monitoring`: +17.83 vs ICL +57.38 (and 7.72M vs
+    5.31M tokens). PrimeCortex lacks a cumulative cross-session state
+    map (90-scan entity tracking); `session.search` burned up to 290k
+    input tokens per turn for truncated snippets, and `episode.attempt`
+    cuts JSON answers at 600 chars.
+  - Docker-based CL-Bench tasks (`codebase_adaptation`,
+    `sales_prediction`) could not run (no Docker daemon on host).
+  - No same-model Hermes CL-Bench arm yet (Hermes CLI requires an
+    isolated container or profile not yet provisioned).
+- **Deferred structural review findings:** 3 architecture-only items
+  (`A17`, `A18`, `A21` in core), `C17` (web multi-user RBAC) and the
+  `WEB-10` provider-client redirect resolver remain deferred; all
+  critical/high/medium/low bugs are fixed.
+- **Windows:** built and smoke-tested in CI only; local `WINCHECK`
+  covers the pure-Rust crates (`primecortex-db`, `primecortex-types`).
 
 ## History
 
