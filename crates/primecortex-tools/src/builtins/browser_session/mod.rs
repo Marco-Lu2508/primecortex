@@ -71,6 +71,7 @@ mod digest;
 mod digest_cache;
 mod find;
 pub(crate) mod find_util;
+mod frame_parity;
 mod frames;
 mod human;
 mod input;
@@ -83,6 +84,7 @@ mod render;
 mod run;
 mod run_act;
 mod run_act2;
+mod run_action_keys;
 mod run_extract;
 mod run_fill;
 mod session;
@@ -142,6 +144,7 @@ pub(crate) use digest::{
     STRUCTURED_TEXT_FN_JS, build_page_digest, cap_digest, structured_text_eval,
 };
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
+pub(crate) use frame_parity::append_frame_blocks;
 pub(crate) use frames::{collect_child_frames, eval_oopif_target_for, find_iframe_viewport_offset};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
@@ -198,6 +201,8 @@ mod default_session_tests;
 mod digest_cache_tests;
 #[cfg(test)]
 mod efficiency38_tests;
+#[cfg(test)]
+mod efficiency_t59_tests;
 #[cfg(test)]
 mod find_tests;
 #[cfg(test)]

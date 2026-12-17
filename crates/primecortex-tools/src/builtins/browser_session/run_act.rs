@@ -89,6 +89,7 @@ pub(crate) fn spec_string(act: &serde_json::Value, key: &str) -> String {
 pub(crate) fn target_spec(act: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "text": spec_string(act, "text"),
+        "label": spec_string(act, "label"),
         "role": spec_string(act, "role"),
         "name": spec_string(act, "name"),
         "selector": spec_string(act, "selector"),

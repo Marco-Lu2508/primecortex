@@ -365,7 +365,18 @@ impl Tool for BrowserSnapshotTool {
         let text = eval_string(&mut sess, &structured_text_eval("document.body"))
             .await
             .unwrap_or_default();
-        let text_trimmed: String = strip_control_chars(&text).chars().take(max_text).collect();
+        // W6 T59 parity: same-origin frame text rides along with the
+        // snapshot text (and the `frames` field) exactly as in the
+        // bounded digest, fetched from the same digest extraction.
+        let digest_frames: Vec<serde_json::Value> = build_page_digest(&mut sess)
+            .await
+            .and_then(|d| d.get("frames").and_then(|v| v.as_array()).cloned())
+            .unwrap_or_default();
+        let framed_text = append_frame_blocks(&text, &digest_frames);
+        let text_trimmed: String = strip_control_chars(&framed_text)
+            .chars()
+            .take(max_text)
+            .collect();
         let captcha = detect_captcha_challenge(&url, &title, &text_trimmed);
         if captcha {
             sess.emit_cursor(
@@ -385,6 +396,9 @@ impl Tool for BrowserSnapshotTool {
             "captcha_detected": captcha,
             "untrusted_page_content": true,
         });
+        if !digest_frames.is_empty() {
+            payload["frames"] = serde_json::json!(digest_frames);
+        }
         if !warnings.is_empty() {
             payload["warnings"] = serde_json::json!(warnings);
         }

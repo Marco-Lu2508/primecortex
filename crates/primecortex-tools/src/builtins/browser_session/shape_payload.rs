@@ -2,6 +2,7 @@
 //! plus the open/run/wait payload appliers. See `shape` for
 //! the shape switch itself.
 use super::digest::{DIGEST_MAX_FRAME_TEXT_CHARS, DIGEST_MAX_FRAMES};
+use super::frame_parity::state_with_digest_frames;
 use super::shape::frame_path_of;
 use super::wait_change::{WAIT_NO_CHANGE_HINT, current_wait_digest};
 use super::*;
@@ -264,6 +265,12 @@ pub(crate) fn apply_open_shape(
 ) {
     match resolved.shape {
         ResultShape::Full => {
+            // Parity (W6 T59): `state` carries the same same-origin
+            // frame blocks as `digest.frames`.
+            let ax_state = match digest.as_ref().and_then(|d| d.get("frames")) {
+                Some(frames) => state_with_digest_frames(&ax_state, frames),
+                None => ax_state,
+            };
             payload["state"] = serde_json::json!(ax_state);
             let empty = digest.as_ref().is_none_or(digest_text_is_empty);
             if resolved.short_hint {
