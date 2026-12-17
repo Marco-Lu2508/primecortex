@@ -42,8 +42,8 @@ pub use agent::{
     SharedTurnObserver, TurnObserver, TurnOutcome, apply_feedback_reflection,
     apply_holdout_assignment, assign_holdout_arm, build_lesson_signature_map, capture_episode,
     estimate_learned_context_tokens, gate_fact_durability, lesson_mistake_signature,
-    parse_holdout_pct, record_session_verdict, retrieve_episodes, select_lessons_by_utility,
-    self_refine_continues, store_episode, token_overlap,
+    parse_holdout_pct, record_session_verdict, retrieve_episodes, retrieve_episodes_window,
+    select_lessons_by_utility, self_refine_continues, store_episode, token_overlap,
 };
 pub use agent_tools::{
     ClarifyTool, CoreToolDeps, MemoryAddTool, MemoryForgetTool, MemoryRecallTool,

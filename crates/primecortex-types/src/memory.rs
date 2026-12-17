@@ -90,6 +90,9 @@ pub struct MemoryEntry {
     /// (see [`MemoryEntry::effective_q_utility`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub q_utility: Option<f32>,
+    /// Per-scope sequence at write (T58; `None` = pre-T58/unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_seq: Option<i64>,
 }
 
 impl MemoryEntry {
@@ -114,6 +117,7 @@ impl MemoryEntry {
             source_text: None,
             state_key: None,
             q_utility: None,
+            verdict_seq: None,
         }
     }
 

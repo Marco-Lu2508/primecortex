@@ -1386,3 +1386,34 @@ over request + feedback, plus a small recency term, corrected
 (failed) episodes winning ties; the current session is always
 excluded. Retention is 500 per scope, evicting oldest passed
 first. Inspect with `primecortex memory episodes`.
+
+### Sequence recency and drift demotion (T58)
+
+Wall-clock recency fails when a long run finishes in minutes:
+over 150 sequential requests every episode is minutes old, so
+the 30-day decay could not tell recent regimes from stale
+ones. Recency is now measured in SEQUENCE steps: one counter
+per workspace scope (the `scope_seq` keyspace) advanced on
+every verdict lesson/fact write and every episode store. Rows
+written before that counter existed backfill lazily in
+timestamp order and read as the oldest. Episode ranking is
+BM25 plus `w*exp(-age/h)` with age in sequence steps, `w =
+0.5`, `h = 20` (configurable weights in spirit: an episode 20
+steps old still keeps about 37 percent weight, 60 steps about
+5 percent), so a two-to-one BM25 gap still wins over recency
+alone. On top of the top-k similar episodes, the R most
+recent episodes (default 4, `episodes_recent`, flag
+`--episodes-recent`, env `PRIMECORTEX_EPISODES_RECENT`) always
+ride the injection, recent ones taking priority under the
+token cap, rendered chronologically. Facts and lessons carry
+an age label (learned N requests ago) and every facts/lessons
+block states that recent evidence wins over older entries.
+
+Contradiction demotion (separate `item_contradictions`
+keyspace, utility counters untouched): when a session whose
+rendered set included an item is judged failed, the item
+gains a contradiction at the current sequence; a judged pass
+records a re-confirmation. Two or more contradictions inside
+the last 10 sequence steps with no later re-confirmation stop
+the item injecting (facts filtered at collection, lessons
+withheld at admission) until a passed session re-confirms it.

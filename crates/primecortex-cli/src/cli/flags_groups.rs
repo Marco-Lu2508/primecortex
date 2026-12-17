@@ -54,6 +54,8 @@ pub(crate) struct AgentFlags {
     pub(crate) episodes: Option<String>,
     /// Retrieved episodes per turn (`--episodes-k N`).
     pub(crate) episodes_k: Option<usize>,
+    /// Recent-episode window R (`--episodes-recent N`, T58).
+    pub(crate) episodes_recent: Option<usize>,
     /// Episode block token budget (`--episodes-tokens N`).
     pub(crate) episodes_tokens: Option<usize>,
     /// `run --feedback "<text>"` (T53): caller-supplied external

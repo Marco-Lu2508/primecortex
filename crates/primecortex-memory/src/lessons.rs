@@ -525,6 +525,11 @@ pub struct Lesson {
     pub structure: crate::lesson_structure::LessonStructure,
     #[serde(default = "default_true")]
     pub injectable: bool,
+    /// Per-scope sequence at write time (T58; `None` = pre-T58
+    /// or non-verdict row, oldest). Not content: excluded from
+    /// `lesson_content_hash` like provenance/counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_seq: Option<i64>,
     /// Unix seconds the lesson entered the store (preserved on replace).
     pub created_at: i64,
     /// Unix seconds of last injection (insert time until first use).
@@ -555,6 +560,7 @@ impl Lesson {
             unhelpful_injections: 0,
             structure: crate::lesson_structure::LessonStructure::default(),
             injectable: true,
+            verdict_seq: None,
             created_at,
             last_used_at: created_at,
         }
@@ -888,6 +894,7 @@ impl MemoryStore {
                         unhelpful_injections: existing.unhelpful_injections,
                         structure: lesson.structure.clone(),
                         injectable: lesson.injectable,
+                        verdict_seq: lesson.verdict_seq.or(existing.verdict_seq),
                         created_at: existing.created_at,
                         last_used_at: new_last_used,
                     }
@@ -929,6 +936,7 @@ impl MemoryStore {
                         unhelpful_injections: 0,
                         structure: lesson.structure.clone(),
                         injectable: lesson.injectable,
+                        verdict_seq: lesson.verdict_seq,
                         created_at: created_eff,
                         last_used_at: last_used,
                     }

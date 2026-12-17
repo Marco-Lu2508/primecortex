@@ -169,6 +169,19 @@ impl Agent {
                     stale.push(lesson);
                     continue;
                 }
+                // T58: contradiction-demoted lessons stop
+                // injecting until a later pass re-confirms them.
+                if !lesson.force
+                    && guard
+                        .item_contradiction_demoted(
+                            &lesson.id,
+                            guard.scope_sequence(cwd).unwrap_or(1),
+                        )
+                        .unwrap_or(false)
+                {
+                    shadow.push(lesson);
+                    continue;
+                }
                 if lesson.probation
                     && !lesson.force
                     && !lesson.provenance.agent_reported
@@ -289,6 +302,14 @@ impl Agent {
             }
             if !lesson.force && lesson_scope_is_stale(&lesson.scope_glob, cwd) {
                 stale.push(lesson);
+                continue;
+            }
+            if !lesson.force
+                && guard
+                    .item_contradiction_demoted(&lesson.id, guard.scope_sequence(cwd).unwrap_or(1))
+                    .unwrap_or(false)
+            {
+                shadow.push(lesson);
                 continue;
             }
             if lesson.probation

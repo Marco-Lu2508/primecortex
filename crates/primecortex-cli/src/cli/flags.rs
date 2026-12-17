@@ -141,6 +141,10 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                 i += 1;
                 flags.agent.episodes_k = args.get(i).and_then(|v| v.parse().ok());
             }
+            "--episodes-recent" => {
+                i += 1;
+                flags.agent.episodes_recent = args.get(i).and_then(|v| v.parse().ok());
+            }
             "--episodes-tokens" => {
                 i += 1;
                 flags.agent.episodes_tokens = args.get(i).and_then(|v| v.parse().ok());
@@ -398,6 +402,8 @@ pub(crate) fn parse_flags_inner(args: &[String]) -> anyhow::Result<Flags> {
                     flags.agent.episodes = Some(v.to_owned());
                 } else if let Some(v) = other.strip_prefix("--episodes-k=") {
                     flags.agent.episodes_k = v.parse().ok();
+                } else if let Some(v) = other.strip_prefix("--episodes-recent=") {
+                    flags.agent.episodes_recent = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--episodes-tokens=") {
                     flags.agent.episodes_tokens = v.parse().ok();
                 } else if let Some(v) = other.strip_prefix("--feedback-reflection=") {

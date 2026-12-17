@@ -4,6 +4,12 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Sequence recency + drift demotion (W6 T58).** Recency is
+  now per-scope sequence steps (BM25 + 0.5*exp(-age/20)), the
+  4 most recent episodes always inject, facts/lessons show
+  age labels with a recent-evidence-wins rule, and items
+  contradicted twice within 10 steps stop injecting until
+  re-confirmed (`episodes_recent` config). See section 15.
 - **Episodic exemplars (W6 T57).** Every verdict with feedback
   stores one compact episode (request, attempt, outcome,
   feedback verbatim) in a workspace-scoped keyspace; turn

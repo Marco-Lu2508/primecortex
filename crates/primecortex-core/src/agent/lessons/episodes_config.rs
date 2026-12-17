@@ -44,3 +44,21 @@ impl EpisodesMode {
         !matches!(self, Self::Off)
     }
 }
+
+/// Recent-window size R (T58): env `PRIMECORTEX_EPISODES_RECENT`
+/// (default 4, clamped 0..=20). Config resolution lives in
+/// `AgentConfig`, this is the harness/default helper.
+#[must_use]
+#[allow(dead_code)]
+pub fn episodes_recent() -> usize {
+    std::env::var("PRIMECORTEX_EPISODES_RECENT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.min(20))
+        .unwrap_or(4)
+}
+
+/// Recency weight w for `w*exp(-age/h)` (T58, default 0.5).
+pub const RECENCY_WEIGHT: f64 = 0.5;
+/// Recency half-life h in sequence steps (T58, default 20).
+pub const RECENCY_HALF_LIFE: f64 = 20.0;

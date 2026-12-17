@@ -18,6 +18,7 @@ pub mod distill;
 pub mod episodes;
 pub mod episodes_config;
 pub mod episodes_render;
+pub mod episodes_window;
 pub mod fact_durability;
 pub mod fact_merge;
 pub mod feedback_config;

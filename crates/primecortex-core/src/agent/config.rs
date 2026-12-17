@@ -205,6 +205,8 @@ pub struct AgentConfig {
     pub episodes_k: usize,
     /// Episode block token budget (default 1500, min 64).
     pub episodes_tokens: usize,
+    /// Recent-episode window R (default 4, clamped 0..=20).
+    pub episodes_recent: usize,
     /// Run post-turn learning (reflection/profile/ExpeL) in a spawned
     /// task instead of inline: the user never waits for the Reviewer.
     /// Default `false` (synchronous, deterministic — tests and fake
@@ -380,6 +382,7 @@ Extended tools, trust boundaries & steering:
             episodes: super::lessons::episodes_config::EpisodesMode::Auto,
             episodes_k: 3,
             episodes_tokens: 1500,
+            episodes_recent: 4,
             reflect_async: false,
             reflector_reasoning_effort: String::new(),
             explicit_outcome_signal: None,
@@ -472,6 +475,8 @@ pub struct ConfigHashInputs {
     pub episodes_k: usize,
     /// Episode block token budget.
     pub episodes_tokens: usize,
+    /// Recent-episode window R.
+    pub episodes_recent: usize,
 }
 
 /// Canonical config hash (Opus Runde 3): SHA-256 (hex, via the
@@ -515,6 +520,7 @@ pub fn compute_config_hash(inputs: &ConfigHashInputs) -> String {
         "episodes": inputs.episodes.as_str(),
         "episodes_k": inputs.episodes_k,
         "episodes_tokens": inputs.episodes_tokens,
+        "episodes_recent": inputs.episodes_recent,
     });
     // serde_json without `preserve_order` sorts object keys (BTreeMap),
     // so this serialization is canonical across processes.
@@ -591,6 +597,7 @@ impl AgentConfig {
             episodes: self.episodes,
             episodes_k: self.episodes_k,
             episodes_tokens: self.episodes_tokens,
+            episodes_recent: self.episodes_recent,
         })
     }
 }
