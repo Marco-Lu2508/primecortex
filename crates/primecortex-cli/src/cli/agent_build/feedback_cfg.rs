@@ -152,6 +152,13 @@ pub(crate) fn apply_episodes_resolution(
     if let Some(k) = super::review_cfg::review_pick(flags.agent.episodes_k, None, r_k, h_k) {
         cfg.episodes_k = k.clamp(1, 10);
     }
+    if let Some(r) = flags.agent.episodes_recent {
+        cfg.episodes_recent = r.min(20);
+    } else if let Ok(v) = std::env::var("PRIMECORTEX_EPISODES_RECENT")
+        && let Ok(n) = v.trim().parse::<usize>()
+    {
+        cfg.episodes_recent = n.min(20);
+    }
     if let Some(t) = super::review_cfg::review_pick(flags.agent.episodes_tokens, None, r_tok, h_tok)
     {
         cfg.episodes_tokens = t.max(64);

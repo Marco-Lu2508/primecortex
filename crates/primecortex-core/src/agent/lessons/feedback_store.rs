@@ -186,7 +186,41 @@ pub async fn apply_feedback_reflection(
     else {
         return Ok(empty);
     };
-    store_feedback_items(memory, session_id, cwd, &items, tokens, judged)
+    let report = store_feedback_items(memory, session_id, cwd, &items, tokens, judged)?;
+    // T58: judged outcomes drive contradiction demotion for
+    // items rendered in this session (never utility counters).
+    record_judged_contradictions(memory, sessions, session_id, cwd, judged);
+    Ok(report)
+}
+
+/// Record contradictions (judged failed) / re-confirmations
+/// (judged passed) for lesson+envfact items rendered in the
+/// session, at the scope's current sequence.
+fn record_judged_contradictions(
+    memory: &MemoryStore,
+    sessions: &SessionStore,
+    session_id: &str,
+    cwd: &str,
+    judged: JudgedOutcome,
+) {
+    let contradicted = match judged {
+        JudgedOutcome::Failed => true,
+        JudgedOutcome::Passed => false,
+        JudgedOutcome::Unclear => return,
+    };
+    let scope = primecortex_memory::workspace_scope(std::path::Path::new(cwd)).unwrap_or_default();
+    let seq = memory.scope_sequence_for_scope(&scope).unwrap_or(1);
+    if let Ok(rows) = sessions.turn_injections(session_id) {
+        for row in rows.iter().filter(|r| {
+            r.included && (r.kind == "lesson" || r.kind == "envfact" || r.kind == "recall")
+        }) {
+            if contradicted {
+                let _ = memory.record_contradiction(&row.item_id, seq);
+            } else {
+                let _ = memory.record_reconfirmation(&row.item_id, seq);
+            }
+        }
+    }
 }
 
 /// Store one lesson item through the T44 gates: secret/junk
@@ -210,7 +244,11 @@ fn store_feedback_lesson(
         ),
     );
     if let Some(scope) = primecortex_memory::workspace_scope(std::path::Path::new(cwd)) {
-        lesson.scope_glob = scope;
+        lesson.scope_glob = scope.clone();
+        // T58: stamp the lesson with the scope sequence.
+        if let Ok(seq) = memory.alloc_scope_seq(&scope) {
+            lesson.verdict_seq = Some(seq);
+        }
     }
     // External failure verdict = contrast evidence (T44 kinds).
     let mut structure = if structure.is_empty() {

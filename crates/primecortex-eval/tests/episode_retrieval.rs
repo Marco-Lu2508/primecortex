@@ -22,6 +22,7 @@ fn ep(session: &str, request: &str, feedback: &str, outcome: EpisodeOutcome, at:
         judged: None,
         feedback: feedback.to_owned(),
         recorded_at: at,
+        seq: None,
         workspace_scope: String::new(),
     }
 }

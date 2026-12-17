@@ -43,10 +43,10 @@ pub(in crate::agent) const LESSON_SHADOW_LOG_CAP: usize = 3;
 /// Header of the scoped-lesson block appended at the TAIL of the
 /// dynamic user suffix (pc16: lessons never enter the stable system
 /// prompt/prefix — cache discipline, Opus Runde 3).
-pub(in crate::agent) const LESSON_SCOPE_HEADER: &str = "\n\n## Lessons (scoped)\n";
+pub(in crate::agent) const LESSON_SCOPE_HEADER: &str = "\n\n## Lessons (scoped)\nWhen recent episodes contradict an older lesson, the recent evidence wins; older lessons are hints, not rules.\n";
 /// Header of the on-failure lesson block (tail of the dynamic suffix,
 /// see [`LESSON_SCOPE_HEADER`]).
-pub(in crate::agent) const LESSON_ERROR_HEADER: &str = "\n\n## Lessons for this error\n";
+pub(in crate::agent) const LESSON_ERROR_HEADER: &str = "\n\n## Lessons for this error\nWhen recent episodes contradict an older lesson, the recent evidence wins.\n";
 
 /// Per-turn injection-plan row as logged by `log_turn_injections`:
 /// (kind, item_id, chars, provenance, included). Lessons append rows
@@ -81,6 +81,8 @@ pub(in crate::agent) struct RenderedLesson {
 /// fired an on-failure injection (≤1× per (signature, turn)).
 #[derive(Debug, Default)]
 pub(in crate::agent) struct LessonTurnState {
+    /// Scope seq snapshot at turn start (T58 age labels).
+    pub(in crate::agent) current_seq: Option<i64>,
     pub(in crate::agent) served_scope_globs: std::collections::HashSet<String>,
     pub(in crate::agent) rendered: Vec<RenderedLesson>,
     pub(in crate::agent) served_error_signatures: std::collections::HashSet<String>,
@@ -652,7 +654,15 @@ pub(in crate::agent) fn append_lesson_injections(
         if text.is_empty() {
             continue;
         }
-        let line = format!("- {text}\n");
+        let line = match (eligible.lesson.verdict_seq, state.current_seq) {
+            (Some(seq), Some(cur)) => {
+                format!(
+                    "- {text} (learned {} requests ago)\n",
+                    cur.saturating_sub(seq)
+                )
+            }
+            _ => format!("- {text}\n"),
+        };
         block_used += line.chars().count();
         planned.push((eligible, line));
     }

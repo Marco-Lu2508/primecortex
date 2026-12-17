@@ -180,6 +180,10 @@ pub(crate) fn define_tables(db: &Db) -> Result<()> {
         .map_err(db_err)?;
     db.define(TableDef::new(crate::episodes::T_EPISODES))
         .map_err(db_err)?;
+    db.define(TableDef::new(crate::scope_seq::T_SCOPE_SEQ))
+        .map_err(db_err)?;
+    db.define(TableDef::new(crate::scope_seq::T_CONTRADICTIONS))
+        .map_err(db_err)?;
     Ok(())
 }
 

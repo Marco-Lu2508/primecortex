@@ -33,6 +33,8 @@ pub mod lessons_quality;
 pub mod lessons_scope;
 pub mod playbook;
 pub mod rank;
+pub mod scope_seq;
+pub mod scope_seq_ops;
 pub mod store;
 pub mod subject;
 
@@ -81,6 +83,7 @@ pub use rank::{
     rescore_with_entity_utility, rescore_with_graph, rrf_fuse, score_hit, score_hit_with_vector,
     sigmoid_bm25_params, tag_overlap, text_polarity, texts_contradict, utility_update,
 };
+pub use scope_seq::{ContradictionRecord, ScopeSeq};
 pub use store::retention::{
     DECAY_FLOOR, DECAY_HALF_LIFE_SECS, DECAY_MIN_AGE_SECS, MAX_ENTRIES, MAX_LESSONS,
     MAX_POOL_ENTRIES,

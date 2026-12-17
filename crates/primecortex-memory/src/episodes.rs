@@ -65,4 +65,8 @@ pub struct Episode {
     pub feedback: String,
     /// Unix seconds recorded.
     pub recorded_at: i64,
+    /// Per-scope sequence number (T58; `None` = pre-T58 row,
+    /// backfilled lazily as oldest on read paths).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
 }

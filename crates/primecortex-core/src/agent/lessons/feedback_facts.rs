@@ -47,6 +47,18 @@ pub fn facts_for_workspace_at(
         let relevance = hit.score.total.max(0.01) as f64;
         scored.push((relevance * f64::from(e.confidence) * recency, e));
     }
+    // T58: contradiction-demoted facts stop injecting until
+    // a later passed session re-confirms them.
+    let cur_seq = store
+        .scope_sequence_for_scope(
+            &primecortex_memory::workspace_scope(std::path::Path::new(cwd)).unwrap_or_default(),
+        )
+        .unwrap_or(1);
+    scored.retain(|(_, e)| {
+        !store
+            .item_contradiction_demoted(&e.id.to_string(), cur_seq)
+            .unwrap_or(false)
+    });
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut out: Vec<MemoryEntry> = scored.into_iter().map(|(_, e)| e).collect();
     // Corrections carry high importance; keep recall order but
@@ -59,14 +71,33 @@ pub fn facts_for_workspace_at(
 }
 
 /// Render the labelled injection block (empty when no facts).
+/// T58: age labels when sequence numbers are known; the drift
+/// rule tells the model recent evidence wins over older facts.
 #[must_use]
 pub fn render_env_facts(facts: &[MemoryEntry]) -> String {
+    render_env_facts_at(facts, None)
+}
+
+/// [`render_env_facts`] with the scope's current sequence.
+#[must_use]
+pub fn render_env_facts_at(facts: &[MemoryEntry], current_seq: Option<i64>) -> String {
     if facts.is_empty() {
         return String::new();
     }
-    let mut out = String::from("\n\nKnown facts about this environment (from earlier sessions):\n");
+    let mut out = String::from(
+        "\n\nKnown facts about this environment (from earlier sessions):\n         When recent episodes contradict an older fact, the recent evidence wins; older facts are hints, not rules.\n",
+    );
     for fact in facts {
-        out.push_str(&format!("- {}\n", fact.text));
+        match (fact.verdict_seq, current_seq) {
+            (Some(seq), Some(cur)) => {
+                out.push_str(&format!(
+                    "- {} (learned {} requests ago)\n",
+                    fact.text,
+                    cur.saturating_sub(seq)
+                ));
+            }
+            _ => out.push_str(&format!("- {}\n", fact.text)),
+        }
     }
     out
 }
@@ -154,6 +185,12 @@ pub(crate) fn store_feedback_fact(
         return super::fact_merge::reinforce_fact(memory, &existing, session_id);
     }
     let mut entry = MemoryEntry::new(MemoryKind::Fact, text);
+    // T58: stamp with the scope sequence at write time.
+    if let Some(scope) = &scope
+        && let Ok(seq) = memory.alloc_scope_seq(scope)
+    {
+        entry.verdict_seq = Some(seq);
+    }
     entry.importance = Some(if item.kind == FeedbackItemKind::Correction {
         9
     } else {

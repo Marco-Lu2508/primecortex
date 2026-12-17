@@ -275,6 +275,7 @@ use learning::*;
 pub(crate) use lessons::discovered_guard::guard_discovered_text;
 pub use lessons::episodes::{capture_episode, retrieve_episodes, store_episode};
 pub use lessons::episodes_config::EpisodesMode;
+pub use lessons::episodes_window::retrieve_episodes_window;
 pub use lessons::fact_durability::{DurabilityVerdict, gate_fact_durability};
 pub use lessons::feedback_config::FeedbackReflectionMode;
 pub use lessons::feedback_store::apply_feedback_reflection;

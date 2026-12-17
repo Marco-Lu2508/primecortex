@@ -34,6 +34,7 @@ fn config_hash_stable_and_sensitive_to_mode_store_and_knobs() {
             episodes: EpisodesMode::Auto,
             episodes_k: 3,
             episodes_tokens: 1500,
+            episodes_recent: 4,
         }
     }
     let base = compute_config_hash(&inputs());

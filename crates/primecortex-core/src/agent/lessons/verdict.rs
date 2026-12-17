@@ -97,9 +97,16 @@ pub fn record_session_verdict(
     // Rendered lessons: distinct included lesson injection rows,
     // in first-seen order (rows repeat per provider call).
     let mut rendered_ids: Vec<String> = Vec::new();
+    let mut rendered_fact_ids: Vec<String> = Vec::new();
     for row in sessions.turn_injections(session_id)? {
         if row.kind == "lesson" && row.included && !rendered_ids.contains(&row.item_id) {
             rendered_ids.push(row.item_id.clone());
+        }
+        if (row.kind == "envfact" || row.kind == "recall")
+            && row.included
+            && !rendered_fact_ids.contains(&row.item_id)
+        {
+            rendered_fact_ids.push(row.item_id.clone());
         }
     }
     // Transcript calls (saved sessions only; bench sessions keep
@@ -143,6 +150,38 @@ pub fn record_session_verdict(
             Err(_) => (String::new(), Vec::new()),
         };
         let _ = super::episodes::capture_episode(memory, &epi_cwd, session_id, &verdict, &epi_msgs);
+    }
+    // T58 contradiction demotion (caller-known outcomes):
+    // rendered lessons/facts gain a contradiction on failure
+    // or a re-confirmation on pass. Separate keyspace — the
+    // utility counters below are untouched by this record.
+    {
+        let epi_cwd = sessions
+            .load_by_str(session_id)
+            .map(|(s, _)| s.cwd)
+            .unwrap_or_default();
+        let scope =
+            primecortex_memory::workspace_scope(std::path::Path::new(&epi_cwd)).unwrap_or_default();
+        let seq = memory.scope_sequence_for_scope(&scope).unwrap_or(1);
+        let record_all = |memory: &MemoryStore, ids: &[String], contradicted: bool| {
+            for id in ids {
+                if contradicted {
+                    let _ = memory.record_contradiction(id, seq);
+                } else {
+                    let _ = memory.record_reconfirmation(id, seq);
+                }
+            }
+        };
+        let all_ids: Vec<String> = rendered_ids
+            .iter()
+            .chain(rendered_fact_ids.iter())
+            .cloned()
+            .collect();
+        match verdict.outcome {
+            Some(false) => record_all(memory, &all_ids, true),
+            Some(true) => record_all(memory, &all_ids, false),
+            None => {}
+        }
     }
     let mut classified: Vec<(String, LessonOutcomeClass)> = Vec::new();
     let mut followed_flags: Vec<(String, bool)> = Vec::new();

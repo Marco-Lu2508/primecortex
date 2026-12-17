@@ -284,3 +284,7 @@ One-off results are refused by the durability gate
 `auto`), `episodes_k` (default 3) and `episodes_tokens`
 (default 1500) are resolved flag > env > routing-config >
 harness.json like the other keys; see §15 (T57).
+`episodes_recent` (env `PRIMECORTEX_EPISODES_RECENT`, flag
+`--episodes-recent`, default 4) sets the recent-episode window
+that always injects after a regime change; see the T58
+paragraph in `docs/LEARNING-SYSTEM.md` section 15.

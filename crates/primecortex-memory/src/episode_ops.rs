@@ -21,6 +21,23 @@ impl MemoryStore {
             "{}\u{1}session:{}",
             episode.workspace_scope, episode.session_id
         );
+        // T58: assign a sequence number only on first write
+        // (idempotent re-stores never advance the counter).
+        let key0 = episode_key(&episode.workspace_scope, &episode.session_id);
+        let exists = self
+            .db_handle()
+            .get(T_EPISODES, &key0)
+            .map_err(db_err)?
+            .is_some();
+        let mut episode_owned;
+        let episode: &Episode = if episode.seq.is_none() && !exists {
+            let seq = self.alloc_scope_seq(&episode.workspace_scope)?;
+            episode_owned = episode.clone();
+            episode_owned.seq = Some(seq);
+            &episode_owned
+        } else {
+            episode
+        };
         write_tx(self.db_handle(), |tx| {
             let key = episode_key(&episode.workspace_scope, &episode.session_id);
             if tx.get(T_EPISODES, &key).map_err(db_err)?.is_some() {

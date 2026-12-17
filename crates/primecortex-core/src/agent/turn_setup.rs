@@ -449,6 +449,7 @@ impl Agent {
                 &ctx.session_id,
                 self.cfg.episodes,
                 self.cfg.episodes_k,
+                self.cfg.episodes_recent,
                 self.cfg.episodes_tokens,
             );
         }
@@ -730,6 +731,12 @@ impl Agent {
         // budget so lessons and reflections share the 1,200 chars.
         let mut lesson_state = LessonTurnState {
             rendered_chars: reflections_charged,
+            current_seq: self
+                .cfg
+                .profile_store
+                .as_ref()
+                .and_then(|s| s.lock().ok())
+                .and_then(|g| g.scope_sequence(&ctx.cwd).ok()),
             ..Default::default()
         };
         let lesson_call_log: Vec<String> = Vec::new();
