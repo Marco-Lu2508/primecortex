@@ -4,6 +4,17 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.0.0-rc.2 — 2026-12-17
+
+Second release candidate: lessons now transfer and are attributed
+by measured utility, external feedback and verdict episodes feed the
+learning store, facts are sequence-recency ranked with drift demotion,
+side calls survive reasoning-model output caps, `run --session` /
+`--continue` resume sessions non-interactively, an independent review
+gates clean finishes, and browser steps are more efficient (cua
+digest, frame parity, per-action key errors); string slicing is
+audited and lint-denied.
+
 - **Browser step efficiency (W6 T59).** `browser.cua` results now
   carry the bounded page `digest` after a successful batch (not on
   handoff or hard-error), so no follow-up snapshot step is needed;

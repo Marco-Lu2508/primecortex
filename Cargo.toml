@@ -20,7 +20,7 @@ members = [
 exclude = ["bench/cortexdb-bench"]
 
 [workspace.package]
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -33,18 +33,18 @@ categories = ["development-tools", "science"]
 
 [workspace.dependencies]
 # PrimeCortex crates
-primecortex-types = { path = "crates/primecortex-types", version = "1.0.0-rc.1" }
-primecortex-provider = { path = "crates/primecortex-provider", version = "1.0.0-rc.1" }
-primecortex-tools = { path = "crates/primecortex-tools", version = "1.0.0-rc.1" }
-primecortex-memory = { path = "crates/primecortex-memory", version = "1.0.0-rc.1" }
-primecortex-skills = { path = "crates/primecortex-skills", version = "1.0.0-rc.1" }
-primecortex-core = { path = "crates/primecortex-core", version = "1.0.0-rc.1" }
-primecortex-orchestrate = { path = "crates/primecortex-orchestrate", version = "1.0.0-rc.1" }
-primecortex-acp = { path = "crates/primecortex-acp", version = "1.0.0-rc.1" }
-primecortex-a2a = { path = "crates/primecortex-a2a", version = "1.0.0-rc.1" }
-primecortex-vault = { path = "crates/primecortex-vault", version = "1.0.0-rc.1" }
-primecortex-eval = { path = "crates/primecortex-eval", version = "1.0.0-rc.1" }
-primecortex-db = { path = "crates/primecortex-db", version = "1.0.0-rc.1" }
+primecortex-types = { path = "crates/primecortex-types", version = "1.0.0-rc.2" }
+primecortex-provider = { path = "crates/primecortex-provider", version = "1.0.0-rc.2" }
+primecortex-tools = { path = "crates/primecortex-tools", version = "1.0.0-rc.2" }
+primecortex-memory = { path = "crates/primecortex-memory", version = "1.0.0-rc.2" }
+primecortex-skills = { path = "crates/primecortex-skills", version = "1.0.0-rc.2" }
+primecortex-core = { path = "crates/primecortex-core", version = "1.0.0-rc.2" }
+primecortex-orchestrate = { path = "crates/primecortex-orchestrate", version = "1.0.0-rc.2" }
+primecortex-acp = { path = "crates/primecortex-acp", version = "1.0.0-rc.2" }
+primecortex-a2a = { path = "crates/primecortex-a2a", version = "1.0.0-rc.2" }
+primecortex-vault = { path = "crates/primecortex-vault", version = "1.0.0-rc.2" }
+primecortex-eval = { path = "crates/primecortex-eval", version = "1.0.0-rc.2" }
+primecortex-db = { path = "crates/primecortex-db", version = "1.0.0-rc.2" }
 
 # Shared
 serde = { version = "1", features = ["derive"] }
