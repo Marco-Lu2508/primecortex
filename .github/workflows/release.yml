@@ -13,6 +13,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep target/ small: debug info is not needed for release gate and dominates disk.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   # Release gate: binaries are built only after the fmt/clippy/test
@@ -21,6 +24,9 @@ jobs:
   test:
     name: fmt / clippy / test (release gate)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
@@ -195,6 +201,7 @@ jobs:
         run: sha256sum -- *.tar.gz THIRD_PARTY_LICENSES.html > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
+          prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
           generate_release_notes: true
           body: |
             ## Docker Package (GHCR — `linux/amd64` + `linux/arm64`)
