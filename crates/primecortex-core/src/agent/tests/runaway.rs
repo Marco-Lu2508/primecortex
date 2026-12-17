@@ -299,6 +299,79 @@ async fn legitimate_repetitive_content_passes_the_guard() {
 }
 
 #[tokio::test]
+async fn legitimate_json_array_passes_the_guard() {
+    // 60 structured JSON records sharing the same schema keys and a common city/prefix
+    // must not false-trip the word-ngram detector when their record payloads differ.
+    let mut entries = Vec::new();
+    for i in 0..60 {
+        let item = [
+            "Oak Desk Chair",
+            "Oak Dining Table",
+            "Oak Accent Chair",
+            "Oak Lounge Chair",
+            "Oak Coffee Table",
+            "Oak Console Table",
+            "Oak Writing Desk",
+            "Oak Bookcase",
+            "Oak Dresser",
+            "Oak Bed Frame",
+            "Oak Sideboard",
+            "Oak Nightstand",
+        ][i % 12];
+        let year = 2036 + (i / 12);
+        let units = 880 + (i % 4) * 10;
+        entries.push(format!(
+            "{{\"city\": \"Chicago\", \"item\": \"{item}\", \"year\": {year}, \"units\": {units}}}"
+        ));
+    }
+    let body = format!("{{\"records\": [{}]}}", entries.join(", "));
+    let (agent, provider) = rig(
+        vec![text_round(&body, "stop", 1500)],
+        AgentConfig::default(),
+    );
+    let mut history = Vec::new();
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "no abort, no retry on valid JSON array"
+    );
+    assert!(out.finished_cleanly, "{out:?}");
+    assert_eq!(out.runaway.degenerate_aborts, 0, "{out:?}");
+    assert_eq!(out.text, body);
+}
+
+#[tokio::test]
+async fn short_phrase_cycle_still_aborts_and_retries() {
+    let mut events = Vec::new();
+    for _ in 0..30 {
+        events.push(ProviderEvent::TextDelta(
+            "Please try again later. ".to_owned(),
+        ));
+    }
+    events.push(done("stop", 10, 900));
+    let (agent, provider) = rig(
+        vec![events, text_round("recovered", "stop", 5)],
+        AgentConfig::default(),
+    );
+    let mut history = Vec::new();
+    let out = agent
+        .run_turn(&mut history, "go", &ctx())
+        .await
+        .expect("turn");
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        2,
+        "short cycle retried"
+    );
+    assert_eq!(out.runaway.degenerate_aborts, 1, "{out:?}");
+    assert_eq!(out.text, "recovered", "{out:?}");
+}
+
+#[tokio::test]
 async fn default_cap_reaches_request_and_explicit_none_is_provider_default() {
     let (agent, provider) = rig(vec![text_round("ok", "stop", 1)], AgentConfig::default());
     let mut history = Vec::new();
