@@ -23,7 +23,9 @@ jobs:
   # job so a tag pushed on a red commit produces no release artifacts.
   test:
     name: fmt / clippy / test (release gate)
-    runs-on: ubuntu-24.04
+    # Mirror CI's `check` runner (`ubuntu-latest`); `binaries` keeps
+    # `ubuntu-24.04` for glibc compatibility on distributed tarballs.
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       RUSTFLAGS: -D warnings
@@ -39,7 +41,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   binaries:
     name: Binaries (${{ matrix.target }})
