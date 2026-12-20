@@ -501,7 +501,7 @@ async fn run_one(
     // PROV-2: live cost prices EVERY reported side, cache tokens
     // at the higher rate; any record missing a side (or invalid
     // prices) leaves cost unknown (None) instead of silently
-    // pricing the missing side at 0 (Marco billing rule).
+    // pricing the missing side at 0 (conservative billing rule).
     if opts.arm == "live" {
         // D7: price the model that SERVED the steps, not the
         // requested label. One distinct served model → its table

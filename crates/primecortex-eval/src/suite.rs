@@ -1722,7 +1722,7 @@ pub struct TokenPricesUsd {
 ///   success does not exist yet) or `total_tokens` is `None`.
 /// - `cost_per_success_usd` = (arm token sums × `prices`) /
 ///   `verified_successes`, computed ONLY under full coverage
-///   (PROV-5, Marco billing rule): every record must report both
+///   (PROV-5, conservative billing rule): every record must report both
 ///   prompt and completion sides, every record must agree on
 ///   cache-side reporting (all report cache-read/creation or none
 ///   do), and every price must be finite and ≥ 0. Partial

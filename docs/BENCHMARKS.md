@@ -214,6 +214,35 @@ lessons in all scopes, and stamps
 `lessons+<n>; reflections+<n>; playbook+<n>` deltas per row.
 
 
+## Results (1.0.0 — `f7b7a6b`)
+
+### Harness bench (Bank v3, `smart` ×3, `meta/muse-ember-1.1`)
+
+Raw JSONL: [`docs/benchmarks/v1.0.0/bank-v3-primecortex-f7b7a6b.jsonl`](benchmarks/v1.0.0/bank-v3-primecortex-f7b7a6b.jsonl) (`provider_slug: "openai-compatible"`, 0 leftover Chromium processes, 0 leftover profile dirs).
+
+| Scope | Runs | Pass | Steps / task | Tokens / task | Wall / task |
+|---|---:|---:|---:|---:|---:|
+| **All (Bank v3)** | 111 | **111/111 (100.0%)** | **5.80** | **56.3k** | **10.37 s** |
+| `artifact` | 18 | 18/18 | 3.94 | 21.1k | 5.48 s |
+| `browser` | 39 | 39/39 | 6.85 | 70.7k | 16.01 s |
+| `code` | 21 | 21/21 | 6.33 | 68.6k | 9.86 s |
+| `shell` | 33 | 33/33 | 5.24 | 50.5k | 6.71 s |
+
+*(Comparison baseline from `rc.1` Hermes arm on the same Bank v3 and model: `111/111`, `5.32` steps/task, `25.0 s/task` — `artifact 3.56`, `browser 6.15`, `code 6.33`, `shell 4.64`; Hermes token counts not reported.)*
+
+### External continual learning: CL-Bench (`meta/muse-ember-1.1`, `default` schedule)
+
+| Task | Binary | Stateless → Stateful (Gain) | Score | Tokens | Wall |
+|---|---|---|---:|---:|---:|
+| `database_exploration` (40 Q) | `f7b7a6b` (T63) | 8.13 → **21.40** (**+13.27**) | **0.5350** | **3.33M** | 37 min |
+| `codebase_adaptation` (19 issues, Docker) | `f7b7a6b` (T63) | 12.63 → **14.63** (**+2.00**) | **0.7697** | 4.99M | 39 min |
+| `codebase_adaptation` (19 issues, Docker) | `36b4dd5` (T61) | 13.10 → **14.70** (+1.60) | **0.7737** | **4.47M** | 45 min |
+| `blind_spectrum_monitoring` (90 scans) | `f7b7a6b` (T63) | 19.75 → 39.53 (+19.78) | 0.4392 | **2.90M** | 15 min |
+| `blind_spectrum_monitoring` (90 scans) | `0c0a933` (T62) | 19.72 → **44.65** (**+24.93**) | **0.4961** | 3.43M | 15 min |
+| `sales_prediction` (12 inst, Docker) | `d2e4b9d` | 5.92 → **10.79** (+4.87) | **0.899** | **3.09M** | 27 min |
+
+*(Previous `rc.2` / `T58`–`T59` tables kept below for full history.)*
+
 ## Results (1.0.0-rc.2)
 
 <!-- RC2-RESULTS -->

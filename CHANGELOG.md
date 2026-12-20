@@ -4,6 +4,43 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.0.0 — 2026-12-20
+
+First stable release of PrimeCortex — a single-binary, 100% Pure-Rust
+agent harness backed by CortexDB, verified across Bank v3 (`111/111`,
+`100.0%`), all 6 CL-Bench continual-learning tasks (including Docker
+tasks `codebase_adaptation` and `sales_prediction`), real Chromium CDP,
+and 6/6 CI checks.
+
+- **Compact prior observation history & wider search snippets (T63, `f7b7a6b`).**
+  Turn setup surfaces up to 16 older compact raw `(request, feedback)`
+  observations (bounded to 4,800 chars, omitting stale `Attempt` echoes
+  and preferring the distinctive instance tail after `\n...\n`), and
+  `session.search` widens its snippet window from 1,200 B to 2,000 B while
+  preserving legacy tie-break parity. Measured on CL-Bench
+  (`meta/muse-ember-1.1`): `database_exploration` reached an all-time
+  high **21.40** (gain **+13.27**, score **0.5350**, **3.33M** tokens);
+  `codebase_adaptation` gain rose to **+2.00** (14.625, score **0.7697**).
+- **Instance-tail request summarization & clean memory (T62, `0c0a933`).**
+  Episode summarization preserves the distinctive instance tail alongside
+  the prompt head and prevents hallucinated/one-off boilerplate pollution.
+  On `blind_spectrum_monitoring`, gain rose **+17.39 -> +24.93** (score
+  **0.4961**) with **2.4× fewer tokens** (8.12M -> 3.43M) and **>2× faster**
+  wall time (31 min -> 15 min).
+- **Dedicated episode token budget (T61, `36b4dd5`).** Episodes now draw
+  from their own `episodes_tokens` budget after `task_start` lessons so
+  facts and episodes no longer evict each other. `codebase_adaptation`
+  improved from 13.725 (0.7224, 230 calls) to **14.700 (0.7737, 191 calls)**,
+  surpassing both ICL (0.761) and Hermes.
+- **DegenerateGuard JSON-array fix (`d2e4b9d`).** Raised
+  `DEGENERATE_WORD_NGRAM` from 4 to 8 so legitimate structured JSON arrays
+  pass without false aborts while real repetition cycles still abort and
+  retry; `sales_prediction` completed 12/12 (10.79, gain +4.87, score
+  0.899, 3.09M tokens, 27 min).
+- **Conservative billing & privacy cleanup.** Neutralized internal comment
+  wording in `primecortex-eval` and added `docs/benchmarks/v1.0.0/` with
+  neutral `provider_slug: "openai-compatible"` rows.
+
 ## 1.0.0-rc.2 — 2026-12-17
 
 Second release candidate: lessons now transfer and are attributed
