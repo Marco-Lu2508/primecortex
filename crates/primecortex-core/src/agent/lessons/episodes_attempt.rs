@@ -17,6 +17,49 @@ pub const EPISODE_ATTEMPT_MAX_CHARS: usize = 2_000;
 /// Feedback char cap stored per episode.
 pub const EPISODE_FEEDBACK_MAX_CHARS: usize = 1_200;
 
+/// Summarise a user prompt into a bounded `request`: strips a leading
+/// `===...===` banner block and any trailing fenced JSON-schema block
+/// when oversized, then keeps `head + tail` inside
+/// [`EPISODE_REQUEST_MAX_CHARS`] so distinctive instance data survives.
+#[must_use]
+pub fn summarize_request(text: &str) -> String {
+    let mut body = text.trim();
+    if body.starts_with("===")
+        && let Some((_first, rest)) = body.split_once('\n')
+        && let Some((before_close, after_close)) = rest.split_once("\n=====")
+        && before_close.len() < 1_200
+        && let Some((_banner, candidate)) = after_close.split_once('\n')
+    {
+        let c = candidate.trim();
+        if !c.is_empty() {
+            body = c;
+        }
+    }
+    if body.chars().count() > EPISODE_REQUEST_MAX_CHARS
+        && let Some((prefix, _)) = body.rsplit_once("```json")
+        && prefix.len() > body.len() / 3
+    {
+        let prefix = prefix.trim_end();
+        let trimmed = prefix
+            .rsplit_once('\n')
+            .filter(|(_, last)| {
+                let l = last.to_ascii_lowercase();
+                l.contains("json") && l.contains("schema")
+            })
+            .map_or(prefix, |(head, _)| head.trim_end());
+        if trimmed.chars().count() >= 80 {
+            body = trimmed;
+        }
+    }
+    let total = body.chars().count();
+    if total <= EPISODE_REQUEST_MAX_CHARS {
+        return body.to_owned();
+    }
+    let head: String = body.chars().take(220).collect();
+    let tail: String = body.chars().skip(total.saturating_sub(360)).collect();
+    format!("{head}\n...\n{tail}")
+}
+
 /// Char-safe prefix cap.
 #[must_use]
 pub(crate) fn cap_chars(text: &str, max: usize) -> String {

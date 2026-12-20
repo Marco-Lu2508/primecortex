@@ -219,3 +219,61 @@ fn multi_turn_episode_attempt_preserves_paths_and_tests_before_final_submit() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn episode_request_skips_brief_wrapper_and_trailing_json_schema() {
+    let dir = std::env::temp_dir().join(format!("pc-t62-req-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let cwd = dir.to_string_lossy().into_owned();
+    let memory = MemoryStore::open(dir.join("memory.db")).expect("memory");
+    let sessions = SessionStore::open(dir.join("sessions.db")).expect("sessions");
+    let prompt = format!(
+        "=== Brief ===\n{}\n=======================\n\n\
+         You are an analyst processing structured readings.\n{}\n\
+         --- Entry 10/90 ---\nDetected signal: freq: 8.8 MHz | power: -43.0 dBm | width: 17.4 MHz\n\
+         Band: 0.0-168.0 MHz\n\n\
+         You MUST respond with valid JSON matching this schema:\n```json\n{}\n```\nRespond ONLY with JSON.",
+        "Objective: repeat boilerplate instructions. ".repeat(10),
+        "Detailed domain guidance that stays constant across turns. ".repeat(10),
+        "{ \"properties\": { \"items\": {} } }".repeat(25),
+    );
+    let messages = vec![
+        Message::user(prompt),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentPart::Text {
+                text: "{\"items\": []}".to_owned(),
+            }],
+        },
+    ];
+    let sess = primecortex_types::Session::new_draft("scripted", "m", &cwd);
+    let sid = sess.id.to_string();
+    sessions.save(&sess, &messages).expect("save");
+    record_session_verdict(
+        &memory,
+        &sessions,
+        &sid,
+        SessionVerdict {
+            outcome: None,
+            steps: Some(1),
+            feedback: Some("Entry 10 recorded.".to_owned()),
+            needs_reflection: false,
+        },
+        &[],
+        None,
+    )
+    .expect("verdict");
+    let eps = memory.all_episodes(&cwd).expect("episodes");
+    let req = &eps[0].request;
+    assert!(
+        req.chars().count() <= 600,
+        "capped: {}",
+        req.chars().count()
+    );
+    assert!(
+        req.contains("8.8 MHz") && req.contains("Entry 10/90"),
+        "distinctive instance data must survive instead of brief/schema boilerplate: {req}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

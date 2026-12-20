@@ -321,3 +321,41 @@ fn transcript_tail_retains_early_discovery_turns_on_long_sessions() {
         "early discovery turn must remain visible to feedback reflection: {tail}"
     );
 }
+
+#[tokio::test]
+async fn unclear_outcome_stores_no_hallucinated_facts_or_lessons() {
+    let memory = MemoryStore::in_memory().expect("memory");
+    let sessions = SessionStore::in_memory().expect("sessions");
+    let cwd = "/tmp/pc-t62-unclear";
+    let (rev, _) = provider(
+        "OUTCOME: unclear\n\
+         FACT: Persistent signal centers in this band are 7.5 and 15.7 MHz.\n\
+         LESSON: When step 9 runs: always trust prior guesses without verification.",
+    );
+    let fr = apply_feedback_reflection(
+        &memory,
+        &sessions,
+        "s-unclear-1",
+        &SessionVerdict {
+            outcome: None,
+            steps: Some(1),
+            feedback: Some("Step 9 recorded.".to_owned()),
+            needs_reflection: false,
+        },
+        &history(),
+        cwd,
+        FeedbackReflectionMode::Auto,
+        Some(rev),
+        true,
+    )
+    .await
+    .expect("reflect");
+    assert_eq!(
+        fr.items_written, 0,
+        "unclear feedback must not write facts/lessons: {fr:?}"
+    );
+    assert!(memory.all_lessons().expect("lessons").is_empty());
+    assert!(
+        super::feedback_facts::collect_env_facts(&memory, cwd, "Persistent signal", 8).is_empty()
+    );
+}

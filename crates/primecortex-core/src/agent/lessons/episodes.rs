@@ -8,7 +8,7 @@ use primecortex_types::{Message, Result};
 
 use super::episodes_attempt::{
     EPISODE_ATTEMPT_MAX_CHARS, EPISODE_FEEDBACK_MAX_CHARS, EPISODE_REQUEST_MAX_CHARS, cap_chars,
-    summarize_attempt,
+    summarize_attempt, summarize_request,
 };
 use super::episodes_render::render_episode;
 use super::feedback_prefix::parse_feedback_prefix;
@@ -32,10 +32,7 @@ pub fn episode_request(messages: &[Message]) -> String {
     else {
         return String::new();
     };
-    cap_chars(
-        &strip_feedback_prefix(&first.plain_text()),
-        EPISODE_REQUEST_MAX_CHARS,
-    )
+    summarize_request(&strip_feedback_prefix(&first.plain_text()))
 }
 
 /// Final attempt text: full single-turn response or compact multi-turn trajectory.
