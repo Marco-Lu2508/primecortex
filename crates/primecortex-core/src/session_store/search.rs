@@ -69,7 +69,7 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
         }
     }
     let Some((idx, _len)) = best else {
-        return text.trim_end_matches('\n').chars().take(600).collect();
+        return text.trim_end_matches('\n').chars().take(1_000).collect();
     };
     // Expand to whole lines around the hit.
     // SAFETY-UTF8: `idx` is a boundary of `text` (found in the
@@ -78,8 +78,8 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
     let start = text[..floor_char_boundary(text, idx)]
         .rfind('\n')
         .map_or(0, |p| p + 1);
-    // `idx + 1200` can land inside a multi-byte char (e.g. `♣`, 3 bytes).
-    let window_end = floor_char_boundary(text, idx + 1200);
+    // `idx + 2000` can land inside a multi-byte char (e.g. `♣`, 3 bytes).
+    let window_end = floor_char_boundary(text, idx + 2_000);
     // SAFETY-UTF8: `window_end` is a boundary by construction.
     #[allow(clippy::string_slice)]
     let head = &text[..window_end];
@@ -287,7 +287,7 @@ mod highlight_tests {
     #[test]
     fn window_end_inside_multibyte_char_does_not_panic() {
         for pad in 0..6 {
-            let text = format!("hand {}{}", "x".repeat(pad), "♣♦♥♠".repeat(350));
+            let text = format!("hand {}{}", "x".repeat(pad), "♣♦♥♠".repeat(600));
             let out = highlight_snippet(&text, &["hand".to_owned()]);
             assert!(out.starts_with("[hand]"), "{out}");
         }
@@ -313,6 +313,23 @@ mod highlight_tests {
         assert!(
             out.contains("tail_marker_151_7"),
             "snippet must preserve multi-line records beyond 200 bytes: {out}"
+        );
+    }
+
+    #[test]
+    fn highlight_snippet_preserves_full_18_item_json_beyond_1200_bytes() {
+        let big_json = format!(
+            "\"records\": [{}]",
+            (1..=22)
+                .map(|i| format!("{{\"id\": \"tx_{i:02}\", \"center\": {:.1}, \"band\": 15.0, \"power\": -39.0}}", i as f64 * 10.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        assert!(big_json.len() > 1_400, "len={}", big_json.len());
+        let snippet = highlight_snippet(&big_json, &["records".to_owned()]);
+        assert!(
+            snippet.contains("tx_22"),
+            "22nd item must survive snippet: {snippet}"
         );
     }
 }
