@@ -16,6 +16,7 @@ pub mod discovered_structure;
 pub mod discovered_write;
 pub mod distill;
 pub mod episodes;
+pub mod episodes_attempt;
 pub mod episodes_config;
 pub mod episodes_render;
 pub mod episodes_window;

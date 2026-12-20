@@ -27,7 +27,9 @@ pub enum DurabilityVerdict {
 /// Whether `text` references one specific request by number.
 fn has_request_ref(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    for kw in ["question", "item", "task", "request"] {
+    for kw in [
+        "question", "item", "task", "request", "scan", "step", "round", "turn", "hand", "trial",
+    ] {
         let mut rest = lower.as_str();
         while let Some(pos) = rest.find(kw) {
             let Some(after) = rest.get(pos + kw.len()..) else {

@@ -435,14 +435,15 @@ impl Agent {
                 candidates.push(InjectionCandidate::store_row("envfact", item_id, chars));
             }
         }
-        // T57 episodes after env facts (current session excluded).
-        let episodes_start = candidates.len();
+        // T57/T61 episodes use their own dedicated `episodes_tokens`
+        // budget (rendered after `MAX_LEARNED_CONTEXT_CHARS` and
+        // `task_start` lessons so envfacts never starve episodes and
+        // episodes never starve lessons).
         let mut episode_entries: Vec<primecortex_memory::Episode> = Vec::new();
         if let Some(store) = &self.cfg.profile_store
             && let Ok(guard) = store.lock()
         {
-            episode_entries = crate::agent::lessons::episodes::collect_and_push_episodes(
-                &mut candidates,
+            episode_entries = crate::agent::lessons::episodes_window::retrieve_episodes_window(
                 &guard,
                 &ctx.cwd,
                 &user_text,
@@ -451,7 +452,9 @@ impl Agent {
                 self.cfg.episodes_k,
                 self.cfg.episodes_recent,
                 self.cfg.episodes_tokens,
-            );
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap_or_default();
         }
         // Harness prompt notes share the playbook block's budget
         // slot (they are operator/harness-authored rules, rendered
@@ -621,11 +624,6 @@ impl Agent {
                     state_recall_start + state_hit_entries.len(),
                 ),
             );
-            recall_block.push_str(&crate::agent::lessons::episodes::render_chosen_episodes(
-                &episode_entries,
-                flags,
-                episodes_start,
-            ));
             let session_chosen: Vec<_> = session_recall_snippets
                 .iter()
                 .enumerate()
@@ -773,6 +771,22 @@ impl Agent {
                 &mut dynamic_context,
                 &mut injection_plan,
             );
+        }
+        let episodes_block =
+            crate::agent::lessons::episodes_render::render_episodes(&episode_entries);
+        if !episodes_block.is_empty() {
+            dynamic_context.push_str(&episodes_block);
+            for (item_id, chars) in
+                crate::agent::lessons::episodes::episode_candidates(&episode_entries)
+            {
+                injection_plan.push((
+                    "episode".to_owned(),
+                    item_id,
+                    i64::try_from(chars).unwrap_or(i64::MAX),
+                    crate::session_store::INJECTION_PROVENANCE_STORE.to_owned(),
+                    true,
+                ));
+            }
         }
         self.session_start_once(&ctx.session_id).await;
         let turn_start_dynamic_len = dynamic_context.len();
