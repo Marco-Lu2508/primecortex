@@ -277,3 +277,74 @@ fn episode_request_skips_brief_wrapper_and_trailing_json_schema() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn compact_prior_observations_surface_older_raw_requests_without_stale_attempts() {
+    let dir = std::env::temp_dir().join(format!("pc-t63-obs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let cwd = dir.to_string_lossy().into_owned();
+    let mem_path = dir.join("memory.db");
+    let memory = MemoryStore::open(&mem_path).expect("memory");
+
+    for i in 1..=12 {
+        store_episode(
+            &memory,
+            &cwd,
+            &Episode {
+                session_id: format!("s-obs-{i:02}"),
+                workspace_scope: String::new(),
+                request: format!("Signal reading #{i}: marker_freq_{i:02}"),
+                attempt: format!("stale_echo_{i:02}"),
+                outcome: EpisodeOutcome::Unknown,
+                judged: None,
+                feedback: format!("Step {i} recorded."),
+                recorded_at: 1_700_000_000 + i,
+                seq: None,
+            },
+        )
+        .expect("store");
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Arc::new(CaptureProvider {
+            seen: Arc::clone(&seen),
+        }),
+        Arc::new(primecortex_tools::ToolRegistry::new()),
+        AgentConfig {
+            profile_store: Some(Arc::new(Mutex::new(
+                MemoryStore::open(&mem_path).expect("reopen"),
+            ))),
+            episodes_k: 1,
+            episodes_recent: 4,
+            ..Default::default()
+        },
+    );
+    let mut history = Vec::new();
+    let ctx = ToolContext {
+        cwd,
+        session_id: "s-obs-curr".to_owned(),
+    };
+    agent
+        .run_turn(&mut history, "Signal reading #13", &ctx)
+        .await
+        .expect("turn");
+    let rendered = seen
+        .lock()
+        .expect("lock")
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    // Recent 4 (9..12) still render full Attempt; older observations (e.g. 2, 5)
+    // surface their raw request marker without echoing their stale attempt.
+    assert!(
+        rendered.contains("marker_freq_02") && rendered.contains("marker_freq_05"),
+        "older observations beyond R=4 must be visible for multi-scan averaging: {rendered}"
+    );
+    assert!(
+        !rendered.contains("stale_echo_02") && !rendered.contains("stale_echo_05"),
+        "older observations must omit stale attempt echoes: {rendered}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

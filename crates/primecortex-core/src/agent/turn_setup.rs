@@ -440,6 +440,7 @@ impl Agent {
         // `task_start` lessons so envfacts never starve episodes and
         // episodes never starve lessons).
         let mut episode_entries: Vec<primecortex_memory::Episode> = Vec::new();
+        let mut prior_observations: Vec<primecortex_memory::Episode> = Vec::new();
         if let Some(store) = &self.cfg.profile_store
             && let Ok(guard) = store.lock()
         {
@@ -455,6 +456,17 @@ impl Agent {
                 chrono::Utc::now().timestamp(),
             )
             .unwrap_or_default();
+            prior_observations =
+                crate::agent::lessons::episodes_window::retrieve_compact_prior_observations(
+                    &guard,
+                    &ctx.cwd,
+                    &ctx.session_id,
+                    self.cfg.episodes,
+                    &episode_entries,
+                    16,
+                    4_800,
+                )
+                .unwrap_or_default();
         }
         // Harness prompt notes share the playbook block's budget
         // slot (they are operator/harness-authored rules, rendered
@@ -771,6 +783,11 @@ impl Agent {
                 &mut dynamic_context,
                 &mut injection_plan,
             );
+        }
+        let prior_obs_block =
+            crate::agent::lessons::episodes_render::render_prior_observations(&prior_observations);
+        if !prior_obs_block.is_empty() {
+            dynamic_context.push_str(&prior_obs_block);
         }
         let episodes_block =
             crate::agent::lessons::episodes_render::render_episodes(&episode_entries);

@@ -61,3 +61,44 @@ pub fn retrieve_episodes_window(
     merged.sort_by_key(|e| e.seq.unwrap_or(0));
     Ok(merged)
 }
+
+/// T63 compact observation history: older episodes not already in
+/// `full_episodes` (up to `max_obs`, bounded by `chars_budget`),
+/// returned chronologically for raw-observation aggregation without
+/// echoing stale `Attempt` guesses.
+pub fn retrieve_compact_prior_observations(
+    memory: &MemoryStore,
+    cwd: &str,
+    current_session: &str,
+    mode: super::episodes_config::EpisodesMode,
+    full_episodes: &[Episode],
+    max_obs: usize,
+    chars_budget: usize,
+) -> Result<Vec<Episode>> {
+    if !mode.enabled() || max_obs == 0 || chars_budget == 0 {
+        return Ok(Vec::new());
+    }
+    let mut all: Vec<Episode> = memory
+        .all_episodes(cwd)?
+        .into_iter()
+        .filter(|e| {
+            e.session_id != current_session
+                && !full_episodes.iter().any(|f| f.session_id == e.session_id)
+        })
+        .collect();
+    all.sort_by_key(|e| e.seq.unwrap_or(0));
+    let mut picked: Vec<Episode> = Vec::new();
+    let mut used = 0usize;
+    for ep in all.into_iter().rev().take(max_obs) {
+        let line_chars = super::episodes_render::render_prior_observation(&ep)
+            .chars()
+            .count();
+        if used + line_chars > chars_budget && !picked.is_empty() {
+            break;
+        }
+        used += line_chars;
+        picked.push(ep);
+    }
+    picked.sort_by_key(|e| e.seq.unwrap_or(0));
+    Ok(picked)
+}
