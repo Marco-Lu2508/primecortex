@@ -97,14 +97,14 @@ fn store_is_idempotent_and_caps_utf8() {
         EpisodeOutcome::Unknown,
         10,
     );
-    e.attempt = "y".repeat(2000);
+    e.attempt = "y".repeat(3000);
     let first = store_episode(&memory, &cwd, &e).expect("store");
     let second = store_episode(&memory, &cwd, &e).expect("store again");
     assert_eq!(first, second, "idempotent per session");
     let all = memory.all_episodes(&cwd).expect("all");
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(all[0].request.chars().count() <= 600, "request capped");
-    assert!(all[0].attempt.chars().count() <= 600, "attempt capped");
+    assert!(all[0].attempt.chars().count() <= 2000, "attempt capped");
     assert!(all[0].feedback.chars().count() <= 1200, "feedback capped");
 }
 

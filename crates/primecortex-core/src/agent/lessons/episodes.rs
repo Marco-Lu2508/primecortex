@@ -4,16 +4,15 @@
 //! recency term, corrected episodes winning ties.
 
 use primecortex_memory::{Episode, EpisodeOutcome, MemoryStore};
-use primecortex_types::{ContentPart, Message, Result};
+use primecortex_types::{Message, Result};
 
-use super::episodes_render::{render_episode, render_episodes};
+use super::episodes_attempt::{
+    EPISODE_ATTEMPT_MAX_CHARS, EPISODE_FEEDBACK_MAX_CHARS, EPISODE_REQUEST_MAX_CHARS, cap_chars,
+    summarize_attempt,
+};
+use super::episodes_render::render_episode;
 use super::feedback_prefix::parse_feedback_prefix;
 use super::verdict::SessionVerdict;
-
-/// Cap helper (char-safe via `chars().take`).
-fn cap_chars(text: &str, max: usize) -> String {
-    text.chars().take(max).collect()
-}
 
 /// Strip a leading feedback prefix from a request text.
 #[must_use]
@@ -33,35 +32,16 @@ pub fn episode_request(messages: &[Message]) -> String {
     else {
         return String::new();
     };
-    cap_chars(&strip_feedback_prefix(&first.plain_text()), 600)
+    cap_chars(
+        &strip_feedback_prefix(&first.plain_text()),
+        EPISODE_REQUEST_MAX_CHARS,
+    )
 }
 
-/// Final attempt text: last assistant text/tool summary.
+/// Final attempt text: full single-turn response or compact multi-turn trajectory.
 #[must_use]
 pub fn episode_attempt(messages: &[Message]) -> String {
-    for message in messages.iter().rev() {
-        let mut parts: Vec<String> = Vec::new();
-        for part in &message.content {
-            match part {
-                ContentPart::Text { text } => {
-                    let t = text.trim();
-                    if !t.is_empty() {
-                        parts.push(t.to_owned());
-                    }
-                }
-                ContentPart::ToolCall {
-                    name, arguments, ..
-                } => {
-                    parts.push(format!("{name} {arguments}"));
-                }
-                _ => {}
-            }
-        }
-        if !parts.is_empty() {
-            return cap_chars(&parts.join("\n"), 600);
-        }
-    }
-    String::new()
+    summarize_attempt(messages)
 }
 
 /// Build + store the episode for one verdict-with-feedback.
@@ -70,9 +50,9 @@ pub fn store_episode(memory: &MemoryStore, cwd: &str, episode: &Episode) -> Resu
     let scope = primecortex_memory::workspace_scope(std::path::Path::new(cwd)).unwrap_or_default();
     let mut stored = episode.clone();
     stored.workspace_scope = scope;
-    stored.request = cap_chars(&stored.request, 600);
-    stored.attempt = cap_chars(&stored.attempt, 600);
-    stored.feedback = cap_chars(&stored.feedback, 1200);
+    stored.request = cap_chars(&stored.request, EPISODE_REQUEST_MAX_CHARS);
+    stored.attempt = cap_chars(&stored.attempt, EPISODE_ATTEMPT_MAX_CHARS);
+    stored.feedback = cap_chars(&stored.feedback, EPISODE_FEEDBACK_MAX_CHARS);
     memory.put_episode(&stored)
 }
 
@@ -100,7 +80,7 @@ pub fn capture_episode(
         attempt: episode_attempt(messages),
         outcome,
         judged: None,
-        feedback: cap_chars(feedback, 1200),
+        feedback: cap_chars(feedback, EPISODE_FEEDBACK_MAX_CHARS),
         recorded_at: chrono::Utc::now().timestamp(),
         seq: None,
     };
@@ -227,58 +207,4 @@ pub fn episode_candidates(episodes: &[Episode]) -> Vec<(String, usize)> {
             )
         })
         .collect()
-}
-
-/// Budget-chosen subset for rendering (turn-setup flags).
-#[must_use]
-pub fn chosen_episodes(entries: &[Episode], flags: &[bool], start: usize) -> Vec<Episode> {
-    entries
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| flags[start + *i])
-        .map(|(_, e)| e.clone())
-        .collect()
-}
-
-/// Render the chosen episode block (turn-setup one-liner).
-#[must_use]
-pub fn render_chosen_episodes(entries: &[Episode], flags: &[bool], start: usize) -> String {
-    render_episodes(&chosen_episodes(entries, flags, start))
-}
-
-/// Collect + push episode candidates (turn-setup one-liner).
-#[allow(clippy::too_many_arguments)]
-pub fn collect_and_push_episodes(
-    candidates: &mut Vec<crate::agent::dynamic_context::InjectionCandidate>,
-    memory: &MemoryStore,
-    cwd: &str,
-    prompt: &str,
-    current_session: &str,
-    mode: super::episodes_config::EpisodesMode,
-    k: usize,
-    recent_r: usize,
-    tokens: usize,
-) -> Vec<Episode> {
-    let entries = super::episodes_window::retrieve_episodes_window(
-        memory,
-        cwd,
-        prompt,
-        current_session,
-        mode,
-        k,
-        recent_r,
-        tokens,
-        chrono::Utc::now().timestamp(),
-    )
-    .unwrap_or_default();
-    candidates.extend(
-        episode_candidates(&entries)
-            .into_iter()
-            .map(|(item_id, chars)| {
-                crate::agent::dynamic_context::InjectionCandidate::store_row(
-                    "episode", item_id, chars,
-                )
-            }),
-    );
-    entries
 }

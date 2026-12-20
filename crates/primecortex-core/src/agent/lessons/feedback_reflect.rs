@@ -13,7 +13,7 @@ pub const FEEDBACK_REFLECTION_SYSTEM: &str = "You distil durable knowledge from 
 First emit exactly one line `OUTCOME: passed` or `OUTCOME: failed` or `OUTCOME: unclear`, judging the feedback (and transcript) yourself. \
 Then emit at most 3 lines, each starting with exactly one tag: LESSON:, FACT: or CORRECTION:. \
 LESSON: one reusable procedure as situation/action/why (\"When ..: .. (..)\"), only when the verdict is failed or unclear. \
-FACT: a durable statement about this workspace or environment (schema, naming, units, conventions, traps) that transfers to OTHER future requests in the same environment — also on passed verdicts when the feedback or transcript reveals one. Never restate a single request's answer value. Good pattern: prices in the prc column are stored in cents. Bad pattern: the answer to one request is 42. \
+FACT: a durable statement about this workspace or environment (schema, directory layout, test/build commands, naming, units, conventions, traps) that transfers to OTHER future requests in the same environment — also on passed verdicts when the feedback or transcript reveals one. Never restate a single request's answer value or transient reading. Good pattern: prices in the prc column are stored in cents. Bad pattern: the answer to one request is 42. \
 CORRECTION: \"X is wrong, Y is right\" for a claim the feedback refutes, stated as a reusable rule (which column/source/format to use), never as one request's result value. \
 State concrete names, columns, files or values. Never vague advice, never JSON, never tool output echoes. \
 If nothing durable follows, output only the OUTCOME line.";
@@ -159,16 +159,15 @@ fn is_junk_item(text: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
-/// Transcript tail for the reviewer prompt (last 6 messages,
-/// each capped char-safely).
+/// Transcript context for the reviewer prompt: keeps the first
+/// 3 discovery messages plus the last 6 messages on longer sessions
+/// (each part capped char-safely).
 pub(crate) fn transcript_tail(messages: &[primecortex_types::Message]) -> String {
-    let start = messages.len().saturating_sub(6);
-    let mut out = String::new();
-    for message in &messages[start..] {
+    fn push_message(out: &mut String, message: &primecortex_types::Message) {
         for part in &message.content {
             match part {
                 ContentPart::Text { text } => {
-                    let capped: String = text.chars().take(500).collect();
+                    let capped: String = text.chars().take(420).collect();
                     if !capped.trim().is_empty() {
                         out.push_str(&capped);
                         out.push('\n');
@@ -177,14 +176,30 @@ pub(crate) fn transcript_tail(messages: &[primecortex_types::Message]) -> String
                 ContentPart::ToolCall {
                     name, arguments, ..
                 } => {
-                    out.push_str(&format!("[call] {name} {arguments}\n"));
+                    let args: String = arguments.to_string().chars().take(240).collect();
+                    out.push_str(&format!("[call] {name} {args}\n"));
                 }
                 ContentPart::ToolResult { content, .. } => {
-                    let capped: String = content.to_string().chars().take(300).collect();
+                    let capped: String = content.to_string().chars().take(240).collect();
                     out.push_str(&format!("[result] {capped}\n"));
                 }
                 _ => {}
             }
+        }
+    }
+    let mut out = String::new();
+    if messages.len() > 9 {
+        for message in &messages[..3] {
+            push_message(&mut out, message);
+        }
+        out.push_str("[... earlier steps omitted ...]\n");
+        let start = messages.len().saturating_sub(6);
+        for message in &messages[start..] {
+            push_message(&mut out, message);
+        }
+    } else {
+        for message in messages {
+            push_message(&mut out, message);
         }
     }
     out

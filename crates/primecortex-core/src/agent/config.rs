@@ -203,7 +203,7 @@ pub struct AgentConfig {
     pub episodes: super::lessons::episodes_config::EpisodesMode,
     /// Retrieved episodes per turn (default 3, clamped 1..=10).
     pub episodes_k: usize,
-    /// Episode block token budget (default 1500, min 64).
+    /// Episode block token budget (default 2400, min 64).
     pub episodes_tokens: usize,
     /// Recent-episode window R (default 4, clamped 0..=20).
     pub episodes_recent: usize,
@@ -381,7 +381,7 @@ Extended tools, trust boundaries & steering:
             feedback_reflection: super::lessons::feedback_config::FeedbackReflectionMode::Auto,
             episodes: super::lessons::episodes_config::EpisodesMode::Auto,
             episodes_k: 3,
-            episodes_tokens: 1500,
+            episodes_tokens: 2400,
             episodes_recent: 4,
             reflect_async: false,
             reflector_reasoning_effort: String::new(),

@@ -279,3 +279,45 @@ fn feedback_prefix_parses_generically() {
         "failure"
     );
 }
+
+#[test]
+fn fact_durability_refuses_transient_scan_step_round_readings() {
+    use super::fact_durability::{DurabilityVerdict, gate_fact_durability};
+
+    assert_eq!(
+        gate_fact_durability("In Scan 31, detected peak at 43.8 MHz had power -47.8 dBm."),
+        DurabilityVerdict::Refuse
+    );
+    assert_eq!(
+        gate_fact_durability("Step 4 reported count 17."),
+        DurabilityVerdict::Refuse
+    );
+    assert_eq!(
+        gate_fact_durability("Round 12 value was 88.5."),
+        DurabilityVerdict::Refuse
+    );
+}
+
+#[test]
+fn transcript_tail_retains_early_discovery_turns_on_long_sessions() {
+    let asst = |text: &str| Message {
+        role: primecortex_types::Role::Assistant,
+        content: vec![primecortex_types::ContentPart::Text {
+            text: text.to_owned(),
+        }],
+    };
+    let mut messages = vec![
+        Message::user("Fix loader bug"),
+        asst("Inspecting src/pkg/core.py and tests/test_pkg.py"),
+        Message::user("file contents"),
+    ];
+    for i in 0..7 {
+        messages.push(asst(&format!("step {i} running checks")));
+        messages.push(Message::user(format!("ok {i}")));
+    }
+    let tail = super::feedback_reflect::transcript_tail(&messages);
+    assert!(
+        tail.contains("src/pkg/core.py"),
+        "early discovery turn must remain visible to feedback reflection: {tail}"
+    );
+}
