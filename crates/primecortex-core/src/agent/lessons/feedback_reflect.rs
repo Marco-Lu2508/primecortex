@@ -16,6 +16,7 @@ LESSON: one reusable procedure as situation/action/why (\"When ..: .. (..)\"), o
 FACT: a durable statement about this workspace or environment (schema, directory layout, test/build commands, naming, units, conventions, traps) that transfers to OTHER future requests in the same environment — also on passed verdicts when the feedback or transcript reveals one. Never restate a single request's answer value or transient reading. Good pattern: prices in the prc column are stored in cents. Bad pattern: the answer to one request is 42. \
 CORRECTION: \"X is wrong, Y is right\" for a claim the feedback refutes, stated as a reusable rule (which column/source/format to use), never as one request's result value. \
 State concrete names, columns, files or values. Never vague advice, never JSON, never tool output echoes. \
+If the feedback is only a neutral acknowledgment without pass/fail or corrective detail, emit ONLY `OUTCOME: unclear` and no FACT/CORRECTION/LESSON lines. \
 If nothing durable follows, output only the OUTCOME line.";
 
 /// User template of the reviewer call (T53; `{tail}`/`{feedback}`).

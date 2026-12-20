@@ -82,7 +82,13 @@ pub async fn run_feedback_reviewer(
         tokens.0,
         tokens.1
     );
-    let (judged, items) = parse_feedback_reply(&reply);
+    let (judged, mut items) = parse_feedback_reply(&reply);
+    // T62: when caller outcome is unknown (not explicitly failed) and
+    // the reviewer judged the feedback as unclear, clear items so bare
+    // acknowledgment feedback never stores self-invented facts/lessons.
+    if verdict.outcome.is_none() && !verdict.needs_reflection && judged == JudgedOutcome::Unclear {
+        items.clear();
+    }
     Some((judged, items, tokens))
 }
 
@@ -107,7 +113,7 @@ pub fn store_feedback_items(
     };
     // T54 gating: a passed judgment stores FACT lines only
     // (facts-from-successes); lessons/corrections need a
-    // failed/unclear judgment (or a known-failed verdict).
+    // failed judgment (or explicit caller failed verdict).
     let passed_judged = judged == JudgedOutcome::Passed;
     let max_facts = super::fact_merge::feedback_max_facts();
     let mut facts_seen = 0usize;

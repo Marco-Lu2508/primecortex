@@ -69,7 +69,7 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
         }
     }
     let Some((idx, _len)) = best else {
-        return text.trim_end_matches('\n').chars().take(240).collect();
+        return text.trim_end_matches('\n').chars().take(600).collect();
     };
     // Expand to whole lines around the hit.
     // SAFETY-UTF8: `idx` is a boundary of `text` (found in the
@@ -78,12 +78,16 @@ pub(crate) fn highlight_snippet(text: &str, terms: &[String]) -> String {
     let start = text[..floor_char_boundary(text, idx)]
         .rfind('\n')
         .map_or(0, |p| p + 1);
-    // `idx + 200` can land inside a multi-byte char (e.g. `♣`, 3 bytes).
-    let window_end = floor_char_boundary(text, idx + 200);
+    // `idx + 1200` can land inside a multi-byte char (e.g. `♣`, 3 bytes).
+    let window_end = floor_char_boundary(text, idx + 1200);
     // SAFETY-UTF8: `window_end` is a boundary by construction.
     #[allow(clippy::string_slice)]
     let head = &text[..window_end];
-    let mut end = head.rfind('\n').unwrap_or(window_end);
+    let mut end = if window_end >= text.len() {
+        window_end
+    } else {
+        head.rfind('\n').unwrap_or(window_end)
+    };
     if end <= start {
         end = window_end;
     }
@@ -283,7 +287,7 @@ mod highlight_tests {
     #[test]
     fn window_end_inside_multibyte_char_does_not_panic() {
         for pad in 0..6 {
-            let text = format!("hand {}{}", "x".repeat(pad), "♣♦♥♠".repeat(80));
+            let text = format!("hand {}{}", "x".repeat(pad), "♣♦♥♠".repeat(350));
             let out = highlight_snippet(&text, &["hand".to_owned()]);
             assert!(out.starts_with("[hand]"), "{out}");
         }
@@ -296,5 +300,19 @@ mod highlight_tests {
         let text = format!("İİİ Wert {} ende", "ü".repeat(150));
         let out = highlight_snippet(&text, &["wert".to_owned()]);
         assert!(out.contains("[Wert]"), "{out}");
+    }
+
+    #[test]
+    fn highlight_snippet_preserves_multi_line_structured_payload_beyond_200_bytes() {
+        let text = format!(
+            "Scan 44 peaks\n{}\ntail_marker_151_7",
+            "entry alpha=1 beta=2 gamma=3\n".repeat(18)
+        );
+        assert!(text.len() > 500);
+        let out = highlight_snippet(&text, &["scan".to_owned()]);
+        assert!(
+            out.contains("tail_marker_151_7"),
+            "snippet must preserve multi-line records beyond 200 bytes: {out}"
+        );
     }
 }
