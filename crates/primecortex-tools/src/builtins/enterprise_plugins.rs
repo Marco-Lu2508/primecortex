@@ -1739,15 +1739,35 @@ pub(crate) const ENTERPRISE_PLUGINS: &[EnterprisePluginDef] = &[
             ),
             ("auth_token", "Auth Token", "auth_token...", true),
         ],
-        actions: &[ConnectorAction {
-            suffix: "messages",
-            method: "GET",
-            path_template: "/Accounts/{account_sid}/Messages.json?PageSize=20",
-            description: "List recent Twilio SMS/WhatsApp messages for `account_sid`.",
-            mutates: false,
-            query_param: None,
-            is_graphql: false,
-        }],
+        actions: &[
+            ConnectorAction {
+                suffix: "messages",
+                method: "GET",
+                path_template: "/Accounts/{account_sid}/Messages.json?PageSize=20",
+                description: "List recent Twilio SMS/WhatsApp messages for `account_sid`.",
+                mutates: false,
+                query_param: None,
+                is_graphql: false,
+            },
+            ConnectorAction {
+                suffix: "send_sms",
+                method: "POST",
+                path_template: "/Accounts/{account_sid}/Messages.json",
+                description: "Send an SMS/WhatsApp via Twilio (form-encoded `From`, `To`, `Body`).",
+                mutates: true,
+                query_param: None,
+                is_graphql: false,
+            },
+            ConnectorAction {
+                suffix: "start_call",
+                method: "POST",
+                path_template: "/Accounts/{account_sid}/Calls.json",
+                description: "Start an outbound Twilio voice call (form-encoded `From`, `To`, `Url` or `Twiml`).",
+                mutates: true,
+                query_param: None,
+                is_graphql: false,
+            },
+        ],
     },
     EnterprisePluginDef {
         id: "sendgrid",
@@ -2305,7 +2325,7 @@ pub(crate) async fn execute_enterprise_request(
         req = req.query(&[(qk, qv.trim())]);
     }
     if let Some(b) = body {
-        req = req.json(b);
+        req = super::enterprise_plugins_form::apply_request_body(req, def.id, b);
     }
 
     let resp = req

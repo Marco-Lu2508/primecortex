@@ -45,6 +45,7 @@
 
 pub mod action_ledger;
 pub mod assistants;
+pub mod audit_chain;
 pub mod autonomous;
 pub mod catalog;
 pub mod daemon;
@@ -70,6 +71,7 @@ pub use action_ledger::{
 pub use assistants::{
     ASSISTANTS_FILE_NAME, AssistantStore, PersonalAssistant, assistants_path, open_assistant_store,
 };
+pub use audit_chain::{AuditChain, AuditChainEntry, GENESIS_HASH};
 pub use autonomous::{
     AutonomousBudget, AutonomousOutcome, AutonomousStop, DEFAULT_GATE_TIMEOUT, GateOutcome,
     run_autonomous,

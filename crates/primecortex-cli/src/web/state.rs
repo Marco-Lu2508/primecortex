@@ -447,6 +447,8 @@ pub struct WebState {
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
     /// Persistent multi-day open loops & `L0..L3` autonomy tiers.
     pub open_loops: Arc<primecortex_orchestrate::OpenLoopStore>,
+    /// Persistent idempotency ledger & Dead-Letter Queue for external actions.
+    pub action_ledger: Arc<primecortex_orchestrate::ActionLedger>,
     /// Ticker spawn guard: `true` once the single proactive ticker
     /// task exists. Spawned by `proactive_api::ensure_proactive_ticker`
     /// from `router::serve` (server start) and re-checked on
@@ -508,6 +510,7 @@ impl WebState {
             allow_privileged: std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1"),
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             open_loops: Arc::new(primecortex_orchestrate::OpenLoopStore::in_memory()),
+            action_ledger: Arc::new(primecortex_orchestrate::ActionLedger::in_memory()),
             proactive_ticker_started: std::sync::atomic::AtomicBool::new(false),
             auth: Arc::new(auth::AuthManager::disabled()),
             stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(STATELESS_TURN_LIMIT)),
@@ -575,6 +578,9 @@ impl WebState {
         }
         if let Ok(lstore) = primecortex_orchestrate::OpenLoopStore::open(&data_dir) {
             self.open_loops = Arc::new(lstore);
+        }
+        if let Ok(ledger) = primecortex_orchestrate::ActionLedger::open(&data_dir) {
+            self.action_ledger = Arc::new(ledger);
         }
         self.data_dir = Some(data_dir);
         self

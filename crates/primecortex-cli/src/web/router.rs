@@ -51,6 +51,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/otel", get(export_session_otel))
         .route("/api/audit", get(list_audit))
+        .route("/api/dlq", get(dlq_api::list_dlq_handler))
+        .route("/api/dlq/{key}/retry", post(dlq_api::retry_dlq_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/api/teams", get(list_teams).post(upsert_team))
         .route("/api/teams/{name}/run", post(run_team_handler))
