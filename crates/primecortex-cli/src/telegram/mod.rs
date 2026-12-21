@@ -27,9 +27,12 @@
 //! per-chat sessions). The binary wires the real agent through
 //! `build_agent` exactly like `run`/`repl`.
 
+pub mod buttons;
 pub mod client;
 pub mod gateway;
 pub mod types;
+
+pub use buttons::{CallbackQuery, InlineButton, parse_callback_queries};
 
 pub use client::{ApiError, TelegramClient, backoff_for, is_retryable};
 pub use gateway::{
