@@ -48,6 +48,8 @@ pub mod assistants;
 pub mod audit_chain;
 pub mod autonomous;
 pub mod catalog;
+pub mod comms_policy;
+pub mod contacts;
 pub mod daemon;
 pub mod delegation;
 pub mod handoff;
@@ -81,6 +83,13 @@ pub use autonomous::{
 pub use catalog::{
     AcpProbe, AgentEntry, AgentLaunch, CatalogResult, PRIMECORTEX_BIN_ENV, catalog_entry,
     not_installed_error, probe_acp, probe_catalog, probe_catalog_with,
+};
+pub use comms_policy::{
+    CommsPolicy, CommsRequest, CommsVerdict, DEFAULT_RECORDING_DISCLOSURE, evaluate_outbound_comm,
+};
+pub use contacts::{
+    CONTACTS_FILE_NAME, Contact, ContactChannel, ContactStore, EscalationDecision, QuietHours,
+    Urgency, decide_channel,
 };
 pub use daemon::{
     DAEMON_HEARTBEAT_TIMEOUT_ENV, DAEMON_HEARTBEATS_FILE, DAEMON_LOG_FILE, DAEMON_PID_FILE,
