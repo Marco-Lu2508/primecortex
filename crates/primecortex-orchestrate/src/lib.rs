@@ -51,6 +51,7 @@ pub mod delegation;
 pub mod handoff;
 pub mod inbox;
 pub mod messaging;
+pub mod open_loops;
 pub mod proactive;
 pub mod rlm_bridge;
 pub mod routines;
@@ -88,6 +89,10 @@ pub use handoff::{
 };
 pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
+pub use open_loops::{
+    AutonomyTier, LoopEvent, MAX_LOOP_EVENTS, OPEN_LOOPS_FILE_NAME, OpenLoop, OpenLoopStatus,
+    OpenLoopStore,
+};
 pub use proactive::triggers::{
     due_responsibilities, enqueue_event_check, in_quiet_hours, next_due_unix, responsibility_due,
 };

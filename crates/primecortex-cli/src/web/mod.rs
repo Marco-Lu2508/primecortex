@@ -41,6 +41,7 @@
 pub mod auth;
 pub mod gate;
 pub mod live;
+mod loops_api;
 pub mod media_api;
 pub mod proactive_api;
 mod proactive_events;

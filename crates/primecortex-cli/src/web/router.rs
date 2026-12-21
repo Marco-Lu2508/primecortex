@@ -146,6 +146,19 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(proactive_events::trigger_proactive_event_handler),
         )
         .route(
+            "/api/loops",
+            get(loops_api::list_loops_handler).post(loops_api::upsert_loop_handler),
+        )
+        .route("/api/loops/{id}", delete(loops_api::delete_loop_handler))
+        .route(
+            "/api/loops/{id}/event",
+            post(loops_api::append_loop_event_handler),
+        )
+        .route(
+            "/api/loops/{id}/status",
+            post(loops_api::set_loop_status_handler),
+        )
+        .route(
             "/api/settings",
             get(settings_api::get_settings_handler).post(settings_api::set_settings_handler),
         )
