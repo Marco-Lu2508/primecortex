@@ -43,6 +43,7 @@
 //! | A2A | `primecortex-a2a/src/lib.rs` | client tools call external agents; server-side tasks | in-memory task store | A2A task state | unchanged (external protocol) |
 //! | vault team-sync | `primecortex-vault/src/{team_sync,vcs,db}.rs` | cross-container sync over HTTP/JSON, own VCS | own DB/VCS dirs | `TeamKnowledgeStatus` | unchanged (external sync protocol) |
 
+pub mod action_ledger;
 pub mod assistants;
 pub mod autonomous;
 pub mod catalog;
@@ -63,6 +64,9 @@ pub mod teams_policy;
 pub mod wave;
 pub mod worktree;
 
+pub use action_ledger::{
+    ACTION_LEDGER_FILE_NAME, ActionLedger, ActionRecord, ActionState, ReserveVerdict,
+};
 pub use assistants::{
     ASSISTANTS_FILE_NAME, AssistantStore, PersonalAssistant, assistants_path, open_assistant_store,
 };
