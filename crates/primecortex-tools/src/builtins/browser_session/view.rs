@@ -206,6 +206,9 @@ pub(crate) async fn fetch_page_targets(port: u16) -> Result<Vec<(String, String,
         let Some(ws) = item.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
             continue;
         };
+        if !crate::builtins::browser_cdp::is_loopback_ws_url(ws) {
+            continue;
+        }
         let title = item
             .get("title")
             .and_then(|v| v.as_str())

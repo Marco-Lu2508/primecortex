@@ -182,9 +182,47 @@ jobs:
             VERSION=${{ github.ref_name }}
           tags: ${{ steps.tags.outputs.tags }}
 
+  desktop:
+    name: Desktop installers (Tauri 2, ${{ matrix.os }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-24.04
+          - os: windows
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Install Linux WebView deps
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build Tauri 2 desktop bundles
+        working-directory: desktop/src-tauri
+        run: cargo tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: primecortex-desktop-${{ matrix.os }}
+          if-no-files-found: warn
+          path: |
+            desktop/src-tauri/target/release/bundle/**/*.AppImage
+            desktop/src-tauri/target/release/bundle/**/*.deb
+            desktop/src-tauri/target/release/bundle/**/*.msi
+            desktop/src-tauri/target/release/bundle/**/*-setup.exe
+
   release:
     name: GitHub release
-    needs: [binaries, docker]
+    needs: [binaries, docker, desktop]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -200,7 +238,10 @@ jobs:
         run: cargo about generate about.hbs > dist/THIRD_PARTY_LICENSES.html
       - name: Checksums
         working-directory: dist
-        run: sha256sum -- *.tar.gz THIRD_PARTY_LICENSES.html > SHA256SUMS.txt
+        run: |
+          shopt -s nullglob
+          files=( *.tar.gz *.AppImage *.deb *.msi *-setup.exe THIRD_PARTY_LICENSES.html )
+          sha256sum -- "${files[@]}" > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
@@ -214,5 +255,9 @@ jobs:
             The port binds to loopback only; expose it deliberately behind a TLS reverse proxy.
           files: |
             dist/*.tar.gz
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.msi
+            dist/*-setup.exe
             dist/THIRD_PARTY_LICENSES.html
             dist/SHA256SUMS.txt
