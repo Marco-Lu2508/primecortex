@@ -14,6 +14,7 @@
 //! Embeddings live in [`embeddings`] (`Embedder` trait + deterministic
 //! `FakeEmbedder` + OpenAI-compatible client) for hybrid memory recall.
 
+pub mod airgap;
 pub mod anthropic;
 pub mod azure_foundry;
 pub mod bedrock;
@@ -23,6 +24,7 @@ pub mod effort;
 pub mod embeddings;
 pub mod env_template;
 pub mod fake;
+pub mod frame_ring;
 pub mod gemini;
 pub mod gemini_live;
 pub mod http_client;
@@ -44,10 +46,14 @@ pub mod vertex;
 pub mod vertex_token_cache;
 pub mod wire_error;
 
+pub use airgap::{AirGapPolicy, sha256_hex_bytes, verify_sha256_manifest};
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
+pub use frame_ring::{FrameMeta, FrameRingBuffer};
 pub use perception::{PerceptionMode, resolve_perception_mode};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
-pub use residency::{DataClassification, DataResidencyPolicy, ProviderLocality};
+pub use residency::{
+    DataClassification, DataResidencyPolicy, ProviderLocality, infer_provider_locality,
+};
 pub use side_call::{
     SIDE_CALL_FLOOR, SIDE_CALL_RETRY_CAP, SideCallOutcome, run_side_call, side_call_budget,
     side_call_budget_for,

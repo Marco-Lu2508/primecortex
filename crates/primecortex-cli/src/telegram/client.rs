@@ -120,7 +120,7 @@ impl TelegramClient {
     pub async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<IncomingMessage>, ApiError> {
         let mut body = serde_json::json!({
             "timeout": POLL_TIMEOUT_SECS,
-            "allowed_updates": ["message"],
+            "allowed_updates": ["message", "callback_query"],
         });
         if let Some(off) = offset {
             body["offset"] = serde_json::json!(off);

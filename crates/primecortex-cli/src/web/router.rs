@@ -79,6 +79,39 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/comms/evaluate",
             post(contacts_api::evaluate_comms_handler),
         )
+        .route(
+            "/control-plane",
+            get(control_plane_ui::control_plane_page_handler),
+        )
+        .route(
+            "/api/v2/tasks",
+            get(v2_api::list_tasks_handler).post(v2_api::enqueue_task_handler),
+        )
+        .route("/api/v2/tasks/claim", post(v2_api::claim_task_handler))
+        .route(
+            "/api/v2/tasks/{id}/complete",
+            post(v2_api::complete_task_handler),
+        )
+        .route("/api/v2/tasks/{id}/fail", post(v2_api::fail_task_handler))
+        .route("/api/v2/dlp/scan", post(v2_api::dlp_scan_handler))
+        .route(
+            "/api/v2/finance/reconcile",
+            post(v2_api::finance_reconcile_handler),
+        )
+        .route(
+            "/api/v2/versions",
+            get(v2_api::list_version_keys_handler).post(v2_api::commit_version_handler),
+        )
+        .route(
+            "/api/v2/versions/{key}",
+            get(v2_api::version_history_handler),
+        )
+        .route(
+            "/api/v2/versions/{key}/rollback",
+            post(v2_api::rollback_version_handler),
+        )
+        .route("/api/v2/rbac/check", post(v2_api::rbac_check_handler))
+        .route("/api/v2/forget", post(v2_api::forget_topic_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/api/teams", get(list_teams).post(upsert_team))
         .route("/api/teams/{name}/run", post(run_team_handler))

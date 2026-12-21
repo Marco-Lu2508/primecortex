@@ -451,6 +451,10 @@ pub struct WebState {
     pub action_ledger: Arc<primecortex_orchestrate::ActionLedger>,
     /// Persistent contacts, preferred channels & urgency escalation policy.
     pub contacts: Arc<primecortex_orchestrate::ContactStore>,
+    /// Shared hierarchical team task queue (claim/lock/retry/artifact refs).
+    pub task_queue: Arc<primecortex_orchestrate::TaskQueue>,
+    /// Append-only versioned prompt/policy/workflow store.
+    pub versions: Arc<primecortex_orchestrate::VersionStore>,
     /// Ticker spawn guard: `true` once the single proactive ticker
     /// task exists. Spawned by `proactive_api::ensure_proactive_ticker`
     /// from `router::serve` (server start) and re-checked on
@@ -514,6 +518,8 @@ impl WebState {
             open_loops: Arc::new(primecortex_orchestrate::OpenLoopStore::in_memory()),
             action_ledger: Arc::new(primecortex_orchestrate::ActionLedger::in_memory()),
             contacts: Arc::new(primecortex_orchestrate::ContactStore::in_memory()),
+            task_queue: Arc::new(primecortex_orchestrate::TaskQueue::in_memory()),
+            versions: Arc::new(primecortex_orchestrate::VersionStore::in_memory()),
             proactive_ticker_started: std::sync::atomic::AtomicBool::new(false),
             auth: Arc::new(auth::AuthManager::disabled()),
             stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(STATELESS_TURN_LIMIT)),
@@ -587,6 +593,12 @@ impl WebState {
         }
         if let Ok(cstore) = primecortex_orchestrate::ContactStore::open(&data_dir) {
             self.contacts = Arc::new(cstore);
+        }
+        if let Ok(tq) = primecortex_orchestrate::TaskQueue::open(&data_dir) {
+            self.task_queue = Arc::new(tq);
+        }
+        if let Ok(vs) = primecortex_orchestrate::VersionStore::open(&data_dir) {
+            self.versions = Arc::new(vs);
         }
         self.data_dir = Some(data_dir);
         self

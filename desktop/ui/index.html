@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>PrimeCortex Companion</title>
+<style>
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0f1115; color:#e6edf3; padding:1.5rem; }
+  h1 { margin:0 0 .5rem 0; font-size:1.3rem; }
+  .bar { display:flex; gap:.5rem; margin-bottom:1rem; }
+  input, button { padding:.5rem .7rem; border-radius:6px; border:1px solid #2a313d; background:#171b22; color:#e6edf3; }
+  button { background:#58a6ff; color:#0b0e14; border:none; font-weight:600; cursor:pointer; }
+  pre { background:#171b22; border:1px solid #2a313d; padding:1rem; border-radius:8px; overflow:auto; }
+</style>
+</head>
+<body>
+  <h1>PrimeCortex Desktop Companion (Tauri 2)</h1>
+  <div class="bar">
+    <input id="url" value="http://127.0.0.1:8765" style="flex:1" />
+    <input id="tok" type="password" placeholder="Bearer token" />
+    <button id="connect">Connect Daemon</button>
+  </div>
+  <pre id="out">Connect to your local or remote PrimeCortex daemon.</pre>
+  <script>
+    document.getElementById("connect").onclick = async () => {
+      const base_url = document.getElementById("url").value.trim();
+      const token = document.getElementById("tok").value.trim() || null;
+      const out = document.getElementById("out");
+      try {
+        if (window.__TAURI__?.core?.invoke) {
+          const data = await window.__TAURI__.core.invoke("fetch_control_plane", { cfg: { base_url, token } });
+          out.textContent = JSON.stringify(data, null, 2);
+        } else {
+          const headers = token ? { Authorization: "Bearer " + token } : {};
+          const r = await fetch(base_url.replace(/\/+$/, "") + "/api/control-plane", { headers });
+          out.textContent = JSON.stringify(await r.json(), null, 2);
+        }
+      } catch (e) {
+        out.textContent = "Error: " + e;
+      }
+    };
+  </script>
+</body>
+</html>

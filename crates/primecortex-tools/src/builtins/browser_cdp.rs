@@ -65,9 +65,32 @@ pub(crate) fn extract_rendered_text(value: &serde_json::Value) -> Option<(Option
     Some((title, text.to_owned()))
 }
 
+/// Verify that a CDP debugger WebSocket URL points strictly to loopback
+/// (`127.0.0.1`, `[::1]`, or `localhost`), preventing hijacked `/json/list`
+/// responses or DNS-rebinding targets from capturing the browser session.
+#[must_use]
+pub(crate) fn is_loopback_ws_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return false;
+    }
+    match url
+        .host_str()
+        .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+    {
+        Some(ref h) if h == "localhost" => true,
+        Some(ref h) => h
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
 /// Parse a `/json/list` entry into its `webSocketDebuggerUrl`.
-/// Pure function (unit-tested); returns `None` for non-page entries or
-/// malformed payloads instead of guessing.
+/// Pure function (unit-tested); returns `None` for non-page entries,
+/// non-loopback targets, or malformed payloads instead of guessing.
 pub(crate) fn page_ws_url(list: &serde_json::Value) -> Option<String> {
     let entries = list.as_array()?;
     for entry in entries {
@@ -78,6 +101,7 @@ pub(crate) fn page_ws_url(list: &serde_json::Value) -> Option<String> {
         if kind == Some("page")
             && let Some(url) = url
             && !url.trim().is_empty()
+            && is_loopback_ws_url(url)
         {
             return Some(url.to_owned());
         }

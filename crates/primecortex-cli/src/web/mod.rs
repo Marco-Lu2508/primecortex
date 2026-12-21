@@ -41,6 +41,7 @@
 pub mod auth;
 mod contacts_api;
 mod control_plane;
+mod control_plane_ui;
 mod dlq_api;
 pub mod gate;
 pub mod live;
@@ -56,7 +57,9 @@ pub mod security;
 pub mod settings_api;
 pub mod state;
 pub mod titles;
+pub mod totp;
 pub mod turn;
+mod v2_api;
 
 use axum::Router;
 use axum::body::{Body, Bytes};

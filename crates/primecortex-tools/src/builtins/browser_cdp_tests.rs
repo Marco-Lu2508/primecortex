@@ -30,6 +30,13 @@ fn page_ws_url_picks_first_page_target() {
         page_ws_url(&serde_json::json!([{"type": "page", "webSocketDebuggerUrl": "  "}])),
         None
     );
+    assert_eq!(
+        page_ws_url(
+            &serde_json::json!([{"type": "page", "webSocketDebuggerUrl": "ws://evil.example:9222/devtools/page/1"}])
+        ),
+        None
+    );
+    assert!(page_ws_url(&serde_json::json!([{"type": "page", "webSocketDebuggerUrl": "ws://[::1]:9222/devtools/page/1"}])).is_some());
     assert_eq!(page_ws_url(&serde_json::json!([{"type": "page"}])), None);
 }
 

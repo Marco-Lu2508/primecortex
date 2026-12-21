@@ -9,9 +9,9 @@ pub const PROMOTION_THRESHOLD: f32 = 0.7;
 
 /// Extract a candidate skill from a finished session transcript.
 ///
-/// Heuristic phase-1 extractor: needs at least one user instruction and one
-/// assistant/tool exchange. Later waves replace this with model-assisted
-/// distillation scored by the same eval gate.
+/// Summarizes the task request, deduplicated tool-call sequence, and final
+/// assistant outcome into a reusable workflow candidate (still gated by the
+/// same eval threshold before becoming Active).
 #[must_use]
 pub fn extract_candidate(name: impl Into<String>, transcript: &[Message]) -> Option<Skill> {
     let has_user = transcript.iter().any(|m| m.role == Role::User);
@@ -23,8 +23,30 @@ pub fn extract_candidate(name: impl Into<String>, transcript: &[Message]) -> Opt
         .iter()
         .find(|m| m.role == Role::User)?
         .plain_text();
+    let mut tools_used: Vec<String> = Vec::new();
+    for msg in transcript {
+        for part in &msg.content {
+            if let primecortex_types::ContentPart::ToolCall { name, .. } = part
+                && !tools_used.iter().any(|t| t == name)
+            {
+                tools_used.push(name.clone());
+            }
+        }
+    }
+    let last_assistant = transcript
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .map(|m| m.plain_text())
+        .unwrap_or_default();
+    let tool_line = if tools_used.is_empty() {
+        "none recorded".to_owned()
+    } else {
+        tools_used.join(" -> ")
+    };
+    let outcome_excerpt: String = last_assistant.chars().take(400).collect();
     let instructions = format!(
-        "When a similar task appears, start from this proven pattern:\n\n{first_user}\n\nSteps: inspect first, make the smallest correct change, verify with tests/clippy, then report real output."
+        "When a similar task appears, follow this proven workflow:\n\nTask pattern:\n{first_user}\n\nTool sequence:\n{tool_line}\n\nVerified outcome pattern:\n{outcome_excerpt}\n\nSteps: inspect first, make the smallest correct change, verify with tests/clippy, then report measured output."
     );
     Some(Skill::candidate(
         name,

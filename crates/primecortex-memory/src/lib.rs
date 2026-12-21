@@ -37,6 +37,7 @@ pub mod scope_seq;
 pub mod scope_seq_ops;
 pub mod store;
 pub mod subject;
+pub mod vector_acl;
 
 pub use expel::{
     INSIGHT_START_COUNT, InsightOp, apply_insight_op, extract_insight_from_pair, pool_add,
