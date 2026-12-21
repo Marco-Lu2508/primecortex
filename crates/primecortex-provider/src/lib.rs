@@ -31,7 +31,9 @@ pub mod models_dev;
 pub mod oauth;
 pub mod oauth_refresh;
 pub mod openai_compatible;
+pub mod perception;
 pub mod probe;
+pub mod residency;
 pub mod responses;
 pub mod retry;
 pub mod routing;
@@ -43,7 +45,9 @@ pub mod vertex_token_cache;
 pub mod wire_error;
 
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
+pub use perception::{PerceptionMode, resolve_perception_mode};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
+pub use residency::{DataClassification, DataResidencyPolicy, ProviderLocality};
 pub use side_call::{
     SIDE_CALL_FLOOR, SIDE_CALL_RETRY_CAP, SideCallOutcome, run_side_call, side_call_budget,
     side_call_budget_for,
