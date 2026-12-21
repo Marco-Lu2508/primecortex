@@ -293,10 +293,13 @@ pub(crate) async fn trigger_webhook(
     };
     let _ = state.store.save(&session, &history);
     let _ = state.routines.mark_run(&id);
+    let proactive_queued =
+        super::super::proactive_events::queue_matching_webhook_events(&state.proactive, &id);
     Ok(Json(serde_json::json!({
         "routine": id,
         "session_id": session.id.to_string(),
         "text": outcome.text,
         "finished_cleanly": outcome.finished_cleanly,
+        "proactive_queued": proactive_queued,
     })))
 }
