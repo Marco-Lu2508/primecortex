@@ -65,6 +65,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/health/watchdog", get(control_plane::watchdog_handler))
         .route("/api/perception", get(control_plane::perception_handler))
+        .route("/api/tools", get(control_plane::tools_list_handler))
         .route("/api/dlq", get(dlq_api::list_dlq_handler))
         .route("/api/dlq/{key}/retry", post(dlq_api::retry_dlq_handler))
         .route(

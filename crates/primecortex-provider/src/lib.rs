@@ -43,6 +43,7 @@ pub mod retry;
 pub mod routing;
 pub mod served;
 pub mod side_call;
+pub mod slug;
 pub mod sse;
 pub mod vertex;
 pub mod vertex_token_cache;
@@ -61,6 +62,7 @@ pub use side_call::{
     SIDE_CALL_FLOOR, SIDE_CALL_RETRY_CAP, SideCallOutcome, run_side_call, side_call_budget,
     side_call_budget_for,
 };
+pub use slug::{canonical_provider_slug, provider_slugs_equal};
 
 use async_trait::async_trait;
 use futures::stream::Stream;

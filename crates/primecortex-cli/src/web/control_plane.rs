@@ -26,6 +26,18 @@ pub(super) struct PerceptionQuery {
     supports_video_input: bool,
 }
 
+pub(super) async fn tools_list_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let reg = primecortex_tools::builtin_registry();
+    let names: Vec<String> = reg.definitions().into_iter().map(|d| d.name).collect();
+    Json(serde_json::json!({
+        "provider": primecortex_provider::canonical_provider_slug(&state.provider_slug),
+        "count": names.len(),
+        "tools": names,
+    }))
+}
+
 pub(super) async fn perception_handler(
     State(state): State<Arc<WebState>>,
     Query(q): Query<PerceptionQuery>,
