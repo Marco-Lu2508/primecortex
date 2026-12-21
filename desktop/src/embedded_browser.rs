@@ -60,10 +60,12 @@ mod imp {
             self.current_url = url.to_owned();
         }
 
+        #[allow(dead_code)]
         pub fn eval(&self, js: &str) {
             let _ = self.webview.evaluate_script(js);
         }
 
+        #[allow(dead_code)]
         pub fn current_url(&self) -> &str {
             &self.current_url
         }
