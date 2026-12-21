@@ -449,6 +449,8 @@ pub struct WebState {
     pub open_loops: Arc<primecortex_orchestrate::OpenLoopStore>,
     /// Persistent idempotency ledger & Dead-Letter Queue for external actions.
     pub action_ledger: Arc<primecortex_orchestrate::ActionLedger>,
+    /// Persistent contacts, preferred channels & urgency escalation policy.
+    pub contacts: Arc<primecortex_orchestrate::ContactStore>,
     /// Ticker spawn guard: `true` once the single proactive ticker
     /// task exists. Spawned by `proactive_api::ensure_proactive_ticker`
     /// from `router::serve` (server start) and re-checked on
@@ -511,6 +513,7 @@ impl WebState {
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             open_loops: Arc::new(primecortex_orchestrate::OpenLoopStore::in_memory()),
             action_ledger: Arc::new(primecortex_orchestrate::ActionLedger::in_memory()),
+            contacts: Arc::new(primecortex_orchestrate::ContactStore::in_memory()),
             proactive_ticker_started: std::sync::atomic::AtomicBool::new(false),
             auth: Arc::new(auth::AuthManager::disabled()),
             stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(STATELESS_TURN_LIMIT)),
@@ -581,6 +584,9 @@ impl WebState {
         }
         if let Ok(ledger) = primecortex_orchestrate::ActionLedger::open(&data_dir) {
             self.action_ledger = Arc::new(ledger);
+        }
+        if let Ok(cstore) = primecortex_orchestrate::ContactStore::open(&data_dir) {
+            self.contacts = Arc::new(cstore);
         }
         self.data_dir = Some(data_dir);
         self
