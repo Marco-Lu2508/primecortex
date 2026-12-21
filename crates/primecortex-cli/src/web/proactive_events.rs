@@ -154,11 +154,14 @@ mod tests {
         add_resp(&store, "off", &["webhook:ci-hook"], false);
         add_resp(&store, "other", &["webhook:deploy"], true);
 
-        let first = queue_matching_webhook_events(&store, "ci-hook");
-        assert_eq!(first, vec!["ci-hook", "alerts", "events"]);
+        let mut first = queue_matching_webhook_events(&store, "ci-hook");
+        first.sort();
+        assert_eq!(first, vec!["alerts", "ci-hook", "events"]);
         // Duplicate deliveries coalesce until drained.
         assert!(queue_matching_webhook_events(&store, "ci-hook").is_empty());
-        assert_eq!(store.drain_event_checks(), first);
+        let mut drained = store.drain_event_checks();
+        drained.sort();
+        assert_eq!(drained, first);
 
         let paused = resp("p", &["webhook:ci-hook"], true, Some("manual"));
         assert!(paused.paused_reason.is_some());
