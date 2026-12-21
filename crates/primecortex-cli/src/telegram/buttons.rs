@@ -11,6 +11,30 @@ pub struct InlineButton {
     pub callback_data: String,
 }
 
+/// Parsed 1-click approval action from Telegram inline button `callback_data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackAction {
+    Approve(String),
+    Dismiss(String),
+    Snooze(String),
+    Unknown(String),
+}
+
+/// Parse `approve:<id>`, `dismiss:<id>`, or `snooze:<id>` button payloads.
+#[must_use]
+pub fn parse_callback_action(data: &str) -> CallbackAction {
+    let trimmed = data.trim();
+    if let Some(id) = trimmed.strip_prefix("approve:") {
+        CallbackAction::Approve(id.trim().to_owned())
+    } else if let Some(id) = trimmed.strip_prefix("dismiss:") {
+        CallbackAction::Dismiss(id.trim().to_owned())
+    } else if let Some(id) = trimmed.strip_prefix("snooze:") {
+        CallbackAction::Snooze(id.trim().to_owned())
+    } else {
+        CallbackAction::Unknown(trimmed.to_owned())
+    }
+}
+
 /// One parsed `callback_query` update delivered when a user taps a button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackQuery {

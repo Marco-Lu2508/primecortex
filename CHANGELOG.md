@@ -4,6 +4,13 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+Full `v1.1` → `v2.0` Pure-Rust parity stack (zero new root dependencies, verified with `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo +1.89 check`, and unit/integration tests):
+
+- **Proactive runtime & teams:** `OpenLoopStore` + `L0..L3` `AutonomyTier` (`/api/loops`), webhook→proactive routing (`/api/proactive/event/{id}`), `daemon_proactive` inspector (`/api/v2/daemon/proactive`), `teams_policy` (`CostBased`/`CapacityBased`/`Hybrid`, `read_only` tool stripping, `tool_allowlist`, `max_concurrent_slots`), shared `TaskQueue` with leases/retries/artifact refs (`/api/v2/tasks`).
+- **Comms, telephony & gateways:** Nextcloud Talk P0 TTS WebDAV+OCS upload fix, Twilio form-encoded `send_sms`/`start_call`, Telegram inline buttons/edit/callbacks (`CallbackAction`), `ContactStore` & `CommsPolicy` (approval, rate limit, quiet hours, recording-consent disclosure), `CallSession` state machine, meeting action-item extractor (`/api/v2/meetings/extract`), native `home-assistant` connector, CRLF-safe RFC-5322/iCal/CalDAV builders, email alias routing.
+- **Perception, security & governance:** `PerceptionMode` router (`/api/perception`), `FrameRingBuffer`, loopback-only CDP WebSocket URL guard, `DataResidencyPolicy` + URL locality inference, `AirGapPolicy` + SHA-256 manifest verifier, `ActionLedger` + DLQ (`/api/dlq`), SHA-256 `AuditChain` (`/api/audit/verify`), `dlp_firewall` + anomaly detector (`/api/v2/dlp/scan`), `rbac` (`/api/v2/rbac/check`), `VersionStore` (`/api/v2/versions`), GDPR `forget_topic` (`/api/v2/forget`), RFC-6238 HMAC-SHA256 TOTP & revocable agent identities, sandbox egress validator.
+- **Finance, RAG, docs & control plane:** exact `i128` `finance_math` (`/api/v2/finance/reconcile`), pre-retrieval ACL `AclVectorIndex`, formula-safe CSV / escaped HTML / argv-safe `ffmpeg` helpers, A2A atomic task persistence, `meta_supervisor` (`/api/supervisor/bottlenecks`), `health_watchdog` (`/api/health/watchdog`), Prometheus `GET /metrics`, self-contained `GET /control-plane` web console, and standalone `desktop/` Tauri 2 companion scaffold. See [`docs/V2-ARCHITECTURE.md`](docs/V2-ARCHITECTURE.md).
+
 ## 1.0.0 — 2026-12-20
 
 First stable release of PrimeCortex — a single-binary, 100% Pure-Rust

@@ -47,10 +47,12 @@ pub mod action_ledger;
 pub mod assistants;
 pub mod audit_chain;
 pub mod autonomous;
+pub mod call_bridge;
 pub mod catalog;
 pub mod comms_policy;
 pub mod contacts;
 pub mod daemon;
+pub mod daemon_proactive;
 pub mod delegation;
 pub mod dlp_firewall;
 pub mod email_alias;
@@ -59,6 +61,7 @@ pub mod forget_topic;
 pub mod handoff;
 pub mod health_watchdog;
 pub mod inbox;
+pub mod meeting_notes;
 pub mod messaging;
 pub mod meta_supervisor;
 pub mod open_loops;
@@ -87,6 +90,7 @@ pub use autonomous::{
     AutonomousBudget, AutonomousOutcome, AutonomousStop, DEFAULT_GATE_TIMEOUT, GateOutcome,
     run_autonomous,
 };
+pub use call_bridge::{CallDirection, CallSession, CallState, CallUtterance};
 pub use catalog::{
     AcpProbe, AgentEntry, AgentLaunch, CatalogResult, PRIMECORTEX_BIN_ENV, catalog_entry,
     not_installed_error, probe_acp, probe_catalog, probe_catalog_with,
@@ -104,6 +108,9 @@ pub use daemon::{
     advance_tick, daemon_heartbeat_timeout, daemon_status, follow_log_once, load_heartbeats,
     load_heartbeats_detailed, parse_heartbeat_spec, pid_alive, pid_belongs_to_daemon, read_pid,
     read_pid_token, run_daemon_loop, save_heartbeats, spawn_daemon, stop_daemon,
+};
+pub use daemon_proactive::{
+    DaemonProactiveSummary, inspect_daemon_proactive, summarize_proactive_state,
 };
 pub use delegation::{
     DEFAULT_DELEGATION_DEPTH, Delegation, DelegationContext, DelegationHub, DelegationStatus,
@@ -123,6 +130,9 @@ pub use handoff::{
 };
 pub use health_watchdog::{HealthCheck, HealthReport, HealthStatus, run_watchdog};
 pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
+pub use meeting_notes::{
+    MeetingActionItem, MeetingSummary, extract_meeting_summary, meeting_items_to_loops,
+};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
 pub use meta_supervisor::{BottleneckFinding, SupervisorInput, analyze_bottlenecks};
 pub use open_loops::{
