@@ -183,7 +183,7 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
 
   desktop:
-    name: Native Desktop (eframe/egui + wry, ${{ matrix.os }})
+    name: Desktop app (${{ matrix.os }})
     needs: binaries
     strategy:
       fail-fast: false
@@ -205,33 +205,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
-      - name: Install Linux native window deps
+      - name: Install Linux WebView deps
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libgl1-mesa-dev libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
       - uses: actions/download-artifact@v8
         with:
           name: primecortex-${{ matrix.target }}
           path: prebuilt
-      - name: Build native desktop app + reuse prebuilt sidecar (Linux)
+      - name: Build unified desktop app + reuse prebuilt sidecar (Linux)
         if: matrix.os == 'linux'
         run: |
           set -euo pipefail
-          (cd desktop && cargo build --release --features native-webview)
+          (cd desktop && cargo build --release)
           mkdir -p out/PrimeCortex/sidecar /tmp/pc-sidecar
           tar -xzf "prebuilt/primecortex-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C /tmp/pc-sidecar
           cp desktop/target/release/PrimeCortex out/PrimeCortex/PrimeCortex
           cp "/tmp/pc-sidecar/primecortex-${{ github.ref_name }}-${{ matrix.target }}/primecortex" out/PrimeCortex/sidecar/primecortex
           cp desktop/assets/icon.png out/PrimeCortex/icon.png
           tar -C out -czf "PrimeCortex-${{ github.ref_name }}-x86_64-linux.tar.gz" PrimeCortex
-      - name: Build native desktop app + reuse prebuilt sidecar (Windows)
+      - name: Build unified desktop app + reuse prebuilt sidecar (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           Push-Location desktop
-          cargo build --release --features native-webview
+          cargo build --release
           Pop-Location
           New-Item -ItemType Directory -Force -Path out/PrimeCortex/sidecar, tmp-sidecar | Out-Null
           tar -xzf "prebuilt/primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C tmp-sidecar

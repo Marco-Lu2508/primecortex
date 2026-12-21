@@ -4,6 +4,10 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.4.0 — 2026-12-21
+- **Unified Desktop App (`desktop/`, `tao` + `wry`):** replaced the separate `egui` clone so the desktop app now renders the **exact same full PrimeCortex UI** as Docker/Browser inside a single native OS window (no browser tabs, no address bar, own icon), silently starts the bundled `primecortex web` sidecar (`CREATE_NO_WINDOW` on Windows) and stops it cleanly on exit, and supports connecting to a remote/Docker server via `PRIMECORTEX_DESKTOP_URL` or `desktop.json`.
+- Fixed CI job display names (`Desktop app (linux)` / `Desktop app (windows)`).
+
 ## 1.3.0 — 2026-12-21
 - **Embedded Native Browser (`desktop/src/embedded_browser.rs`, `--features native-webview`):** real zero-latency `wry` child WebView2 (Windows) / WebKitGTK (Linux) docked inside the right-hand panel of the native `eframe`/`egui` app, with a live `Native WebView` ↔ `Agent Live (CDP)` toggle.
 - **Native Realtime Voice & Workspace Panels (`desktop/src/{voice_ws,audio_io,ui_workspace}.rs`):** live WebSocket client for both OpenAI Realtime (`/api/live/openai/ws`) and Gemini Live (`/api/live/ws`) with barge-in interrupt, PCM16/base64 realtime framing, plus native Skills, Tools, Contacts (add/delete), and Task Queue (enqueue/complete) panels.
