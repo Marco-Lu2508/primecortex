@@ -280,12 +280,15 @@ pub(crate) async fn update_provider_models_handler(
         })));
     }
 
-    let Some(entry) = cfg.providers.get_mut(&pid) else {
+    if !cfg.providers.contains_key(&pid)
+        && primecortex_provider::catalog::find_provider(&pid).is_none()
+    {
         return Err(err_json(
             StatusCode::NOT_FOUND,
             &format!("unknown provider `{pid}`"),
         ));
-    };
+    }
+    let entry = cfg.providers.entry(pid.clone()).or_default();
     if let Some(list) = cleaned_allowed {
         entry.allowed_models = if list.is_empty() { None } else { Some(list) };
     }
