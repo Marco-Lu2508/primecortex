@@ -688,27 +688,50 @@ impl Tool for ComputerClickTool {
             ));
         }
         // Fail closed before spawning anything.
-        let bin = self.xdotool_bin()?;
-        let argv = click_argv(&bin, x, y, button);
+        #[cfg(windows)]
+        let (backend_name, bin, argv) = if self.forced_bin.is_none() && !self.force_none {
+            let x_i = i32::try_from(x).map_err(|_| {
+                PrimeCortexError::InvalidInput("computer.click `x` out of i32 range".to_owned())
+            })?;
+            let y_i = i32::try_from(y).map_err(|_| {
+                PrimeCortexError::InvalidInput("computer.click `y` out of i32 range".to_owned())
+            })?;
+            let b_u = u8::try_from(button).unwrap_or(1);
+            (
+                "win-powershell",
+                "powershell.exe".to_owned(),
+                super::computer_win::win_click_argv(x_i, y_i, b_u),
+            )
+        } else {
+            let bin = self.xdotool_bin()?;
+            let argv = click_argv(&bin, x, y, button);
+            ("xdotool", bin, argv)
+        };
+        #[cfg(not(windows))]
+        let (backend_name, bin, argv) = {
+            let bin = self.xdotool_bin()?;
+            let argv = click_argv(&bin, x, y, button);
+            ("xdotool", bin, argv)
+        };
         let run =
             run_local_command("computer.click", &argv, &ctx.cwd, DEFAULT_TIMEOUT_SECS).await?;
         if run.timed_out {
             // Timeout is an error: whether the click landed before
             // the kill is unknowable, so success must never be claimed.
             return Err(PrimeCortexError::Tool(format!(
-                "computer.click: xdotool timed out after {DEFAULT_TIMEOUT_SECS}s and was killed \
+                "computer.click: {backend_name} timed out after {DEFAULT_TIMEOUT_SECS}s and was killed \
                  (the click may or may not have landed): {}",
                 run.stderr.trim()
             )));
         }
         if !run.success {
             return Err(PrimeCortexError::Tool(format!(
-                "computer.click: xdotool exited non-zero: {}",
+                "computer.click: {backend_name} exited non-zero: {}",
                 run.stderr.trim()
             )));
         }
         Ok(ToolOutput::ok(serde_json::json!({
-            "backend": "xdotool",
+            "backend": backend_name,
             "bin": bin,
             "x": x,
             "y": y,
@@ -821,27 +844,43 @@ impl Tool for ComputerTypeTool {
             )));
         }
         // Fail closed before spawning anything.
-        let bin = self.xdotool_bin()?;
-        let argv = type_argv(&bin, &text);
+        #[cfg(windows)]
+        let (backend_name, bin, argv) = if self.forced_bin.is_none() && !self.force_none {
+            (
+                "win-powershell",
+                "powershell.exe".to_owned(),
+                super::computer_win::win_type_argv(&text),
+            )
+        } else {
+            let bin = self.xdotool_bin()?;
+            let argv = type_argv(&bin, &text);
+            ("xdotool", bin, argv)
+        };
+        #[cfg(not(windows))]
+        let (backend_name, bin, argv) = {
+            let bin = self.xdotool_bin()?;
+            let argv = type_argv(&bin, &text);
+            ("xdotool", bin, argv)
+        };
         let run = run_local_command("computer.type", &argv, &ctx.cwd, DEFAULT_TIMEOUT_SECS).await?;
         if run.timed_out {
             // Timeout is an error: whether (part of) the text landed
             // before the kill is unknowable, so success must never
             // be claimed.
             return Err(PrimeCortexError::Tool(format!(
-                "computer.type: xdotool timed out after {DEFAULT_TIMEOUT_SECS}s and was killed \
+                "computer.type: {backend_name} timed out after {DEFAULT_TIMEOUT_SECS}s and was killed \
                  (typed text may be incomplete): {}",
                 run.stderr.trim()
             )));
         }
         if !run.success {
             return Err(PrimeCortexError::Tool(format!(
-                "computer.type: xdotool exited non-zero: {}",
+                "computer.type: {backend_name} exited non-zero: {}",
                 run.stderr.trim()
             )));
         }
         Ok(ToolOutput::ok(serde_json::json!({
-            "backend": "xdotool",
+            "backend": backend_name,
             "bin": bin,
             "chars": text.chars().count(),
             "argv_tail": argv.iter().skip(1).cloned().collect::<Vec<_>>(),

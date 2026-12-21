@@ -59,6 +59,7 @@ pub(crate) use super::web_http::{guard_url_with_allowlist, parse_http_url};
 pub(crate) use crate::{Tool, ToolContext};
 
 mod banner;
+pub mod clip_encoder;
 mod conn;
 mod conn_api;
 mod conn_reader;
