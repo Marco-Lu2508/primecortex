@@ -530,7 +530,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            54,
+            55,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -560,6 +560,7 @@ mod tests {
         assert_eq!(
             browser_names,
             [
+                "browser.clip",
                 "browser.close",
                 "browser.cua",
                 "browser.eval",
