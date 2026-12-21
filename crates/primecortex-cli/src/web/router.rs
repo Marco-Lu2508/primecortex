@@ -51,6 +51,20 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/sessions/{id}/steer", post(steer_session))
         .route("/api/sessions/{id}/otel", get(export_session_otel))
         .route("/api/audit", get(list_audit))
+        .route(
+            "/api/audit/verify",
+            get(control_plane::audit_verify_handler),
+        )
+        .route(
+            "/api/control-plane",
+            get(control_plane::control_plane_handler),
+        )
+        .route(
+            "/api/supervisor/bottlenecks",
+            get(control_plane::supervisor_handler),
+        )
+        .route("/api/health/watchdog", get(control_plane::watchdog_handler))
+        .route("/api/perception", get(control_plane::perception_handler))
         .route("/api/dlq", get(dlq_api::list_dlq_handler))
         .route("/api/dlq/{key}/retry", post(dlq_api::retry_dlq_handler))
         .route("/metrics", get(metrics::metrics_handler))
