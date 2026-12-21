@@ -4,6 +4,12 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.3.0 — 2026-12-21
+- **Embedded Native Browser (`desktop/src/embedded_browser.rs`, `--features native-webview`):** real zero-latency `wry` child WebView2 (Windows) / WebKitGTK (Linux) docked inside the right-hand panel of the native `eframe`/`egui` app, with a live `Native WebView` ↔ `Agent Live (CDP)` toggle.
+- **Native Realtime Voice & Workspace Panels (`desktop/src/{voice_ws,audio_io,ui_workspace}.rs`):** live WebSocket client for both OpenAI Realtime (`/api/live/openai/ws`) and Gemini Live (`/api/live/ws`) with barge-in interrupt, PCM16/base64 realtime framing, plus native Skills, Tools, Contacts (add/delete), and Task Queue (enqueue/complete) panels.
+- **Upgraded Desktop Deps & Faster CI/Release:** bumped `reqwest` to `0.13` and `tokio-tungstenite` to `0.30` (matching the root workspace); added `Swatinem/rust-cache@v2` to desktop CI/release jobs and reused prebuilt `primecortex` binaries instead of compiling them twice.
+- **Backend Audit Fixes:** `action_ledger` state guards (`Completed`/`unknown` key errors), `turn_lock` on `GET /api/sessions/{id}`, `404` instead of `or_default()` in `update_provider_models`, `as_f64()` viewport parsing in `screencast.rs`, `primecortex_open_loops_total` & `primecortex_dlq_total` gauges on `/metrics`, and `ContactStore` quiet-hours lookup in `evaluate_comms_handler`.
+
 ## 1.2.0 — 2026-12-21
 - **100% Native Rust GPU Desktop App (`desktop/`, `eframe`/`egui`):** replaced Tauri/WebView completely with a genuine native desktop application — zero WebView, zero embedded browser engine for the app UI. Features the `Copper Graphite` design system (plus `Tokyo Night`, `Catppuccin Mocha`, `Paper Light`), left chat sidebar with search & session management, streaming chat with collapsible reasoning & tool cards and inline approvals, **interactive Live Chrome viewport rendered directly onto a native GPU texture** (60-FPS JPEG frames via `/api/browser/ws/{id}`, mouse/scroll/keyboard/navigation, dockable split-pane beside chat or fullscreen tab), native Open Loops & DLQ, Control Plane, DLP & Meetings, and Settings panels, plus invisible local `primecortex` sidecar auto-start & clean shutdown.
 - `release.yml` & `ci.yml`: build and package `PrimeCortex` native desktop + bundled `primecortex` sidecar (`PrimeCortex-v*-x86_64-linux.tar.gz` and `PrimeCortex-v*-x86_64-windows.zip`).

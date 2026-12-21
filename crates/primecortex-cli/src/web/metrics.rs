@@ -50,6 +50,22 @@ pub(super) fn render_metrics(state: &WebState) -> String {
     let _ = writeln!(out, "# TYPE primecortex_routines_total gauge");
     let _ = writeln!(out, "primecortex_routines_total {routines}");
 
+    let open_loops = state.open_loops.list(None).len();
+    let _ = writeln!(
+        out,
+        "# HELP primecortex_open_loops_total Tracked open loops."
+    );
+    let _ = writeln!(out, "# TYPE primecortex_open_loops_total gauge");
+    let _ = writeln!(out, "primecortex_open_loops_total {open_loops}");
+
+    let dlq = state.action_ledger.dead_letters().len();
+    let _ = writeln!(
+        out,
+        "# HELP primecortex_dlq_total Dead-letter queue entries."
+    );
+    let _ = writeln!(out, "# TYPE primecortex_dlq_total gauge");
+    let _ = writeln!(out, "primecortex_dlq_total {dlq}");
+
     let snap = state.proactive.snapshot();
     let enabled = u8::from(snap.enabled);
     let _ = writeln!(

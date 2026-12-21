@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod audio_io;
 mod browser_ws;
+mod embedded_browser;
 mod sidecar;
 mod theme;
 mod types;
@@ -9,6 +11,8 @@ mod ui_browser;
 mod ui_chat;
 mod ui_panels;
 mod ui_sidebar;
+mod ui_workspace;
+mod voice_ws;
 
 use sidecar::{SidecarHandle, load_config, save_config};
 use theme::{apply_theme, palette};
@@ -21,6 +25,8 @@ use ui_browser::BrowserUiAction;
 use ui_chat::ChatAction;
 use ui_panels::PanelAction;
 use ui_sidebar::SidebarAction;
+use ui_workspace::WorkspaceAction;
+use voice_ws::{VoiceBackend, VoiceCommand, VoiceEvent};
 
 struct PrimeCortexApp {
     rt: tokio::runtime::Runtime,
@@ -63,6 +69,27 @@ struct PrimeCortexApp {
     audit: serde_json::Value,
     providers: Vec<serde_json::Value>,
     mcp: Vec<serde_json::Value>,
+    skills: Vec<serde_json::Value>,
+    tools: Vec<String>,
+    contacts: Vec<serde_json::Value>,
+    tasks: Vec<serde_json::Value>,
+    contact_name: String,
+    contact_addr: String,
+    task_title: String,
+    task_desc: String,
+    // Realtime Voice state
+    voice_backend: VoiceBackend,
+    voice_cmd_tx: Option<UnboundedSender<VoiceCommand>>,
+    voice_ev_tx: UnboundedSender<VoiceEvent>,
+    voice_ev_rx: UnboundedReceiver<VoiceEvent>,
+    voice_connected: bool,
+    voice_status: String,
+    voice_transcript: Vec<(String, String)>,
+    voice_input: String,
+    // Native embedded WebView mode (Windows WebView2 / Linux WebKitGTK)
+    native_browser_mode: bool,
+    #[cfg(feature = "native-webview")]
+    native_webview: Option<embedded_browser::EmbeddedBrowser>,
     dlp_input: String,
     dlp_result: serde_json::Value,
     meeting_input: String,
@@ -79,6 +106,7 @@ impl PrimeCortexApp {
             .build()
             .expect("tokio runtime");
         let (tx, rx) = unbounded_channel();
+        let (voice_ev_tx, voice_ev_rx) = unbounded_channel();
 
         // Auto-start bundled `primecortex web` sidecar when targeting local default URL
         let is_local = cfg.server_url.starts_with("http://127.0.0.1:8765")
@@ -128,6 +156,25 @@ impl PrimeCortexApp {
             audit: serde_json::Value::Null,
             providers: Vec::new(),
             mcp: Vec::new(),
+            skills: Vec::new(),
+            tools: Vec::new(),
+            contacts: Vec::new(),
+            tasks: Vec::new(),
+            contact_name: String::new(),
+            contact_addr: String::new(),
+            task_title: String::new(),
+            task_desc: String::new(),
+            voice_backend: VoiceBackend::OpenAiRealtime,
+            voice_cmd_tx: None,
+            voice_ev_tx,
+            voice_ev_rx,
+            voice_connected: false,
+            voice_status: "Disconnected".to_owned(),
+            voice_transcript: Vec::new(),
+            voice_input: String::new(),
+            native_browser_mode: embedded_browser::native_webview_compiled(),
+            #[cfg(feature = "native-webview")]
+            native_webview: None,
             dlp_input: String::new(),
             dlp_result: serde_json::Value::Null,
             meeting_input: String::new(),
@@ -392,7 +439,30 @@ impl PrimeCortexApp {
                 AppEvent::MeetingResult(v) => self.meeting_result = v,
                 AppEvent::Providers(v) => self.providers = v,
                 AppEvent::McpServers(v) => self.mcp = v,
+                AppEvent::Skills(v) => self.skills = v,
+                AppEvent::Tools(v) => self.tools = v,
+                AppEvent::Contacts(v) => self.contacts = v,
+                AppEvent::Tasks(v) => self.tasks = v,
                 AppEvent::Toast(msg) => self.toast = Some((msg, std::time::Instant::now())),
+            }
+        }
+        while let Ok(vev) = self.voice_ev_rx.try_recv() {
+            match vev {
+                VoiceEvent::Connected(ok) => self.voice_connected = ok,
+                VoiceEvent::Status(s) => self.voice_status = s,
+                VoiceEvent::Error(e) => {
+                    self.voice_status = e.clone();
+                    self.toast = Some((e, std::time::Instant::now()));
+                }
+                VoiceEvent::Transcript { role, text } => {
+                    if let Some((last_role, last_txt)) = self.voice_transcript.last_mut()
+                        && *last_role == role
+                    {
+                        last_txt.push_str(&text);
+                    } else {
+                        self.voice_transcript.push((role, text));
+                    }
+                }
             }
         }
     }
@@ -469,7 +539,8 @@ impl eframe::App for PrimeCortexApp {
                             self.active_view = v;
                             if matches!(
                                 v,
-                                ActiveView::LoopsAndDlq
+                                ActiveView::Workspace
+                                    | ActiveView::LoopsAndDlq
                                     | ActiveView::ControlPlane
                                     | ActiveView::Settings
                             ) {
@@ -488,7 +559,10 @@ impl eframe::App for PrimeCortexApp {
                 }
             });
 
-        // Right split-pane live Chrome viewport when docked in Chat view
+        // Right split-pane browser viewport when docked in Chat view
+        #[cfg(feature = "native-webview")]
+        let mut native_webview_rect: Option<egui::Rect> = None;
+
         if self.active_view == ActiveView::Chat && self.cfg.split_browser {
             egui::SidePanel::right("split_chrome")
                 .default_width(540.0)
@@ -500,6 +574,51 @@ impl eframe::App for PrimeCortexApp {
                         .inner_margin(egui::Margin::symmetric(10, 10)),
                 )
                 .show(ctx, |ui| {
+                    #[cfg(feature = "native-webview")]
+                    {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(self.native_browser_mode, "Native WebView")
+                                .clicked()
+                            {
+                                self.native_browser_mode = true;
+                            }
+                            if ui
+                                .selectable_label(!self.native_browser_mode, "Agent Live (CDP)")
+                                .clicked()
+                            {
+                                self.native_browser_mode = false;
+                            }
+                        });
+                        if self.native_browser_mode {
+                            ui.horizontal(|ui| {
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.browser_url_bar)
+                                        .desired_width((ui.available_width() - 60.0).max(120.0)),
+                                );
+                                let hit = edit.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if hit || ui.button("Go").clicked() {
+                                    let target = if self.browser_url_bar.starts_with("http://")
+                                        || self.browser_url_bar.starts_with("https://")
+                                    {
+                                        self.browser_url_bar.clone()
+                                    } else {
+                                        format!("https://{}", self.browser_url_bar)
+                                    };
+                                    self.browser_url_bar = target.clone();
+                                    if let Some(wv) = &mut self.native_webview {
+                                        wv.navigate(&target);
+                                    }
+                                }
+                            });
+                            let (rect, _) =
+                                ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                            native_webview_rect = Some(rect);
+                            return;
+                        }
+                    }
+                    let _ = self.native_browser_mode;
                     let actions = ui_browser::render_browser_panel(
                         ui,
                         &p,
@@ -513,6 +632,25 @@ impl eframe::App for PrimeCortexApp {
                     );
                     self.handle_browser_actions(actions, ctx);
                 });
+        }
+
+        #[cfg(feature = "native-webview")]
+        {
+            if let Some(rect) = native_webview_rect {
+                if self.native_webview.is_none() {
+                    if let Ok(wv) = embedded_browser::EmbeddedBrowser::create(
+                        _frame,
+                        &self.browser_url_bar,
+                        rect,
+                    ) {
+                        self.native_webview = Some(wv);
+                    }
+                } else if let Some(wv) = &mut self.native_webview {
+                    wv.sync_bounds(rect, true);
+                }
+            } else if let Some(wv) = &mut self.native_webview {
+                wv.sync_bounds(egui::Rect::NOTHING, false);
+            }
         }
 
         // Main center workspace
@@ -599,6 +737,33 @@ impl eframe::App for PrimeCortexApp {
                         );
                         self.handle_browser_actions(actions, ctx);
                     }
+                    ActiveView::Voice => {
+                        let actions = ui_workspace::render_voice(
+                            ui,
+                            &p,
+                            &mut self.voice_backend,
+                            self.voice_connected,
+                            &self.voice_status,
+                            &self.voice_transcript,
+                            &mut self.voice_input,
+                        );
+                        self.handle_workspace_actions(actions, ctx);
+                    }
+                    ActiveView::Workspace => {
+                        let actions = ui_workspace::render_workspace(
+                            ui,
+                            &p,
+                            &self.skills,
+                            &self.tools,
+                            &self.contacts,
+                            &self.tasks,
+                            &mut self.contact_name,
+                            &mut self.contact_addr,
+                            &mut self.task_title,
+                            &mut self.task_desc,
+                        );
+                        self.handle_workspace_actions(actions, ctx);
+                    }
                     ActiveView::LoopsAndDlq => {
                         let actions = ui_panels::render_loops_dlq(ui, &p, &self.loops, &self.dlq);
                         self.handle_panel_actions(actions, ctx);
@@ -636,6 +801,66 @@ impl eframe::App for PrimeCortexApp {
 }
 
 impl PrimeCortexApp {
+    fn handle_workspace_actions(&mut self, actions: Vec<WorkspaceAction>, ctx: &egui::Context) {
+        for act in actions {
+            match act {
+                WorkspaceAction::Refresh => self.refresh_panels(ctx),
+                WorkspaceAction::AddContact { name, address } => {
+                    let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
+                    self.rt.spawn(async move {
+                        api::add_contact(cfg, name, address, tx, ctx).await;
+                    });
+                }
+                WorkspaceAction::DeleteContact(id) => {
+                    let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
+                    self.rt.spawn(async move {
+                        api::delete_contact(cfg, id, tx, ctx).await;
+                    });
+                }
+                WorkspaceAction::EnqueueTask { title, description } => {
+                    let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
+                    self.rt.spawn(async move {
+                        api::enqueue_task(cfg, title, description, tx, ctx).await;
+                    });
+                }
+                WorkspaceAction::CompleteTask(id) => {
+                    let (cfg, tx, ctx) = (self.cfg.clone(), self.tx.clone(), ctx.clone());
+                    self.rt.spawn(async move {
+                        api::complete_task(cfg, id, tx, ctx).await;
+                    });
+                }
+                WorkspaceAction::VoiceConnect(backend) => {
+                    if let Some(old) = self.voice_cmd_tx.take() {
+                        let _ = old.send(VoiceCommand::Disconnect);
+                    }
+                    let (cmd_tx, cmd_rx) = unbounded_channel();
+                    self.voice_cmd_tx = Some(cmd_tx);
+                    self.voice_status = format!("Connecting to {}…", backend.label());
+                    let (cfg, tx, ctx) = (self.cfg.clone(), self.voice_ev_tx.clone(), ctx.clone());
+                    self.rt.spawn(async move {
+                        voice_ws::run_voice_ws(cfg, backend, cmd_rx, tx, ctx).await;
+                    });
+                }
+                WorkspaceAction::VoiceDisconnect => {
+                    if let Some(tx) = self.voice_cmd_tx.take() {
+                        let _ = tx.send(VoiceCommand::Disconnect);
+                    }
+                }
+                WorkspaceAction::VoiceBargeIn => {
+                    if let Some(tx) = &self.voice_cmd_tx {
+                        let _ = tx.send(VoiceCommand::BargeIn);
+                    }
+                }
+                WorkspaceAction::VoiceSendText(text) => {
+                    self.voice_transcript.push(("you".to_owned(), text.clone()));
+                    if let Some(tx) = &self.voice_cmd_tx {
+                        let _ = tx.send(VoiceCommand::SendText(text));
+                    }
+                }
+            }
+        }
+    }
+
     fn handle_panel_actions(&mut self, actions: Vec<PanelAction>, ctx: &egui::Context) {
         for act in actions {
             match act {

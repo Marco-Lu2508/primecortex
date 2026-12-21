@@ -68,12 +68,14 @@ pub fn ingest_screencast_event(
     let meta = params.get("metadata");
     let width = meta
         .and_then(|m| m.get("deviceWidth"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0) as u32;
     let height = meta
         .and_then(|m| m.get("deviceHeight"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0) as u32;
     let recorded = ring.push_frame(ts_ms, width, height, &bytes);
     Some((session_id, recorded))
 }

@@ -183,52 +183,63 @@ jobs:
           tags: ${{ steps.tags.outputs.tags }}
 
   desktop:
-    name: Desktop installers (Tauri 2, ${{ matrix.os }})
-    needs: test
+    name: Native Desktop (eframe/egui + wry, ${{ matrix.os }})
+    needs: binaries
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: linux
             runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
           - os: windows
             runner: windows-2025
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
       - name: Install Linux native window deps
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libgl1-mesa-dev pkg-config
-      - name: Build native desktop app + bundled sidecar (Linux)
+          sudo apt-get install -y libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libgl1-mesa-dev libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
+      - uses: actions/download-artifact@v8
+        with:
+          name: primecortex-${{ matrix.target }}
+          path: prebuilt
+      - name: Build native desktop app + reuse prebuilt sidecar (Linux)
         if: matrix.os == 'linux'
         run: |
-          cargo build --release --locked -p primecortex-cli --bin primecortex
-          (cd desktop && cargo build --release --locked)
-          mkdir -p out/PrimeCortex/sidecar
+          set -euo pipefail
+          (cd desktop && cargo build --release --features native-webview)
+          mkdir -p out/PrimeCortex/sidecar /tmp/pc-sidecar
+          tar -xzf "prebuilt/primecortex-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C /tmp/pc-sidecar
           cp desktop/target/release/PrimeCortex out/PrimeCortex/PrimeCortex
-          cp target/release/primecortex out/PrimeCortex/sidecar/primecortex
+          cp "/tmp/pc-sidecar/primecortex-${{ github.ref_name }}-${{ matrix.target }}/primecortex" out/PrimeCortex/sidecar/primecortex
           cp desktop/assets/icon.png out/PrimeCortex/icon.png
           tar -C out -czf "PrimeCortex-${{ github.ref_name }}-x86_64-linux.tar.gz" PrimeCortex
-      - name: Build native desktop app + bundled sidecar (Windows)
+      - name: Build native desktop app + reuse prebuilt sidecar (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
-          cargo build --release --locked -p primecortex-cli --bin primecortex
+          $ErrorActionPreference = 'Stop'
           Push-Location desktop
-          cargo build --release --locked
+          cargo build --release --features native-webview
           Pop-Location
-          New-Item -ItemType Directory -Force -Path out/PrimeCortex/sidecar | Out-Null
+          New-Item -ItemType Directory -Force -Path out/PrimeCortex/sidecar, tmp-sidecar | Out-Null
+          tar -xzf "prebuilt/primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C tmp-sidecar
           Copy-Item desktop/target/release/PrimeCortex.exe out/PrimeCortex/PrimeCortex.exe
-          Copy-Item target/release/primecortex.exe out/PrimeCortex/sidecar/primecortex.exe
+          Copy-Item "tmp-sidecar/primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}/primecortex.exe" out/PrimeCortex/sidecar/primecortex.exe
           Copy-Item desktop/assets/icon.ico out/PrimeCortex/icon.ico
-          Compress-Archive -Path out/PrimeCortex -DestinationPath "PrimeCortex-${{ github.ref_name }}-x86_64-windows.zip" -Force
-      - uses: actions/upload-artifact@v4
+          Compress-Archive -Path out/PrimeCortex -DestinationPath "PrimeCortex-${env:GITHUB_REF_NAME}-x86_64-windows.zip" -Force
+      - uses: actions/upload-artifact@v7
         with:
           name: primecortex-desktop-${{ matrix.os }}
           if-no-files-found: error

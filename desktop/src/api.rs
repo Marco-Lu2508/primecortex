@@ -598,7 +598,112 @@ pub async fn fetch_panel_data(
             .unwrap_or_default();
         let _ = tx.send(AppEvent::McpServers(list));
     }
+    if let Some(v) = get("/api/skills").await {
+        let list = v
+            .get("skills")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .or_else(|| v.as_array().cloned())
+            .unwrap_or_default();
+        let _ = tx.send(AppEvent::Skills(list));
+    }
+    if let Some(v) = get("/api/tools").await {
+        let list = v
+            .get("tools")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_owned()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let _ = tx.send(AppEvent::Tools(list));
+    }
+    if let Some(v) = get("/api/contacts").await {
+        let list = v
+            .get("contacts")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .or_else(|| v.as_array().cloned())
+            .unwrap_or_default();
+        let _ = tx.send(AppEvent::Contacts(list));
+    }
+    if let Some(v) = get("/api/v2/tasks").await {
+        let list = v
+            .get("tasks")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .or_else(|| v.as_array().cloned())
+            .unwrap_or_default();
+        let _ = tx.send(AppEvent::Tasks(list));
+    }
     ctx.request_repaint();
+}
+
+pub async fn add_contact(
+    cfg: DesktopConfig,
+    name: String,
+    address: String,
+    tx: UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    let url = format!("{}/api/contacts", base(&cfg));
+    let id = format!(
+        "c-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+    let body = serde_json::json!({ "id": id, "name": name, "address": address });
+    let _ = apply_auth(client(10).post(&url).json(&body), &cfg)
+        .send()
+        .await;
+    fetch_panel_data(cfg, tx, ctx).await;
+}
+
+pub async fn delete_contact(
+    cfg: DesktopConfig,
+    id: String,
+    tx: UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    let url = format!("{}/api/contacts/{id}", base(&cfg));
+    let _ = apply_auth(client(10).delete(&url), &cfg).send().await;
+    fetch_panel_data(cfg, tx, ctx).await;
+}
+
+pub async fn enqueue_task(
+    cfg: DesktopConfig,
+    title: String,
+    description: String,
+    tx: UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    let url = format!("{}/api/v2/tasks", base(&cfg));
+    let body = serde_json::json!({ "title": title, "description": description });
+    let _ = apply_auth(client(10).post(&url).json(&body), &cfg)
+        .send()
+        .await;
+    fetch_panel_data(cfg, tx, ctx).await;
+}
+
+pub async fn complete_task(
+    cfg: DesktopConfig,
+    id: String,
+    tx: UnboundedSender<AppEvent>,
+    ctx: egui::Context,
+) {
+    let url = format!("{}/api/v2/tasks/{id}/complete", base(&cfg));
+    let _ = apply_auth(
+        client(10)
+            .post(&url)
+            .json(&serde_json::json!({ "summary": "completed from desktop" })),
+        &cfg,
+    )
+    .send()
+    .await;
+    fetch_panel_data(cfg, tx, ctx).await;
 }
 
 pub async fn retry_dlq(
