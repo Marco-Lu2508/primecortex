@@ -127,7 +127,13 @@ refreshAll().catch(() => {});
 pub(super) async fn control_plane_page_handler() -> Response {
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'",
+            ),
+        ],
         CONTROL_PLANE_HTML,
     )
         .into_response()

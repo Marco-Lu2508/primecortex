@@ -106,7 +106,8 @@ pub fn http_client_with_request_timeout(request_timeout: Option<Duration>) -> Re
 fn build_client(cfg: &RetryConfig, total_timeout: Option<Duration>) -> Result<Client> {
     let mut builder = Client::builder()
         .connect_timeout(cfg.connect_timeout)
-        .tcp_keepalive(Some(Duration::from_secs(30)));
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(t) = total_timeout {
         builder = builder.timeout(t);
     }

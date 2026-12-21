@@ -213,7 +213,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: primecortex-desktop-${{ matrix.os }}
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
             desktop/src-tauri/target/release/bundle/**/*.AppImage
             desktop/src-tauri/target/release/bundle/**/*.deb
@@ -239,6 +239,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
+          find . -mindepth 2 -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.msi' -o -name '*-setup.exe' \) -exec mv -n {} . \;
           shopt -s nullglob
           files=( *.tar.gz *.AppImage *.deb *.msi *-setup.exe THIRD_PARTY_LICENSES.html )
           sha256sum -- "${files[@]}" > SHA256SUMS.txt

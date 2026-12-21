@@ -92,7 +92,12 @@ pub fn infer_provider_locality(base_url: &str) -> ProviderLocality {
             return ProviderLocality::Local;
         }
     }
-    if h.contains("eu-") || h.contains("europe-") || h.contains(".eu.") {
+    if h.starts_with("eu-")
+        || h.starts_with("europe-")
+        || h.contains(".eu-")
+        || h.contains(".europe-")
+        || h.ends_with(".eu")
+    {
         return ProviderLocality::Eu;
     }
     ProviderLocality::Cloud

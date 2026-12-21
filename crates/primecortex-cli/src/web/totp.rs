@@ -27,6 +27,9 @@ pub fn totp_code(secret: &[u8], unix_secs: u64) -> Option<u32> {
 /// Verify a 6-digit TOTP code allowing ±1 time-step skew (constant-time compare).
 #[must_use]
 pub fn verify_totp(secret: &[u8], unix_secs: u64, candidate: u32) -> bool {
+    if candidate > 999_999 {
+        return false;
+    }
     let cand_s = format!("{candidate:06}");
     let mut matched = false;
     for delta in [-30i64, 0, 30] {

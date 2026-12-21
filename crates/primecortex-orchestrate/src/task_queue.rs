@@ -112,7 +112,7 @@ impl TaskQueue {
         };
         task.status = QueueTaskStatus::Claimed;
         task.owner = Some(worker.to_owned());
-        task.lease_until_unix = Some(now_unix + lease_secs.max(1));
+        task.lease_until_unix = Some(now_unix.saturating_add(lease_secs.max(1)));
         task.attempts = task.attempts.saturating_add(1);
         let cloned = task.clone();
         self.persist_locked(&guard)?;

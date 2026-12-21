@@ -431,6 +431,8 @@ pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String>
     // Background auto-refresh of models.dev catalog if missing or older than 24h
     // so new models appear automatically without blocking startup.
     if std::env::var("PRIMECORTEX_OFFLINE").as_deref() != Ok("1")
+        && !std::env::var("PRIMECORTEX_AIR_GAPPED")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         && let Some(dir) = state.data_dir.clone()
     {
         let cached = primecortex_provider::models_dev::ModelsDevCatalog::load_cached(&dir);

@@ -7,16 +7,17 @@
     "frontendDist": "../ui"
   },
   "app": {
+    "withGlobalTauri": true,
     "windows": [
       {
         "title": "PrimeCortex Companion",
-        "width": 1220,
-        "height": 820,
+        "width": 1280,
+        "height": 840,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src http://127.0.0.1:* http://localhost:* https:; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; frame-src http://127.0.0.1:* http://localhost:* https:; connect-src http://127.0.0.1:* http://localhost:* https:; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'"
     }
   },
   "bundle": {

@@ -87,10 +87,16 @@ pub(super) async fn audit_verify_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
     let since = now_unix() - 90 * 86_400;
-    let rows = state
-        .store
-        .query_action_audit(since, 500)
-        .unwrap_or_default();
+    let Ok(mut rows) = state.store.query_action_audit(since, 500) else {
+        return Json(serde_json::json!({
+            "verified": false,
+            "chain_mode": "ephemeral_snapshot",
+            "error": "failed to query action audit log",
+            "entries": 0,
+            "head_hash": null,
+        }));
+    };
+    rows.sort_by_key(|r| r.created_at);
     let mut chain = AuditChain::new();
     for r in &rows {
         chain.append(
@@ -104,6 +110,7 @@ pub(super) async fn audit_verify_handler(
     let ok = chain.verify().is_ok();
     Json(serde_json::json!({
         "verified": ok,
+        "chain_mode": "ephemeral_snapshot",
         "entries": chain.entries().len(),
         "head_hash": chain.entries().last().map(|e| e.hash.as_str()),
     }))

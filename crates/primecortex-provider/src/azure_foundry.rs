@@ -437,6 +437,8 @@ impl AzureFoundryProvider {
             .client
             .clone_client()
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        crate::check_env_outbound_policy("azure", url)
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         let wire = self.cfg.wire;
         let mut rb = client
             .post(url)

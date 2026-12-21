@@ -36,10 +36,32 @@ pub fn validate_egress_host(raw: &str) -> Result<String> {
             "invalid characters in egress host `{h}`"
         )));
     }
-    if h == "localhost" || h.ends_with(".local") || h == "127.0.0.1" || h == "169.254.169.254" {
+    if h == "localhost" || h.ends_with(".local") || h.ends_with(".home.arpa") {
         return Err(PrimeCortexError::PermissionDenied(format!(
-            "loopback/metadata host `{h}` rejected in sandbox egress allowlist"
+            "loopback/local host `{h}` rejected in sandbox egress allowlist"
         )));
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        let forbidden = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
+                    || v6.is_unspecified()
+            }
+        };
+        if forbidden {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "non-global IP literal `{h}` rejected in sandbox egress allowlist"
+            )));
+        }
     }
     Ok(h)
 }

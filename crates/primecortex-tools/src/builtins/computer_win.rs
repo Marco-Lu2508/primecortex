@@ -35,7 +35,8 @@ pub fn escape_sendkeys(raw: &str) -> String {
 pub fn win_screenshot_argv(output_path: &str) -> Vec<String> {
     let out_q = ps_single_quote(output_path);
     let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+        "$ErrorActionPreference='Stop'; \
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
 $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
 $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); \
 $g=[System.Drawing.Graphics]::FromImage($bmp); \
@@ -47,6 +48,8 @@ $g.Dispose(); $bmp.Dispose()"
         "powershell.exe".into(),
         "-NoProfile".into(),
         "-NonInteractive".into(),
+        "-WindowStyle".into(),
+        "Hidden".into(),
         "-Command".into(),
         script,
     ]
@@ -61,15 +64,20 @@ pub fn win_click_argv(x: i32, y: i32, button: u8) -> Vec<String> {
         _ => (0x0002u32, 0x0004u32), // left
     };
     let script = format!(
-        "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X,int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e);' -Name U32 -Namespace PC; \
-[PC.U32]::SetCursorPos({x},{y})|Out-Null; \
+        "$ErrorActionPreference='Stop'; \
+Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X,int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e);' -Name U32 -Namespace PC; \
+if (-not [PC.U32]::SetCursorPos({x},{y})) {{ throw 'SetCursorPos failed' }}; \
+Start-Sleep -Milliseconds 15; \
 [PC.U32]::mouse_event({down},0,0,0,[UIntPtr]::Zero); \
+Start-Sleep -Milliseconds 15; \
 [PC.U32]::mouse_event({up},0,0,0,[UIntPtr]::Zero)"
     );
     vec![
         "powershell.exe".into(),
         "-NoProfile".into(),
         "-NonInteractive".into(),
+        "-WindowStyle".into(),
+        "Hidden".into(),
         "-Command".into(),
         script,
     ]
@@ -80,13 +88,16 @@ pub fn win_click_argv(x: i32, y: i32, button: u8) -> Vec<String> {
 pub fn win_type_argv(text: &str) -> Vec<String> {
     let escaped = ps_single_quote(&escape_sendkeys(text));
     let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; \
+        "$ErrorActionPreference='Stop'; \
+Add-Type -AssemblyName System.Windows.Forms; \
 [System.Windows.Forms.SendKeys]::SendWait({escaped})"
     );
     vec![
         "powershell.exe".into(),
         "-NoProfile".into(),
         "-NonInteractive".into(),
+        "-WindowStyle".into(),
+        "Hidden".into(),
         "-Command".into(),
         script,
     ]
@@ -102,11 +113,12 @@ mod tests {
         assert_eq!(ps_single_quote("it's"), "'it''s'");
         let shot = win_screenshot_argv("C:\\tmp\\out.png");
         assert_eq!(shot[0], "powershell.exe");
-        assert!(shot[4].contains("ImageFormat]::Png"));
+        assert_eq!(shot[4], "Hidden");
+        assert!(shot[6].contains("ImageFormat]::Png"));
         let clk = win_click_argv(120, 240, 3);
-        assert!(clk[4].contains("SetCursorPos(120,240)"));
-        assert!(clk[4].contains("mouse_event(8,0,0,0"));
+        assert!(clk[6].contains("SetCursorPos(120,240)"));
+        assert!(clk[6].contains("mouse_event(8,0,0,0"));
         let typ = win_type_argv("hi+1");
-        assert!(typ[4].contains("'hi{+}1'"));
+        assert!(typ[6].contains("'hi{+}1'"));
     }
 }

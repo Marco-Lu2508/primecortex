@@ -90,9 +90,15 @@ async fn relay_openai_realtime(mut client: WebSocket, url: String, api_key: Stri
             .await;
         return;
     };
-    if let Ok(hv) = format!("Bearer {api_key}").parse() {
-        req.headers_mut().insert("authorization", hv);
-    }
+    let Ok(hv) = format!("Bearer {api_key}").parse() else {
+        let _ = client
+            .send(AxumWsMsg::Text(
+                r#"{"type":"error","message":"invalid OPENAI_API_KEY header value"}"#.into(),
+            ))
+            .await;
+        return;
+    };
+    req.headers_mut().insert("authorization", hv);
     if let Ok(beta) = "realtime=v1".parse() {
         req.headers_mut().insert("openai-beta", beta);
     }
@@ -111,11 +117,17 @@ async fn relay_openai_realtime(mut client: WebSocket, url: String, api_key: Stri
         .send(TungsteniteMsg::Text(init.to_string().into()))
         .await;
 
+    const MAX_RELAY_BYTES: usize = 256 * 1024;
+    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
     loop {
         tokio::select! {
-            c_msg = client.recv() => match c_msg {
-                Some(Ok(AxumWsMsg::Text(txt))) => {
+            c_msg = tokio::time::timeout(IDLE_TIMEOUT, client.recv()) => match c_msg {
+                Ok(Some(Ok(AxumWsMsg::Text(txt)))) => {
                     let s = txt.to_string();
+                    if s.len() > MAX_RELAY_BYTES {
+                        let _ = client.send(AxumWsMsg::Text(r#"{"type":"error","message":"message exceeds 256 KiB cap"}"#.into())).await;
+                        break;
+                    }
                     if s.trim() == r#"{"type":"barge_in"}"# {
                         let cancel = cancel_response_event().to_string();
                         if up_tx.send(TungsteniteMsg::Text(cancel.into())).await.is_err() {
@@ -125,11 +137,11 @@ async fn relay_openai_realtime(mut client: WebSocket, url: String, api_key: Stri
                         break;
                     }
                 }
-                Some(Ok(AxumWsMsg::Close(_))) | None => break,
+                Ok(Some(Ok(AxumWsMsg::Close(_)))) | Ok(None) | Err(_) => break,
                 _ => {}
             },
-            u_msg = up_rx.next() => match u_msg {
-                Some(Ok(TungsteniteMsg::Text(txt))) => {
+            u_msg = tokio::time::timeout(IDLE_TIMEOUT, up_rx.next()) => match u_msg {
+                Ok(Some(Ok(TungsteniteMsg::Text(txt)))) => {
                     let raw = txt.to_string();
                     let out = parse_realtime_event(&raw)
                         .and_then(|ev| serde_json::to_string(&ev).ok())
@@ -138,7 +150,7 @@ async fn relay_openai_realtime(mut client: WebSocket, url: String, api_key: Stri
                         break;
                     }
                 }
-                Some(Ok(TungsteniteMsg::Close(_))) | None => break,
+                Ok(Some(Ok(TungsteniteMsg::Close(_)))) | Ok(None) | Err(_) => break,
                 _ => {}
             }
         }

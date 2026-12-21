@@ -242,6 +242,8 @@ impl AnthropicProvider {
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         // D6: one key per logical call, reused on retries (this
         // wire documents Idempotency-Key dedupe).
+        crate::check_env_outbound_policy("anthropic", url)
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         let builder = crate::idempotency::apply_idempotency_header(
             client
                 .post(url)

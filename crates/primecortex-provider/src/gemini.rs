@@ -216,6 +216,8 @@ impl GeminiProvider {
             .client
             .clone_client()
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+        crate::check_env_outbound_policy("google", url)
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         let mut send = client.post(url);
         if !self.cfg.api_key.is_empty() {
             send = send.header("x-goog-api-key", &self.cfg.api_key);
