@@ -145,11 +145,19 @@ impl TelegramClient {
     /// Send one message chunk with bounded retries on retryable
     /// errors (429/5xx/network). Non-retryable API errors fail fast.
     pub async fn send_message(&self, chat_id: i64, text: &str) -> Result<(), ApiError> {
-        let url = self.method_url(&format!("bot{}/sendMessage", self.token));
         let body = serde_json::json!({ "chat_id": chat_id, "text": text });
+        self.post_method_with_retry("sendMessage", &body).await
+    }
+
+    pub(crate) async fn post_method_with_retry(
+        &self,
+        method: &str,
+        body: &serde_json::Value,
+    ) -> Result<(), ApiError> {
+        let url = self.method_url(&format!("bot{}/{method}", self.token));
         let mut attempt: u32 = 0;
         loop {
-            match self.send_once(&url, &body).await {
+            match self.send_once(&url, body).await {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     if !is_retryable(&err) || attempt + 1 >= SEND_MAX_ATTEMPTS as u32 {

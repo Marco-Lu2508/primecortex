@@ -1943,6 +1943,48 @@ pub(crate) const ENTERPRISE_PLUGINS: &[EnterprisePluginDef] = &[
             },
         ],
     },
+    EnterprisePluginDef {
+        id: "home-assistant",
+        tool_prefix: "ha",
+        name: "Home Assistant",
+        category: "Smart Home",
+        description: "Inspect entity states and call services on a self-hosted Home Assistant instance.",
+        default_base_url: "https://homeassistant.example.com",
+        base_url_field: Some("base_url"),
+        auth: AuthScheme::Bearer,
+        extra_headers: &[],
+        test_path: "/api/",
+        fields: F_TENANT_TOKEN,
+        actions: &[
+            ConnectorAction {
+                suffix: "states",
+                method: "GET",
+                path_template: "/api/states",
+                description: "List all Home Assistant entity states.",
+                mutates: false,
+                query_param: None,
+                is_graphql: false,
+            },
+            ConnectorAction {
+                suffix: "state",
+                method: "GET",
+                path_template: "/api/states/{entity_id}",
+                description: "Read state and attributes for `entity_id`.",
+                mutates: false,
+                query_param: None,
+                is_graphql: false,
+            },
+            ConnectorAction {
+                suffix: "call_service",
+                method: "POST",
+                path_template: "/api/services/{domain}/{service}",
+                description: "Call a Home Assistant service (e.g. `light/turn_on`, JSON `body`).",
+                mutates: true,
+                query_param: None,
+                is_graphql: false,
+            },
+        ],
+    },
 ];
 
 /// Build `NativePluginSpec` entries for all enterprise connectors.
