@@ -2,42 +2,118 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>PrimeCortex Companion</title>
 <style>
-  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0f1115; color:#e6edf3; padding:1.5rem; }
-  h1 { margin:0 0 .5rem 0; font-size:1.3rem; }
-  .bar { display:flex; gap:.5rem; margin-bottom:1rem; }
-  input, button { padding:.5rem .7rem; border-radius:6px; border:1px solid #2a313d; background:#171b22; color:#e6edf3; }
-  button { background:#58a6ff; color:#0b0e14; border:none; font-weight:600; cursor:pointer; }
-  pre { background:#171b22; border:1px solid #2a313d; padding:1rem; border-radius:8px; overflow:auto; }
+  :root { --bg:#0e1116; --card:#161b22; --fg:#e6edf3; --muted:#9aa4b2; --accent:#58a6ff; --border:#2a313d; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; gap:.6rem; padding:.65rem 1rem; background:var(--card); border-bottom:1px solid var(--border); flex-wrap:wrap; }
+  input, textarea, button { background:#0d1117; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:.4rem .6rem; font:inherit; }
+  button { background:var(--accent); color:#0b0e14; border:none; font-weight:600; cursor:pointer; }
+  button.tab { background:transparent; color:var(--muted); border:1px solid transparent; }
+  button.tab.active { color:var(--fg); border-color:var(--border); background:#0d1117; }
+  nav { display:flex; gap:.35rem; padding:.45rem 1rem; background:#12161d; border-bottom:1px solid var(--border); flex-wrap:wrap; }
+  main { flex:1; overflow:auto; padding:1rem; }
+  iframe { width:100%; height:calc(100vh - 130px); border:1px solid var(--border); border-radius:8px; background:#0d1117; }
+  pre { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:.85rem; overflow:auto; font-size:.8rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(300px,1fr)); gap:1rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:.9rem; }
+  .card h3 { margin:0 0 .5rem 0; color:var(--accent); font-size:.95rem; }
+  .hidden { display:none; }
 </style>
 </head>
 <body>
-  <h1>PrimeCortex Desktop Companion (Tauri 2)</h1>
-  <div class="bar">
-    <input id="url" value="http://127.0.0.1:8765" style="flex:1" />
-    <input id="tok" type="password" placeholder="Bearer token" />
-    <button id="connect">Connect Daemon</button>
-  </div>
-  <pre id="out">Connect to your local or remote PrimeCortex daemon.</pre>
-  <script>
-    document.getElementById("connect").onclick = async () => {
-      const base_url = document.getElementById("url").value.trim();
-      const token = document.getElementById("tok").value.trim() || null;
-      const out = document.getElementById("out");
-      try {
-        if (window.__TAURI__?.core?.invoke) {
-          const data = await window.__TAURI__.core.invoke("fetch_control_plane", { cfg: { base_url, token } });
-          out.textContent = JSON.stringify(data, null, 2);
-        } else {
-          const headers = token ? { Authorization: "Bearer " + token } : {};
-          const r = await fetch(base_url.replace(/\/+$/, "") + "/api/control-plane", { headers });
-          out.textContent = JSON.stringify(await r.json(), null, 2);
-        }
-      } catch (e) {
-        out.textContent = "Error: " + e;
-      }
-    };
-  </script>
+<header>
+  <strong>PrimeCortex Desktop</strong>
+  <input id="url" value="http://127.0.0.1:8765" style="min-width:240px;flex:1;max-width:340px" />
+  <input id="tok" type="password" placeholder="Bearer token (optional on loopback)" style="min-width:200px" />
+  <button id="connect">Connect & Refresh</button>
+</header>
+<nav>
+  <button class="tab active" data-tab="overview">Control Plane</button>
+  <button class="tab" data-tab="chat">Chat Web UI</button>
+  <button class="tab" data-tab="loops">Open Loops & DLQ</button>
+  <button class="tab" data-tab="safety">DLP & Meetings</button>
+</nav>
+<main>
+  <section id="tab-overview" class="grid">
+    <div class="card"><h3>System & Perception</h3><pre id="cp-out">Click Connect & Refresh.</pre></div>
+    <div class="card"><h3>Self-Health Watchdog</h3><pre id="wd-out">{}</pre></div>
+    <div class="card"><h3>Meta-Supervisor Bottlenecks</h3><pre id="sup-out">[]</pre></div>
+    <div class="card"><h3>Audit Chain Verify</h3><pre id="aud-out">{}</pre></div>
+  </section>
+  <section id="tab-chat" class="hidden">
+    <iframe id="chat-frame" title="PrimeCortex Web UI"></iframe>
+  </section>
+  <section id="tab-loops" class="hidden grid">
+    <div class="card"><h3>Open Loops</h3><pre id="loops-out">[]</pre></div>
+    <div class="card"><h3>Dead-Letter Queue</h3><pre id="dlq-out">[]</pre></div>
+    <div class="card"><h3>Contacts</h3><pre id="contacts-out">[]</pre></div>
+    <div class="card"><h3>Team Task Queue</h3><pre id="tasks-out">[]</pre></div>
+  </section>
+  <section id="tab-safety" class="hidden grid">
+    <div class="card">
+      <h3>DLP / Prompt-Injection Scanner</h3>
+      <textarea id="dlp-in" rows="3" style="width:100%" placeholder="Untrusted email/webpage text..."></textarea>
+      <div style="margin-top:.5rem"><button id="dlp-btn">Scan</button></div>
+      <pre id="dlp-out">{}</pre>
+    </div>
+    <div class="card">
+      <h3>Meeting Transcript -> Open Loops</h3>
+      <textarea id="mtg-in" rows="3" style="width:100%" placeholder="[00:10] Alice: ACTION: Send updated quote"></textarea>
+      <div style="margin-top:.5rem"><button id="mtg-btn">Extract & Save</button></div>
+      <pre id="mtg-out">{}</pre>
+    </div>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+function base() { return $("url").value.trim().replace(/\/+$/, ""); }
+function hdrs() {
+  const h = { "Content-Type": "application/json" };
+  const t = $("tok").value.trim();
+  if (t) h["Authorization"] = "Bearer " + t;
+  return h;
+}
+async function getJ(p) {
+  const r = await fetch(base() + p, { headers: hdrs() });
+  return r.json().catch(() => ({ error: "HTTP " + r.status }));
+}
+async function postJ(p, b) {
+  const r = await fetch(base() + p, { method: "POST", headers: hdrs(), body: JSON.stringify(b) });
+  return r.json().catch(() => ({ error: "HTTP " + r.status }));
+}
+async function refresh() {
+  $("chat-frame").src = base() + "/";
+  let cp;
+  if (window.__TAURI__?.core?.invoke) {
+    cp = await window.__TAURI__.core.invoke("fetch_control_plane", { cfg: { base_url: base(), token: $("tok").value.trim() || null } });
+  } else {
+    cp = await getJ("/api/control-plane");
+  }
+  $("cp-out").textContent = JSON.stringify({ model: cp.model, perception_mode: cp.perception_mode, proactive: cp.proactive, residency_policy: cp.residency_policy }, null, 2);
+  $("wd-out").textContent = JSON.stringify(cp.watchdog, null, 2);
+  $("sup-out").textContent = JSON.stringify(cp.bottlenecks, null, 2);
+  const [aud, loops, dlq, contacts, tasks] = await Promise.all([
+    getJ("/api/audit/verify"), getJ("/api/loops"), getJ("/api/dlq"), getJ("/api/contacts"), getJ("/api/v2/tasks"),
+  ]);
+  $("aud-out").textContent = JSON.stringify(aud, null, 2);
+  $("loops-out").textContent = JSON.stringify(loops, null, 2);
+  $("dlq-out").textContent = JSON.stringify(dlq, null, 2);
+  $("contacts-out").textContent = JSON.stringify(contacts, null, 2);
+  $("tasks-out").textContent = JSON.stringify(tasks, null, 2);
+}
+document.querySelectorAll("button.tab").forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll("button.tab").forEach((x) => x.classList.remove("active"));
+    b.classList.add("active");
+    ["overview", "chat", "loops", "safety"].forEach((t) => $("tab-" + t).classList.toggle("hidden", t !== b.dataset.tab));
+  };
+});
+$("connect").onclick = () => refresh().catch((e) => { $("cp-out").textContent = "Error: " + e; });
+$("dlp-btn").onclick = async () => { $("dlp-out").textContent = JSON.stringify(await postJ("/api/v2/dlp/scan", { text: $("dlp-in").value }), null, 2); };
+$("mtg-btn").onclick = async () => { $("mtg-out").textContent = JSON.stringify(await postJ("/api/v2/meetings/extract", { meeting_id: "desktop-" + Date.now(), transcript: $("mtg-in").value, persist_loops: true }), null, 2); };
+</script>
 </body>
 </html>

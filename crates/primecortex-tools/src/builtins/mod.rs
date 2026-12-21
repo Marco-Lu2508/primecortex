@@ -35,6 +35,7 @@ pub mod browser_session;
 pub mod code_exec;
 pub mod codemode;
 pub(crate) mod computer;
+pub mod computer_win;
 pub mod diff_view;
 pub mod edit;
 pub mod enterprise_plugins;
