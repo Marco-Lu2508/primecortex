@@ -696,7 +696,12 @@ impl Tool for ComputerClickTool {
             let y_i = i32::try_from(y).map_err(|_| {
                 PrimeCortexError::InvalidInput("computer.click `y` out of i32 range".to_owned())
             })?;
-            let b_u = u8::try_from(button).unwrap_or(1);
+            if button > 3 {
+                return Err(PrimeCortexError::InvalidInput(format!(
+                    "computer.click on Windows supports buttons 1..=3 (got {button})"
+                )));
+            }
+            let b_u = button as u8;
             (
                 "win-powershell",
                 "powershell.exe".to_owned(),
@@ -883,7 +888,11 @@ impl Tool for ComputerTypeTool {
             "backend": backend_name,
             "bin": bin,
             "chars": text.chars().count(),
-            "argv_tail": argv.iter().skip(1).cloned().collect::<Vec<_>>(),
+            "argv_tail": if backend_name == "win-powershell" {
+                vec!["<redacted>".to_owned()]
+            } else {
+                argv.iter().skip(1).cloned().collect::<Vec<_>>()
+            },
             "timed_out": false,
             "stdout": run.stdout,
             "stderr": run.stderr,

@@ -24,7 +24,7 @@ pub fn forget_topic(
     contacts: &ContactStore,
     task_queue: &TaskQueue,
 ) -> Result<ForgetReport> {
-    let needle = topic.trim().to_ascii_lowercase();
+    let needle = topic.trim().to_lowercase();
     if needle.is_empty() {
         return Ok(ForgetReport {
             topic: String::new(),
@@ -35,20 +35,29 @@ pub fn forget_topic(
     }
     let mut loops_removed = 0usize;
     for item in open_loops.list(None) {
-        let hit = item.id.to_ascii_lowercase().contains(&needle)
-            || item.title.to_ascii_lowercase().contains(&needle)
-            || item.summary.to_ascii_lowercase().contains(&needle)
-            || item.source_ref.to_ascii_lowercase().contains(&needle);
+        let hit = item.id.to_lowercase().contains(&needle)
+            || item.title.to_lowercase().contains(&needle)
+            || item.summary.to_lowercase().contains(&needle)
+            || item.source_ref.to_lowercase().contains(&needle)
+            || item
+                .waiting_on
+                .as_deref()
+                .is_some_and(|w| w.to_lowercase().contains(&needle))
+            || item.tags.iter().any(|t| t.to_lowercase().contains(&needle))
+            || item
+                .events
+                .iter()
+                .any(|e| e.summary.to_lowercase().contains(&needle));
         if hit && open_loops.delete(&item.id)? {
             loops_removed += 1;
         }
     }
     let mut contacts_removed = 0usize;
     for c in contacts.list() {
-        let hit = c.id.to_ascii_lowercase().contains(&needle)
-            || c.name.to_ascii_lowercase().contains(&needle)
-            || c.address.to_ascii_lowercase().contains(&needle)
-            || c.persona_note.to_ascii_lowercase().contains(&needle);
+        let hit = c.id.to_lowercase().contains(&needle)
+            || c.name.to_lowercase().contains(&needle)
+            || c.address.to_lowercase().contains(&needle)
+            || c.persona_note.to_lowercase().contains(&needle);
         if hit && contacts.delete(&c.id)? {
             contacts_removed += 1;
         }
@@ -57,8 +66,8 @@ pub fn forget_topic(
         .list(None)
         .into_iter()
         .filter(|t| {
-            t.title.to_ascii_lowercase().contains(&needle)
-                || t.description.to_ascii_lowercase().contains(&needle)
+            t.title.to_lowercase().contains(&needle)
+                || t.description.to_lowercase().contains(&needle)
         })
         .count();
 

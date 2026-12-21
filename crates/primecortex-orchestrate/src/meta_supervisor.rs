@@ -112,7 +112,9 @@ pub fn analyze_bottlenecks(input: &SupervisorInput, now_unix: i64) -> Vec<Bottle
                 ),
                 recommendation: "Escalate loop to user or resolve/reschedule explicitly.".into(),
             });
-        } else if item.status == OpenLoopStatus::NeedsUser && now_unix - item.last_event_at > 86_400
+        } else if item.status == OpenLoopStatus::NeedsUser
+            && item.last_event_at > 0
+            && now_unix.saturating_sub(item.last_event_at) > 86_400
         {
             findings.push(BottleneckFinding {
                 severity: "medium".into(),

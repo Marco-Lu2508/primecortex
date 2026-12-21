@@ -81,10 +81,6 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(contacts_api::evaluate_comms_handler),
         )
         .route(
-            "/control-plane",
-            get(control_plane_ui::control_plane_page_handler),
-        )
-        .route(
             "/api/v2/tasks",
             get(v2_api::list_tasks_handler).post(v2_api::enqueue_task_handler),
         )
@@ -353,6 +349,10 @@ pub fn router(state: Arc<WebState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/", get(index))
+        .route(
+            "/control-plane",
+            get(control_plane_ui::control_plane_page_handler),
+        )
         .route("/favicon.svg", get(favicon_handler))
         .route("/favicon.ico", get(favicon_handler))
         .route("/ui/{*asset}", get(ui_asset))
