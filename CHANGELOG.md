@@ -5,8 +5,8 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 ## Unreleased
 
 ## 1.2.0 — 2026-12-21
-- Real **PrimeCortex Desktop App** (`desktop/`): auto-starts the bundled `primecortex web --host 127.0.0.1 --port 8765` sidecar silently (`CREATE_NO_WINDOW` on Windows) and opens the **actual full PrimeCortex UI** (Sidebar, Chat, **Live Browser**, Workspace, Terminal, Providers, MCP, Skills, Settings, `copper-graphite` theme) instead of the placeholder debug panel; cleanly stops the sidecar on exit; supports connecting to remote PrimeCortex servers.
-- `release.yml`: bundles the real `primecortex` CLI binary into every Linux (`.AppImage`/`.deb`) and Windows (`.msi`/`-setup.exe`) installer and fixes the AppImage glob so helper `linuxdeploy-*.AppImage` binaries are never uploaded.
+- **100% Native Rust GPU Desktop App (`desktop/`, `eframe`/`egui`):** replaced Tauri/WebView completely with a genuine native desktop application — zero WebView, zero embedded browser engine for the app UI. Features the `Copper Graphite` design system (plus `Tokyo Night`, `Catppuccin Mocha`, `Paper Light`), left chat sidebar with search & session management, streaming chat with collapsible reasoning & tool cards and inline approvals, **interactive Live Chrome viewport rendered directly onto a native GPU texture** (60-FPS JPEG frames via `/api/browser/ws/{id}`, mouse/scroll/keyboard/navigation, dockable split-pane beside chat or fullscreen tab), native Open Loops & DLQ, Control Plane, DLP & Meetings, and Settings panels, plus invisible local `primecortex` sidecar auto-start & clean shutdown.
+- `release.yml` & `ci.yml`: build and package `PrimeCortex` native desktop + bundled `primecortex` sidecar (`PrimeCortex-v*-x86_64-linux.tar.gz` and `PrimeCortex-v*-x86_64-windows.zip`).
 - Fixed stray duplicate `<body>` tag in `crates/primecortex-cli/src/web/ui/html/head.html`.
 
 ## 1.1.0 — 2026-12-21

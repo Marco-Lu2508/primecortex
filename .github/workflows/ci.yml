@@ -149,11 +149,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
-      - name: Install Linux WebView deps
+      - name: Install Linux native window deps
         if: matrix.os == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Check Tauri 2 desktop crate
-        working-directory: desktop/src-tauri
-        run: cargo check
+          sudo apt-get install -y libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libgl1-mesa-dev pkg-config
+      - name: Check native desktop app (eframe/egui)
+        working-directory: desktop
+        run: cargo check --locked
