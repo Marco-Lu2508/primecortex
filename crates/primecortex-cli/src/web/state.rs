@@ -445,6 +445,8 @@ pub struct WebState {
     pub allow_privileged: bool,
     /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
+    /// Persistent multi-day open loops & `L0..L3` autonomy tiers.
+    pub open_loops: Arc<primecortex_orchestrate::OpenLoopStore>,
     /// Ticker spawn guard: `true` once the single proactive ticker
     /// task exists. Spawned by `proactive_api::ensure_proactive_ticker`
     /// from `router::serve` (server start) and re-checked on
@@ -505,6 +507,7 @@ impl WebState {
             pair_limiter: Arc::new(super::ratelimit::IpRateLimiter::new()),
             allow_privileged: std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1"),
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
+            open_loops: Arc::new(primecortex_orchestrate::OpenLoopStore::in_memory()),
             proactive_ticker_started: std::sync::atomic::AtomicBool::new(false),
             auth: Arc::new(auth::AuthManager::disabled()),
             stateless_turn_semaphore: Arc::new(tokio::sync::Semaphore::new(STATELESS_TURN_LIMIT)),
@@ -569,6 +572,9 @@ impl WebState {
         self.approvals.set_remember_dir(data_dir.clone());
         if let Ok(pstore) = primecortex_orchestrate::ProactiveStore::open(&data_dir) {
             self.proactive = Arc::new(pstore);
+        }
+        if let Ok(lstore) = primecortex_orchestrate::OpenLoopStore::open(&data_dir) {
+            self.open_loops = Arc::new(lstore);
         }
         self.data_dir = Some(data_dir);
         self
