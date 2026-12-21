@@ -8,9 +8,11 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub(crate) async fn health(State(state): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let canonical = primecortex_provider::canonical_provider_slug(&state.provider_slug);
     Json(serde_json::json!({
         "ok": true,
-        "provider": state.provider_slug,
+        "provider": canonical,
+        "provider_raw": state.provider_slug,
         "model": state.model,
         "token_required": state.token.is_some(),
         "auth": if state.token.is_some() { "token (Bearer or X-PrimeCortex-Token)" } else { "none (loopback only — set PRIMECORTEX_WEB_TOKEN)" },

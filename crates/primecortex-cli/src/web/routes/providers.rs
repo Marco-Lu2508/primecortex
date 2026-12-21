@@ -298,8 +298,15 @@ pub(crate) async fn update_provider_models_handler(
     })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ListProvidersQuery {
+    #[serde(default)]
+    pub(crate) configured: bool,
+}
+
 pub(crate) async fn list_providers(
     State(state): State<Arc<WebState>>,
+    axum::extract::Query(query): axum::extract::Query<ListProvidersQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     use primecortex_provider::catalog::{
         PROVIDER_CATALOG, ProvidersConfig, endpoint_presets_for, mask_key,
@@ -565,6 +572,24 @@ pub(crate) async fn list_providers(
             "active": active_provider == de.id,
         }));
     }
+
+    let list: Vec<serde_json::Value> = if query.configured {
+        list.into_iter()
+            .filter(|entry| {
+                entry
+                    .get("configured")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || entry
+                        .get("active")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+            })
+            .collect()
+    } else {
+        list
+    };
+    let active_provider = primecortex_provider::canonical_provider_slug(&active_provider);
 
     Ok(Json(serde_json::json!({
         "active_provider": active_provider,
