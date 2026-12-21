@@ -163,6 +163,7 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserOpenProfileTool));
     registry.register(std::sync::Arc::new(BrowserSnapshotTool));
     registry.register(std::sync::Arc::new(BrowserScreenshotTool));
+    registry.register(std::sync::Arc::new(builtins::BrowserClipTool));
     registry.register(std::sync::Arc::new(BrowserEvalTool));
     registry.register(std::sync::Arc::new(BrowserCloseTool));
     registry.register(std::sync::Arc::new(BrowserRunTool));

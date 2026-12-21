@@ -60,6 +60,7 @@ pub(crate) use crate::{Tool, ToolContext};
 
 mod banner;
 pub mod clip_encoder;
+pub mod clip_tool;
 mod conn;
 mod conn_api;
 mod conn_reader;
@@ -101,6 +102,7 @@ mod wait;
 mod wait_change;
 mod web_api;
 
+pub use clip_tool::BrowserClipTool;
 pub use find::BrowserFindTool;
 pub use frames::extract_interactive_ax_refs;
 pub use input::{
