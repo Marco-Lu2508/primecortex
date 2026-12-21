@@ -38,6 +38,7 @@ pub(crate) mod computer;
 pub mod diff_view;
 pub mod edit;
 pub mod enterprise_plugins;
+mod enterprise_plugins_form;
 pub mod fs;
 pub mod fs_manage;
 pub mod git;
