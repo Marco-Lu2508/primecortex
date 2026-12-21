@@ -6,6 +6,7 @@
 
 pub mod discord;
 pub mod nextcloud_talk;
+mod nextcloud_talk_tts;
 pub mod slack;
 pub mod whatsapp;
 
