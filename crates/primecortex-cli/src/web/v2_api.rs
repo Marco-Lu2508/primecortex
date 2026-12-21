@@ -237,6 +237,46 @@ pub(super) async fn forget_topic_handler(
     Ok(Json(serde_json::json!(rep)))
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct MeetingExtractBody {
+    meeting_id: String,
+    transcript: String,
+    #[serde(default)]
+    persist_loops: bool,
+}
+
+pub(super) async fn meeting_extract_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<MeetingExtractBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let summary =
+        primecortex_orchestrate::extract_meeting_summary(&body.meeting_id, &body.transcript);
+    let loops = primecortex_orchestrate::meeting_items_to_loops(&summary, now_unix());
+    let mut persisted = 0usize;
+    if body.persist_loops {
+        for item in &loops {
+            state
+                .open_loops
+                .upsert(item.clone())
+                .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+            persisted += 1;
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "summary": summary,
+        "loop_candidates": loops.len(),
+        "persisted_loops": persisted,
+    })))
+}
+
+pub(super) async fn daemon_proactive_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let snap = state.proactive.snapshot();
+    let sum = primecortex_orchestrate::summarize_proactive_state(&snap, now_unix());
+    Json(serde_json::json!(sum))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

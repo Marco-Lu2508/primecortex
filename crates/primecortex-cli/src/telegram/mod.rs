@@ -32,7 +32,9 @@ pub mod client;
 pub mod gateway;
 pub mod types;
 
-pub use buttons::{CallbackQuery, InlineButton, parse_callback_queries};
+pub use buttons::{
+    CallbackAction, CallbackQuery, InlineButton, parse_callback_action, parse_callback_queries,
+};
 
 pub use client::{ApiError, TelegramClient, backoff_for, is_retryable};
 pub use gateway::{

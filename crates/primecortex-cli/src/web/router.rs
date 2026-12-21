@@ -112,6 +112,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/v2/rbac/check", post(v2_api::rbac_check_handler))
         .route("/api/v2/forget", post(v2_api::forget_topic_handler))
+        .route(
+            "/api/v2/meetings/extract",
+            post(v2_api::meeting_extract_handler),
+        )
+        .route(
+            "/api/v2/daemon/proactive",
+            get(v2_api::daemon_proactive_handler),
+        )
         .route("/metrics", get(metrics::metrics_handler))
         .route("/api/teams", get(list_teams).post(upsert_team))
         .route("/api/teams/{name}/run", post(run_team_handler))
