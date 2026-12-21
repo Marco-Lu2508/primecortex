@@ -784,8 +784,16 @@ impl VertexProvider {
             body["tools"] = serde_json::json!(tools);
         }
         if let Some(level) = parse_effort(&req.reasoning_effort)? {
+            // Vertex `MetaMuseResponses` (e.g. `meta/muse-ember-1.1`) natively
+            // accepts `"max"` reasoning effort (higher reasoning token ceiling
+            // than `"xhigh"`).
+            let effort = if level == crate::effort::EffortLevel::Max {
+                "max"
+            } else {
+                responses_effort(level)
+            };
             body["reasoning"] = serde_json::json!({
-                "effort": responses_effort(level),
+                "effort": effort,
                 "summary": "auto",
             });
         }
@@ -1937,21 +1945,19 @@ fn message_to_anthropic_wire(m: &Message) -> Option<serde_json::Value> {
                     blocks.push(serde_json::json!({ "type": "thinking", "thinking": text }));
                 }
             }
-            ContentPart::ThoughtSignature { signature, .. } => {
-                if signature.is_empty() {
+            ContentPart::ThoughtSignature {
+                signature,
+                tool_call_id,
+            } => {
+                // Skip empty signatures and any tool-call-bound signatures (e.g.
+                // Gemini `functionCall` thoughtSignatures). Never fabricate a
+                // standalone empty `thinking` block for an unpaired foreign
+                // signature when switching providers mid-session (HTTP 400).
+                if signature.is_empty() || tool_call_id.is_some() {
                     continue;
                 }
-                match unsigned_thinking.pop() {
-                    Some(pos) => {
-                        blocks[pos]["signature"] = serde_json::json!(signature);
-                    }
-                    None => {
-                        blocks.push(serde_json::json!({
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": signature,
-                        }));
-                    }
+                if let Some(pos) = unsigned_thinking.pop() {
+                    blocks[pos]["signature"] = serde_json::json!(signature);
                 }
             }
             _ => {}
