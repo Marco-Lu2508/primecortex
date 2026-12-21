@@ -144,6 +144,7 @@ impl ScreenshotBackend {
 /// set + `scrot` in PATH → scrot; else `DISPLAY` set + `import`
 /// (ImageMagick) in PATH → import. `None` = no auto backend.
 #[must_use]
+#[cfg(any(not(windows), test))]
 pub(crate) fn detect_screenshot_backend_with(
     wayland_display: Option<&str>,
     display: Option<&str>,
