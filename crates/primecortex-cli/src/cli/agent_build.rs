@@ -368,6 +368,15 @@ pub(crate) async fn registry_with_mcp_for(
             Arc::new(job_reg),
         )));
     }
+    reg.register(Arc::new(crate::self_manage_tools::SkillManageTool::new(
+        skills_dir(data),
+    )));
+    reg.register(Arc::new(crate::self_manage_tools::McpManageTool::new(
+        data.to_path_buf(),
+    )));
+    reg.register(Arc::new(crate::self_manage_tools::SettingsManageTool::new(
+        data.to_path_buf(),
+    )));
     let loaded = load_mcp_into(data, &mut reg)
         .await
         .map_err(|e| anyhow::anyhow!("load MCP config {}: {e}", mcp_config_path(data).display()))?;
