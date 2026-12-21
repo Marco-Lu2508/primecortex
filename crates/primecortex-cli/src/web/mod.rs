@@ -43,6 +43,7 @@ pub mod gate;
 pub mod live;
 mod loops_api;
 pub mod media_api;
+mod metrics;
 pub mod proactive_api;
 mod proactive_events;
 pub mod ratelimit;
