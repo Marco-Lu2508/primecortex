@@ -142,6 +142,10 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(proactive_api::run_proactive_now_handler),
         )
         .route(
+            "/api/proactive/event/{id}",
+            post(proactive_events::trigger_proactive_event_handler),
+        )
+        .route(
             "/api/settings",
             get(settings_api::get_settings_handler).post(settings_api::set_settings_handler),
         )
