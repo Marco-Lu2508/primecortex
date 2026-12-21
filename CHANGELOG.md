@@ -4,6 +4,11 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.2.0 — 2026-12-21
+- **100% Native Rust GPU Desktop App (`desktop/`, `eframe`/`egui`):** replaced Tauri/WebView completely with a genuine native desktop application — zero WebView, zero embedded browser engine for the app UI. Features the `Copper Graphite` design system (plus `Tokyo Night`, `Catppuccin Mocha`, `Paper Light`), left chat sidebar with search & session management, streaming chat with collapsible reasoning & tool cards and inline approvals, **interactive Live Chrome viewport rendered directly onto a native GPU texture** (60-FPS JPEG frames via `/api/browser/ws/{id}`, mouse/scroll/keyboard/navigation, dockable split-pane beside chat or fullscreen tab), native Open Loops & DLQ, Control Plane, DLP & Meetings, and Settings panels, plus invisible local `primecortex` sidecar auto-start & clean shutdown.
+- `release.yml` & `ci.yml`: build and package `PrimeCortex` native desktop + bundled `primecortex` sidecar (`PrimeCortex-v*-x86_64-linux.tar.gz` and `PrimeCortex-v*-x86_64-windows.zip`).
+- Fixed stray duplicate `<body>` tag in `crates/primecortex-cli/src/web/ui/html/head.html`.
+
 ## 1.1.0 — 2026-12-21
 
 Full `v1.1` → `v2.0` Pure-Rust parity stack (zero new root dependencies, verified with `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo +1.89 check`, and unit/integration tests):
