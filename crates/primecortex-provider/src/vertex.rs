@@ -103,14 +103,7 @@ impl VertexWire {
         {
             Self::MistralRawPredict
         } else if lower.starts_with("meta/muse-") || lower.starts_with("muse-") {
-            if std::env::var("VERTEX_MUSE_WIRE")
-                .map(|v| v.trim().eq_ignore_ascii_case("openapi"))
-                .unwrap_or(false)
-            {
-                Self::OpenAiPartner
-            } else {
-                Self::MetaMuseResponses
-            }
+            Self::MetaMuseResponses
         } else if lower.starts_with("gemini")
             || lower.starts_with("google/gemini")
             || lower.starts_with("publishers/google/models/gemini")
@@ -784,8 +777,16 @@ impl VertexProvider {
             body["tools"] = serde_json::json!(tools);
         }
         if let Some(level) = parse_effort(&req.reasoning_effort)? {
+            // Vertex `MetaMuseResponses` (e.g. `meta/muse-ember-1.1`) natively
+            // accepts `"max"` reasoning effort (higher reasoning token ceiling
+            // than `"xhigh"`).
+            let effort = if level == crate::effort::EffortLevel::Max {
+                "max"
+            } else {
+                responses_effort(level)
+            };
             body["reasoning"] = serde_json::json!({
-                "effort": responses_effort(level),
+                "effort": effort,
                 "summary": "auto",
             });
         }
@@ -1099,6 +1100,7 @@ struct VertexStreamState {
     completion_tokens: Option<u32>,
     cache_read_tokens: Option<u32>,
     cache_creation_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
     finish_reason: String,
     /// An explicit wire finish value was seen (vs the `"stop"`
     /// default a bare `message_stop` must never fabricate, D2).
@@ -1127,6 +1129,7 @@ impl VertexStreamState {
             completion_tokens: None,
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             finish_reason: "stop".to_owned(),
             finish_reason_known: false,
             done_emitted: false,
@@ -1429,6 +1432,12 @@ impl VertexStreamState {
                             .and_then(|x| x.as_u64())
                         {
                             self.cache_read_tokens = u32::try_from(cr).ok();
+                        }
+                        if let Some(rt) = u
+                            .pointer("/output_tokens_details/reasoning_tokens")
+                            .and_then(|x| x.as_u64())
+                        {
+                            self.reasoning_tokens = u32::try_from(rt).ok();
                         }
                     }
                 }
@@ -1937,21 +1946,19 @@ fn message_to_anthropic_wire(m: &Message) -> Option<serde_json::Value> {
                     blocks.push(serde_json::json!({ "type": "thinking", "thinking": text }));
                 }
             }
-            ContentPart::ThoughtSignature { signature, .. } => {
-                if signature.is_empty() {
+            ContentPart::ThoughtSignature {
+                signature,
+                tool_call_id,
+            } => {
+                // Skip empty signatures and any tool-call-bound signatures (e.g.
+                // Gemini `functionCall` thoughtSignatures). Never fabricate a
+                // standalone empty `thinking` block for an unpaired foreign
+                // signature when switching providers mid-session (HTTP 400).
+                if signature.is_empty() || tool_call_id.is_some() {
                     continue;
                 }
-                match unsigned_thinking.pop() {
-                    Some(pos) => {
-                        blocks[pos]["signature"] = serde_json::json!(signature);
-                    }
-                    None => {
-                        blocks.push(serde_json::json!({
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": signature,
-                        }));
-                    }
+                if let Some(pos) = unsigned_thinking.pop() {
+                    blocks[pos]["signature"] = serde_json::json!(signature);
                 }
             }
             _ => {}

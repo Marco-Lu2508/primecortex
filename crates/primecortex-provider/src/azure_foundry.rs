@@ -1216,21 +1216,19 @@ fn msg_to_anthropic(m: &Message) -> Option<serde_json::Value> {
                     blocks.push(serde_json::json!({ "type": "thinking", "thinking": text }));
                 }
             }
-            ContentPart::ThoughtSignature { signature, .. } => {
-                if signature.is_empty() {
+            ContentPart::ThoughtSignature {
+                signature,
+                tool_call_id,
+            } => {
+                // Skip empty and tool-call-bound signatures (e.g. Gemini
+                // `functionCall` thoughtSignatures). Never fabricate a
+                // standalone empty `thinking` block for an unpaired foreign
+                // signature when switching providers mid-session.
+                if signature.is_empty() || tool_call_id.is_some() {
                     continue;
                 }
-                match unsigned_thinking.pop() {
-                    Some(pos) => {
-                        blocks[pos]["signature"] = serde_json::json!(signature);
-                    }
-                    None => {
-                        blocks.push(serde_json::json!({
-                            "type": "thinking",
-                            "thinking": "",
-                            "signature": signature,
-                        }));
-                    }
+                if let Some(pos) = unsigned_thinking.pop() {
+                    blocks[pos]["signature"] = serde_json::json!(signature);
                 }
             }
             _ => {}

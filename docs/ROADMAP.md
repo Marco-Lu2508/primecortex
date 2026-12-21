@@ -11,6 +11,19 @@ PTY/CDP/MCP-HTTP/SSRF-pinning/TUI-v2/parallel-scheduler surface below is
 on `main` only and ships with the next release (v0.2.0). Every claim here
 was checked against the tree, not against plan text.
 
+> **v1.0.0 + v1.1→v2.0 status update (2026-12-21):** **`v1.0.0`** shipped
+> (Bank v3 `111/111`, `10.37 s/task`, `56.3k` tok/task; CL-Bench incl.
+> Docker tasks `codebase_adaptation` and `sales_prediction`; CortexDB
+> beating SQLite across measured rows). `main` now also carries the
+> `v1.1` → `v2.0` Pure-Rust parity stack (`open_loops`, `teams_policy`,
+> `PerceptionMode`, `DataResidencyPolicy`/`AirGapPolicy`, `ActionLedger`/DLQ,
+> `dlp_firewall`, `finance_math`, `version_store`, `rbac`, `task_queue`,
+> `forget_topic`, `call_bridge`, `meeting_notes`, `mail_dav`, `office_writer`,
+> `vector_acl`, `totp`, `control_plane_ui`, `screencast`, `openai_realtime`,
+> `computer_win`, `desktop/` Tauri 2 scaffold). See
+> [`V2-ARCHITECTURE.md`](V2-ARCHITECTURE.md) and
+> [`../CHANGELOG.md`](../CHANGELOG.md).
+>
 > **Wave 3 update (2026-12-15, v0.11.0, T15 truth pass):** T11 moved the
 > session/memory/schedule stores onto CortexDB (`.cdb` dirs,
 > `.pre-cortexdb.bak` migration, no SQLite importer) — SQLite mentions in
