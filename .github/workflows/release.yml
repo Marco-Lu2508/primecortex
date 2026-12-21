@@ -205,20 +205,33 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Build bundled primecortex sidecar binary (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          cargo build --release --locked -p primecortex-cli --bin primecortex
+          mkdir -p desktop/src-tauri/sidecar
+          cp target/release/primecortex desktop/src-tauri/sidecar/primecortex
+      - name: Build bundled primecortex sidecar binary (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p primecortex-cli --bin primecortex
+          New-Item -ItemType Directory -Force -Path desktop/src-tauri/sidecar | Out-Null
+          Copy-Item target/release/primecortex.exe desktop/src-tauri/sidecar/primecortex.exe
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-      - name: Build Tauri 2 desktop bundles
+      - name: Build Tauri 2 desktop bundles (with bundled backend)
         working-directory: desktop/src-tauri
-        run: cargo tauri build
+        run: cargo tauri build --config '{"bundle":{"resources":["sidecar/*"]}}'
       - uses: actions/upload-artifact@v4
         with:
           name: primecortex-desktop-${{ matrix.os }}
           if-no-files-found: error
           path: |
-            desktop/src-tauri/target/release/bundle/**/*.AppImage
-            desktop/src-tauri/target/release/bundle/**/*.deb
-            desktop/src-tauri/target/release/bundle/**/*.msi
-            desktop/src-tauri/target/release/bundle/**/*-setup.exe
+            desktop/src-tauri/target/release/bundle/appimage/PrimeCortex_*.AppImage
+            desktop/src-tauri/target/release/bundle/deb/PrimeCortex_*.deb
+            desktop/src-tauri/target/release/bundle/msi/PrimeCortex_*.msi
+            desktop/src-tauri/target/release/bundle/nsis/PrimeCortex_*-setup.exe
 
   release:
     name: GitHub release

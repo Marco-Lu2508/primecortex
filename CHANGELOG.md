@@ -4,6 +4,11 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.2.0 — 2026-12-21
+- Real **PrimeCortex Desktop App** (`desktop/`): auto-starts the bundled `primecortex web --host 127.0.0.1 --port 8765` sidecar silently (`CREATE_NO_WINDOW` on Windows) and opens the **actual full PrimeCortex UI** (Sidebar, Chat, **Live Browser**, Workspace, Terminal, Providers, MCP, Skills, Settings, `copper-graphite` theme) instead of the placeholder debug panel; cleanly stops the sidecar on exit; supports connecting to remote PrimeCortex servers.
+- `release.yml`: bundles the real `primecortex` CLI binary into every Linux (`.AppImage`/`.deb`) and Windows (`.msi`/`-setup.exe`) installer and fixes the AppImage glob so helper `linuxdeploy-*.AppImage` binaries are never uploaded.
+- Fixed stray duplicate `<body>` tag in `crates/primecortex-cli/src/web/ui/html/head.html`.
+
 ## 1.1.0 — 2026-12-21
 
 Full `v1.1` → `v2.0` Pure-Rust parity stack (zero new root dependencies, verified with `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo +1.89 check`, and unit/integration tests):
