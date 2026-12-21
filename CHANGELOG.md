@@ -4,6 +4,8 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.1.0 — 2026-12-21
+
 Full `v1.1` → `v2.0` Pure-Rust parity stack (zero new root dependencies, verified with `cargo fmt`, `cargo clippy --workspace --all-targets -D warnings`, `cargo +1.89 check`, and unit/integration tests):
 
 - **Proactive runtime & teams:** `OpenLoopStore` + `L0..L3` `AutonomyTier` (`/api/loops`), webhook→proactive routing (`/api/proactive/event/{id}`), `daemon_proactive` inspector (`/api/v2/daemon/proactive`), `teams_policy` (`CostBased`/`CapacityBased`/`Hybrid`, `read_only` tool stripping, `tool_allowlist`, `max_concurrent_slots`), shared `TaskQueue` with leases/retries/artifact refs (`/api/v2/tasks`).

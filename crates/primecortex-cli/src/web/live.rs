@@ -129,6 +129,8 @@ pub(super) async fn get_live_config_handler(
     Json(serde_json::json!({
         "vertex_ready": vertex_ready,
         "gemini_api_ready": gemini_ready,
+        "openai_realtime_ready": super::live_openai::openai_realtime_api_key().is_some(),
+        "openai_realtime_ws_path": "/api/live/openai/ws",
         "default_backend": if vertex_ready { "vertex" } else { "gemini_api" },
         "vertex_models": vertex_models,
         "gemini_api_models": gemini_api_models,

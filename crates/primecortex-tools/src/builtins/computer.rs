@@ -87,6 +87,8 @@ pub enum ScreenshotBackend {
         /// Binary path/name that was found.
         bin: String,
     },
+    /// Native Windows screenshot via PowerShell/.NET `System.Drawing`.
+    WinPowerShell,
 }
 
 impl ScreenshotBackend {
@@ -98,6 +100,7 @@ impl ScreenshotBackend {
             Self::Grim { .. } => "grim",
             Self::Scrot { .. } => "scrot",
             Self::Import { .. } => "import",
+            Self::WinPowerShell => "win-powershell",
         }
     }
 
@@ -112,6 +115,7 @@ impl ScreenshotBackend {
                 .unwrap_or_default()
                 .to_owned(),
             Self::Grim { bin } | Self::Scrot { bin } | Self::Import { bin } => bin.clone(),
+            Self::WinPowerShell => "powershell.exe".to_owned(),
         }
     }
 
@@ -128,6 +132,7 @@ impl ScreenshotBackend {
                 "root".to_owned(),
                 output.to_owned(),
             ],
+            Self::WinPowerShell => super::computer_win::win_screenshot_argv(output),
         }
     }
 }
@@ -165,10 +170,17 @@ pub(crate) fn detect_screenshot_backend_with(
 /// Auto-detect a screenshot backend from the process environment.
 #[must_use]
 pub(crate) fn detect_screenshot_backend() -> Option<ScreenshotBackend> {
-    let wayland = env_nonempty("WAYLAND_DISPLAY");
-    let display = env_nonempty("DISPLAY");
-    let path_var = std::env::var("PATH").ok();
-    detect_screenshot_backend_with(wayland.as_deref(), display.as_deref(), path_var.as_deref())
+    #[cfg(windows)]
+    {
+        return Some(ScreenshotBackend::WinPowerShell);
+    }
+    #[cfg(not(windows))]
+    {
+        let wayland = env_nonempty("WAYLAND_DISPLAY");
+        let display = env_nonempty("DISPLAY");
+        let path_var = std::env::var("PATH").ok();
+        detect_screenshot_backend_with(wayland.as_deref(), display.as_deref(), path_var.as_deref())
+    }
 }
 
 /// Honest `Unsupported` when no screenshot backend exists at all:
