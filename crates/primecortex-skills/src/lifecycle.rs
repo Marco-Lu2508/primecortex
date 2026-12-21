@@ -46,7 +46,7 @@ pub fn extract_candidate(name: impl Into<String>, transcript: &[Message]) -> Opt
     };
     let outcome_excerpt: String = last_assistant.chars().take(400).collect();
     let instructions = format!(
-        "When a similar task appears, follow this proven workflow:\n\nTask pattern:\n{first_user}\n\nTool sequence:\n{tool_line}\n\nVerified outcome pattern:\n{outcome_excerpt}\n\nSteps: inspect first, apply the smallest correct change, verify with real checks/tests, then report measured output."
+        "When a similar task appears, follow this proven workflow:\n\nTask pattern:\n{first_user}\n\nTool sequence:\n{tool_line}\n\nVerified outcome pattern:\n{outcome_excerpt}\n\nSteps: inspect first, make the smallest correct change, verify with tests/clippy, then report measured output."
     );
     Some(Skill::candidate(
         name,

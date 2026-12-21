@@ -52,7 +52,10 @@ pub mod comms_policy;
 pub mod contacts;
 pub mod daemon;
 pub mod delegation;
+pub mod dlp_firewall;
 pub mod email_alias;
+pub mod finance_math;
+pub mod forget_topic;
 pub mod handoff;
 pub mod health_watchdog;
 pub mod inbox;
@@ -60,13 +63,16 @@ pub mod messaging;
 pub mod meta_supervisor;
 pub mod open_loops;
 pub mod proactive;
+pub mod rbac;
 pub mod rlm_bridge;
 pub mod routines;
 pub mod schedule;
 pub mod schedule_tool;
 pub(crate) mod store_json;
+pub mod task_queue;
 pub mod teams;
 pub mod teams_policy;
+pub mod version_store;
 pub mod wave;
 pub mod worktree;
 
@@ -103,7 +109,15 @@ pub use delegation::{
     DEFAULT_DELEGATION_DEPTH, Delegation, DelegationContext, DelegationHub, DelegationStatus,
     MAX_DELEGATION_DEPTH, handoff,
 };
+pub use dlp_firewall::{
+    FirewallFinding, FirewallReport, FirewallSeverity, ToolAnomalyDetector, luhn_valid,
+    redact_sensitive, scan_text,
+};
 pub use email_alias::parse_loop_alias;
+pub use finance_math::{
+    InvoiceCheckRequest, InvoiceCheckResult, InvoiceLine, Money, reconcile_invoice,
+};
+pub use forget_topic::{ForgetReport, forget_topic};
 pub use handoff::{
     DAEMON_STATUS_FILE_NAME, HandoffRecord, HandoffStore, daemon_binary, spawn_daemon_detached,
 };
@@ -128,6 +142,7 @@ pub use proactive::{
     deliver_card_to_gateways, is_proactive_read_only_tool, parse_check_timeout_secs,
     run_responsibility_check,
 };
+pub use rbac::{Permission, Principal, RbacRole, authorize};
 pub use rlm_bridge::{
     DEFAULT_RLM_SPAWN_TIMEOUT, MAX_RLM_DEPTH, OrchestratedRlmBridge, rlm_session_depth,
 };
@@ -142,10 +157,12 @@ pub use schedule::{
     ScheduleError, ScheduleResult,
 };
 pub use schedule_tool::ScheduleManageTool;
+pub use task_queue::{QueueTaskStatus, QueuedTask, TASK_QUEUE_FILE_NAME, TaskQueue};
 pub use teams::{BotTeam, TEAMS_FILE_NAME, TeamMember, TeamRunOutcome, TeamStore, run_team};
 pub use teams_policy::{
     ResourceMode, filter_registry_for_member, run_members_with_policy, team_has_policy,
 };
+pub use version_store::{VERSION_STORE_FILE_NAME, VersionEntry, VersionStore};
 pub use wave::{
     ChildOutcome, ChildStatus, ChildTask, IsolationMode, WaveConfig, WaveHandle, run_wave,
     run_wave_spawned, run_wave_with,
