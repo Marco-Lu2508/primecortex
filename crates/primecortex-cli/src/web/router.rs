@@ -117,6 +117,14 @@ pub fn router(state: Arc<WebState>) -> Router {
             "/api/v2/daemon/proactive",
             get(v2_api::daemon_proactive_handler),
         )
+        .route("/api/v2/export/csv", post(v2_api::export_csv_handler))
+        .route("/api/v2/caldav/report", post(v2_api::caldav_report_handler))
+        .route(
+            "/api/v2/email/parse-alias",
+            post(v2_api::email_alias_handler),
+        )
+        .route("/api/v2/calls/start", post(v2_api::call_start_handler))
+        .route("/api/v2/vector/search", post(v2_api::vector_search_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .route("/api/teams", get(list_teams).post(upsert_team))
         .route("/api/teams/{name}/run", post(run_team_handler))
