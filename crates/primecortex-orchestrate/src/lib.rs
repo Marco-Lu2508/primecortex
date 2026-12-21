@@ -51,8 +51,10 @@ pub mod catalog;
 pub mod daemon;
 pub mod delegation;
 pub mod handoff;
+pub mod health_watchdog;
 pub mod inbox;
 pub mod messaging;
+pub mod meta_supervisor;
 pub mod open_loops;
 pub mod proactive;
 pub mod rlm_bridge;
@@ -94,8 +96,10 @@ pub use delegation::{
 pub use handoff::{
     DAEMON_STATUS_FILE_NAME, HandoffRecord, HandoffStore, daemon_binary, spawn_daemon_detached,
 };
+pub use health_watchdog::{HealthCheck, HealthReport, HealthStatus, run_watchdog};
 pub use inbox::{InboxMessage, InboxStore, NotifyUserTool};
 pub use messaging::{BusMessage, BusSend, INBOX_CAPACITY, MessageBus};
+pub use meta_supervisor::{BottleneckFinding, SupervisorInput, analyze_bottlenecks};
 pub use open_loops::{
     AutonomyTier, LoopEvent, MAX_LOOP_EVENTS, OPEN_LOOPS_FILE_NAME, OpenLoop, OpenLoopStatus,
     OpenLoopStore,
