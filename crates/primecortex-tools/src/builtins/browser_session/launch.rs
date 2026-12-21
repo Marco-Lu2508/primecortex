@@ -1,34 +1,114 @@
 //! Chromium binary discovery, stale-profile reclaim, Xvfb and session launch.
 use super::*;
 
+pub(crate) fn chromium_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Ok(base) = std::env::var(env_key)
+                && !base.trim().is_empty()
+            {
+                let root = PathBuf::from(base.trim());
+                out.push(root.join(r"Google\Chrome\Application\chrome.exe"));
+                out.push(root.join(r"Microsoft\Edge\Application\msedge.exe"));
+                out.push(root.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+                out.push(root.join(r"Chromium\Application\chrome.exe"));
+            }
+        }
+        for fixed in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ] {
+            out.push(PathBuf::from(fixed));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for app in [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        ] {
+            out.push(PathBuf::from(app));
+        }
+    }
+    for name in [
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "google-chrome-stable",
+        "microsoft-edge",
+        "brave-browser",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+        "/snap/bin/chromium",
+    ] {
+        out.push(PathBuf::from(name));
+    }
+    out
+}
+
+fn find_on_path(binary: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("where");
+        c.arg(binary).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("which");
+        c.arg(binary);
+        c
+    };
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && PathBuf::from(l).is_file())
+        .map(PathBuf::from)
+}
+
 pub(crate) fn find_chromium_binary() -> Result<PathBuf> {
     if let Ok(path) = std::env::var("PRIMECORTEX_CHROMIUM")
         && !path.trim().is_empty()
     {
         return Ok(PathBuf::from(path.trim()));
     }
-    for candidate in [
+    for candidate in chromium_candidates() {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    #[cfg(windows)]
+    let names = ["chrome.exe", "msedge.exe", "chromium.exe", "brave.exe"];
+    #[cfg(not(windows))]
+    let names = [
         "chromium",
         "chromium-browser",
         "google-chrome",
         "google-chrome-stable",
-        "/usr/bin/chromium",
-        "/usr/bin/google-chrome",
-    ] {
-        if PathBuf::from(candidate).is_file() {
-            return Ok(PathBuf::from(candidate));
-        }
-        if let Ok(out) = Command::new("which").arg(candidate).output()
-            && out.status.success()
-        {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !p.is_empty() {
-                return Ok(PathBuf::from(p));
-            }
+        "microsoft-edge",
+        "brave-browser",
+    ];
+    for name in names {
+        if let Some(p) = find_on_path(name) {
+            return Ok(p);
         }
     }
     Err(PrimeCortexError::Unsupported(
-        "No Chromium binary found. Set PRIMECORTEX_CHROMIUM=/path/to/chromium.".into(),
+        "No Chromium browser found (checked Chrome, Edge, Brave, Chromium). \
+         Install Chrome/Edge or set PRIMECORTEX_CHROMIUM."
+            .into(),
     ))
 }
 
@@ -205,6 +285,11 @@ pub(crate) async fn launch_isolated_session(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     let (mut pipe_parent, pipe_child_ends) = if kind.is_pipe() {
         prepare_pipe_launch_std(&mut cmd)?
     } else {

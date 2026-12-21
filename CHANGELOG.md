@@ -4,6 +4,9 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.4.1 — 2026-12-21
+- **Fix Windows & macOS browser auto-discovery (`launch.rs`):** `find_chromium_binary()` previously only checked Linux paths and called Unix `which`, causing `No Chromium found` on Windows even when Chrome, Microsoft Edge (`msedge.exe`), or Brave were installed. It now checks standard Chrome, Edge, Brave, and Chromium paths on Windows/macOS/Linux, uses `where` on Windows, and spawns Chromium with `CREATE_NO_WINDOW`.
+
 ## 1.4.0 — 2026-12-21
 - **Unified Desktop App (`desktop/`, `tao` + `wry`):** replaced the separate `egui` clone so the desktop app now renders the **exact same full PrimeCortex UI** as Docker/Browser inside a single native OS window (no browser tabs, no address bar, own icon), silently starts the bundled `primecortex web` sidecar (`CREATE_NO_WINDOW` on Windows) and stops it cleanly on exit, and supports connecting to a remote/Docker server via `PRIMECORTEX_DESKTOP_URL` or `desktop.json`.
 - **On-Demand Video Clips (`browser.clip`):** captures short bursts of browser frames and encodes compact MP4 clips via `clip_encoder` only when motion, animation, or timing matters (zero overhead on normal turns).
