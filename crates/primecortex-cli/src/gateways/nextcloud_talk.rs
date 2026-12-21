@@ -718,8 +718,21 @@ impl NextcloudTalkState {
             && let Ok((mime, audio_bytes, _, _)) =
                 synthesize_cloud_tts(&reply, None, None, None).await
         {
-            let _ = (mime, media_b64_encode(&audio_bytes));
-            outbound = format!("{reply}\n_(🔊 Sprachantwort erzeugt)_");
+            match super::nextcloud_talk_tts::upload_and_share_voice(
+                self,
+                &msg.room_token,
+                &audio_bytes,
+                &mime,
+            )
+            .await
+            {
+                Ok(_) => {
+                    outbound = format!("{reply}\n_(🔊 Sprachantwort als Audio gesendet)_");
+                }
+                Err(e) => {
+                    tracing::warn!("nextcloud talk TTS voice upload failed: {e}");
+                }
+            }
         }
 
         self.send_chat_message(&msg.room_token, &outbound).await?;
