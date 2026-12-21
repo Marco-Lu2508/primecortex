@@ -6,7 +6,26 @@ pub(crate) async fn list_mcp_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
     let dir = web_data_dir(&state);
-    let servers = crate::integrations::list_mcp_summaries(&dir).unwrap_or_default();
+    let raw_servers = crate::integrations::list_mcp_summaries(&dir).unwrap_or_default();
+    let servers: Vec<serde_json::Value> = raw_servers
+        .into_iter()
+        .map(|s| {
+            let mut v = serde_json::to_value(&s).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                let exposure = obj
+                    .get("exposure")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("direct");
+                let enabled = exposure != "hidden";
+                obj.entry("enabled")
+                    .or_insert_with(|| serde_json::json!(enabled));
+                obj.entry("status").or_insert_with(|| {
+                    serde_json::json!(if enabled { "configured" } else { "disabled" })
+                });
+            }
+            v
+        })
+        .collect();
     let github = crate::integrations::github_status(&dir);
     Json(serde_json::json!({
         "servers": servers,
