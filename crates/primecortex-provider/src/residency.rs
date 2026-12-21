@@ -64,6 +64,40 @@ pub struct DataResidencyPolicy {
     pub allowed: BTreeMap<DataClassification, Vec<ProviderLocality>>,
 }
 
+/// Infer a provider's [`ProviderLocality`] from its base URL.
+///
+/// Loopback, RFC1918 private LAN, and `.local` hosts count as `Local`;
+/// common EU/EEA regional endpoints (`eu-`, `europe-`, `.eu.`) count as `Eu`;
+/// everything else defaults conservatively to `Cloud`.
+#[must_use]
+pub fn infer_provider_locality(base_url: &str) -> ProviderLocality {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return ProviderLocality::Cloud;
+    };
+    let Some(host) = url.host_str() else {
+        return ProviderLocality::Cloud;
+    };
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") || h.ends_with(".home.arpa") {
+        return ProviderLocality::Local;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        let is_local = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        };
+        if is_local {
+            return ProviderLocality::Local;
+        }
+    }
+    if h.contains("eu-") || h.contains("europe-") || h.contains(".eu.") {
+        return ProviderLocality::Eu;
+    }
+    ProviderLocality::Cloud
+}
+
 impl DataResidencyPolicy {
     /// Strict enterprise default: `Pii`/`Finance`/`Nda` -> `Local` only;
     /// `Confidential` -> `Local` or `Eu`; `Internal`/`Public` -> any.
@@ -115,6 +149,17 @@ impl DataResidencyPolicy {
             }
             DataClassification::Internal | DataClassification::Public => true,
         }
+    }
+
+    /// Enforce residency using a provider's configured base URL.
+    pub fn check_url(
+        &self,
+        provider_id: &str,
+        base_url: &str,
+        classification: DataClassification,
+    ) -> Result<()> {
+        let locality = infer_provider_locality(base_url);
+        self.check_provider(provider_id, classification, locality)
     }
 
     /// Enforce residency before sending a request; returns an honest error on denial.
@@ -186,6 +231,37 @@ mod tests {
                     ProviderLocality::Cloud
                 )
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn infers_locality_from_base_urls_accurately() {
+        assert_eq!(
+            infer_provider_locality("http://127.0.0.1:11434/v1"),
+            ProviderLocality::Local
+        );
+        assert_eq!(
+            infer_provider_locality("http://10.0.0.5:8000/v1"),
+            ProviderLocality::Local
+        );
+        assert_eq!(
+            infer_provider_locality("https://bedrock-runtime.eu-central-1.amazonaws.com"),
+            ProviderLocality::Eu
+        );
+        assert_eq!(
+            infer_provider_locality("https://api.openai.com/v1"),
+            ProviderLocality::Cloud
+        );
+        let policy = DataResidencyPolicy::strict_default();
+        assert!(
+            policy
+                .check_url("ollama", "http://localhost:11434", DataClassification::Pii)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_url("openai", "https://api.openai.com", DataClassification::Pii)
+                .is_err()
         );
     }
 

@@ -52,6 +52,7 @@ pub mod comms_policy;
 pub mod contacts;
 pub mod daemon;
 pub mod delegation;
+pub mod email_alias;
 pub mod handoff;
 pub mod health_watchdog;
 pub mod inbox;
@@ -102,6 +103,7 @@ pub use delegation::{
     DEFAULT_DELEGATION_DEPTH, Delegation, DelegationContext, DelegationHub, DelegationStatus,
     MAX_DELEGATION_DEPTH, handoff,
 };
+pub use email_alias::parse_loop_alias;
 pub use handoff::{
     DAEMON_STATUS_FILE_NAME, HandoffRecord, HandoffStore, daemon_binary, spawn_daemon_detached,
 };

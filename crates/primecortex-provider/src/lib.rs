@@ -47,7 +47,9 @@ pub mod wire_error;
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
 pub use perception::{PerceptionMode, resolve_perception_mode};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
-pub use residency::{DataClassification, DataResidencyPolicy, ProviderLocality};
+pub use residency::{
+    DataClassification, DataResidencyPolicy, ProviderLocality, infer_provider_locality,
+};
 pub use side_call::{
     SIDE_CALL_FLOOR, SIDE_CALL_RETRY_CAP, SideCallOutcome, run_side_call, side_call_budget,
     side_call_budget_for,
