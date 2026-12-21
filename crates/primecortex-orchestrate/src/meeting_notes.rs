@@ -54,8 +54,26 @@ pub fn extract_meeting_summary(meeting_id: &str, transcript: &str) -> MeetingSum
         *speaker_turns.entry(speaker.to_owned()).or_default() += 1;
         let lower = utterance.to_ascii_lowercase();
         for prefix in ACTION_PREFIXES {
-            if let Some(pos) = lower.find(prefix) {
-                let tail: String = utterance.chars().skip(pos + prefix.len()).collect();
+            if let Some(byte_pos) = lower.find(prefix) {
+                // Ensure word boundary before prefix (avoid `transaction:` matching `action:`),
+                // without string slicing (`clippy::string-slice`).
+                let prefix_chars = prefix.chars().count();
+                let before_char_idx = lower
+                    .char_indices()
+                    .take_while(|(i, _)| *i < byte_pos)
+                    .count();
+                let before = if before_char_idx > 0 {
+                    lower.chars().nth(before_char_idx - 1)
+                } else {
+                    None
+                };
+                if before.is_some_and(char::is_alphanumeric) {
+                    continue;
+                }
+                let tail: String = utterance
+                    .chars()
+                    .skip(before_char_idx + prefix_chars)
+                    .collect();
                 let clean = tail.trim().to_owned();
                 if !clean.is_empty() {
                     action_items.push(MeetingActionItem {

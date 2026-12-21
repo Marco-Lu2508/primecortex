@@ -140,6 +140,7 @@ pub fn scan_text(text: &str) -> FirewallReport {
         let t_low = stripped.to_ascii_lowercase();
         for (prefix, rule) in SECRET_PREFIXES {
             if t_low.starts_with(prefix) && stripped.len() >= 16 {
+                blocked = true;
                 findings.push(FirewallFinding {
                     rule: (*rule).into(),
                     severity: FirewallSeverity::Critical,

@@ -163,6 +163,8 @@ impl ResponsesProvider {
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         // D6: one key per logical call, reused on retries (this
         // wire documents Idempotency-Key dedupe).
+        crate::check_env_outbound_policy("openai-responses", url)
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         let builder = crate::idempotency::apply_idempotency_header(
             client.post(url).bearer_auth(&self.cfg.api_key),
             idempotency_key,

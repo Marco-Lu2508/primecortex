@@ -592,6 +592,8 @@ impl VertexProvider {
                 .bearer_token()
                 .await
                 .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
+            crate::check_env_outbound_policy("google-vertex", url)
+                .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
             let send = client
                 .post(url)
                 .bearer_auth(&token)

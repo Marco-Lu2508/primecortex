@@ -576,14 +576,15 @@ pub(crate) async fn list_providers(
     let list: Vec<serde_json::Value> = if query.configured {
         list.into_iter()
             .filter(|entry| {
-                entry
-                    .get("configured")
+                let status = entry
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("missing");
+                let is_active = entry
+                    .get("active")
                     .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
-                    || entry
-                        .get("active")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
+                    .unwrap_or(false);
+                is_active || (status != "missing" && status != "none")
             })
             .collect()
     } else {

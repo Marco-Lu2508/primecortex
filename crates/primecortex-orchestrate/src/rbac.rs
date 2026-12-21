@@ -49,11 +49,11 @@ pub fn authorize(
         return true;
     }
     if let Some(dept) = target_department
-        && !dept.is_empty()
-        && !principal
-            .departments
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case(dept))
+        && (dept.trim().is_empty()
+            || !principal
+                .departments
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(dept)))
     {
         return false;
     }

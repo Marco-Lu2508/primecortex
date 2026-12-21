@@ -68,6 +68,14 @@ pub fn build_ical_vevent(
     )
 }
 
+fn escape_xml_attr(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&apos;")
+}
+
 /// Build a minimal CalDAV `calendar-query` REPORT XML body.
 #[must_use]
 pub fn build_caldav_report_xml(start_utc: &str, end_utc: &str) -> String {
@@ -79,8 +87,8 @@ pub fn build_caldav_report_xml(start_utc: &str, end_utc: &str) -> String {
     <C:time-range start="{}" end="{}"/>
   </C:comp-filter></C:comp-filter></C:filter>
 </C:calendar-query>"#,
-        escape_ical(start_utc),
-        escape_ical(end_utc)
+        escape_xml_attr(start_utc),
+        escape_xml_attr(end_utc)
     )
 }
 

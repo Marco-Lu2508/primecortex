@@ -17,6 +17,8 @@ pub fn build_frames_to_mp4_argv(frame_pattern: &str, output_mp4: &str, fps: u8) 
         "-y".into(),
         "-framerate".into(),
         clamped_fps.to_string(),
+        "-start_number".into(),
+        "0".into(),
         "-i".into(),
         frame_pattern.into(),
         "-vf".into(),
@@ -56,26 +58,39 @@ pub async fn encode_frames_to_video_part(frames: &[Vec<u8>], fps: u8) -> Result<
     let out_str = out_path.to_string_lossy().into_owned();
     let argv = build_frames_to_mp4_argv(&pattern, &out_str, fps);
 
-    let status = tokio::process::Command::new("ffmpeg")
-        .args(&argv)
-        .output()
-        .await;
+    let mut cmd = tokio::process::Command::new("ffmpeg");
+    cmd.args(&argv).kill_on_drop(true);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(60), cmd.output()).await;
     let mp4_bytes = match status {
-        Ok(out) if out.status.success() => tokio::fs::read(&out_path)
-            .await
-            .map_err(|e| PrimeCortexError::Tool(format!("read encoded clip: {e}")))?,
-        Ok(out) => {
+        Ok(Ok(out)) if out.status.success() => match tokio::fs::read(&out_path).await {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return Err(PrimeCortexError::Tool("ffmpeg produced empty clip".into()));
+            }
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
+                return Err(PrimeCortexError::Tool(format!("read encoded clip: {e}")));
+            }
+        },
+        Ok(Ok(out)) => {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             return Err(PrimeCortexError::Tool(format!(
                 "ffmpeg failed: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             )));
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             return Err(PrimeCortexError::Unsupported(format!(
                 "ffmpeg unavailable for VideoClip encoding: {e}"
             )));
+        }
+        Err(_) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(PrimeCortexError::Tool(
+                "ffmpeg VideoClip encode timed out after 60s".into(),
+            ));
         }
     };
     let _ = tokio::fs::remove_dir_all(&dir).await;
