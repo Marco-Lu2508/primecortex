@@ -202,6 +202,8 @@ impl OpenAiCompatibleProvider {
             .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         // D6: one key per logical call, reused on retries (this
         // wire documents Idempotency-Key dedupe).
+        crate::check_env_outbound_policy("openai-compatible", url)
+            .map_err(|e| ProviderHttpError::new(None, e.to_string()))?;
         let builder = crate::idempotency::apply_idempotency_header(
             client.post(url).bearer_auth(&self.cfg.api_key),
             idempotency_key,
@@ -712,6 +714,7 @@ impl Provider for OpenAiCompatibleProvider {
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         let url = format!("{}/models", self.cfg.base_url.trim_end_matches('/'));
+        crate::check_env_outbound_policy("openai-compatible", &url)?;
         let client = self.client.clone_client()?;
         let api_key = self.cfg.api_key.clone();
         let timeout = self.cfg.retry.request_timeout;

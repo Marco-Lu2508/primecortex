@@ -87,6 +87,7 @@ mod run_act2;
 mod run_action_keys;
 mod run_extract;
 mod run_fill;
+pub mod screencast;
 mod session;
 pub(crate) mod shape;
 mod shape_payload;

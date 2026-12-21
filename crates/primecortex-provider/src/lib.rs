@@ -33,6 +33,8 @@ pub mod models_dev;
 pub mod oauth;
 pub mod oauth_refresh;
 pub mod openai_compatible;
+pub mod openai_realtime;
+pub mod outbound_guard;
 pub mod perception;
 pub mod probe;
 pub mod residency;
@@ -49,6 +51,7 @@ pub mod wire_error;
 pub use airgap::{AirGapPolicy, sha256_hex_bytes, verify_sha256_manifest};
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
 pub use frame_ring::{FrameMeta, FrameRingBuffer};
+pub use outbound_guard::{check_env_outbound_policy, check_outbound_policy};
 pub use perception::{PerceptionMode, resolve_perception_mode};
 pub use probe::{OllamaModelInfo, probe_ollama, probe_openai_models};
 pub use residency::{
