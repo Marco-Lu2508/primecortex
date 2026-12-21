@@ -22,6 +22,7 @@
 
 mod cli;
 mod commands;
+mod self_manage_tools;
 
 use cli::USAGE;
 use commands::*;
