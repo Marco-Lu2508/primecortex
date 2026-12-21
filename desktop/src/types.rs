@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub enum ActiveView {
     Chat,
     Browser,
+    Voice,
+    Workspace,
     LoopsAndDlq,
     ControlPlane,
     SafetyAndMeetings,
@@ -214,5 +216,9 @@ pub enum AppEvent {
     MeetingResult(serde_json::Value),
     Providers(Vec<serde_json::Value>),
     McpServers(Vec<serde_json::Value>),
+    Skills(Vec<serde_json::Value>),
+    Tools(Vec<String>),
+    Contacts(Vec<serde_json::Value>),
+    Tasks(Vec<serde_json::Value>),
     Toast(String),
 }

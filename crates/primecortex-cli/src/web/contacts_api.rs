@@ -54,10 +54,34 @@ pub(super) async fn delete_contact_handler(
     Ok(Json(serde_json::json!({ "id": id, "deleted": true })))
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct EvaluateCommsPayload {
+    #[serde(default)]
+    recipient: Option<String>,
+    #[serde(flatten)]
+    req: CommsRequest,
+}
+
 pub(super) async fn evaluate_comms_handler(
-    Json(req): Json<CommsRequest>,
+    State(state): State<Arc<WebState>>,
+    Json(mut payload): Json<EvaluateCommsPayload>,
 ) -> Json<serde_json::Value> {
-    let verdict = evaluate_outbound_comm(&CommsPolicy::default(), &req);
+    let policy = CommsPolicy::default();
+    if let Some(target) = payload
+        .recipient
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Some(contact) = state.contacts.list().into_iter().find(|c| {
+            c.id.eq_ignore_ascii_case(target)
+                || c.name.eq_ignore_ascii_case(target)
+                || c.address.eq_ignore_ascii_case(target)
+        })
+        && contact.allow_quiet_hours_critical_override
+    {
+        payload.req.allow_quiet_hours_override = true;
+    }
+    let verdict = evaluate_outbound_comm(&policy, &payload.req);
     Json(serde_json::json!(verdict))
 }
 
@@ -121,15 +145,21 @@ mod tests {
             .expect("upsert");
         let Json(list) = list_contacts_handler(State(Arc::clone(&state))).await;
         assert_eq!(list["count"], 1);
-        let Json(v) = evaluate_comms_handler(Json(CommsRequest {
-            channel: ContactChannel::VoiceCall,
-            urgency: Urgency::Normal,
-            now_hour: 12,
-            sent_last_hour: 0,
-            human_approved: true,
-            recording_enabled: true,
-            allow_quiet_hours_override: false,
-        }))
+        let Json(v) = evaluate_comms_handler(
+            State(state.clone()),
+            Json(EvaluateCommsPayload {
+                recipient: None,
+                req: CommsRequest {
+                    channel: ContactChannel::VoiceCall,
+                    urgency: Urgency::Normal,
+                    now_hour: 12,
+                    sent_last_hour: 0,
+                    human_approved: true,
+                    recording_enabled: true,
+                    allow_quiet_hours_override: false,
+                },
+            }),
+        )
         .await;
         assert_eq!(v["verdict"], "allow");
         assert!(v["required_disclosure"].is_string());

@@ -5,6 +5,7 @@
 //! succeeded never blindly repeats the side effect.
 
 use crate::store_json::{load_json_file, save_json_file_atomic};
+use primecortex_types::PrimeCortexError;
 use primecortex_types::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -135,14 +136,19 @@ impl ActionLedger {
         now_unix: i64,
     ) -> Result<()> {
         let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = guard.get_mut(key) {
-            rec.state = ActionState::Completed {
-                completed_unix: now_unix,
-                summary: summary.into(),
-            };
-            self.persist_locked(&guard)?;
+        let Some(rec) = guard.get_mut(key) else {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "action_ledger: unknown key `{key}`"
+            )));
+        };
+        if matches!(rec.state, ActionState::Completed { .. }) {
+            return Ok(());
         }
-        Ok(())
+        rec.state = ActionState::Completed {
+            completed_unix: now_unix,
+            summary: summary.into(),
+        };
+        self.persist_locked(&guard)
     }
 
     /// Move a failed action into the Dead-Letter Queue (incrementing attempts).
@@ -153,19 +159,26 @@ impl ActionLedger {
         now_unix: i64,
     ) -> Result<()> {
         let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rec) = guard.get_mut(key) {
-            let prev_attempts = match &rec.state {
-                ActionState::DeadLetter { attempts, .. } => *attempts,
-                _ => 0,
-            };
-            rec.state = ActionState::DeadLetter {
-                failed_unix: now_unix,
-                error: error.into(),
-                attempts: prev_attempts.saturating_add(1),
-            };
-            self.persist_locked(&guard)?;
+        let Some(rec) = guard.get_mut(key) else {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "action_ledger: unknown key `{key}`"
+            )));
+        };
+        if matches!(rec.state, ActionState::Completed { .. }) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "action_ledger: cannot move completed action `{key}` to DLQ"
+            )));
         }
-        Ok(())
+        let prev_attempts = match &rec.state {
+            ActionState::DeadLetter { attempts, .. } => *attempts,
+            _ => 0,
+        };
+        rec.state = ActionState::DeadLetter {
+            failed_unix: now_unix,
+            error: error.into(),
+            attempts: prev_attempts.saturating_add(1),
+        };
+        self.persist_locked(&guard)
     }
 
     #[must_use]

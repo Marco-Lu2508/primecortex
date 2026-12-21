@@ -63,6 +63,8 @@ pub fn render_sidebar(
     let nav_items = [
         (ActiveView::Chat, "Chat"),
         (ActiveView::Browser, "Live Chrome"),
+        (ActiveView::Voice, "Realtime Voice"),
+        (ActiveView::Workspace, "Workspace"),
         (ActiveView::LoopsAndDlq, "Open Loops & DLQ"),
         (ActiveView::ControlPlane, "Control Plane"),
         (ActiveView::SafetyAndMeetings, "DLP & Meetings"),

@@ -81,6 +81,8 @@ pub(crate) async fn get_session(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id)?;
+    let lock = state.turn_lock(id).await;
+    let _guard = lock.lock().await;
     let (session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
     Ok(Json(serde_json::json!({
         "session": session_json(&session),
