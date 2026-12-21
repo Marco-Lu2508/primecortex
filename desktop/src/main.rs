@@ -10,6 +10,10 @@
 //! or `server_url` in `~/.config/primecortex/desktop.json`
 //! (`%APPDATA%\primecortex\desktop.json` on Windows).
 
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "C" {}
+
 mod sidecar;
 
 use sidecar::{

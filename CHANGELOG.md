@@ -6,7 +6,10 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## 1.4.0 — 2026-12-21
 - **Unified Desktop App (`desktop/`, `tao` + `wry`):** replaced the separate `egui` clone so the desktop app now renders the **exact same full PrimeCortex UI** as Docker/Browser inside a single native OS window (no browser tabs, no address bar, own icon), silently starts the bundled `primecortex web` sidecar (`CREATE_NO_WINDOW` on Windows) and stops it cleanly on exit, and supports connecting to a remote/Docker server via `PRIMECORTEX_DESKTOP_URL` or `desktop.json`.
-- Fixed CI job display names (`Desktop app (linux)` / `Desktop app (windows)`).
+- **On-Demand Video Clips (`browser.clip`):** captures short bursts of browser frames and encodes compact MP4 clips via `clip_encoder` only when motion, animation, or timing matters (zero overhead on normal turns).
+- **Self-Management Tools (`skill.manage`, `mcp.manage`, `settings.manage`):** mounted alongside `schedule.manage` across CLI, Web, Desktop, and chat gateways with path-traversal guards, masked MCP auth previews, and secret-free settings reads.
+- **All remaining `v2` modules wired into `/api/v2/*`:** `office_writer`, `mail_dav`, `email_alias`, `call_bridge`, and `vector_acl`.
+- Fixed Windows release linking (`advapi32` for `webview2-com-sys` ETW symbols), PowerShell `$LASTEXITCODE` check, and CI job display names (`Desktop app (linux)` / `Desktop app (windows)`).
 
 ## 1.3.0 — 2026-12-21
 - **Embedded Native Browser (`desktop/src/embedded_browser.rs`, `--features native-webview`):** real zero-latency `wry` child WebView2 (Windows) / WebKitGTK (Linux) docked inside the right-hand panel of the native `eframe`/`egui` app, with a live `Native WebView` ↔ `Agent Live (CDP)` toggle.

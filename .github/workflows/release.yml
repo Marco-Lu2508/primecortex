@@ -232,6 +232,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Push-Location desktop
           cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           New-Item -ItemType Directory -Force -Path out/PrimeCortex/sidecar, tmp-sidecar | Out-Null
           tar -xzf "prebuilt/primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C tmp-sidecar
