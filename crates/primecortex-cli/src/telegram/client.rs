@@ -63,7 +63,8 @@ impl std::error::Error for ApiError {}
 #[must_use]
 pub fn is_retryable(err: &ApiError) -> bool {
     match err {
-        ApiError::Transport(_) | ApiError::BadBody(_) => true,
+        ApiError::Transport(_) => true,
+        ApiError::BadBody(_) => false,
         ApiError::Api { status, code, .. } => {
             matches!(status, Some(429) | Some(500..=599))
                 || matches!(code, Some(429) | Some(500..=599))
@@ -115,6 +116,16 @@ impl TelegramClient {
         format!("{}/{method}", self.api_base)
     }
 
+    fn redact_transport(&self, err: impl std::fmt::Display) -> ApiError {
+        let raw = err.to_string();
+        let clean = if self.token.is_empty() {
+            raw
+        } else {
+            raw.replace(&self.token, "[REDACTED]")
+        };
+        ApiError::Transport(clean)
+    }
+
     /// One `getUpdates` long-poll round. `offset` is `None` on the
     /// very first poll of a fresh data dir.
     pub async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<IncomingMessage>, ApiError> {
@@ -132,12 +143,9 @@ impl TelegramClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
+            .map_err(|e| self.redact_transport(e))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| self.redact_transport(e))?;
         check_ok(status, &text)?;
         parse_updates(&text).map_err(ApiError::BadBody)
     }
@@ -178,12 +186,9 @@ impl TelegramClient {
             .json(body)
             .send()
             .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
+            .map_err(|e| self.redact_transport(e))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| self.redact_transport(e))?;
         check_ok(status, &text)
     }
 }

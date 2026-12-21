@@ -36,6 +36,8 @@ pub fn win_screenshot_argv(output_path: &str) -> Vec<String> {
     let out_q = ps_single_quote(output_path);
     let script = format!(
         "$ErrorActionPreference='Stop'; \
+Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware();' -Name DPI -Namespace PC; \
+[PC.DPI]::SetProcessDPIAware()|Out-Null; \
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
 $b=[System.Windows.Forms.SystemInformation]::VirtualScreen; \
 $bmp=New-Object System.Drawing.Bitmap($b.Width,$b.Height); \
@@ -65,7 +67,8 @@ pub fn win_click_argv(x: i32, y: i32, button: u8) -> Vec<String> {
     };
     let script = format!(
         "$ErrorActionPreference='Stop'; \
-Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X,int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e);' -Name U32 -Namespace PC; \
+Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetProcessDPIAware(); [DllImport(\"user32.dll\")] public static extern bool SetCursorPos(int X,int Y); [DllImport(\"user32.dll\")] public static extern void mouse_event(uint f,uint dx,uint dy,uint d,UIntPtr e);' -Name U32 -Namespace PC; \
+[PC.U32]::SetProcessDPIAware()|Out-Null; \
 if (-not [PC.U32]::SetCursorPos({x},{y})) {{ throw 'SetCursorPos failed' }}; \
 Start-Sleep -Milliseconds 15; \
 [PC.U32]::mouse_event({down},0,0,0,[UIntPtr]::Zero); \

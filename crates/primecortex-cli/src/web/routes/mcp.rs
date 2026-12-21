@@ -16,12 +16,18 @@ pub(crate) async fn list_mcp_handler(
                     .get("exposure")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("direct");
-                let enabled = exposure != "hidden";
+                let enabled = exposure != "hidden" && exposure != "codemode";
+                let status = if exposure == "codemode" {
+                    "unsupported"
+                } else if enabled {
+                    "configured"
+                } else {
+                    "disabled"
+                };
                 obj.entry("enabled")
                     .or_insert_with(|| serde_json::json!(enabled));
-                obj.entry("status").or_insert_with(|| {
-                    serde_json::json!(if enabled { "configured" } else { "disabled" })
-                });
+                obj.entry("status")
+                    .or_insert_with(|| serde_json::json!(status));
             }
             v
         })
@@ -132,6 +138,7 @@ pub(crate) async fn remove_mcp_handler(
     let dir = web_data_dir(&state);
     let removed = crate::integrations::remove_mcp_server(&dir, &name)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    super::security::audit_web_event(&state, "mcp_remove", "web", &name);
     Ok(Json(serde_json::json!({"removed": removed, "name": name})))
 }
 
@@ -169,6 +176,7 @@ pub(crate) async fn connect_github_handler(
     };
     let status = crate::integrations::connect_github(&dir, &tok, body.direct)
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    super::security::audit_web_event(&state, "github_connect", "web", "github");
     Ok(Json(serde_json::json!(status)))
 }
 
@@ -178,5 +186,6 @@ pub(crate) async fn disconnect_github_handler(
     let dir = web_data_dir(&state);
     crate::integrations::disconnect_github(&dir)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))?;
+    super::security::audit_web_event(&state, "github_disconnect", "web", "github");
     Ok(Json(serde_json::json!({"disconnected": true})))
 }
