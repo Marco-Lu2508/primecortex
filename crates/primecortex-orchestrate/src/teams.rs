@@ -29,10 +29,26 @@ pub struct TeamMember {
     /// Role-specific instruction prepended to this member's task prompt.
     #[serde(default)]
     pub system_prompt: String,
+    /// Optional per-role model override (empty/None = inherit team/default model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// When `true`, mutating tools are stripped before this member runs (e.g. QA/review).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// Optional strict tool allowlist (empty = all permitted tools).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_allowlist: Vec<String>,
+    /// Graduated autonomy tier (`L0..L3`).
+    #[serde(default, skip_serializing_if = "is_default_tier")]
+    pub autonomy_tier: crate::open_loops::AutonomyTier,
+}
+
+fn is_default_tier(t: &crate::open_loops::AutonomyTier) -> bool {
+    *t == crate::open_loops::AutonomyTier::Proactive
 }
 
 /// Named group of collaborating bots with an optional coordinator prompt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotTeam {
     /// Unique slug/name of the team (e.g. `"code-review"`).
     pub name: String,
@@ -46,6 +62,21 @@ pub struct BotTeam {
     /// Creation timestamp (Unix seconds).
     #[serde(default)]
     pub created_at: i64,
+    /// Optional department label (e.g. `"engineering"`, `"qa"`, `"operations"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub department: String,
+    /// Cloud cost-based vs. local GPU capacity-based vs. hybrid scheduling.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::teams_policy::ResourceMode::is_cost_based"
+    )]
+    pub resource_mode: crate::teams_policy::ResourceMode,
+    /// Optional concurrency cap (e.g. local GPU VRAM/batch slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_slots: Option<usize>,
+    /// Optional daily spend cap in USD (applies to `CostBased` / `Hybrid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_budget_usd: Option<f64>,
 }
 
 /// Persistent or in-memory store of [`BotTeam`] definitions.
@@ -204,16 +235,29 @@ pub async fn run_team(
         })
         .collect();
 
-    let member_outcomes = run_wave_with(
-        Arc::clone(&provider),
-        Arc::clone(&tools),
-        cfg.clone(),
-        workdir.clone(),
-        tasks,
-        cancel.clone(),
-        WaveConfig::default(),
-    )
-    .await;
+    let member_outcomes = if crate::teams_policy::team_has_policy(team) {
+        crate::teams_policy::run_members_with_policy(
+            team,
+            goal,
+            Arc::clone(&provider),
+            Arc::clone(&tools),
+            cfg.clone(),
+            workdir.clone(),
+            cancel.clone(),
+        )
+        .await
+    } else {
+        run_wave_with(
+            Arc::clone(&provider),
+            Arc::clone(&tools),
+            cfg.clone(),
+            workdir.clone(),
+            tasks,
+            cancel.clone(),
+            WaveConfig::default(),
+        )
+        .await
+    };
 
     let mut report = String::new();
     for o in &member_outcomes {
@@ -285,15 +329,27 @@ mod tests {
                         name: "sec".into(),
                         role: "Security reviewer".into(),
                         system_prompt: "Check auth.".into(),
+                        model: None,
+                        read_only: false,
+                        tool_allowlist: Vec::new(),
+                        autonomy_tier: crate::open_loops::AutonomyTier::Proactive,
                     },
                     TeamMember {
                         name: "perf".into(),
                         role: "Performance engineer".into(),
                         system_prompt: "Check latency.".into(),
+                        model: None,
+                        read_only: false,
+                        tool_allowlist: Vec::new(),
+                        autonomy_tier: crate::open_loops::AutonomyTier::Proactive,
                     },
                 ],
                 coordinator_prompt: "Merge both reviews.".into(),
                 created_at: 0,
+                department: String::new(),
+                resource_mode: crate::teams_policy::ResourceMode::CostBased,
+                max_concurrent_slots: None,
+                daily_budget_usd: None,
             })
             .expect("upsert");
         assert_eq!(store.list().unwrap().len(), 1);
@@ -389,9 +445,17 @@ mod tests {
                 name: "sec".to_owned(),
                 role: "Security reviewer".to_owned(),
                 system_prompt: String::new(),
+                model: None,
+                read_only: false,
+                tool_allowlist: Vec::new(),
+                autonomy_tier: crate::open_loops::AutonomyTier::Proactive,
             }],
             coordinator_prompt: String::new(),
             created_at: 0,
+            department: String::new(),
+            resource_mode: crate::teams_policy::ResourceMode::CostBased,
+            max_concurrent_slots: None,
+            daily_budget_usd: None,
         };
         let provider: Arc<dyn primecortex_provider::Provider> =
             Arc::new(ScriptedToolProvider::one_call(

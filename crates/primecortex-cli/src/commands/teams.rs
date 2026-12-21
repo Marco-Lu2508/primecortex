@@ -329,6 +329,10 @@ pub(crate) fn parse_member_specs(
             role: name.clone(),
             name,
             system_prompt: unquote(prompt_raw).trim().to_owned(),
+            model: None,
+            read_only: false,
+            tool_allowlist: Vec::new(),
+            autonomy_tier: primecortex_orchestrate::AutonomyTier::Proactive,
         });
     }
     if members.is_empty() {
@@ -380,6 +384,10 @@ pub(crate) async fn cmd_teams(args: &[String]) -> anyhow::Result<()> {
                     members,
                     coordinator_prompt: String::new(),
                     created_at: 0,
+                    department: String::new(),
+                    resource_mode: primecortex_orchestrate::ResourceMode::CostBased,
+                    max_concurrent_slots: None,
+                    daily_budget_usd: None,
                 })
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             println!(

@@ -59,6 +59,7 @@ pub mod schedule;
 pub mod schedule_tool;
 pub(crate) mod store_json;
 pub mod teams;
+pub mod teams_policy;
 pub mod wave;
 pub mod worktree;
 
@@ -121,6 +122,9 @@ pub use schedule::{
 };
 pub use schedule_tool::ScheduleManageTool;
 pub use teams::{BotTeam, TEAMS_FILE_NAME, TeamMember, TeamRunOutcome, TeamStore, run_team};
+pub use teams_policy::{
+    ResourceMode, filter_registry_for_member, run_members_with_policy, team_has_policy,
+};
 pub use wave::{
     ChildOutcome, ChildStatus, ChildTask, IsolationMode, WaveConfig, WaveHandle, run_wave,
     run_wave_spawned, run_wave_with,

@@ -934,15 +934,27 @@ mod tests {
                     name: "m1".to_owned(),
                     role: "Reviewer".to_owned(),
                     system_prompt: String::new(),
+                    model: None,
+                    read_only: false,
+                    tool_allowlist: Vec::new(),
+                    autonomy_tier: crate::open_loops::AutonomyTier::Proactive,
                 },
                 TeamMember {
                     name: "m2".to_owned(),
                     role: "Coder".to_owned(),
                     system_prompt: String::new(),
+                    model: None,
+                    read_only: false,
+                    tool_allowlist: Vec::new(),
+                    autonomy_tier: crate::open_loops::AutonomyTier::Proactive,
                 },
             ],
             coordinator_prompt: String::new(),
             created_at: 0,
+            department: String::new(),
+            resource_mode: crate::teams_policy::ResourceMode::CostBased,
+            max_concurrent_slots: None,
+            daily_budget_usd: None,
         };
         let team_cancel = CancellationToken::new();
         let team_token = team_cancel.clone();
