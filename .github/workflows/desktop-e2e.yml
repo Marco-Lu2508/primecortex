@@ -2,7 +2,8 @@ name: Desktop e2e
 on:
   workflow_dispatch:
   push:
-    branches: ["feat/v180-desktop-real"]
+    branches: [main]
+    paths: ["desktop/**", "crates/**", "Cargo.lock", ".github/workflows/desktop-e2e.yml"]
 permissions:
   contents: read
 concurrency:
