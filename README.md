@@ -116,7 +116,8 @@ Under `--profile smart` (default for TUI), heavy tools are deferred behind `tool
 | Web & Browser | `web.fetch`, `web.search`, `browser.fetch`, `browser.open`, `browser.open_profile`, `browser.snapshot`, `browser.cua`, `browser.screenshot`, `browser.eval`, `browser.close` | `web.fetch`/`web.search`: DNS-pinned SSRF guard. `browser.*`: Chromium CDP; every HTTP(S) request inside the renderer (redirects, subresources) passes the CDP Fetch SSRF guard — WebSocket connections opened by page JavaScript and DNS rebinding (a public name resolving to a private IP) are not covered. Persistent profiles only via approval-gated `browser.open_profile`, confined to named profiles under the data dir. Chromium via `PRIMECORTEX_CHROMIUM` |
 | Code & Diagnostics | `code.exec`, `programmatic`, `lsp.diagnostics`, `todo.list`, `tool_search` | `unshare`/`bwrap` OS sandbox for `code.exec`; persistent RLM `python3` REPL |
 | Media & Voice | `image.read`, `image.generate`, `vision.analyze`, `voice.transcribe`, `voice.speak` | Local binaries (`whisper.cpp`, `espeak`/`piper`/`flite`) or OpenAI-compatible HTTP endpoints |
-| Desktop Automation | `computer.screenshot`, `computer.click`, `computer.type` | Local `grim`/`scrot`/`import` + `xdotool` (returns honest `Unsupported` if absent) |
+| Desktop Automation | `computer.use` (Windows app); `computer.screenshot`, `computer.click`, `computer.type` elsewhere | Native capture and input on Windows; local `grim`/`scrot`/`import` + `xdotool` on Linux (returns `Unsupported` if absent) |
+| Live calls and Skydive | `/api/live/ws`, `screen.act`, `screen.annotate` | Gemini Live, OpenAI Realtime, or any chat model with image input and tools; desktop control in the Windows app |
 
 ### 3. Memory, Skills & Eval-Driven Learning
 

@@ -335,6 +335,7 @@ impl Worker {
                     return Input::Responses(Vec::new());
                 }
             };
+            let spoke = parts.iter().any(|p| matches!(p, ContentPart::Text { .. }));
             if !parts.is_empty() {
                 self.history.push(Message {
                     role: Role::Assistant,
@@ -343,6 +344,10 @@ impl Worker {
             }
             if calls.is_empty() {
                 return Input::Responses(Vec::new());
+            }
+            // Separate this text from that of the next step.
+            if spoke {
+                self.emit(LiveServerEvent::TextDelta(" ".into())).await;
             }
             if let Some(input) = self.tools(calls).await {
                 return input;

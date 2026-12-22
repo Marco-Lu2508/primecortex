@@ -195,10 +195,26 @@ pub(super) fn parse_steps(args: &serde_json::Value) -> Result<Vec<Action>, Strin
         return Err(format!("steps must have 1 to {MAX_STEPS} entries"));
     }
     let mut actions = Vec::with_capacity(steps.len());
+    // Where the pointer is after the steps so far. Models leave the
+    // point out when they have just moved there.
+    let mut pointer: Option<(serde_json::Value, serde_json::Value)> = None;
     for (i, step) in steps.iter().enumerate() {
         let mut step = step.clone();
         if let Some(map) = step.as_object_mut() {
             map.retain(|_, v| !v.is_null());
+            let kind = map.get("action").and_then(|a| a.as_str()).unwrap_or("");
+            if ["click", "scroll", "drag"].contains(&kind)
+                && !map.contains_key("x")
+                && !map.contains_key("y")
+                && let Some((x, y)) = &pointer
+            {
+                map.insert("x".to_owned(), x.clone());
+                map.insert("y".to_owned(), y.clone());
+            }
+            let end = |a: &str, b: &str| map.get(a).or_else(|| map.get(b)).cloned();
+            if let (Some(x), Some(y)) = (end("to_x", "x"), end("to_y", "y")) {
+                pointer = Some((x, y));
+            }
         }
         let action: Action =
             serde_json::from_value(step).map_err(|e| format!("step {}: {e}", i + 1))?;

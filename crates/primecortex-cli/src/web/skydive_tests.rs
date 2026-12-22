@@ -248,3 +248,26 @@ async fn control_ends_with_the_call() {
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(Arc::strong_count(&desktop), 1, "engine must be gone");
 }
+
+#[test]
+fn a_missing_point_means_where_the_pointer_is() {
+    let steps = parse_steps(&serde_json::json!({ "steps": [
+        { "action": "move", "x": 227, "y": 267 },
+        { "action": "scroll", "dy": 3 },
+        { "action": "drag", "to_x": 300, "to_y": 310 },
+        { "action": "click" },
+    ]}))
+    .expect("steps");
+    assert_eq!(
+        steps[1],
+        Action::Scroll {
+            x: 227.0,
+            y: 267.0,
+            dx: 0,
+            dy: 3
+        }
+    );
+    assert!(matches!(steps[3], Action::Click { x, y, .. } if x == 300.0 && y == 310.0));
+    let lost = serde_json::json!({ "steps": [{ "action": "click" }] });
+    assert!(parse_steps(&lost).is_err());
+}

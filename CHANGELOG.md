@@ -4,6 +4,30 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.8.0 — 2026-12-22
+
+### Desktop app (Windows)
+- **The Browser panel shows real pages.** Tabs are native WebView2 views owned by the app; the agent works in private tabs of the same browser and never sees your signed-in session unless you approve it.
+- **Skydive: the model sees and controls your screen in a live call.** Start it next to the phone button or with Ctrl+Shift+Space, by voice or by typing. It clicks, types, scrolls and draws arrows and frames on the screen. Moving the mouse takes over, pressing Esc twice stops it.
+- One running instance, a free port when the default is taken, and no process left behind after closing.
+
+### Calls and desktop control with every model
+- **OpenAI Realtime** next to Gemini Live, with the current protocol, pictures of the screen, interruption, and automatic reconnection.
+- **Any chat model that can see images and call tools** works too. It gets the newest picture with every step; its answers are read aloud by the system voice.
+- **Fallback:** "Automatic" tries the connected live models and then the active chat model, and says so in the call. A backend you picked yourself is never replaced by another company's.
+- `computer.use` gives ordinary chats in the desktop app the same fast control, with an approval for each call. `computer.screenshot` now shows the picture to the model; before, it only returned a file name.
+
+### Fixes for all providers
+- Tool names are valid for OpenAI, Anthropic, Azure and Bedrock, which refuse names with dots.
+- Bedrock receives images and PDFs, and consecutive messages of one role are joined.
+- Text and tool calls in the final chunk of an OpenAI-compatible stream are no longer lost.
+- When a model refuses images, the turn continues with text instead of failing.
+- Speech, image and video tools use the keys saved in the app, not only environment variables.
+- The model menu, its custom ID field and several labels no longer mix languages or styles.
+
+### Changed
+- `/api/live/openai/ws` is gone; `/api/live/ws` serves all call backends (`"backend": "openai"`).
+
 ## 1.7.0 — 2026-12-22
 - **Windows `Setup.exe` Release Upload Fix:** Inno Setup already built `PrimeCortex-v*-x86_64-windows-Setup.exe` cleanly (~16.3 MB); moved to repo root before `upload-artifact` so the GitHub release publishes `dist/*.exe` alongside `*.deb`.
 - **Claude 5.x (`5.5` / `5.6`) & Opus 4.7+ Adaptive Thinking:** `anthropic.rs`, `vertex.rs`, and `azure_foundry.rs` now send `thinking: { "type": "adaptive" }` + `output_config: { "effort": "low"|"medium"|"high"|"xhigh"|"max" }` (verified live against `claude-opus-5-6` on Vertex `global`).
