@@ -4,6 +4,14 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.7.0 — 2026-12-22
+- **Windows `Setup.exe` Release Upload Fix:** Inno Setup already built `PrimeCortex-v*-x86_64-windows-Setup.exe` cleanly (~16.3 MB); moved to repo root before `upload-artifact` so the GitHub release publishes `dist/*.exe` alongside `*.deb`.
+- **Claude 5.x (`5.5` / `5.6`) & Opus 4.7+ Adaptive Thinking:** `anthropic.rs`, `vertex.rs`, and `azure_foundry.rs` now send `thinking: { "type": "adaptive" }` + `output_config: { "effort": "low"|"medium"|"high"|"xhigh"|"max" }` (verified live against `claude-opus-5-6` on Vertex `global`).
+- **GPT-5 / GPT-6 & Gemini Helium Support:** added reasoning-effort metadata in `models_dev.rs` (incl. `xhigh`) and `gemini-helium` `VideoClip` detection in `perception.rs`.
+- **Hermes-Parity Modules (`media_guard.rs`, `tool_batch.rs`, `compression_guard.rs`):** inline media budget guard against HTTP `413` resets, per-ID tool-batch validation (malformed call no longer drops valid sibling reads) + serialization trace, canonical tool-ID pairing during compression, and blank-stop classification guard.
+- **Zero-Cloud Desktop In-App Updater (`desktop/src/updater.rs`):** non-blocking GitHub Releases check showing a clickable banner pointing to the latest `Setup.exe` / `.deb`.
+- **`skill.manage` (`agentskills.io` 2026 Best Practices):** validates YAML (`parse_skill_md`), rejects leaked secrets (`scan_skill_for_secrets`), warns over 500 lines, adds 1-level-deep `write_file`/`remove_file` (`references/`, `scripts/`, `templates/`), and embeds all 6 authoring rules in the tool description.
+
 ## 1.6.0 — 2026-12-22
 - **Real Windows Installer (`PrimeCortex-v1.6.0-x86_64-windows-Setup.exe`) & Linux `.deb` (`PrimeCortex-v1.6.0-amd64.deb`):** Inno Setup modern wizard (EN/DE, Start Menu & optional Desktop shortcut, clean uninstaller, per-user install) and Debian `.deb` with `.desktop` launcher & icon — no bare ZIP as primary download.
 - **Real App Icon (`desktop/assets/icon.ico`, `icon.png`, `desktop/build.rs`):** replaced the 189-byte placeholder with a supersampled SDF Copper-Graphite `P` icon (512px PNG + 6-layer ICO), embedded directly into `PrimeCortex.exe` via `winresource` and set on the OS window via `.with_window_icon(...)`.
