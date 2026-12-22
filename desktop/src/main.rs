@@ -254,11 +254,11 @@ code{{color:#f3f4f6;background:#0c0d10;padding:2px 6px;border-radius:6px}}
     )
 }
 
-fn ensure_child_webview(
+fn ensure_child_webview<'a>(
     window: &tao::window::Window,
-    slot: &mut Option<WebView>,
+    slot: &'a mut Option<WebView>,
     url: &str,
-) -> Option<&WebView> {
+) -> Option<&'a WebView> {
     if slot.is_none() {
         let initial = Rect {
             position: LogicalPosition::new(720.0, 80.0).into(),
