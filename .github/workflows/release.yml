@@ -281,14 +281,15 @@ jobs:
           $env:PRIMECORTEX_VERSION = $env:GITHUB_REF_NAME.TrimStart('v')
           & $iscc desktop/installer/primecortex.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem dist
+          Copy-Item dist/PrimeCortex-*-x86_64-windows-Setup.exe .
+          Get-ChildItem PrimeCortex-*-x86_64-windows-Setup.exe
       - uses: actions/upload-artifact@v7
         with:
           name: primecortex-desktop-${{ matrix.os }}
           if-no-files-found: error
           path: |
             PrimeCortex-*-amd64.deb
-            dist/PrimeCortex-*-x86_64-windows-Setup.exe
+            PrimeCortex-*-x86_64-windows-Setup.exe
 
   release:
     name: GitHub release
