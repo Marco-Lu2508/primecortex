@@ -115,9 +115,46 @@ pub(crate) fn find_chromium_binary() -> Result<PathBuf> {
 /// Check if a local Chromium/Chrome binary is available for Live Browser sessions.
 #[must_use]
 pub fn web_browser_available() -> Option<String> {
+    if native_browser().is_some() {
+        return Some("desktop".to_owned());
+    }
     find_chromium_binary()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Absolute profile path for `--user-data-dir`. Windows canonical
+/// paths carry a `\\\\?\\` prefix that Chromium does not accept as a
+/// profile directory; it is removed for plain drive paths.
+pub(crate) fn absolute_profile_path(path: PathBuf) -> PathBuf {
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    strip_verbatim_prefix(&canonical)
+}
+
+/// `\\\\?\\C:\\dir` -> `C:\\dir`; every other path is unchanged.
+fn strip_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::strip_verbatim_prefix;
+    use std::path::Path;
+
+    #[test]
+    fn verbatim_drive_paths_lose_the_prefix_and_others_stay() {
+        for (input, want) in [
+            (r"\\?\C:\Users\a\profile", r"C:\Users\a\profile"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+            ("/home/a/profile", "/home/a/profile"),
+        ] {
+            assert_eq!(strip_verbatim_prefix(Path::new(input)), Path::new(want));
+        }
+    }
 }
 
 /// Reclaim any orphaned Chromium/Chrome processes still holding the same persistent
@@ -254,6 +291,25 @@ pub(crate) async fn launch_isolated_session(
     profile_name: Option<&str>,
     private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<ToolOutput> {
+    if let Some(shell) = native_browser() {
+        let (profile, persistent) = match profile_name {
+            Some(name) => (name.to_owned(), true),
+            None => (isolated_profile(key), false),
+        };
+        // Re-opening replaces the session: drop the old one first so
+        // its tabs do not linger next to the new one.
+        close_browser_session(key).await;
+        let sess = launch_native_session(
+            shell,
+            &ctx.session_id,
+            &profile,
+            persistent,
+            initial_url.as_deref(),
+            private_allowlist,
+        )
+        .await?;
+        return register_isolated_session(key, sess, initial_url, stealth, profile_name).await;
+    }
     let kind = preferred_cdp_transport();
     let port = if kind.is_pipe() {
         0
@@ -261,7 +317,7 @@ pub(crate) async fn launch_isolated_session(
         free_port().await?
     };
     let chromium = find_chromium_binary()?;
-    let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
+    let profile_path = absolute_profile_path(profile_path);
     let chromium_str = chromium.to_string_lossy().into_owned();
     let allow_private_fetch = allow_private_fetch_flag(false);
     let (proxy_addr, proxy_handle) = BrowserProxy::start(
@@ -345,7 +401,8 @@ pub(crate) async fn launch_isolated_session(
         proxy: Some(proxy_handle),
         owner: ctx.session_id.clone(),
         last_used_ms: now_ms(),
-        child,
+        child: Some(child),
+        native: None,
         conn: launched.conn,
         debug_port: launched.debug_port,
         pipe_transport: launched.pipe,
@@ -393,6 +450,18 @@ pub(crate) async fn launch_isolated_session(
             .await?;
         tokio::time::sleep(Duration::from_millis(900)).await;
     }
+    register_isolated_session(key, sess, initial_url, stealth, profile_name).await
+}
+
+/// Register a freshly launched isolated session under `key` and build
+/// the `browser.open` / `browser.open_profile` result.
+async fn register_isolated_session(
+    key: &str,
+    mut sess: BrowserSession,
+    initial_url: Option<String>,
+    stealth: bool,
+    profile_name: Option<&str>,
+) -> Result<ToolOutput> {
     let title = eval_string(&mut sess, "document.title")
         .await
         .unwrap_or_default();

@@ -77,19 +77,24 @@ impl Tool for BrowserOpenTool {
         // to a PERSISTENT shared session (the Web UI shape carrying
         // the user's logins/cookies) — that attach is the persistent-
         // profile risk `browser.open_profile` gates on approval for.
-        // An ephemeral shared session is fine to reuse.
-        if explicit_session.is_none() || explicit_session.as_deref() == Some("shared") {
-            if let Ok(existing) = lookup_web_browser("shared") {
-                let sess = existing.lock().await;
-                if sess.ephemeral_dir.is_none() {
-                    return Err(PrimeCortexError::PermissionDenied(
-                        "browser.open is approval-free and refuses to attach to the persistent \
-                         shared browser session; use browser.open_profile (approval-gated) \
-                         for persistent logins"
-                            .into(),
-                    ));
-                }
-            }
+        // An ephemeral shared session is fine to reuse. When the user
+        // has the persistent one open, the agent gets its own
+        // ephemeral session instead (an explicit `shared` still fails).
+        let shared_is_persistent = match lookup_web_browser("shared") {
+            Ok(existing) => existing.lock().await.is_persistent(),
+            Err(_) => false,
+        };
+        if shared_is_persistent && explicit_session.as_deref() == Some("shared") {
+            return Err(PrimeCortexError::PermissionDenied(
+                "browser.open is approval-free and refuses to attach to the persistent \
+                 shared browser session; omit `session` for a private session or use \
+                 browser.open_profile (approval-gated) for persistent logins"
+                    .into(),
+            ));
+        }
+        if !shared_is_persistent
+            && (explicit_session.is_none() || explicit_session.as_deref() == Some("shared"))
+        {
             let resolved_shape = current_result_shape();
             // Repeated-open guard: same URL, still there, text unchanged -> cached digest.
             if resolved_shape.shape != ResultShape::Outline
@@ -183,9 +188,11 @@ impl Tool for BrowserOpenTool {
 
         let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
-        let port = free_port().await?;
-        let dir =
-            std::env::temp_dir().join(format!("primecortex-browser-{}-{port}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "primecortex-browser-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&dir)
             .map_err(|e| PrimeCortexError::Tool(format!("browser.open mkdir temp profile: {e}")))?;
         let out = launch_isolated_session(
@@ -215,7 +222,7 @@ impl Tool for BrowserOpenProfileTool {
                 "type": "object",
                 "properties": {
                     "session": {"type": "string", "description": "Optional browser session id (default: current agent session id; recorded as the turn's last-used session)."},
-                    "profile": {"type": "string", "description": "Profile NAME (1-64 chars, [A-Za-z0-9_-]); mapped under the data dir's browser-profiles folder."},
+                    "profile": {"type": "string", "description": "Profile NAME (1-64 chars, [A-Za-z0-9_-]); mapped under the data dir's browser-profiles folder. In the desktop app, `user` is the user's own signed-in browser."},
                     "url": {"type": "string", "description": "Optional initial http(s) URL to open."},
                     "stealth": {"type": "boolean", "description": "Inject stealth init script hiding navigator.webdriver (default: true)."}
                 },
@@ -235,6 +242,11 @@ impl Tool for BrowserOpenProfileTool {
         )?;
         let profile = required_string(&arguments, "profile")?;
         let name = validate_profile_name(&profile)?;
+        if native_browser().is_some() && name.starts_with(AGENT_PROFILE) {
+            return Err(PrimeCortexError::InvalidInput(format!(
+                "browser.open_profile: profile names starting with {AGENT_PROFILE:?} are reserved"
+            )));
+        }
         let profile_dir = resolve_profile_dir(&browser_profile_data_dir(ctx), &name)?;
         std::fs::create_dir_all(&profile_dir).map_err(|e| {
             PrimeCortexError::Tool(format!("browser.open_profile mkdir profile: {e}"))

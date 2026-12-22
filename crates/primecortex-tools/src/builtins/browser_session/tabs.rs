@@ -1,9 +1,52 @@
 //! Tab list/new/switch/close surface for shared sessions.
 use super::*;
 
+type SharedSession = Arc<tokio::sync::Mutex<BrowserSession>>;
+
+/// The shell binding of a session, when it lives in the desktop app.
+async fn native_tab_of(arc: &SharedSession) -> Option<NativeTab> {
+    arc.lock().await.native.clone()
+}
+
+/// Tabs of the session's own profile (never those of another one).
+async fn native_tab_list(arc: &SharedSession, tab: &NativeTab) -> Result<Vec<BrowserTabInfo>> {
+    let active = arc.lock().await.active_target_id.clone();
+    let tabs = tab.shell.tabs(&tab.profile).await?;
+    Ok(tabs
+        .into_iter()
+        .map(|t| BrowserTabInfo {
+            active: t.target_id == active,
+            target_id: t.target_id,
+            title: t.title,
+            url: t.url,
+        })
+        .collect())
+}
+
+async fn native_attach(arc: &SharedSession, tab: &NativeTab, target_id: &str) -> Result<()> {
+    let mut s = arc.lock().await;
+    let ws_url = tab.shell.ws_url(target_id);
+    attach_session_to_target(&mut s, target_id, &ws_url).await
+}
+
+/// Require that `target_id` is a tab of the session's profile.
+async fn native_require_tab(tab: &NativeTab, target_id: &str) -> Result<usize> {
+    let tabs = tab.shell.tabs(&tab.profile).await?;
+    if tabs.iter().any(|t| t.target_id == target_id) {
+        Ok(tabs.len())
+    } else {
+        Err(PrimeCortexError::NotFound(format!(
+            "browser tab {target_id:?} not found"
+        )))
+    }
+}
+
 /// List all open Chromium tabs inside a live shared browser session.
 pub async fn web_browser_tabs(id: &str) -> Result<Vec<BrowserTabInfo>> {
     let arc = lookup_web_browser(id)?;
+    if let Some(tab) = native_tab_of(&arc).await {
+        return native_tab_list(&arc, &tab).await;
+    }
     let (conn, pipe, port, active) = {
         let s = arc.lock().await;
         (
@@ -28,6 +71,17 @@ pub async fn web_browser_tabs(id: &str) -> Result<Vec<BrowserTabInfo>> {
 /// Open a new tab inside the same persistent Chromium session and switch to it.
 pub async fn web_browser_new_tab(id: &str, url: Option<&str>) -> Result<Vec<BrowserTabInfo>> {
     let arc = lookup_web_browser(id)?;
+    if let Some(tab) = native_tab_of(&arc).await {
+        let target_id = tab.shell.open_tab(&tab.profile, !tab.persistent).await?;
+        native_attach(&arc, &tab, &target_id).await?;
+        if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
+            let mut s = arc.lock().await;
+            s.cdp("Page.navigate", serde_json::json!({ "url": u }))
+                .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        return native_tab_list(&arc, &tab).await;
+    }
     let (conn, pipe, port) = {
         let s = arc.lock().await;
         (Arc::clone(&s.conn), s.pipe_transport, s.debug_port)
@@ -90,6 +144,14 @@ pub async fn web_browser_new_tab(id: &str, url: Option<&str>) -> Result<Vec<Brow
 /// Switch the active tab of a shared Chromium session (both UI stream and agent tools switch).
 pub async fn web_browser_switch_tab(id: &str, target_id: &str) -> Result<Vec<BrowserTabInfo>> {
     let arc = lookup_web_browser(id)?;
+    if let Some(tab) = native_tab_of(&arc).await {
+        native_require_tab(&tab, target_id).await?;
+        native_attach(&arc, &tab, target_id).await?;
+        tab.shell
+            .request(serde_json::json!({ "op": "activate", "target_id": target_id }))
+            .await?;
+        return native_tab_list(&arc, &tab).await;
+    }
     let (conn, pipe, port) = {
         let s = arc.lock().await;
         (Arc::clone(&s.conn), s.pipe_transport, s.debug_port)
@@ -124,6 +186,26 @@ pub async fn web_browser_switch_tab(id: &str, target_id: &str) -> Result<Vec<Bro
 /// Close one tab inside a shared Chromium session; closes the browser if it was the last tab.
 pub async fn web_browser_close_tab(id: &str, target_id: &str) -> Result<Vec<BrowserTabInfo>> {
     let arc = lookup_web_browser(id)?;
+    if let Some(tab) = native_tab_of(&arc).await {
+        if native_require_tab(&tab, target_id).await? <= 1 && !tab.persistent {
+            let _ = web_browser_close(id);
+            return Ok(Vec::new());
+        }
+        let was_active = arc.lock().await.active_target_id == target_id;
+        tab.shell
+            .request(serde_json::json!({ "op": "close", "target_id": target_id }))
+            .await?;
+        if was_active {
+            match tab.shell.tabs(&tab.profile).await?.first() {
+                Some(next) => native_attach(&arc, &tab, &next.target_id).await?,
+                None => {
+                    let _ = web_browser_close(id);
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        return native_tab_list(&arc, &tab).await;
+    }
     let (conn, pipe, port, was_active) = {
         let s = arc.lock().await;
         (

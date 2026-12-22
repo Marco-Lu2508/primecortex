@@ -14,7 +14,10 @@ pub(crate) struct BrowserSession {
     /// access); the idle-TTL reaper drops non-shared sessions that
     /// pass `BROWSER_SESSION_IDLE_TTL_MS` without use (TOOLS-7).
     pub(crate) last_used_ms: u64,
-    pub(crate) child: Child,
+    /// The launched Chromium; `None` for desktop-shell tabs.
+    pub(crate) child: Option<Child>,
+    /// Set when the page is a tab of the desktop app's browser.
+    pub(crate) native: Option<NativeTab>,
     pub(crate) conn: Arc<CdpConn>,
     pub(crate) debug_port: u16,
     /// True when launched over the CDP pipe transport (no listening
@@ -92,6 +95,25 @@ impl BrowserSession {
             label: label.to_owned(),
             ts_ms,
         });
+        if self.native.is_some() {
+            let _ = self.conn.fire(
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": cursor_script(x, y, action, label) }),
+            );
+        }
+    }
+
+    /// Whether this session carries logins that outlive it.
+    pub(crate) fn is_persistent(&self) -> bool {
+        match &self.native {
+            Some(tab) => tab.persistent,
+            None => self.ephemeral_dir.is_none(),
+        }
+    }
+
+    /// Whether the shell tab behind this session is gone.
+    pub(crate) fn native_tab_closed(&self) -> bool {
+        self.native.is_some() && self.conn.is_closed()
     }
 
     pub(crate) async fn cdp(
@@ -116,6 +138,10 @@ impl BrowserSession {
     }
 
     pub(crate) async fn start_screencast(&self) {
+        // The user sees a shell tab directly; no frame stream needed.
+        if self.native.is_some() {
+            return;
+        }
         let max_w = ((f64::from(self.width) * self.dpr).round() as u32).clamp(360, 3840);
         let max_h = ((f64::from(self.height) * self.dpr).round() as u32).clamp(300, 2160);
         let _ = self.conn.fire("Page.stopScreencast", serde_json::json!({}));
@@ -139,10 +165,18 @@ impl BrowserSession {
         // (fake test sessions); `child.kill()` then still reaps the
         // leader directly. Idempotent: a reaped child errors and is
         // ignored, and `ephemeral_dir` is taken on first call.
-        let pid = self.child.id();
-        kill_tree(pid as i32);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            kill_tree(child.id() as i32);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Agent tabs go away with their session; the user's own tabs
+        // are only detached.
+        if let Some(tab) = self.native.take()
+            && !tab.persistent
+        {
+            tab.shell.close_profile_sync(&tab.profile);
+        }
         if let Some(dir) = self.ephemeral_dir.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -152,6 +186,18 @@ impl BrowserSession {
 impl Drop for BrowserSession {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// `navigator.platform`, Client-Hints platform and version of the host
+/// (they must agree with the OS named in the User-Agent).
+const fn host_platform() -> (&'static str, &'static str, &'static str) {
+    if cfg!(windows) {
+        ("Win32", "Windows", "15.0.0")
+    } else if cfg!(target_os = "macos") {
+        ("MacIntel", "macOS", "15.0.0")
+    } else {
+        ("Linux x86_64", "Linux", "6.8.0")
     }
 }
 
@@ -176,13 +222,14 @@ pub(crate) async fn apply_authentic_browser_identity(s: &mut BrowserSession) {
         .unwrap_or("Chrome/136.0.0.0");
     let full_ver = product.rsplit('/').next().unwrap_or("136.0.0.0").to_owned();
     let major = full_ver.split('.').next().unwrap_or("136").to_owned();
+    let (js_platform, ch_platform, platform_version) = host_platform();
     let _ = s
         .cdp(
             "Emulation.setUserAgentOverride",
             serde_json::json!({
                 "userAgent": clean_ua,
                 "acceptLanguage": browser_language().accept_language(),
-                "platform": "Linux x86_64",
+                "platform": js_platform,
                 "userAgentMetadata": {
                     "brands": [
                         { "brand": "Chromium", "version": major },
@@ -195,8 +242,8 @@ pub(crate) async fn apply_authentic_browser_identity(s: &mut BrowserSession) {
                         { "brand": "Not_A Brand", "version": "24.0.0.0" }
                     ],
                     "fullVersion": full_ver,
-                    "platform": "Linux",
-                    "platformVersion": "6.8.0",
+                    "platform": ch_platform,
+                    "platformVersion": platform_version,
                     "architecture": "x86",
                     "model": "",
                     "mobile": false,
@@ -337,6 +384,13 @@ pub(crate) async fn get_owned_session(
     };
     {
         let mut sess = arc.lock().await;
+        if sess.native_tab_closed() {
+            drop(sess);
+            close_browser_session(key).await;
+            return Err(PrimeCortexError::NotFound(format!(
+                "browser session {key:?}: its tab was closed (open a new one via browser.open)"
+            )));
+        }
         sess.last_used_ms = now_ms();
         let owner_ok = sess.owner == ctx.session_id || (key == "shared" && sess.owner == "shared");
         if !owner_ok {
@@ -347,6 +401,7 @@ pub(crate) async fn get_owned_session(
         // Successful owned access makes this the agent session's
         // last-used browser session (the T36 default-session rule).
         remember_last_browser_session(ctx, key);
+        sync_native_viewport(&mut sess).await;
     }
     Ok(arc)
 }
@@ -488,7 +543,8 @@ pub(crate) async fn plant_fake_session(
         proxy: None,
         owner: key.to_owned(),
         last_used_ms: now_ms(),
-        child,
+        child: Some(child),
+        native: None,
         conn,
         debug_port: 0,
         pipe_transport: false,
@@ -562,5 +618,6 @@ pub async fn plant_fake_browser_for_tests(
     let ws_url = format!("ws://{addr}/devtools/page/fake");
     plant_fake_session(key, &ws_url, ephemeral_dir).await?;
     let arc = lookup_web_browser(key)?;
-    Ok(arc.lock().await.child.id())
+    let pid = arc.lock().await.child.as_ref().map(Child::id);
+    pid.ok_or_else(|| PrimeCortexError::Tool("fake session has no child".into()))
 }

@@ -78,7 +78,7 @@ async fn close_all_reaps_child_and_removes_ephemeral_dir() {
         .await
         .expect("plant fake session");
     let arc = lookup_web_browser(&key).expect("lookup planted");
-    let pid = arc.lock().await.child.id();
+    let pid = arc.lock().await.child.as_ref().expect("child").id();
     assert!(dir.exists(), "ephemeral dir exists before close");
 
     close_all_browser_sessions().await;
@@ -109,7 +109,7 @@ async fn web_browser_close_shuts_down_even_while_arc_is_held() {
     // left the session alive (and its Chromium running) behind
     // this clone. The fixed close shuts it down under the lock.
     let arc = lookup_web_browser(&key).expect("lookup planted");
-    let pid = arc.lock().await.child.id();
+    let pid = arc.lock().await.child.as_ref().expect("child").id();
 
     assert!(
         web_browser_close(&key).expect("close"),
@@ -155,7 +155,7 @@ async fn close_kills_the_whole_process_group_tree() {
     let grouped_child = cmd.spawn().expect("spawn grouped shell");
     {
         let mut sess = arc.lock().await;
-        let mut old = std::mem::replace(&mut sess.child, grouped_child);
+        let mut old = sess.child.replace(grouped_child).expect("child");
         let _ = old.kill();
         let _ = old.wait();
     }

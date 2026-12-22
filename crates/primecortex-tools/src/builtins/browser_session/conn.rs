@@ -59,6 +59,13 @@ impl CdpConn {
     }
 }
 
+impl CdpConn {
+    /// Whether the peer closed the connection.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tasks[1].is_finished()
+    }
+}
+
 impl Drop for CdpConn {
     fn drop(&mut self) {
         self.tasks[0].abort();

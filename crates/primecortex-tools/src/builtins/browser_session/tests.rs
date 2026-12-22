@@ -496,7 +496,7 @@ async fn browser_open_refuses_persistent_shared_session() {
         session_id: "browser-test-open".into(),
     };
     let err = BrowserOpenTool
-        .run(&ctx, serde_json::json!({}))
+        .run(&ctx, serde_json::json!({ "session": "shared" }))
         .await
         .expect_err("approval-free open must refuse a persistent shared attach");
     assert!(
@@ -507,6 +507,16 @@ async fn browser_open_refuses_persistent_shared_session() {
         format!("{err}").contains("browser.open_profile"),
         "refusal must name the approval-gated tool, got: {err}"
     );
+    // Without an explicit session the agent gets a private one. This
+    // host may have no Chromium: then the launch itself fails, but the
+    // user's session is never served and never becomes the default.
+    match BrowserOpenTool.run(&ctx, serde_json::json!({})).await {
+        Ok(out) => assert_eq!(out.content["session"], "browser-test-open"),
+        Err(e) => assert!(!matches!(e, PrimeCortexError::PermissionDenied(_)), "{e:?}"),
+    }
+    let shared = lookup_web_browser("shared").expect("user session untouched");
+    assert!(shared.lock().await.is_persistent());
+    let _ = close_browser_session("browser-test-open").await;
     let _ = close_browser_session("shared").await;
 }
 

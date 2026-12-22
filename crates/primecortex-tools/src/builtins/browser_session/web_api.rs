@@ -28,7 +28,7 @@ pub async fn web_browser_list() -> Vec<BrowserSessionInfo> {
             title,
             width: s.width,
             height: s.height,
-            persistent_profile: s.ephemeral_dir.is_none(),
+            persistent_profile: s.is_persistent(),
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -71,6 +71,12 @@ pub(crate) async fn web_browser_open_with(
 ) -> Result<BrowserSessionInfo> {
     let w = width.clamp(640, 1920);
     let h = height.clamp(480, 1200);
+    // A shell tab the user closed leaves a dead session behind.
+    if let Ok(arc) = lookup_web_browser(id)
+        && arc.lock().await.native_tab_closed()
+    {
+        close_browser_session(id).await;
+    }
     if let Some(existing) = {
         sessions_table()
             .lock()
@@ -96,8 +102,35 @@ pub(crate) async fn web_browser_open_with(
             title,
             width: s.width,
             height: s.height,
-            persistent_profile: s.ephemeral_dir.is_none(),
+            persistent_profile: s.is_persistent(),
         });
+    }
+
+    if let Some(shell) = native_browser() {
+        let mut sess = launch_native_session(
+            shell,
+            "shared",
+            AGENT_PROFILE,
+            false,
+            initial_url,
+            private_allowlist,
+        )
+        .await?;
+        let info = BrowserSessionInfo {
+            id: id.to_owned(),
+            owner: "shared".to_owned(),
+            url: eval_string(&mut sess, "location.href")
+                .await
+                .unwrap_or_default(),
+            title: eval_string(&mut sess, "document.title")
+                .await
+                .unwrap_or_default(),
+            width: sess.width,
+            height: sess.height,
+            persistent_profile: sess.is_persistent(),
+        };
+        insert_browser_session(id, Arc::new(tokio::sync::Mutex::new(sess)))?;
+        return Ok(info);
     }
 
     let chromium = find_chromium_binary()?;
@@ -122,7 +155,7 @@ pub(crate) async fn web_browser_open_with(
     };
 
     let x11_display = ensure_x11_display().await;
-    let profile_path = std::fs::canonicalize(&profile_path).unwrap_or(profile_path);
+    let profile_path = absolute_profile_path(profile_path);
     if ephemeral_dir.is_none() {
         reclaim_stale_profile_locks(&profile_path).await;
     }
@@ -220,7 +253,8 @@ pub(crate) async fn web_browser_open_with(
         proxy: Some(proxy_handle),
         owner: "shared".to_owned(),
         last_used_ms: now_ms(),
-        child,
+        child: Some(child),
+        native: None,
         conn: launched.conn,
         debug_port: launched.debug_port,
         pipe_transport: launched.pipe,
@@ -302,7 +336,7 @@ pub(crate) async fn web_browser_open_with(
         title,
         width: w,
         height: h,
-        persistent_profile: sess.ephemeral_dir.is_none(),
+        persistent_profile: sess.is_persistent(),
     };
     insert_browser_session(id, Arc::new(tokio::sync::Mutex::new(sess)))?;
     Ok(info)

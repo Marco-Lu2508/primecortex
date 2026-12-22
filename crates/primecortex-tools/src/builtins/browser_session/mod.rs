@@ -29,6 +29,7 @@
 pub(crate) use futures::{SinkExt, StreamExt};
 pub(crate) use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 pub(crate) use std::collections::HashMap;
+pub(crate) use std::net::SocketAddr;
 pub(crate) use std::path::PathBuf;
 pub(crate) use std::process::{Child, Command, Stdio};
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +79,7 @@ mod frames;
 mod human;
 mod input;
 mod launch;
+mod native;
 mod netidle;
 mod pipe;
 mod pipe_connect;
@@ -132,7 +134,7 @@ pub use web_api::{web_browser_list, web_browser_open};
 pub(crate) use banner::handle_consent_banner;
 #[cfg(test)]
 pub(crate) use banner::handle_consent_banner_with_policy;
-pub(crate) use conn::CdpConn;
+pub(crate) use conn::{CdpConn, CdpWs};
 pub(crate) use conn_api::{decode_base64_std, decode_base64_std_pub};
 pub(crate) use consent::{
     ConsentButtonKind, ConsentCandidate, ConsentPolicy, ConsentReport, attach_refs_by_name,
@@ -154,8 +156,12 @@ pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
 };
 pub(crate) use launch::{
-    ensure_x11_display, find_chromium_binary, launch_isolated_session, reap_launched_child,
-    reclaim_stale_profile_locks,
+    absolute_profile_path, ensure_x11_display, find_chromium_binary, launch_isolated_session,
+    reap_launched_child, reclaim_stale_profile_locks,
+};
+pub(crate) use native::{
+    AGENT_PROFILE, NativeTab, cursor_script, enable_native_target, isolated_profile,
+    launch_native_session, native_browser, sync_native_viewport,
 };
 pub(crate) use pipe::{
     CdpTransport, PipeParent, chromium_argv_for_transport, preferred_cdp_transport,

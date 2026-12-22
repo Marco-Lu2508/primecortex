@@ -53,6 +53,10 @@ pub async fn web_browser_resize_dpr(id: &str, width: u32, height: u32, dpr: f64)
     };
     let arc = lookup_web_browser(id)?;
     let mut s = arc.lock().await;
+    // The desktop app sizes its own view.
+    if s.native.is_some() {
+        return Ok(());
+    }
     if s.width == w && s.height == h && (s.dpr - scale).abs() < 0.05 {
         return Ok(());
     }
@@ -147,6 +151,16 @@ pub(crate) async fn attach_session_to_target_pipe(
 async fn enable_current_target(s: &mut BrowserSession, target_id: &str) {
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
+    if s.native.is_some() {
+        enable_native_target(s).await;
+        let url = eval_string(s, "location.href").await.unwrap_or_default();
+        let title = eval_string(s, "document.title").await.unwrap_or_default();
+        s.meta_tx.send_modify(|m| {
+            m.url = url;
+            m.title = title;
+        });
+        return;
+    }
     let _ = s.cdp("Page.enable", serde_json::json!({})).await;
     let _ = s.cdp("Runtime.enable", serde_json::json!({})).await;
     let _ = s.cdp("Network.enable", serde_json::json!({})).await;
