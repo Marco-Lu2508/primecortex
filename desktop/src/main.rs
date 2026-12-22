@@ -2,13 +2,15 @@
 
 //! Unified PrimeCortex Desktop App (`tao` + `wry`).
 //!
-//! Same model as Hermes Desktop, Claude Desktop, and ChatGPT Desktop:
-//! one native OS window (no browser tabs, no address bar, own icon) that
-//! silently starts the bundled `primecortex web` sidecar and renders the
-//! **exact same full PrimeCortex UI** as Docker/Browser.
-//! To connect to a remote/Docker server instead, set `PRIMECORTEX_DESKTOP_URL`
-//! or `server_url` in `~/.config/primecortex/desktop.json`
-//! (`%APPDATA%\primecortex\desktop.json` on Windows).
+//! Same architecture as ChatGPT Desktop / Claude Desktop / Hermes Desktop:
+//! - One native OS window (no browser tabs, no outer address bar, own icon)
+//!   rendering the **exact same full PrimeCortex UI** as Docker/Browser.
+//! - A **real native child WebView (`wry::WebViewBuilder::build_as_child`)**
+//!   docked over the right-hand Browser panel (`#split-browser-stage`) with
+//!   0ms `ResizeObserver` bounds sync — crisp GPU text, native scrolling,
+//!   instant CSS reflow while dragging (no blurry JPEG stream for browsing).
+//! - Falls back seamlessly to the high-DPI CDP stream whenever the agent
+//!   is actively controlling the shared browser.
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
@@ -16,21 +18,43 @@ unsafe extern "C" {}
 
 mod sidecar;
 
+use serde::Deserialize;
 use sidecar::{
     DEFAULT_HOST, DEFAULT_PORT, SidecarHandle, is_healthy, is_local_default_url, load_config,
 };
 use std::time::Duration;
 use tao::{
+    dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
-use wry::WebViewBuilder;
+use wry::{Rect, WebView, WebViewBuilder};
 
 #[derive(Debug)]
 enum UserEvent {
     BackendReady(String),
     BackendFailed(String),
+    Ipc(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum IpcMsg {
+    #[serde(rename = "native_browser_bounds")]
+    Bounds {
+        visible: bool,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    #[serde(rename = "native_browser_nav")]
+    Nav { url: String },
+    #[serde(rename = "native_browser_action")]
+    Action { action: String },
+    #[serde(rename = "native_browser_close")]
+    Close,
 }
 
 const SPLASH_HTML: &str = r#"<!doctype html>
@@ -70,6 +94,132 @@ const SPLASH_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
+/// Injected into the main PrimeCortex WebView so the right-hand Browser panel
+/// is backed by a REAL native GPU child WebView (`build_as_child`) with instant
+/// 0ms `ResizeObserver` geometry sync whenever the user drags or resizes.
+const NATIVE_BROWSER_BRIDGE_JS: &str = r#"
+(() => {
+  if (window.__pcNativeDesktopBridge) return;
+  window.__pcNativeDesktopBridge = true;
+  window.__pcNativeDesktop = true;
+  const send = (obj) => {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(obj));
+      }
+    } catch (_) {}
+  };
+  let nativeOpen = false;
+  let lastKey = "";
+  let rafQueued = false;
+  const isAgentActive = () => {
+    const b = document.getElementById("split-agent-banner");
+    return !!(b && b.classList.contains("working") && b.classList.contains("visible"));
+  };
+  const syncBounds = () => {
+    rafQueued = false;
+    const shell = document.querySelector(".shell");
+    const panel = document.getElementById("split-panel-browser");
+    const stage = document.getElementById("split-browser-stage");
+    const visible = !!(
+      nativeOpen &&
+      !isAgentActive() &&
+      shell && shell.classList.contains("inspector-open") &&
+      panel && panel.classList.contains("active") &&
+      stage
+    );
+    if (!visible) {
+      const k = "hidden";
+      if (k !== lastKey) { lastKey = k; send({ type: "native_browser_bounds", visible: false, x: 0, y: 0, w: 0, h: 0 }); }
+      return;
+    }
+    const r = stage.getBoundingClientRect();
+    const x = Math.round(r.left), y = Math.round(r.top);
+    const w = Math.round(r.width), h = Math.round(r.height);
+    if (w < 40 || h < 40) return;
+    const k = `${x},${y},${w},${h}`;
+    if (k !== lastKey) {
+      lastKey = k;
+      send({ type: "native_browser_bounds", visible: true, x, y, w, h });
+    }
+  };
+  const scheduleSync = () => {
+    if (!rafQueued) { rafQueued = true; requestAnimationFrame(syncBounds); }
+  };
+  const normalizeUrl = (raw) => {
+    const u = String(raw || "").trim();
+    if (!u) return "https://www.google.com";
+    if (/^https?:\/\//i.test(u)) return u;
+    if (/\s/.test(u) || !u.includes(".")) return "https://www.google.com/search?q=" + encodeURIComponent(u);
+    return "https://" + u;
+  };
+  const openNative = (rawUrl) => {
+    nativeOpen = true;
+    const url = normalizeUrl(rawUrl || document.getElementById("split-b-url")?.value);
+    const inp = document.getElementById("split-b-url");
+    if (inp) inp.value = url;
+    for (const id of ["split-b-back", "split-b-fwd", "split-b-reload"]) {
+      const el = document.getElementById(id);
+      if (el) el.disabled = false;
+    }
+    const closeBtn = document.getElementById("split-b-close");
+    if (closeBtn) closeBtn.style.display = "inline-flex";
+    const empty = document.getElementById("split-browser-empty");
+    if (empty) empty.style.display = "none";
+    send({ type: "native_browser_nav", url });
+    lastKey = "";
+    syncBounds();
+  };
+  const hook = () => {
+    const stage = document.getElementById("split-browser-stage");
+    const form = document.getElementById("split-browser-form");
+    const shell = document.querySelector(".shell");
+    if (!stage || !form) { setTimeout(hook, 250); return; }
+    new ResizeObserver(scheduleSync).observe(stage);
+    if (shell) new MutationObserver(scheduleSync).observe(shell, { attributes: true, attributeFilter: ["class", "style"] });
+    const panel = document.getElementById("split-panel-browser");
+    if (panel) new MutationObserver(scheduleSync).observe(panel, { attributes: true, attributeFilter: ["class", "style"] });
+    const banner = document.getElementById("split-agent-banner");
+    if (banner) new MutationObserver(scheduleSync).observe(banner, { attributes: true, attributeFilter: ["class"] });
+    window.addEventListener("resize", scheduleSync);
+    form.addEventListener("submit", (e) => {
+      if (isAgentActive()) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      openNative(document.getElementById("split-b-url")?.value);
+    }, true);
+    for (const id of ["split-b-launch", "split-b-empty-launch"]) {
+      const btn = document.getElementById(id);
+      if (btn) btn.addEventListener("click", (e) => {
+        if (isAgentActive()) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        openNative(document.getElementById("split-b-url")?.value);
+      }, true);
+    }
+    for (const [id, act] of [["split-b-back", "back"], ["split-b-fwd", "forward"], ["split-b-reload", "reload"]]) {
+      const btn = document.getElementById(id);
+      if (btn) btn.addEventListener("click", (e) => {
+        if (!nativeOpen || isAgentActive()) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        send({ type: "native_browser_action", action: act });
+      }, true);
+    }
+    const closeBtn = document.getElementById("split-b-close");
+    if (closeBtn) closeBtn.addEventListener("click", (e) => {
+      if (!nativeOpen) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      nativeOpen = false;
+      lastKey = "";
+      send({ type: "native_browser_close" });
+      const empty = document.getElementById("split-browser-empty");
+      if (empty) empty.style.display = "block";
+    }, true);
+    document.addEventListener("pointermove", () => { if (nativeOpen) scheduleSync(); }, { passive: true });
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", hook);
+  else hook();
+})();
+"#;
+
 fn error_html(url: &str, msg: &str) -> String {
     let u = url.replace('<', "&lt;").replace('>', "&gt;");
     let m = msg.replace('<', "&lt;").replace('>', "&gt;");
@@ -86,6 +236,27 @@ code{{color:#f3f4f6;background:#0c0d10;padding:2px 6px;border-radius:6px}}
     )
 }
 
+fn ensure_child_webview(
+    window: &tao::window::Window,
+    slot: &mut Option<WebView>,
+    url: &str,
+) -> Option<&WebView> {
+    if slot.is_none() {
+        let initial = Rect {
+            position: LogicalPosition::new(720.0, 80.0).into(),
+            size: LogicalSize::new(640.0, 760.0).into(),
+        };
+        let child = WebViewBuilder::new()
+            .with_bounds(initial)
+            .with_url(url)
+            .with_visible(false)
+            .build_as_child(window)
+            .ok()?;
+        *slot = Some(child);
+    }
+    slot.as_ref()
+}
+
 fn main() {
     let cfg = load_config();
     let target_url = cfg.server_url.clone();
@@ -99,22 +270,29 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let ipc_proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
         .with_title("PrimeCortex")
-        .with_inner_size(tao::dpi::LogicalSize::new(1440.0, 900.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(960.0, 640.0))
+        .with_inner_size(LogicalSize::new(1440.0, 900.0))
+        .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .build(&event_loop)
         .expect("create PrimeCortex window");
 
     let already_up = is_healthy(&target_url);
-    let builder = WebViewBuilder::new();
+    let builder = WebViewBuilder::new()
+        .with_initialization_script(NATIVE_BROWSER_BRIDGE_JS)
+        .with_ipc_handler(move |req| {
+            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_owned()));
+        });
     let builder = if already_up {
         builder.with_url(&target_url)
     } else {
         builder.with_html(SPLASH_HTML)
     };
     let webview = builder.build(&window).expect("create PrimeCortex webview");
+
+    let mut browser_child: Option<WebView> = None;
 
     if !already_up {
         let probe_url = target_url.clone();
@@ -141,10 +319,60 @@ fn main() {
             Event::UserEvent(UserEvent::BackendFailed(msg)) => {
                 let _ = webview.load_html(&error_html(&target_url, &msg));
             }
+            Event::UserEvent(UserEvent::Ipc(raw)) => {
+                let Ok(msg) = serde_json::from_str::<IpcMsg>(&raw) else {
+                    return;
+                };
+                match msg {
+                    IpcMsg::Bounds {
+                        visible,
+                        x,
+                        y,
+                        w,
+                        h,
+                    } => {
+                        if let Some(child) = browser_child.as_ref() {
+                            if visible && w >= 40.0 && h >= 40.0 {
+                                let _ = child.set_bounds(Rect {
+                                    position: LogicalPosition::new(x, y).into(),
+                                    size: LogicalSize::new(w, h).into(),
+                                });
+                                let _ = child.set_visible(true);
+                            } else {
+                                let _ = child.set_visible(false);
+                            }
+                        }
+                    }
+                    IpcMsg::Nav { url } => {
+                        if (url.starts_with("http://") || url.starts_with("https://"))
+                            && let Some(child) =
+                                ensure_child_webview(&window, &mut browser_child, &url)
+                        {
+                            let _ = child.load_url(&url);
+                            let _ = child.set_visible(true);
+                        }
+                    }
+                    IpcMsg::Action { action } => {
+                        if let Some(child) = browser_child.as_ref() {
+                            let js = match action.as_str() {
+                                "back" => "history.back()",
+                                "forward" => "history.forward()",
+                                "reload" => "location.reload()",
+                                _ => return,
+                            };
+                            let _ = child.evaluate_script(js);
+                        }
+                    }
+                    IpcMsg::Close => {
+                        browser_child = None;
+                    }
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                browser_child = None;
                 sidecar.stop();
                 *control_flow = ControlFlow::Exit;
             }

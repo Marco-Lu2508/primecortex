@@ -35,10 +35,13 @@ async function loadProviders() {
     // Theme state is owned by /api/settings (js/themes.js); the legacy
     // providers-config theme field no longer hydrates the UI.
     const mi = data.active_model_info || null;
+    const rawProv = String(data.active_provider || "").toLowerCase();
+    const rawModel = String(data.active_model || "").toLowerCase();
+    const isUnconfigured = !rawProv || rawProv === "fake" || rawProv === "none" || rawModel === "fake-model";
     const prettyName = (mi && mi.name) ? mi.name : (data.active_model || "");
-    const pillLabel = (prettyName && data.active_model !== "-")
-      ? prettyName
-      : (data.active_provider || "offline");
+    const pillLabel = isUnconfigured
+      ? "Connect provider"
+      : ((prettyName && data.active_model !== "-") ? prettyName : (data.active_provider || "Connect provider"));
     if ($("provider-pill-text")) $("provider-pill-text").textContent = pillLabel;
     setActiveReasoningLevels((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
     if (data.reasoning_effort) setCurrentReasoningLevel(data.reasoning_effort);

@@ -8,7 +8,7 @@ pub async fn web_browser_frame(id: &str) -> Result<BrowserFrame> {
     let shot = s
         .cdp(
             "Page.captureScreenshot",
-            serde_json::json!({ "format": "jpeg", "quality": 75 }),
+            serde_json::json!({ "format": "jpeg", "quality": 92 }),
         )
         .await?;
     let jpeg_base64 = shot
