@@ -594,7 +594,7 @@ async fn mcp_github_subagents_and_session_fork_compact_endpoints() {
     let (base, handle) = serve(state).await;
     let client = reqwest::Client::new();
 
-    // 1. /api/mcp initially empty with 12 presets
+    // 1. /api/mcp initially empty with 11 presets
     let initial: serde_json::Value = client
         .get(format!("{base}/api/mcp"))
         .send()
@@ -603,7 +603,7 @@ async fn mcp_github_subagents_and_session_fork_compact_endpoints() {
         .json()
         .await
         .expect("json");
-    assert_eq!(initial["presets"].as_array().map(Vec::len), Some(12));
+    assert_eq!(initial["presets"].as_array().map(Vec::len), Some(11));
 
     // 2. Install preset + add custom server + remove preset
     let inst = client

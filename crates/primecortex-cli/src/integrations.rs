@@ -508,23 +508,14 @@ pub fn github_status(data_dir: &Path) -> GitHubStatus {
     }
 }
 
-/// Connect GitHub to the harness: saves token (`0600`) and wires the official remote GitHub MCP.
-pub fn connect_github(data_dir: &Path, token: &str, direct: bool) -> anyhow::Result<GitHubStatus> {
+/// Connect GitHub to the harness: saves token (`0600`) without auto-installing the removed Copilot MCP endpoint.
+pub fn connect_github(data_dir: &Path, token: &str, _direct: bool) -> anyhow::Result<GitHubStatus> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         anyhow::bail!("GitHub token must not be empty");
     }
     std::fs::create_dir_all(data_dir)?;
     write_secret_file(&github_token_path(data_dir), trimmed.as_bytes())?;
-    // CLI-17: an MCP-entry failure is a loud, named error (the token
-    // stays saved — partial state is reported, never dressed up as
-    // full success by the caller message).
-    install_mcp_preset(data_dir, "github", Some(trimmed), Some(!direct)).map_err(|e| {
-        anyhow::anyhow!(
-            "saved GitHub token but failed to enable the GitHub MCP entry in {}: {e}",
-            data_dir.display()
-        )
-    })?;
     Ok(github_status(data_dir))
 }
 
@@ -900,10 +891,10 @@ mod tests {
         assert_eq!(c7.name, "context7");
         assert!(matches!(c7.transport, McpTransport::Http { .. }));
 
-        // Connect GitHub (writes 0600 token + installs github MCP)
+        // Connect GitHub (writes 0600 token; no Copilot MCP preset auto-installed)
         let gh = connect_github(&dir, "ghp_example_token_123456", false).expect("connect gh");
         assert!(gh.connected);
-        assert!(gh.mcp_enabled);
+        assert!(!gh.mcp_enabled);
         assert_eq!(gh.source, "saved");
         assert!(!gh.token_preview.contains("123456"));
 
@@ -921,14 +912,7 @@ mod tests {
         assert_eq!(custom.command, "npx");
 
         let list = list_mcp_summaries(&dir).expect("list");
-        assert_eq!(list.len(), 3);
-        // Secrets must be masked in summaries
-        let gh_row = list
-            .iter()
-            .find(|s| s.name == "github")
-            .expect("github row");
-        assert!(gh_row.has_auth);
-        assert!(!gh_row.auth_preview.contains("123456"));
+        assert_eq!(list.len(), 2);
 
         // Remove & disconnect
         assert!(remove_mcp_server(&dir, "context7").expect("remove"));
@@ -949,6 +933,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         connect_github(&dir, "ghp_secret_perm_check_999", false).expect("connect");
+        install_mcp_preset(&dir, "context7", None, None).expect("install context7");
         let tok_mode = std::fs::metadata(github_token_path(&dir))
             .expect("tok meta")
             .permissions()
@@ -971,7 +956,7 @@ mod tests {
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        assert_eq!(MCP_PRESETS.len(), 12);
+        assert_eq!(MCP_PRESETS.len(), 11);
         for p in MCP_PRESETS {
             let tok = if p.requires_token {
                 Some("tok_test_value_abcdef")
