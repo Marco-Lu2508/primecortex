@@ -88,22 +88,24 @@ pub fn find_sidecar_bin() -> Option<PathBuf> {
 
 /// `GET /health` on a loopback backend (plain HTTP, no TLS stack).
 fn local_health(port: u16) -> bool {
-    let request = || -> std::io::Result<String> {
+    let request = || -> std::io::Result<[u8; 12]> {
         let addr = (DEFAULT_HOST, port)
             .to_socket_addrs()?
             .next()
             .ok_or_else(|| std::io::Error::other("no address"))?;
         let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(500))?;
         s.set_read_timeout(Some(Duration::from_secs(2)))?;
-        write!(
-            s,
+        // In one packet, and only the status is read: Windows discards
+        // the rest of the answer when the server closes early.
+        let get = format!(
             "GET /health HTTP/1.1\r\nHost: {DEFAULT_HOST}:{port}\r\nConnection: close\r\n\r\n"
-        )?;
-        let mut out = String::new();
-        s.take(8192).read_to_string(&mut out)?;
-        Ok(out)
+        );
+        s.write_all(get.as_bytes())?;
+        let mut status = [0u8; 12];
+        s.read_exact(&mut status)?;
+        Ok(status)
     };
-    request().is_ok_and(|r| r.starts_with("HTTP/1.1 200"))
+    request().is_ok_and(|status| status == *b"HTTP/1.1 200")
 }
 
 /// The default port when free, else any free one: another program (or
