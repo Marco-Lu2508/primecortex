@@ -232,7 +232,28 @@ impl ModelsDevCatalog {
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_str::<Self>(&raw)
+            .unwrap_or_default()
+            .without_git_tokens()
+    }
+
+    /// Drop GitHub Models, and ignore git tokens as provider keys: many
+    /// machines have `GITHUB_TOKEN` set for git, which made a provider
+    /// look connected that the user never set up.
+    fn without_git_tokens(mut self) -> Self {
+        let is_git = |v: &str| matches!(v, "GITHUB_TOKEN" | "GH_TOKEN");
+        self.providers.remove("github-models");
+        for p in self.providers.values_mut() {
+            p.alt_env_vars.retain(|v| !is_git(v));
+            if is_git(&p.env_var) {
+                p.env_var = if p.alt_env_vars.is_empty() {
+                    String::new()
+                } else {
+                    p.alt_env_vars.remove(0)
+                };
+            }
+        }
+        self
     }
 
     /// Whether the on-disk cache file is missing or older than `ttl`.
@@ -411,7 +432,8 @@ impl ModelsDevCatalog {
         Ok(Self {
             synced_at_unix,
             providers,
-        })
+        }
+        .without_git_tokens())
     }
 
     /// Look up rich model capability metadata for `(provider_id, model_id)`.
@@ -915,6 +937,30 @@ mod tests {
         let loaded = ModelsDevCatalog::load_cached(&dir);
         assert_eq!(loaded.provider_count(), 2);
         assert_eq!(loaded.model_count(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_tokens_do_not_connect_providers() {
+        let raw = r#"{"github-models":{"id":"github-models","env":["GITHUB_TOKEN"],"models":{"m":{"id":"m"}}},
+            "github-copilot":{"id":"github-copilot","env":["GITHUB_TOKEN"],"models":{"m":{"id":"m"}}},
+            "x":{"id":"x","env":["GH_TOKEN","X_KEY"],"models":{"m":{"id":"m"}}}}"#;
+        let check = |cat: &ModelsDevCatalog| {
+            assert!(!cat.providers.contains_key("github-models"));
+            assert_eq!(cat.providers["github-copilot"].env_var, "");
+            assert_eq!(cat.providers["x"].env_var, "X_KEY");
+        };
+        let cat = ModelsDevCatalog::parse_raw_json(raw).expect("parse");
+        check(&cat);
+        // A cache written by an older version is cleaned as well.
+        let dir = std::env::temp_dir().join(format!("pc-models-dev-git-{}", std::process::id()));
+        let mut old = cat.clone();
+        let mut entry = old.providers["github-copilot"].clone();
+        entry.env_var = "GITHUB_TOKEN".into();
+        old.providers.insert("github-copilot".into(), entry.clone());
+        old.providers.insert("github-models".into(), entry);
+        old.save_cached(&dir).expect("save");
+        check(&ModelsDevCatalog::load_cached(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

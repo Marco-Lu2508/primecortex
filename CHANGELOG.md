@@ -4,6 +4,8 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- GitHub Models is gone from the provider list. A `GITHUB_TOKEN` set for git no longer makes a model provider look connected.
+
 ## 1.8.0 — 2026-12-22
 
 ### Desktop app (Windows)

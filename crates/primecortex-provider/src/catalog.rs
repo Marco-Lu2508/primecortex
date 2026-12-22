@@ -386,19 +386,6 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         note: "NVIDIA build.nvidia.com NIM endpoints",
     },
     ProviderSpec {
-        id: "github-models",
-        name: "GitHub Models",
-        wire: WireKind::ChatCompletions,
-        base_url: "https://models.inference.ai.azure.com",
-        env_var: "GITHUB_TOKEN",
-        alt_env_vars: &[],
-        default_model: "gpt-4o",
-        models: &["gpt-4o", "gpt-4.1", "o3-mini"],
-        key_optional: false,
-        category: ProviderCategory::Cloud,
-        note: "GitHub Models inference (uses GITHUB_TOKEN)",
-    },
-    ProviderSpec {
         id: "vercel",
         name: "Vercel AI Gateway",
         wire: WireKind::ChatCompletions,
@@ -913,7 +900,6 @@ pub fn find_provider(id: &str) -> Option<&'static ProviderSpec> {
         "vertex" => "google-vertex",
         "together" => "togetherai",
         "fireworks" => "fireworks-ai",
-        "github" => "github-models",
         "codex" | "chatgpt" => "openai-codex",
         "glm" | "zai" | "zhipu" => "zhipuai",
         "novita" => "novita-ai",
@@ -1377,9 +1363,10 @@ impl ProvidersConfig {
         &self,
         model_override: Option<&str>,
     ) -> Option<(&'static ProviderSpec, String, String, String)> {
-        if let Some(id) = self.active_provider.as_deref()
-            && let Some(spec) = find_provider(id)
-        {
+        if let Some(id) = self.active_provider.as_deref() {
+            // An unknown id (removed or custom provider) is no reason to
+            // send the prompt to a different one either.
+            let spec = find_provider(id)?;
             let key = self.effective_key(spec).unwrap_or_default();
             if !key.is_empty() || spec.key_optional {
                 let base_url = self.effective_base_url(spec);
@@ -1784,6 +1771,17 @@ mod tests {
     }
 
     #[test]
+    fn a_git_token_never_counts_as_a_model_provider() {
+        assert!(find_provider("github-models").is_none());
+        assert!(find_provider("github").is_none());
+        for spec in PROVIDER_CATALOG {
+            for var in std::iter::once(&spec.env_var).chain(spec.alt_env_vars) {
+                assert!(!["GITHUB_TOKEN", "GH_TOKEN"].contains(var), "{}", spec.id);
+            }
+        }
+    }
+
+    #[test]
     fn mask_key_hides_secret_middle() {
         assert_eq!(mask_key(""), "");
         assert_eq!(mask_key("short"), "••••••••");
@@ -1922,6 +1920,10 @@ mod tests {
                 ..SavedProviderEntry::default()
             },
         );
+        assert!(cfg.resolve_active(None).is_none());
+        assert!(cfg.resolve_active_any(None).is_none());
+        // The same for a provider that is no longer in the catalog.
+        cfg.active_provider = Some("github-models".to_owned());
         assert!(cfg.resolve_active(None).is_none());
         assert!(cfg.resolve_active_any(None).is_none());
     }
