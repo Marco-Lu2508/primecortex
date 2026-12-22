@@ -489,13 +489,14 @@ pub(crate) async fn list_providers(
         }
 
         // Chat picker list filters out embedding / pure-TTS / pure-image-or-video / moderation models
-        let chat_models_info: Vec<_> = models_info
+        let mut chat_models_info: Vec<_> = models_info
             .iter()
-            .filter(|m| {
-                m.id == eff_model || !primecortex_provider::catalog::is_non_chat_model(&m.id)
-            })
+            .filter(|m| !primecortex_provider::catalog::is_non_chat_model(&m.id))
             .cloned()
             .collect();
+        if chat_models_info.is_empty() {
+            chat_models_info = models_info.clone();
+        }
 
         let oauth_info = find_oauth_profile(spec.id).map(|prof| {
             let stored = oauth_store.get(spec.id);

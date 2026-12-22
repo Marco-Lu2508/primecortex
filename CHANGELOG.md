@@ -4,6 +4,12 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.6.0 — 2026-12-22
+- **Real Windows Installer (`PrimeCortex-v1.6.0-x86_64-windows-Setup.exe`) & Linux `.deb` (`PrimeCortex-v1.6.0-amd64.deb`):** Inno Setup modern wizard (EN/DE, Start Menu & optional Desktop shortcut, clean uninstaller, per-user install) and Debian `.deb` with `.desktop` launcher & icon — no bare ZIP as primary download.
+- **Real App Icon (`desktop/assets/icon.ico`, `icon.png`, `desktop/build.rs`):** replaced the 189-byte placeholder with a supersampled SDF Copper-Graphite `P` icon (512px PNG + 6-layer ICO), embedded directly into `PrimeCortex.exe` via `winresource` and set on the OS window via `.with_window_icon(...)`.
+- **Current December 2026 Offline Default Models (verified against live `models.dev`):** updated `catalog.rs` defaults to `claude-sonnet-5-6` / `claude-opus-5-6` / `claude-haiku-5-5`, `gpt-6.3-astra` / `gpt-6.2-sol`, `gemini-helium`, `grok-4.7`, `deepseek-v4-flash` / `deepseek-v4-pro`, and `anthropic/claude-sonnet-5.6`; also excluded `grok-imagine-*` from chat pickers.
+- **Includes `v1.5.1` polish:** native child `WebView2` hides automatically behind open HTML modals/popovers; default model dropdown reads `chat_models_info` instead of unfiltered `models_info`.
+
 ## 1.5.0 — 2026-12-22
 - **Real Native Child WebView in Desktop App (`desktop/src/main.rs`):** the right-hand Browser panel is now backed by a genuine GPU-rendered `wry::WebViewBuilder::build_as_child` (`WebView2` on Windows / `WebKitGTK` on Linux) synced on every `ResizeObserver` frame via `window.ipc.postMessage` — crisp HiDPI text, native scrolling, and instant CSS reflow while dragging (no blurry JPEG stream). Automatically yields to the live CDP view while the agent actively controls the shared browser.
 - **Crisper Agent Browser Stream (`session.rs`, `input.rs`, `split-browser-a.js`):** raised screencast quality (`82` → `94`), screenshot quality (`75` → `92`), cap (`2560x1600` → `3840x2160`), DPR cap (`2` → `3`), and lowered resize debounce (`120ms` → `30ms`).

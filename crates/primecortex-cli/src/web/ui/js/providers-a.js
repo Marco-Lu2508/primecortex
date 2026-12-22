@@ -86,7 +86,9 @@ async function loadProviders() {
         if (p.active || p.status === "saved" || p.status === "env" || p.status === "local" || p.status === "oauth") {
           const grp = document.createElement("optgroup");
           grp.label = p.name;
-          const infos = p.models_info || [];
+          const infos = (Array.isArray(p.chat_models_info) && p.chat_models_info.length)
+            ? p.chat_models_info
+            : (p.models_info || []);
           if (infos.length) {
             for (const m of infos) {
               appendOpt(grp, m.id, m.name, p.id, m.context_limit, Array.isArray(m.reasoning_levels) && m.reasoning_levels.length > 0);
