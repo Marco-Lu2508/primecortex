@@ -675,17 +675,7 @@ impl VertexProvider {
             });
         }
         if !req.tools.is_empty() {
-            let decls: Vec<serde_json::Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    })
-                })
-                .collect();
+            let decls = crate::gemini_schema::function_declarations(&req.tools);
             body["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
         }
         let mut gen_cfg = serde_json::Map::new();

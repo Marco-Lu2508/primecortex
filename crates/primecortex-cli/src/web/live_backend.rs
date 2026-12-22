@@ -11,7 +11,8 @@ use super::live::{resolve_gemini_api_live_backend, resolve_vertex_live_backend};
 use primecortex_provider::catalog::{ProvidersConfig, find_provider};
 use primecortex_provider::gemini_live::{
     DEFAULT_GEMINI_API_LIVE_MODEL, DEFAULT_VERTEX_LIVE_MODEL, GeminiLiveConfig, GeminiLiveSession,
-    LiveServerEvent, VadSensitivity, is_live_capable_model,
+    LiveServerEvent, VadSensitivity, is_live_capable_model, is_live_conversation_model,
+    sort_live_models,
 };
 use primecortex_provider::live_session::{LiveSender, LiveSession};
 use primecortex_provider::live_standard::{StandardLiveConfig, start_standard_live};
@@ -395,6 +396,10 @@ pub(super) fn live_models(state: &WebState, kind: Kind) -> Vec<String> {
         found.extend(models.unwrap_or_default().iter().map(|m| m.id.clone()));
     }
     found.retain(|m| kind.fits(m));
+    if matches!(kind, Kind::Vertex | Kind::GeminiApi) {
+        found.retain(|m| is_live_conversation_model(m));
+        sort_live_models(&mut found);
+    }
     let own = std::env::var(env).ok().into_iter().chain(setting);
     let mut out: Vec<String> = own
         .map(|m| m.trim().to_owned())

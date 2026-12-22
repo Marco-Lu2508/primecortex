@@ -37,11 +37,11 @@ pub const GEMINI_LIVE_VOICES: &[&str] = &[
 
 /// Minimal offline fallback model for Vertex AI Live (override via `PRIMECORTEX_LIVE_VERTEX_MODEL`,
 /// `media-models.json` settings, or dynamic `models.dev` / live discovery).
-pub const DEFAULT_VERTEX_LIVE_MODEL: &str = "gemini-live-1";
+pub const DEFAULT_VERTEX_LIVE_MODEL: &str = "gemini-3.8-live";
 
 /// Minimal offline fallback model for Gemini API Live (override via `PRIMECORTEX_LIVE_GEMINI_MODEL`,
 /// `media-models.json` settings, or dynamic `models.dev` / live discovery).
-pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-live-1";
+pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-3.8-live";
 
 /// Minimal offline fallback slice for Vertex AI Live (dynamic discovery populates the full list).
 pub const VERTEX_LIVE_MODELS: &[&str] = &[DEFAULT_VERTEX_LIVE_MODEL];
@@ -55,6 +55,39 @@ pub fn is_live_capable_model(id: &str) -> bool {
     let low = id.trim().to_ascii_lowercase();
     low.contains("gemini")
         && (low.contains("-live") || low.contains("live-") || low.contains("native-audio"))
+}
+
+/// True for Live models that hold a conversation. Google also lists ones
+/// that only transcribe or translate; they refuse a call at once.
+#[must_use]
+pub fn is_live_conversation_model(id: &str) -> bool {
+    let low = id.to_ascii_lowercase();
+    is_live_capable_model(id)
+        && !["transcri", "translat", "robotics"]
+            .iter()
+            .any(|w| low.contains(w))
+}
+
+/// Put conversation models in the order automatic mode should try them:
+/// finished before preview or special versions, then the newest.
+pub fn sort_live_models(models: &mut [String]) {
+    models.sort_by_key(|id| {
+        let low = id.to_ascii_lowercase();
+        let special = ["preview", "extended", "exp"]
+            .iter()
+            .any(|w| low.contains(w));
+        let mut version = low
+            .split_once("gemini-")
+            .map_or("", |(_, rest)| rest)
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        let major = version.next().unwrap_or(0);
+        let minor = version.next().unwrap_or(0);
+        (special, std::cmp::Reverse((major, minor)))
+    });
 }
 
 /// Resolve the active Live model ID dynamically:
@@ -83,7 +116,10 @@ pub fn resolve_live_model(
     if let Some(m) = settings_override.map(str::trim).filter(|s| !s.is_empty()) {
         return m.to_owned();
     }
-    if let Some(found) = dynamic_models.iter().find(|id| is_live_capable_model(id)) {
+    if let Some(found) = dynamic_models
+        .iter()
+        .find(|id| is_live_conversation_model(id))
+    {
         return found.clone();
     }
     if is_vertex {
@@ -314,17 +350,7 @@ pub fn build_setup_frame(cfg: &GeminiLiveConfig) -> serde_json::Value {
         setup["outputAudioTranscription"] = serde_json::json!({});
     }
     if !cfg.tools.is_empty() {
-        let decls: Vec<serde_json::Value> = cfg
-            .tools
-            .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
-                })
-            })
-            .collect();
+        let decls = crate::gemini_schema::function_declarations(&cfg.tools);
         setup["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
     }
     serde_json::json!({ "setup": setup })
@@ -1383,6 +1409,36 @@ mod tests {
         assert_eq!(
             resolve_live_model(true, None, None, &["gemini-4-neon".to_owned()]),
             DEFAULT_VERTEX_LIVE_MODEL
+        );
+    }
+
+    #[test]
+    fn automatic_mode_never_picks_a_transcription_model() {
+        // The order in which Google returns them.
+        let mut ids: Vec<String> = [
+            "gemini-3.5-transcribe-live",
+            "gemini-2.5-flash-native-audio-latest",
+            "gemini-3.1-flash-live-preview",
+            "gemini-3.8-live",
+            "gemini-3.8-live-extended-thinking",
+            "gemini-4-live",
+            "gemini-robotics-er-2-streaming-preview",
+            "gemini-4-live-translate",
+            "gemini-transcribe-live-1",
+        ]
+        .map(ToOwned::to_owned)
+        .to_vec();
+        ids.retain(|m| is_live_conversation_model(m));
+        sort_live_models(&mut ids);
+        assert_eq!(
+            ids,
+            [
+                "gemini-4-live",
+                "gemini-3.8-live",
+                "gemini-2.5-flash-native-audio-latest",
+                "gemini-3.8-live-extended-thinking",
+                "gemini-3.1-flash-live-preview",
+            ]
         );
     }
 

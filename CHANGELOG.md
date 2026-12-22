@@ -4,6 +4,9 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Google Gemini works again with tools.** The Gemini API refuses tool descriptions with fields it does not know (`additionalProperties` and others), so every request with tools failed with error 400, and so did Gemini Live with an API key. Descriptions are now translated for Google, including those of MCP servers.
+- Automatic mode no longer picks a Gemini Live model that can only transcribe or translate. The default is `gemini-3.8-live`; `gemini-live-1` was not available on Vertex AI in our tests.
+- The offline fallback model for Google is `gemini-3.5-flash`; Google no longer offers `gemini-2.5-flash` to new users.
 - GitHub Models is gone from the provider list. A `GITHUB_TOKEN` set for git no longer makes a model provider look connected.
 
 ## 1.8.0 — 2026-12-22

@@ -149,7 +149,7 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "gemini-helium",
         // Minimal offline fallback only — live model list comes from models.dev (24h auto-refresh),
         // Gemini live account discovery (`GET /models`), and free-form model ID input.
-        models: &["gemini-2.5-flash"],
+        models: &["gemini-3.5-flash"],
         key_optional: false,
         category: ProviderCategory::Major,
         note: "Google AI Studio / Gemini native SSE wire (dynamic models via models.dev + live discovery; thoughtSignature + thinkingLevel + cache usage)",
@@ -440,7 +440,7 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         default_model: "gemini-helium",
         // Minimal offline fallback only — all chat, partner & MaaS models are resolved dynamically
         // from models.dev (24h auto-refresh), Vertex live discovery, and free-form model IDs.
-        models: &["gemini-2.5-flash"],
+        models: &["gemini-3.5-flash"],
         key_optional: true,
         category: ProviderCategory::Cloud,
         note: "All 5 Vertex wires (Gemini, OpenAI/MaaS Partner, Anthropic Claude, Mistral rawPredict, Meta Muse Responses) with dynamic models.dev + live discovery",

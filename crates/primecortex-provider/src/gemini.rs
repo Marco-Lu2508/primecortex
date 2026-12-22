@@ -44,7 +44,7 @@ use std::sync::Arc;
 /// Default Gemini API base (v1beta is where `streamGenerateContent` lives).
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 /// Default model when a config names none.
-pub const DEFAULT_MODEL: &str = "gemini-2.0-flash";
+pub const DEFAULT_MODEL: &str = "gemini-3.5-flash";
 
 /// Config for a Gemini endpoint.
 #[derive(Clone)]
@@ -181,17 +181,7 @@ impl GeminiProvider {
             });
         }
         if !req.tools.is_empty() {
-            let decls: Vec<serde_json::Value> = req
-                .tools
-                .iter()
-                .map(|t| {
-                    serde_json::json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    })
-                })
-                .collect();
+            let decls = crate::gemini_schema::function_declarations(&req.tools);
             body["tools"] = serde_json::json!([{ "functionDeclarations": decls }]);
         }
         let mut gen_cfg = serde_json::Map::new();

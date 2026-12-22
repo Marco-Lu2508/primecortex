@@ -27,6 +27,7 @@ pub mod fake;
 pub mod frame_ring;
 pub mod gemini;
 pub mod gemini_live;
+mod gemini_schema;
 pub mod http_client;
 pub mod idempotency;
 pub mod live_session;
