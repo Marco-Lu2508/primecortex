@@ -216,7 +216,7 @@ import { $, currentId, transcript } from "./state.js";
     return { backend, model, voice, vadStart, vadEnd, sil };
   };
 
-  const launchLiveCallNow = async (skydive = false) => {
+  const launchLiveCallNow = async (skydive = false, task = "") => {
     stopLiveCall();
     spoken = "";
     if (skydive) setControl("connecting");
@@ -232,6 +232,7 @@ import { $, currentId, transcript } from "./state.js";
 
       liveWs = socket;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+      void audioCtx.resume().catch(() => {}); // Started by the agent, not by a click.
       liveWs.onopen = () => {
         liveWs.send(JSON.stringify({
           type: "start",
@@ -258,6 +259,8 @@ import { $, currentId, transcript } from "./state.js";
           $("live-hangup-btn").style.display = "";
           if ($("live-text-input")) $("live-text-input").style.display = "";
           if (skydive) setControl("watching");
+          // After the first picture, so the model knows what it acts on.
+          if (task) setTimeout(() => { if (liveWs === socket) sendLiveText(task); }, 1000);
         } else if (msg.type === "audio") {
           playPcm24kB64(msg.data);
         } else if (msg.type === "interrupted") {
@@ -360,10 +363,13 @@ import { $, currentId, transcript } from "./state.js";
   // Desktop control exists only inside the Windows app.
   const skydiveCommand = (cmd) => {
     const off = control === "off";
-    if (cmd.action === "toggle") {
-      if (!off) { stopLiveCall(); return; }
+    if (cmd.action === "toggle" && !off) stopLiveCall();
+    else if (off && (cmd.action === "toggle" || cmd.action === "start")) {
       panel.style.display = "block";
-      void resolveEffectiveLiveParams().then(() => launchLiveCallNow(true));
+      void launchLiveCallNow(true, String(cmd.text || "").trim());
+    } else if (cmd.action === "start") {
+      if (control === "stopped") sendLive({ type: "control", action: "resume" });
+      sendLiveText(String(cmd.text || "").trim());
     } else if (off) return;
     else if (cmd.action === "text") sendLiveText(String(cmd.text || "").trim());
     else if (cmd.action === "stop" || cmd.action === "resume") sendLive({ type: "control", action: cmd.action });

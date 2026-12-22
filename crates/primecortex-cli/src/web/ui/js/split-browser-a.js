@@ -1,9 +1,9 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
-import { connectSplitBrowserWs } from "./split-browser-b.js";
+import { followAgentBrowser } from "./split-browser-b.js";
 import { openSplitPane } from "./split-pane.js";
 import { t } from "./i18n.js";
 import { nativeBrowser } from "./native-browser.js";
-import { $, activeSplitTab, setSplitBannerHideTimer, setSplitBrowserId, setSplitCursorHideTimer, setSplitNaturalH, setSplitNaturalW, setSplitResizeDebounce, setSplitWsAutoRetryTimer, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
+import { $, activeSplitTab, setSplitBannerHideTimer, setSplitCursorHideTimer, setSplitNaturalH, setSplitNaturalW, setSplitResizeDebounce, setSplitWsAutoRetryTimer, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
 
 // Animated Agent Mouse Cursor inside Shared Browser
 function activeSplitBrowserSurface() {
@@ -34,26 +34,25 @@ function setSplitAgentBanner(mode, text) {
 function ensureSplitBrowserStreamConnected(attempt = 0) {
   if (nativeBrowser) return;
   clearTimeout(splitWsAutoRetryTimer);
-  if (splitBrowserWs && splitBrowserWs.readyState === WebSocket.OPEN) return;
-  if (attempt > 18) return;
-  if (typeof connectSplitBrowserWs === "function" && (!splitBrowserWs || splitBrowserWs.readyState === WebSocket.CLOSED)) {
-    setSplitBrowserId("shared");
-    connectSplitBrowserWs("shared");
-  }
-  setSplitWsAutoRetryTimer(setTimeout(() => ensureSplitBrowserStreamConnected(attempt + 1), 350));
+  if (attempt > 24) return;
+  // Launching takes a while, and the agent may switch to another session.
+  void followAgentBrowser().then((shown) => {
+    const done = shown && splitBrowserWs?.readyState === WebSocket.OPEN && attempt > 3;
+    clearTimeout(splitWsAutoRetryTimer);
+    if (!done) setSplitWsAutoRetryTimer(setTimeout(() => ensureSplitBrowserStreamConnected(attempt + 1), 350));
+  });
 }
 
 function notifyBrowserAgentState(mode, toolName, args) {
   if (mode === "working") {
-    if (typeof openSplitPane === "function") openSplitPane("browser");
-    if (!splitBrowserWs || splitBrowserWs.readyState !== WebSocket.OPEN) {
-      // Retry connecting to the shared live browser stream until Chromium finishes booting
-      // so the user watches EVERY single human Bezier mouse glide starting from click #1!
-      ensureSplitBrowserStreamConnected(0);
-    }
+    // No start page: the agent opens the browser itself.
+    if (typeof openSplitPane === "function") openSplitPane("browser", false);
+    ensureSplitBrowserStreamConnected(0);
     const act = (args && args.action) ? args.action : String(toolName || "").replace("browser.", "");
     const tgt = (args && (args.target || args.url)) ? (", " + String(args.target || args.url).slice(0, 28)) : "";
     setSplitAgentBanner("working", t("dyn_agent_controlling") + ", " + act + tgt);
+  } else if (mode === "result") {
+    ensureSplitBrowserStreamConnected(0);
   } else if (mode === "done") {
     const b = $("split-agent-banner");
     if (b && !b.classList.contains("captcha")) {

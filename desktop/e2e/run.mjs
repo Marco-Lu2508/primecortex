@@ -32,6 +32,7 @@ const app = spawn(exe, [], {
     PRIMECORTEX_DESKTOP_UI_DEBUG_PORT: String(UI),
     PRIMECORTEX_LIVE_WS_OVERRIDE: `ws://127.0.0.1:${geminiPort}`,
     GEMINI_API_KEY: "test",
+    PRIMECORTEX_ALLOW_FULL_AUTO: "1",
   },
   stdio: "inherit",
 });
@@ -103,6 +104,7 @@ await check("second launch focuses the running app", async () => {
   const r = spawnSync(exe, [], { timeout: 15000 });
   assert(r.status === 0, `second instance: status ${r.status} ${r.error || ""}`);
 });
+await check("full access is switched on", () => api("/api/approval-mode", { mode: "full_auto" }).then(() => ""));
 if (ui) await skydiveChecks(check, ui, gemini);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {

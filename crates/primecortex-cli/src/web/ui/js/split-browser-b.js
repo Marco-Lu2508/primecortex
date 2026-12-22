@@ -3,7 +3,7 @@ import { activeSplitBrowserSurface, scheduleSplitBrowserResize, sendSplitBrowser
 import { ticketedWsUrl } from "./api.js";
 import { t } from "./i18n.js";
 import { nativeBrowser, sendNative } from "./native-browser.js";
-import { $, activeSplitTab, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserLaunching, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserLaunching, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
+import { $, activeSplitTab, currentId, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserLaunching, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserLaunching, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
 
 // GPU-accelerated 60-FPS Binary JPEG Screencast renderer (drops stale frames during decode -> zero backlog!)
 function renderSplitBinaryFrame(arrayBuf) {
@@ -56,9 +56,6 @@ function applySplitBrowserMeta(meta) {
   if (urlInp && meta.url && document.activeElement !== urlInp) {
     urlInp.value = meta.url;
   }
-  if ($("split-browser-tab-title") && meta.title) {
-    $("split-browser-tab-title").textContent = meta.title.slice(0, 26);
-  }
   if ($("split-browser-dot")) $("split-browser-dot").classList.add("live");
 }
 
@@ -75,7 +72,13 @@ function applySplitBrowserFrame(frame) {
   }
 }
 
+// Session the frames come from; the tab strip and the address bar must
+// never describe another one.
+let streamId = null;
+let splitSessions = [];
+
 async function connectSplitBrowserWs(id) {
+  streamId = id || null;
   if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} setSplitBrowserWs(null); }
   if (!id) return;
   // Fresh single-use ticket per (re)connect (api.js helper).
@@ -106,14 +109,45 @@ async function connectSplitBrowserWs(id) {
   ws.onclose = () => { if (splitBrowserWs === ws) setSplitBrowserWs(null); };
 }
 
+function showSplitBrowserSession(id) {
+  if (streamId === id && splitBrowserWs && splitBrowserWs.readyState <= 1) return;
+  if (streamId !== id) {
+    // Do not leave the picture of the previous session standing.
+    for (const el of ["split-browser-canvas", "split-browser-img"]) {
+      if ($(el)) $(el).style.display = "none";
+    }
+    if ($("split-b-url")) $("split-b-url").value = "";
+  }
+  setSplitBrowserId(id);
+  void connectSplitBrowserWs(id);
+}
+
+/** Show the session this chat's agent works in. Returns whether it is
+ * on screen now. */
+async function followAgentBrowser() {
+  if (nativeBrowser || !currentId) return nativeBrowser;
+  try {
+    const res = await fetch("/api/browser/sessions?chat=" + encodeURIComponent(currentId));
+    if (!res.ok) return false;
+    const d = await res.json();
+    splitSessions = d.sessions || [];
+    if (!d.current) return false;
+    showSplitBrowserSession(d.current);
+    return true;
+  } catch (e) { return false; }
+}
+
 async function syncSplitBrowserSessions(autoLaunch = true) {
   if (nativeBrowser) { sendNative({ type: "browser_show" }); return; }
   try {
-    const res = await fetch("/api/browser/sessions");
+    const res = await fetch("/api/browser/sessions?chat=" + encodeURIComponent(currentId || ""));
     if (!res.ok) return;
     const d = await res.json();
     const list = d.sessions || [];
-    setSplitBrowserId(list[0]?.id || null);
+    splitSessions = list;
+    const alive = (id) => list.some((s) => s.id === id);
+    const pick = [splitBrowserId, d.current, "shared", list[0]?.id].find((id) => id && alive(id));
+    setSplitBrowserId(pick || null);
     const running = Boolean(splitBrowserId);
     for (const bid of ["split-b-back", "split-b-fwd", "split-b-reload"]) {
       if ($(bid)) $(bid).disabled = !running;
@@ -125,7 +159,7 @@ async function syncSplitBrowserSessions(autoLaunch = true) {
       $("split-browser-hint").textContent = t("dyn_no_chromium_found");
     }
     if (running) {
-      if (!splitBrowserWs || splitBrowserWs.readyState > 1) connectSplitBrowserWs(splitBrowserId);
+      showSplitBrowserSession(splitBrowserId);
     } else if (autoLaunch && d.available && !splitBrowserLaunching && activeSplitTab === "browser" && $("codeg-inspector")?.classList.contains("open")) {
       setSplitBrowserLaunching(true);
       try {
@@ -138,7 +172,6 @@ async function syncSplitBrowserSessions(autoLaunch = true) {
       if ($("split-browser-canvas")) $("split-browser-canvas").style.display = "none";
       if ($("split-browser-img")) $("split-browser-img").style.display = "none";
       if ($("split-browser-empty")) $("split-browser-empty").style.display = "block";
-      if ($("split-browser-tab-title")) $("split-browser-tab-title").textContent = "Browser";
     }
   } catch (e) {}
   const _syncHook = getSyncSplitBrowserHook();
@@ -352,4 +385,6 @@ function cdpMods(e) {
   });
 })();
 
-export { applySplitBrowserFrame, applySplitBrowserMeta, cdpButtonName, cdpMods, connectSplitBrowserWs, launchSplitBrowser, navigateSplitBrowser, renderSplitBinaryFrame, splitBrowserCoords, syncSplitBrowserSessions };
+const splitBrowserSessions = () => splitSessions;
+
+export { applySplitBrowserFrame, applySplitBrowserMeta, cdpButtonName, cdpMods, connectSplitBrowserWs, followAgentBrowser, launchSplitBrowser, navigateSplitBrowser, renderSplitBinaryFrame, showSplitBrowserSession, splitBrowserCoords, splitBrowserSessions, syncSplitBrowserSessions };

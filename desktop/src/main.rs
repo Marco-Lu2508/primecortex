@@ -455,6 +455,10 @@ impl App {
                 self.browser.close_profile(&profile);
                 Reply::ok()
             }
+            ControlOp::Skydive { task } => {
+                self.skydive_command(&serde_json::json!({ "action": "start", "text": task }));
+                Reply::ok()
+            }
             ControlOp::Focus => Reply::ok(),
         };
         let _ = req.reply.send(reply);

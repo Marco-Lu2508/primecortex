@@ -96,6 +96,15 @@ pub async fn web_browser_subscribe_stream(
     tokio::sync::broadcast::Receiver<BrowserCursorEvent>,
 )> {
     let arc = lookup_web_browser(id)?;
+    if let Err(_busy) = arc.try_lock() {
+        // A tool is working in it: show that right away.
+        let view = stream_views()
+            .get(id)
+            .map(|v| (v.frames.clone(), v.meta.clone(), v.cursor.resubscribe()));
+        if let Some(view) = view {
+            return Ok(view);
+        }
+    }
     let s = arc.lock().await;
     s.start_screencast().await;
     Ok((

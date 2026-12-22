@@ -158,6 +158,13 @@ impl Tool for BrowserCloseTool {
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let arguments = normalize_browser_args("browser.close", &arguments, &["session"])?;
         let key = resolve_browser_session_or_shared(ctx, &arguments);
+        if is_user_browser(&key).await {
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "session": key,
+                "closed": false,
+                "note": "this is the user's own browser; it stays open",
+            })));
+        }
         let removed = sessions_table()
             .lock()
             .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?

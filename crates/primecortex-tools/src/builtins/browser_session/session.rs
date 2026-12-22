@@ -345,8 +345,47 @@ pub(crate) fn insert_browser_session(
              close one with browser.close before opening another"
         )));
     }
+    if let Ok(sess) = arc.try_lock() {
+        remember_stream(key, &sess);
+    }
     table.insert(key.to_owned(), arc);
     Ok(())
+}
+
+/// What a viewer needs of a session. Kept beside the session, because a
+/// running tool holds the session's lock for its whole duration.
+/// Receivers only, so a closed session still ends its viewers' streams.
+pub(crate) struct StreamView {
+    pub(crate) owner: String,
+    pub(crate) persistent: bool,
+    pub(crate) frames: watch::Receiver<Option<Arc<BrowserScreencastPacket>>>,
+    pub(crate) meta: watch::Receiver<BrowserPageMeta>,
+    pub(crate) cursor: tokio::sync::broadcast::Receiver<BrowserCursorEvent>,
+}
+
+static STREAM_VIEWS: OnceLock<Mutex<HashMap<String, StreamView>>> = OnceLock::new();
+
+pub(crate) fn stream_views() -> std::sync::MutexGuard<'static, HashMap<String, StreamView>> {
+    STREAM_VIEWS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn remember_stream(key: &str, sess: &BrowserSession) {
+    let mut views = stream_views();
+    // Forget the views of closed sessions.
+    views.retain(|_, v| v.meta.has_changed().is_ok());
+    views.insert(
+        key.to_owned(),
+        StreamView {
+            owner: sess.owner.clone(),
+            persistent: sess.is_persistent(),
+            frames: sess.frame_tx.subscribe(),
+            meta: sess.meta_tx.subscribe(),
+            cursor: sess.cursor_tx.subscribe(),
+        },
+    );
 }
 
 pub(crate) fn session_key(ctx: &ToolContext, args: &serde_json::Value) -> String {

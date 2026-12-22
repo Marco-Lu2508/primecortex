@@ -284,6 +284,7 @@ async fn handle_live_ws(
         match started {
             Ok(engine) => control = Some(engine),
             Err(e) => {
+                super::skydive_tool::failed_to_start(&e);
                 let _ = ui_tx
                     .send(serde_json::json!({ "type": "error", "message": e }))
                     .await;
@@ -328,6 +329,9 @@ async fn handle_live_ws(
     let call = match open_call(&state, request).await {
         Ok(c) => c,
         Err(e) => {
+            if want_control {
+                super::skydive_tool::failed_to_start(&e);
+            }
             let _ = ui_tx
                 .send(serde_json::json!({ "type": "error", "message": e }))
                 .await;
@@ -336,6 +340,9 @@ async fn handle_live_ws(
             return;
         }
     };
+    let _running = control
+        .as_ref()
+        .map(|_| super::skydive_tool::Running::begin());
     let _ = ui_tx
         .send(serde_json::json!({
             "type": "ready",

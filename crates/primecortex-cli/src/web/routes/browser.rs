@@ -3,13 +3,23 @@
 
 use super::*;
 
-pub(crate) async fn list_browser_sessions_handler() -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+pub(crate) struct ListBrowserQuery {
+    /// Chat whose agent the panel follows.
+    #[serde(default)]
+    pub(crate) chat: Option<String>,
+}
+
+pub(crate) async fn list_browser_sessions_handler(
+    axum::extract::Query(query): axum::extract::Query<ListBrowserQuery>,
+) -> Json<serde_json::Value> {
     let chromium = primecortex_tools::web_browser_available();
     let sessions = primecortex_tools::web_browser_list().await;
     Json(serde_json::json!({
         "available": chromium.is_some(),
         "chromium_path": chromium,
         "sessions": sessions,
+        "current": query.chat.as_deref().and_then(primecortex_tools::current_browser_session),
     }))
 }
 

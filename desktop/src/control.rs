@@ -42,6 +42,11 @@ pub enum ControlOp {
         #[serde(default)]
         seconds: u64,
     },
+    /// The agent switches live desktop control on, or hands it a task.
+    Skydive {
+        #[serde(default)]
+        task: String,
+    },
     /// A second app launch brings the running window to the front.
     Focus,
 }

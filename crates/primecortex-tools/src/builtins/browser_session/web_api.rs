@@ -14,7 +14,22 @@ pub async fn web_browser_list() -> Vec<BrowserSessionInfo> {
     };
     let mut out = Vec::with_capacity(entries.len());
     for (id, arc) in entries {
-        let mut s = arc.lock().await;
+        let Ok(mut s) = arc.try_lock() else {
+            // A tool is working in it; do not wait until it is done.
+            if let Some(v) = stream_views().get(&id) {
+                let meta = v.meta.borrow().clone();
+                out.push(BrowserSessionInfo {
+                    id: id.clone(),
+                    owner: v.owner.clone(),
+                    url: meta.url,
+                    title: meta.title,
+                    width: meta.width,
+                    height: meta.height,
+                    persistent_profile: v.persistent,
+                });
+            }
+            continue;
+        };
         let url = eval_string(&mut s, "location.href")
             .await
             .unwrap_or_default();
@@ -69,6 +84,9 @@ pub(crate) async fn web_browser_open_with(
     height: u32,
     private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<BrowserSessionInfo> {
+    // Panel and agent may ask at the same moment; one browser is enough.
+    static LAUNCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = LAUNCHING.lock().await;
     let w = width.clamp(640, 1920);
     let h = height.clamp(480, 1200);
     // A shell tab the user closed leaves a dead session behind.

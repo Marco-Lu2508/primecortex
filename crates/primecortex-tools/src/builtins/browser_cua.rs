@@ -25,8 +25,8 @@ use super::browser_session::{
     eval_oopif_target_for, eval_string, find_iframe_viewport_offset, get_owned_session,
     handle_consent_banner, human_click_opts, human_drag, human_move_mouse, human_scroll_at,
     human_type, list_oopif_targets, lookup_web_browser, normalize_browser_args,
-    normalize_object_keys, resolve_browser_session_or_shared, web_browser_close_tab,
-    web_browser_new_tab, web_browser_open_with, web_browser_switch_tab, web_browser_tabs,
+    normalize_object_keys, open_on_demand, resolve_browser_session_or_shared,
+    web_browser_close_tab, web_browser_new_tab, web_browser_switch_tab, web_browser_tabs,
 };
 
 /// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
@@ -1279,24 +1279,11 @@ impl Tool for BrowserCuaTool {
                 None
             }
         });
-        let just_opened = if lookup_web_browser(&key).is_err() {
-            if let Some(u) = first_url {
-                let parsed = parse_http_url(u)?;
-                guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
-            }
-            web_browser_open_with(
-                &key,
-                first_url,
-                None,
-                1280,
-                800,
-                std::sync::Arc::clone(&private_allowlist),
-            )
-            .await?;
-            true
-        } else {
-            false
-        };
+        if let Some(u) = first_url {
+            let parsed = parse_http_url(u)?;
+            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
+        }
+        let (key, just_opened) = open_on_demand(ctx, key, first_url, &private_allowlist).await?;
 
         let mut action_log: Vec<serde_json::Value> = Vec::with_capacity(actions.len());
         let mut handoff_reason: Option<String> = None;

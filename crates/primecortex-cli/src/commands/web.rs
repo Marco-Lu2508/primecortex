@@ -81,6 +81,8 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .agent
         .delegation_depth
         .unwrap_or_else(primecortex_cli::web::delegation_depth_from_env);
+    // The same directory the panel's "shared" session is opened with.
+    primecortex_tools::set_browser_panel_profile(Some(dir.join("browser-profile").join("shared")));
     let skills_root = skills_dir(&dir);
     let _ = primecortex_skills::SkillRegistry::seed_builtin_skills(&skills_root);
     let auth_mgr = Arc::new(primecortex_cli::web::auth::AuthManager::from_env());

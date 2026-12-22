@@ -9,20 +9,20 @@ import { $, activeSplitTab, activeTermId, setActiveSplitTab, splitBrowserId } fr
 
 // ---- Right Split-Pane (Live Browser + Agent Mouse + Terminal + Canvas + New Tab) ----
 
-function openSplitPane(tab) {
+function openSplitPane(tab, launch = true) {
   const insp = $("codeg-inspector");
   const shell = $("app-shell");
   if (!insp) return;
   insp.classList.add("open");
   shell?.classList.add("inspector-open");
-  if (tab) switchSplitTab(tab);
+  if (tab) switchSplitTab(tab, launch);
 }
 function closeSplitPane() {
   const insp = $("codeg-inspector");
   insp?.classList.remove("open", "fullscreen");
   $("app-shell")?.classList.remove("inspector-open");
 }
-function switchSplitTab(tab) {
+function switchSplitTab(tab, launch = true) {
   setActiveSplitTab(tab);
   document.querySelectorAll("[data-split-tab]").forEach((b) => {
     b.classList.toggle("active", b.dataset.splitTab === tab);
@@ -31,7 +31,7 @@ function switchSplitTab(tab) {
     p.classList.toggle("active", p.id === "split-panel-" + tab);
   });
   if (tab === "browser") {
-    syncSplitBrowserSessions();
+    syncSplitBrowserSessions(launch);
     scheduleSplitBrowserResize();
   } else if (tab === "terminal") {
     syncSplitTerminal();

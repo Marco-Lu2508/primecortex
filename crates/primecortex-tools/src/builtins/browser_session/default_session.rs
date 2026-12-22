@@ -66,7 +66,17 @@ pub(crate) fn clear_last_browser_sessions() {
     table.clear();
 }
 
-fn last_browser_session(ctx: &ToolContext) -> Option<String> {
+/// Browser session the agent of `session_id` works in right now.
+#[must_use]
+pub fn current_browser_session(session_id: &str) -> Option<String> {
+    let ctx = ToolContext {
+        cwd: String::new(),
+        session_id: session_id.to_owned(),
+    };
+    last_browser_session(&ctx).filter(|key| session_registered(key))
+}
+
+pub(crate) fn last_browser_session(ctx: &ToolContext) -> Option<String> {
     let table = match last_browser_sessions().lock() {
         Ok(t) => t,
         Err(poisoned) => poisoned.into_inner(),

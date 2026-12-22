@@ -90,25 +90,21 @@ impl Tool for BrowserFindTool {
         // rule; the shared session is created on demand only when
         // a guarded start_url is given.
         let key = resolve_browser_session_or_shared(ctx, &arguments);
-        if key == "shared" && lookup_web_browser("shared").is_err() {
-            let Some(u) = &start_arg else {
-                return Err(PrimeCortexError::NotFound(
-                    "browser.find: no browser session open and no `start_url` given; \
+        if start_arg.is_none() && key == "shared" && lookup_web_browser("shared").is_err() {
+            return Err(PrimeCortexError::NotFound(
+                "browser.find: no browser session open and no `start_url` given; \
                      browser.open would create the \"shared\" session — open a page first \
                      or pass `start_url`"
-                        .into(),
-                ));
-            };
-            web_browser_open_with(
-                "shared",
-                Some(u.as_str()),
-                None,
-                1280,
-                800,
-                std::sync::Arc::clone(&private_allowlist),
-            )
-            .await?;
+                    .into(),
+            ));
         }
+        let key = if key == "shared" {
+            open_on_demand(ctx, key, start_arg.as_deref(), &private_allowlist)
+                .await?
+                .0
+        } else {
+            key
+        };
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
         let start_url = match &start_arg {

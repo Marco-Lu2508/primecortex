@@ -17,6 +17,40 @@ function userInput(script) {
   return { ready, fire: () => new Promise((ok) => { ps.on("exit", ok); ps.stdin.write("\n"); }) };
 }
 
+/** Chat model that calls one tool per request of the user and then
+ * answers; in a live call it performs `act` once. */
+class ChatModel {
+  requests = [];
+  results = [];
+  next = null;
+  act = null;
+  async listen() {
+    this.server = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        res.setHeader("content-type", "text/event-stream");
+        const r = JSON.parse(body || "{}");
+        const tools = (r.tools || []).map((t) => t.function.name);
+        const last = r.messages?.at(-1);
+        if (tools.length) this.requests.push(r);
+        if (last?.role === "tool") this.results.push(typeof last.content === "string" ? last.content : JSON.stringify(last.content));
+        let call = null;
+        if (tools.includes("screen__act")) {
+          if (this.act) { call = { name: "screen__act", args: { steps: this.act } }; this.act = null; }
+        } else if (this.next && tools.includes(this.next.name)) { call = this.next; this.next = null; }
+        const delta = call
+          ? { tool_calls: [{ index: 0, id: `c${this.requests.length}`, function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
+          : { content: "Erledigt." };
+        res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: call ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`);
+      });
+    });
+    await new Promise((ok) => this.server.listen(0, "127.0.0.1", ok));
+    this.port = this.server.address().port;
+  }
+  close() { this.server.close(); }
+}
+
 export async function skydiveChecks(check, ui, gemini) {
   const dir = mkdtempSync(join(tmpdir(), "pc-target-"));
   const target = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "target.ps1"), "-Dir", dir], { stdio: "inherit" });
@@ -164,5 +198,66 @@ export async function skydiveChecks(check, ui, gemini) {
     chat.close();
     return `request to saved file in ${ms} ms`;
   });
+
+  // From here on only by asking in the chat, as a user would.
+  const providers = join(process.env.LOCALAPPDATA, "primecortex", "providers.json");
+  const model = new ChatModel();
+  await model.listen();
+  const p = JSON.parse(readFileSync(providers, "utf8"));
+  p.custom_providers.test.base_url = `http://127.0.0.1:${model.port}/v1`;
+  writeFileSync(providers, JSON.stringify(p));
+  const idle = () => until("turn done", () => ui.eval(`import("/ui/js/state.js").then((m) => !m.busy)`), 60000);
+  const ask = async (text) => {
+    await idle();
+    await ui.eval(`(() => { const p = document.getElementById("prompt"); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event("input", { bubbles: true })); p.closest("form").requestSubmit(); })()`);
+  };
+  const active = () => ui.eval(`(() => { const e = document.querySelector("[data-native-tab].active"); return e ? e.title + "|" + e.innerText : ""; })()`);
+  await check("asked in the chat, the agent opens a page in the user's browser", async () => {
+    const before = await ui.eval(`document.querySelectorAll("[data-native-tab]").length`);
+    model.next = { name: "browser__open", args: { url: "https://example.org/" } };
+    const start = Date.now();
+    await ask("öffne example.org");
+    const tab = await until("tab", async () => { const a = await active(); return a.includes("example.org") && a; }, 40000);
+    const ms = Date.now() - start;
+    // An agent tab is labelled as such; this one belongs to the user.
+    assert(!/agent/i.test(tab.split("|")[1]), tab);
+    await idle();
+    assert(JSON.stringify(model.requests[0].messages).includes("What the user sees"), "no hint for the model");
+    model.next = { name: "browser__open", args: { url: "https://example.com/" } };
+    await ask("und jetzt example.com");
+    await until("second page", async () => (await active()).includes("example.com"), 40000);
+    await idle();
+    const after = await ui.eval(`document.querySelectorAll("[data-native-tab]").length`);
+    assert(after === before + 1, `${before} tabs before, ${after} after two pages`);
+    await sleep(1000);
+    shot("09-chat-opens-page");
+    return `visible after ${ms} ms`;
+  });
+  await check("asked in the chat, skydive starts and does the task", async () => {
+    rmSync(saved, { force: true });
+    model.act = [{ action: "click", ...at.box }, { action: "keys", keys: "ctrl+a" }, { action: "type", text: "aus dem Chat" }, { action: "click", ...at.button }];
+    model.next = { name: "desktop__skydive", args: { task: "Schreib etwas und speichere es" } };
+    const start = Date.now();
+    await ask("geh in den Skydive-Modus, schreib etwas und speichere es");
+    const text = await until("saved", () => existsSync(saved) && readFileSync(saved, "utf8"), 40000);
+    const ms = Date.now() - start;
+    assert(text.startsWith("aus dem Chat|"), text);
+    assert(model.results.some((r) => r.includes("started") && r.includes("task_handed_over")), model.results.join());
+    await idle();
+    shot("10-chat-skydive");
+    await command({ action: "end" });
+    await until("off", async () => (await state()) === "");
+    return `request to saved file in ${ms} ms`;
+  });
+  await check("a failed start is reported to the agent", async () => {
+    model.results.length = 0;
+    await ui.eval(`window.pcAppSettings = { ...window.pcAppSettings, live_backend: "openai" }`);
+    model.next = { name: "desktop__skydive", args: {} };
+    await ask("Skydive an");
+    const r = await until("tool result", () => model.results[0], 60000);
+    assert(r.includes("did not start"), r);
+    await idle();
+  });
+  model.close();
   target.kill();
 }

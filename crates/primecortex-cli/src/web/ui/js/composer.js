@@ -135,6 +135,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
           addToolCard(payload.tool, null, true, payload.is_error);
         } else if (event === "tool_result") {
           addToolCard(payload.tool, null, true, payload.is_error, payload.preview);
+          if (String(payload.tool || "").startsWith("browser.")) notifyBrowserAgentState("result");
           if (String(payload.tool || "").startsWith("browser.") && String(payload.preview || "").includes('"captcha_detected":true')) {
             setSplitAgentBanner("captcha", t("dyn_captcha"));
           }

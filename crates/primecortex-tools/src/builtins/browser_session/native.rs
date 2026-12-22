@@ -22,9 +22,6 @@ pub(crate) const NATIVE_CDP_PORT_ENV: &str = "PRIMECORTEX_NATIVE_BROWSER_CDP_POR
 pub(crate) const NATIVE_CONTROL_PORT_ENV: &str = "PRIMECORTEX_NATIVE_BROWSER_CONTROL_PORT";
 /// Control token (the name marks it as secret for env scrubbing).
 pub(crate) const NATIVE_TOKEN_ENV: &str = "PRIMECORTEX_NATIVE_BROWSER_TOKEN";
-/// Profile holding the user's own tabs and logins (named by the shell).
-#[cfg(test)]
-pub(crate) const USER_PROFILE: &str = "user";
 /// Private profile of the shared agent session.
 pub(crate) const AGENT_PROFILE: &str = "agent";
 

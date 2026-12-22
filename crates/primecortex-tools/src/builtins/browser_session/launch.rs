@@ -452,6 +452,10 @@ async fn register_isolated_session(
         .await
         .unwrap_or_else(|| initial_url.unwrap_or_default());
     let arc = Arc::new(tokio::sync::Mutex::new(sess));
+    if has_panel() {
+        // The web UI shows it while the agent works.
+        arc.lock().await.start_screencast().await;
+    }
     insert_browser_session(key, Arc::clone(&arc))?;
     let mut payload = serde_json::json!({
         "session": key,

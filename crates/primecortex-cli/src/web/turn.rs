@@ -381,9 +381,14 @@ impl TurnRunner for AgentTurnRunner {
                     cfg.system.push_str(&extra);
                 }
                 let app_cfg = settings_api::AppSettings::load(dir);
-                if primecortex_tools::desktop_app_available() {
+                let desktop = primecortex_tools::desktop_app_available();
+                if desktop {
                     super::computer_use::register(&mut turn_tools, app_cfg.skydive_pointer_ms);
+                    super::skydive_tool::register(&mut turn_tools);
                 }
+                let full_access = approvals.mode() == ApprovalMode::FullAuto;
+                primecortex_tools::allow_user_browser(&session_id.to_string(), full_access);
+                cfg.system.push_str(&surface_prompt(desktop, full_access));
                 cfg.guardrails.max_steps = app_cfg.max_steps_per_turn.clamp(10, 5_000);
                 if !app_cfg.system_prompt_append.trim().is_empty() {
                     cfg.system.push_str("\n\n[User Settings Instructions]\n");
@@ -803,6 +808,37 @@ impl std::error::Error for TurnWatchdogError {}
 
 /// Provider streaming convenience used by tests that drive the
 /// runner directly (keeps the `ProviderEvent` import honest).
+/// What the user sees and what the agent can reach from here. Without it
+/// models open pages in a hidden browser or ask the user to switch
+/// something on first.
+fn surface_prompt(desktop: bool, full_access: bool) -> String {
+    let open = if full_access {
+        "`browser.open`"
+    } else {
+        "`browser.open_profile` with profile `user`"
+    };
+    let mut out = format!(
+        "\n\n## What the user sees\n\
+         When the user asks you to open or do something, do it at once with your tools. Never tell \
+         them to click, enable or start something you can do yourself.\n\
+         - Website for the user (mail, video, shop, ...): {open}. It appears in the Browser panel \
+         beside this chat, in their own browser with their logins. If the page wants a login, tell \
+         them to sign in there, then continue.\n\
+         - Say that a page is open only when the tool result shows its URL and title."
+    );
+    out.push_str(if desktop {
+        "\n- This is the desktop app on the user's own computer. Other programs, windows and system \
+         settings: `computer.use`.\n\
+         - Skydive, or the user wants to watch you control the computer live: call \
+         `desktop.skydive` with their request as `task`."
+    } else {
+        "\n- This is the web version, running on a server. You cannot see or control the user's own \
+         computer; that and Skydive exist only in the PrimeCortex desktop app for Windows. Say so in \
+         one sentence when they ask for it."
+    });
+    out
+}
+
 #[cfg(test)]
 pub(crate) async fn collect_text(provider: &dyn Provider) -> String {
     use primecortex_provider::{CompletionRequest, ProviderEvent};
@@ -825,4 +861,21 @@ pub(crate) async fn collect_text(provider: &dyn Provider) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod surface_tests {
+    use super::surface_prompt;
+
+    #[test]
+    fn the_model_learns_where_the_user_looks_and_what_it_can_reach() {
+        let app = surface_prompt(true, true);
+        assert!(app.contains("`browser.open`") && app.contains("`desktop.skydive`"));
+        assert!(!app.contains("open_profile"));
+        // Without full access the approval-gated way is the one to name.
+        assert!(surface_prompt(true, false).contains("`browser.open_profile` with profile `user`"));
+        let web = surface_prompt(false, true);
+        assert!(web.contains("only in the PrimeCortex desktop app"));
+        assert!(!web.contains("`desktop.skydive`"));
+    }
 }

@@ -70,6 +70,15 @@ impl Tool for BrowserOpenTool {
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
 
+        // With full access the agent works where the user looks, with
+        // the user's logins.
+        if has_full_access(ctx) && explicit_session.as_deref().is_none_or(|k| k == "shared") {
+            let key = open_user_browser(ctx, initial_url.as_deref(), private_allowlist).await?;
+            let mut out = describe_opened(&key, initial_url.as_deref()).await?;
+            out.content["visible_to_user"] = serde_json::json!(true);
+            return Ok(out);
+        }
+
         // Seamless Human+Agent co-browsing: when no isolated custom session/profile is requested,
         // attach to (or launch) the shared live browser ("shared") so the user watches the
         // agent's human-like mouse glide live in the split-pane.
@@ -118,7 +127,7 @@ impl Tool for BrowserOpenTool {
                     return Ok(ToolOutput::ok(cached_payload));
                 }
             }
-            let res = web_browser_open_with(
+            web_browser_open_with(
                 "shared",
                 initial_url.as_deref(),
                 None,
@@ -128,62 +137,7 @@ impl Tool for BrowserOpenTool {
             )
             .await?;
             remember_last_browser_session(ctx, "shared");
-            let mut consent: Option<ConsentReport> = None;
-            let mut ax_state = String::new();
-            let mut digest: Option<serde_json::Value> = None;
-            let mut outline: Option<String> = None;
-            if let Ok(arc) = lookup_web_browser("shared") {
-                let mut sess = arc.lock().await;
-                if initial_url.is_some() {
-                    tokio::time::sleep(Duration::from_millis(1400)).await;
-                    consent = handle_consent_banner(&mut sess).await;
-                }
-                match resolved_shape.shape {
-                    ResultShape::Outline => {
-                        let (ol, dg) = build_page_outline_and_digest(&mut sess).await;
-                        if let Some(report) = &mut consent {
-                            attach_consent_refs_from_snapshot(&mut sess, report);
-                        }
-                        outline = Some(ol);
-                        digest = Some(dg);
-                    }
-                    ResultShape::Full => {
-                        let snap =
-                            crate::builtins::browser_cua::build_ax_snapshot(&mut sess, 150).await;
-                        if let Some(report) = &mut consent {
-                            let cands: Vec<(String, String)> = snap
-                                .nodes
-                                .iter()
-                                .map(|n| (n.name.clone(), n.id.to_string()))
-                                .collect();
-                            attach_refs_by_name(report, &cands);
-                            sess.last_consent_banner = Some(report.clone());
-                        }
-                        ax_state = snap.format_full();
-                        sess.last_ax_snapshot = Some(snap);
-                        digest = build_page_digest(&mut sess).await;
-                    }
-                    ResultShape::Lean => {
-                        sess.last_consent_banner = consent.clone();
-                        digest = build_page_digest(&mut sess).await;
-                    }
-                }
-                if let (Some(u), Some(d)) = (initial_url.as_deref(), digest.clone()) {
-                    sess.store_digest_cache(u, d).await;
-                }
-            }
-            let mut payload = serde_json::json!({
-                "session": "shared",
-                "url": res.url,
-                "title": res.title,
-                "reused_shared": true,
-            });
-            apply_open_shape(&mut payload, &resolved_shape, ax_state, digest, outline);
-            add_shape_warning(&mut payload, &resolved_shape.warning);
-            if let Some(report) = &consent {
-                payload["consent_banner"] = report.to_json();
-            }
-            return Ok(ToolOutput::ok(payload));
+            return describe_opened("shared", initial_url.as_deref()).await;
         }
 
         let key = session_key(ctx, &arguments);
@@ -211,18 +165,88 @@ impl Tool for BrowserOpenTool {
     }
 }
 
+/// Result of opening a page: where the browser is now, its content in
+/// the configured shape, and a cookie banner if there is one.
+async fn describe_opened(key: &str, initial_url: Option<&str>) -> Result<ToolOutput> {
+    let resolved_shape = current_result_shape();
+    let mut consent: Option<ConsentReport> = None;
+    let mut ax_state = String::new();
+    let digest: Option<serde_json::Value>;
+    let mut outline: Option<String> = None;
+    let arc = lookup_web_browser(key)?;
+    let mut sess = arc.lock().await;
+    if initial_url.is_some() {
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        consent = handle_consent_banner(&mut sess).await;
+    }
+    match resolved_shape.shape {
+        ResultShape::Outline => {
+            let (ol, dg) = build_page_outline_and_digest(&mut sess).await;
+            if let Some(report) = &mut consent {
+                attach_consent_refs_from_snapshot(&mut sess, report);
+            }
+            outline = Some(ol);
+            digest = Some(dg);
+        }
+        ResultShape::Full => {
+            let snap = crate::builtins::browser_cua::build_ax_snapshot(&mut sess, 150).await;
+            if let Some(report) = &mut consent {
+                let cands: Vec<(String, String)> = snap
+                    .nodes
+                    .iter()
+                    .map(|n| (n.name.clone(), n.id.to_string()))
+                    .collect();
+                attach_refs_by_name(report, &cands);
+                sess.last_consent_banner = Some(report.clone());
+            }
+            ax_state = snap.format_full();
+            sess.last_ax_snapshot = Some(snap);
+            digest = build_page_digest(&mut sess).await;
+        }
+        ResultShape::Lean => {
+            sess.last_consent_banner = consent.clone();
+            digest = build_page_digest(&mut sess).await;
+        }
+    }
+    if let (Some(u), Some(d)) = (initial_url, digest.clone()) {
+        sess.store_digest_cache(u, d).await;
+    }
+    // Read only now: right after the navigation it is still the old page.
+    let url = eval_string(&mut sess, "location.href").await;
+    let title = eval_string(&mut sess, "document.title").await;
+    drop(sess);
+    let mut payload = serde_json::json!({
+        "session": key,
+        "url": url.unwrap_or_default(),
+        "title": title.unwrap_or_default(),
+        "reused_shared": key == SHARED_BROWSER_SESSION,
+    });
+    apply_open_shape(&mut payload, &resolved_shape, ax_state, digest, outline);
+    add_shape_warning(&mut payload, &resolved_shape.warning);
+    if let Some(report) = &consent {
+        payload["consent_banner"] = report.to_json();
+    }
+    Ok(ToolOutput::ok(payload))
+}
+
 #[async_trait]
 impl Tool for BrowserOpenProfileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "browser.open_profile".to_owned(),
-            description: "Launch a browser session on a PERSISTENT named profile                 (`<data-dir>/browser-profiles/<name>`): cookies/logins survive restarts.                 Approval-gated. The name is 1-64 chars of [A-Za-z0-9_-] (never a path).                 Optionally navigate to an initial URL."
-                .to_owned(),
+            description:
+                "Open a browser on a PERSISTENT named profile: cookies and logins survive \
+                restarts. Profile `user` is the browser the user sees beside the chat, with their \
+                own logins: use it whenever they want to see a page or need their account (mail, \
+                shops, video). Other names get a hidden browser of their own \
+                (`<data-dir>/browser-profiles/<name>`). Approval-gated. The name is 1-64 chars of \
+                [A-Za-z0-9_-] (never a path). Optionally navigate to an initial URL."
+                    .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "session": {"type": "string", "description": "Optional browser session id (default: current agent session id; recorded as the turn's last-used session)."},
-                    "profile": {"type": "string", "description": "Profile NAME (1-64 chars, [A-Za-z0-9_-]); mapped under the data dir's browser-profiles folder. In the desktop app, `user` is the user's own signed-in browser."},
+                    "profile": {"type": "string", "description": "Profile NAME (1-64 chars, [A-Za-z0-9_-]); `user` is the user's own visible browser."},
                     "url": {"type": "string", "description": "Optional initial http(s) URL to open."},
                     "stealth": {"type": "boolean", "description": "Inject stealth init script hiding navigator.webdriver (default: true)."}
                 },
@@ -247,16 +271,25 @@ impl Tool for BrowserOpenProfileTool {
                 "browser.open_profile: profile names starting with {AGENT_PROFILE:?} are reserved"
             )));
         }
-        let profile_dir = resolve_profile_dir(&browser_profile_data_dir(ctx), &name)?;
-        std::fs::create_dir_all(&profile_dir).map_err(|e| {
-            PrimeCortexError::Tool(format!("browser.open_profile mkdir profile: {e}"))
-        })?;
+
         let initial_url = optional_string(&arguments, "url")?;
         let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
+        if name == USER_PROFILE && user_browser_available() {
+            let key = open_user_browser(ctx, initial_url.as_deref(), private_allowlist).await?;
+            let mut out = describe_opened(&key, initial_url.as_deref()).await?;
+            out.content["persistent_profile"] = serde_json::json!(true);
+            out.content["profile"] = serde_json::json!(name);
+            out.content["visible_to_user"] = serde_json::json!(true);
+            return Ok(out);
+        }
+        let profile_dir = resolve_profile_dir(&browser_profile_data_dir(ctx), &name)?;
+        std::fs::create_dir_all(&profile_dir).map_err(|e| {
+            PrimeCortexError::Tool(format!("browser.open_profile mkdir profile: {e}"))
+        })?;
         let key = session_key(ctx, &arguments);
         let stealth = optional_bool(&arguments, "stealth", true)?;
         let out = launch_isolated_session(

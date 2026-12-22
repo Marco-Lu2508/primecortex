@@ -58,6 +58,7 @@ pub mod routes;
 pub mod security;
 pub mod settings_api;
 mod skydive;
+mod skydive_tool;
 pub mod state;
 pub mod titles;
 pub mod totp;

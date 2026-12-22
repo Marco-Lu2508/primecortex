@@ -4,6 +4,11 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **Ask for it in the chat, no buttons needed.** "Open Gmail" opens it in the browser you see, with your logins, and in a new tab when you have a page open. With full access this needs no approval; otherwise you approve once and pages opened without asking stay in a separate private browser.
+- **`desktop.skydive`** (Windows app): the agent switches Skydive on when you ask for it, hands over the task, and tells you when it could not start.
+- **The browser panel shows the browser the agent works in.** Before, it could show the title of the agent's hidden page above the picture of yours. With two browsers open you can switch between them.
+- `browser.close` leaves your own browser open.
+
 - **Google Gemini works again with tools.** The Gemini API refuses tool descriptions with fields it does not know (`additionalProperties` and others), so every request with tools failed with error 400, and so did Gemini Live with an API key. Descriptions are now translated for Google, including those of MCP servers.
 - Automatic mode no longer picks a Gemini Live model that can only transcribe or translate. The default is `gemini-3.8-live`; `gemini-live-1` was not available on Vertex AI in our tests.
 - The offline fallback model for Google is `gemini-3.5-flash`; Google no longer offers `gemini-2.5-flash` to new users.

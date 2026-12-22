@@ -99,6 +99,7 @@ mod tabs;
 mod tools;
 mod tools_extra;
 mod types;
+mod user_browser;
 mod view;
 mod wait;
 mod wait_change;
@@ -140,11 +141,12 @@ pub(crate) use consent::{
     ConsentButtonKind, ConsentCandidate, ConsentPolicy, ConsentReport, attach_refs_by_name,
     classify_consent_label, report_from_candidates, select_reject_index,
 };
+pub use default_session::current_browser_session;
 pub(crate) use default_session::{
-    browser_unknown_key_warning, clear_last_browser_sessions, forget_last_browser_session,
-    normalize_browser_args, normalize_browser_args_lenient, normalize_object_keys,
-    reject_unknown_browser_keys, remember_last_browser_session, resolve_browser_session,
-    resolve_browser_session_or_shared,
+    SHARED_BROWSER_SESSION, browser_unknown_key_warning, clear_last_browser_sessions,
+    forget_last_browser_session, last_browser_session, normalize_browser_args,
+    normalize_browser_args_lenient, normalize_object_keys, reject_unknown_browser_keys,
+    remember_last_browser_session, resolve_browser_session, resolve_browser_session_or_shared,
 };
 pub(crate) use digest::{
     STRUCTURED_TEXT_FN_JS, build_page_digest, cap_digest, structured_text_eval,
@@ -160,7 +162,7 @@ pub(crate) use launch::{
     reap_launched_child, reclaim_stale_profile_locks,
 };
 pub(crate) use native::{
-    AGENT_PROFILE, NativeTab, cursor_script, enable_native_target, isolated_profile,
+    AGENT_PROFILE, NativeBrowser, NativeTab, cursor_script, enable_native_target, isolated_profile,
     launch_native_session, native_browser, sync_native_viewport,
 };
 pub use native::{desktop_app_available, desktop_app_request};
@@ -177,7 +179,7 @@ pub(crate) use profile::{
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
     BrowserSession, apply_authentic_browser_identity, get_owned_session, insert_browser_session,
-    lookup_web_browser, now_ms, session_key, sessions_table, stop_session_sync,
+    lookup_web_browser, now_ms, session_key, sessions_table, stop_session_sync, stream_views,
 };
 pub use session::{
     close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
@@ -193,6 +195,11 @@ pub(crate) use shape_payload::{
 };
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
+pub(crate) use user_browser::{
+    USER_PROFILE, has_full_access, has_panel, is_user_browser, open_on_demand, open_user_browser,
+    user_browser_available,
+};
+pub use user_browser::{allow_user_browser, set_browser_panel_profile};
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 
 #[cfg(test)]

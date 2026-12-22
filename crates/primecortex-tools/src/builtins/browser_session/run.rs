@@ -144,7 +144,7 @@ impl Tool for BrowserRunTool {
         // created on demand with the first `open` URL, guarded
         // first, when nothing is open yet).
         let key = resolve_browser_session_or_shared(ctx, &arguments);
-        if key == "shared" && lookup_web_browser("shared").is_err() {
+        let key = if key == "shared" {
             let first_url = actions.iter().find_map(|a| {
                 (a.get("type").and_then(|v| v.as_str()) == Some("open"))
                     .then(|| a.get("url").and_then(|v| v.as_str()))
@@ -154,16 +154,12 @@ impl Tool for BrowserRunTool {
                 guard_navigation_url(u, &private_allowlist)
                     .map_err(PrimeCortexError::PermissionDenied)?;
             }
-            web_browser_open_with(
-                "shared",
-                first_url,
-                None,
-                1280,
-                800,
-                std::sync::Arc::clone(&private_allowlist),
-            )
-            .await?;
-        }
+            open_on_demand(ctx, key, first_url, &private_allowlist)
+                .await?
+                .0
+        } else {
+            key
+        };
 
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
