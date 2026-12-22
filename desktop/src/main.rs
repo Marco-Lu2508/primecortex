@@ -275,6 +275,14 @@ fn ensure_child_webview(
     slot.as_ref()
 }
 
+fn load_app_icon() -> Option<tao::window::Icon> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?;
+    let rgba = img.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    tao::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
 fn main() {
     let cfg = load_config();
     let target_url = cfg.server_url.clone();
@@ -292,6 +300,7 @@ fn main() {
 
     let window = WindowBuilder::new()
         .with_title("PrimeCortex")
+        .with_window_icon(load_app_icon())
         .with_inner_size(LogicalSize::new(1440.0, 900.0))
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .build(&event_loop)

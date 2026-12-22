@@ -214,18 +214,46 @@ jobs:
         with:
           name: primecortex-${{ matrix.target }}
           path: prebuilt
-      - name: Build unified desktop app + reuse prebuilt sidecar (Linux)
+      - name: Build unified desktop app + .deb installer (Linux)
         if: matrix.os == 'linux'
         run: |
           set -euo pipefail
           (cd desktop && cargo build --release)
-          mkdir -p out/PrimeCortex/sidecar /tmp/pc-sidecar
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir -p out/PrimeCortex/sidecar /tmp/pc-sidecar \
+            debpkg/DEBIAN \
+            debpkg/usr/lib/primecortex/sidecar \
+            debpkg/usr/bin \
+            debpkg/usr/share/applications \
+            debpkg/usr/share/icons/hicolor/512x512/apps
           tar -xzf "prebuilt/primecortex-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C /tmp/pc-sidecar
-          cp desktop/target/release/PrimeCortex out/PrimeCortex/PrimeCortex
-          cp "/tmp/pc-sidecar/primecortex-${{ github.ref_name }}-${{ matrix.target }}/primecortex" out/PrimeCortex/sidecar/primecortex
-          cp desktop/assets/icon.png out/PrimeCortex/icon.png
-          tar -C out -czf "PrimeCortex-${{ github.ref_name }}-x86_64-linux.tar.gz" PrimeCortex
-      - name: Build unified desktop app + reuse prebuilt sidecar (Windows)
+          cp desktop/target/release/PrimeCortex debpkg/usr/lib/primecortex/PrimeCortex
+          cp "/tmp/pc-sidecar/primecortex-${{ github.ref_name }}-${{ matrix.target }}/primecortex" debpkg/usr/lib/primecortex/sidecar/primecortex
+          chmod 755 debpkg/usr/lib/primecortex/PrimeCortex debpkg/usr/lib/primecortex/sidecar/primecortex
+          ln -sf /usr/lib/primecortex/PrimeCortex debpkg/usr/bin/primecortex-desktop
+          cp desktop/assets/icon.png debpkg/usr/share/icons/hicolor/512x512/apps/primecortex.png
+          cat > debpkg/usr/share/applications/primecortex.desktop <<EOF
+          [Desktop Entry]
+          Name=PrimeCortex
+          Comment=Autonomous AI Workspace
+          Exec=/usr/lib/primecortex/PrimeCortex
+          Icon=primecortex
+          Terminal=false
+          Type=Application
+          Categories=Development;Utility;
+          EOF
+          cat > debpkg/DEBIAN/control <<EOF
+          Package: primecortex-desktop
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: PrimeCortex <noreply@github.com>
+          Depends: libwebkit2gtk-4.1-0, libgtk-3-0
+          Description: PrimeCortex Desktop — unified autonomous AI workspace
+          EOF
+          dpkg-deb --build debpkg "PrimeCortex-${{ github.ref_name }}-amd64.deb"
+      - name: Build unified desktop app + Setup.exe installer (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
@@ -234,19 +262,33 @@ jobs:
           cargo build --release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
-          New-Item -ItemType Directory -Force -Path out/PrimeCortex/sidecar, tmp-sidecar | Out-Null
+          New-Item -ItemType Directory -Force -Path out/PrimeCortex/sidecar, tmp-sidecar, dist | Out-Null
           tar -xzf "prebuilt/primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" -C tmp-sidecar
           Copy-Item desktop/target/release/PrimeCortex.exe out/PrimeCortex/PrimeCortex.exe
           Copy-Item "tmp-sidecar/primecortex-${env:GITHUB_REF_NAME}-${{ matrix.target }}/primecortex.exe" out/PrimeCortex/sidecar/primecortex.exe
           Copy-Item desktop/assets/icon.ico out/PrimeCortex/icon.ico
-          Compress-Archive -Path out/PrimeCortex -DestinationPath "PrimeCortex-${env:GITHUB_REF_NAME}-x86_64-windows.zip" -Force
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $std = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $std) { $iscc = $std }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          } else {
+            if ($iscc -is [System.Management.Automation.CommandInfo]) { $iscc = $iscc.Source }
+          }
+          $env:PRIMECORTEX_VERSION = $env:GITHUB_REF_NAME.TrimStart('v')
+          & $iscc desktop/installer/primecortex.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist
       - uses: actions/upload-artifact@v7
         with:
           name: primecortex-desktop-${{ matrix.os }}
           if-no-files-found: error
           path: |
-            PrimeCortex-*-x86_64-linux.tar.gz
-            PrimeCortex-*-x86_64-windows.zip
+            PrimeCortex-*-amd64.deb
+            dist/PrimeCortex-*-x86_64-windows-Setup.exe
 
   release:
     name: GitHub release
@@ -268,7 +310,7 @@ jobs:
         working-directory: dist
         run: |
           shopt -s nullglob
-          files=( *.tar.gz *.zip THIRD_PARTY_LICENSES.html )
+          files=( *.tar.gz *.deb *.exe THIRD_PARTY_LICENSES.html )
           sha256sum -- "${files[@]}" > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v3
         with:
@@ -282,7 +324,8 @@ jobs:
             ```
             The port binds to loopback only; expose it deliberately behind a TLS reverse proxy.
           files: |
+            dist/*.deb
+            dist/*.exe
             dist/*.tar.gz
-            dist/*.zip
             dist/THIRD_PARTY_LICENSES.html
             dist/SHA256SUMS.txt
