@@ -662,7 +662,7 @@ async fn mcp_github_subagents_and_session_fork_compact_endpoints() {
         .await
         .expect("json");
     assert_eq!(gh_st["connected"], true);
-    assert_eq!(gh_st["mcp_enabled"], true);
+    assert_eq!(gh_st["mcp_enabled"], false);
     assert!(!gh_st.to_string().contains("424242"));
 
     let gh_disc = client

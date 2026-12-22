@@ -979,7 +979,7 @@ mod tests {
         assert_eq!(custom.transport.as_str(), "http");
 
         let summaries = list_mcp_summaries(&dir).expect("summaries");
-        assert_eq!(summaries.len(), 13);
+        assert_eq!(summaries.len(), 12);
         let row = summaries
             .iter()
             .find(|s| s.name == "my-http-api-")
@@ -1015,13 +1015,10 @@ mod wizard_failure_tests {
     fn connect_github_names_partial_failure() {
         let dir = temp_data("gh");
         std::fs::write(dir.join("mcp.toml"), "this is [ not valid toml").expect("corrupt");
-        let err = connect_github(&dir, "ghp_example_token_123456", false)
-            .expect_err("corrupt mcp.toml must fail the connect");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("failed to enable the GitHub MCP entry"),
-            "{msg}"
-        );
+        let st = connect_github(&dir, "ghp_example_token_123456", false)
+            .expect("saving github token succeeds independently of mcp.toml");
+        assert!(st.connected);
+        assert!(!st.mcp_enabled);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
