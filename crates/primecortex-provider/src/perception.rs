@@ -75,7 +75,11 @@ pub fn resolve_perception_mode(model_id: &str, supports_video_input: bool) -> Pe
     {
         return PerceptionMode::RealtimeLive;
     }
-    if supports_video_input || tail.starts_with("gemini-4") || tail.contains("gpt-6.3-astra") {
+    if supports_video_input
+        || tail.starts_with("gemini-4")
+        || tail.starts_with("gemini-helium")
+        || tail.contains("gpt-6.3-astra")
+    {
         return PerceptionMode::VideoClip;
     }
     PerceptionMode::FrameDiffAndAxDelta

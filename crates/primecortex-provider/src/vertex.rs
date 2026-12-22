@@ -15,7 +15,10 @@
 //!   `europe-west4-aiplatform.googleapis.com`) and optional request `labels`.
 
 use crate::base64url_encode as b64url_encode;
-use crate::effort::{anthropic_thinking, openai_effort, parse_effort, responses_effort};
+use crate::effort::{
+    anthropic_effort, anthropic_thinking, anthropic_uses_adaptive_thinking, openai_effort,
+    parse_effort, responses_effort,
+};
 use crate::http_client::{ClientSlot, with_idle_timeout};
 use crate::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use crate::sse::{SseFrame, sse_frames};
@@ -847,8 +850,13 @@ impl VertexProvider {
         }
         // D1/D4: shared anthropic table; max raised/clamped so
         // max_tokens > budget_tokens always.
-        let thinking = parse_effort(&req.reasoning_effort)?
-            .and_then(|level| anthropic_thinking(level, req.max_tokens, 8192));
+        let effort = parse_effort(&req.reasoning_effort)?;
+        let use_adaptive = anthropic_uses_adaptive_thinking(&self.cfg.model);
+        let thinking = if use_adaptive {
+            None
+        } else {
+            effort.and_then(|level| anthropic_thinking(level, req.max_tokens, 8192))
+        };
         let max_tokens =
             thinking.map_or_else(|| req.max_tokens.unwrap_or(8192), |(max, _budget)| max);
         let mut body = serde_json::json!({
@@ -874,7 +882,14 @@ impl VertexProvider {
                 .collect();
             body["tools"] = serde_json::json!(tools);
         }
-        if let Some((_max, budget)) = thinking {
+        if use_adaptive {
+            if let Some(level) = effort {
+                body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                body["output_config"] = serde_json::json!({
+                    "effort": anthropic_effort(level),
+                });
+            }
+        } else if let Some((_max, budget)) = thinking {
             body["thinking"] = serde_json::json!({
                 "type": "enabled",
                 "budget_tokens": budget,

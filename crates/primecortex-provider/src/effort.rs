@@ -83,6 +83,34 @@ pub const fn anthropic_budget(level: EffortLevel) -> u32 {
     }
 }
 
+/// Anthropic native `output_config.effort` value for adaptive thinking
+/// (Claude 5.x and Opus 4.7/4.8+).
+#[must_use]
+pub const fn anthropic_effort(level: EffortLevel) -> &'static str {
+    match level {
+        EffortLevel::Minimal | EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::XHigh => "xhigh",
+        EffortLevel::Max => "max",
+    }
+}
+
+/// Whether an Anthropic/Vertex/Azure model ID uses adaptive thinking +
+/// `output_config.effort` instead of legacy `budget_tokens`.
+#[must_use]
+pub fn anthropic_uses_adaptive_thinking(model_id: &str) -> bool {
+    let m = model_id.trim().to_ascii_lowercase();
+    m.contains("claude-opus-4.7")
+        || m.contains("claude-opus-4-7")
+        || m.contains("claude-opus-4.8")
+        || m.contains("claude-opus-4-8")
+        || m.contains("claude-opus-5")
+        || m.contains("claude-sonnet-5")
+        || m.contains("claude-haiku-5")
+        || m.contains("claude-fable-5")
+}
+
 /// Resolve `(effective_max_tokens, budget_tokens)` for an
 /// Anthropic-shaped wire (D1): when the caller gave no
 /// `max_tokens`, it is RAISED above the budget; when the caller
