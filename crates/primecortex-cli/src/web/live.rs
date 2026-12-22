@@ -2,6 +2,7 @@
 //! one-time ticket auth, strict Same-Origin validation, and a non-blocking
 //! asynchronous Agent Lane (`live.run_task`, `live.task_status`, `live.task_update`).
 
+use super::skydive::{self, Skydive};
 use super::{TurnUiEvent, WebState, validate_ws_origin};
 use axum::Json;
 use axum::extract::ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade};
@@ -180,15 +181,31 @@ struct BrowserLiveStart {
     session_id: Option<String>,
     #[serde(default)]
     ws_url_override: Option<String>,
+    /// Let the model see this computer's screen and control it.
+    #[serde(default)]
+    skydive: bool,
+    /// Pointer travel time in milliseconds.
+    #[serde(default)]
+    pointer_ms: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BrowserLiveCommand {
     Start(Box<BrowserLiveStart>),
-    Audio { data: String },
-    Video { data: String },
-    Text { text: String },
+    Audio {
+        data: String,
+    },
+    Video {
+        data: String,
+    },
+    Text {
+        text: String,
+    },
+    /// `stop` or `resume` desktop control; the call goes on.
+    Control {
+        action: String,
+    },
     Stop,
 }
 
@@ -302,6 +319,8 @@ async fn handle_live_ws(
         silence_ms,
         session_id,
         ws_url_override,
+        skydive: want_control,
+        pointer_ms,
     } = *start_box;
 
     let active_session_id = session_id.or(initial_session_id);
@@ -363,6 +382,35 @@ async fn handle_live_ws(
         )
         .to_owned();
 
+    // Direct control exists only in the desktop app: the backend must run
+    // on the computer the user sits at, not on some server.
+    let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<skydive::Output>(32);
+    let mut control = None;
+    if want_control {
+        let started = if primecortex_tools::desktop_app_available() {
+            Skydive::start(pointer_ms.unwrap_or(140), control_tx)
+        } else {
+            Err("desktop control needs the PrimeCortex desktop app".to_owned())
+        };
+        match started {
+            Ok(engine) => control = Some(engine),
+            Err(e) => {
+                let _ = ui_tx
+                    .send(serde_json::json!({ "type": "error", "message": e }))
+                    .await;
+                drop(ui_tx);
+                let _ = writer_task.await;
+                return;
+            }
+        }
+    }
+    let mut tools = live_bridge_tool_definitions();
+    let mut sys = sys;
+    if control.is_some() {
+        tools.extend(skydive::tool_definitions());
+        sys = format!("{sys}\n\n{}", skydive::INSTRUCTIONS);
+    }
+
     // Only allow a parsed loopback ws_url_override in debug/tests
     // (never let untrusted clients redirect auth headers — the
     // authority must parse to a loopback host with no userinfo).
@@ -380,7 +428,7 @@ async fn handle_live_ws(
         vad_silence_duration_ms: silence_ms.unwrap_or(450),
         enable_input_transcription: true,
         enable_output_transcription: true,
-        tools: live_bridge_tool_definitions(),
+        tools,
         ws_url_override: safe_override,
     };
 
@@ -410,6 +458,32 @@ async fn handle_live_ws(
     let cancels_ev = Arc::clone(&task_cancels);
     let sess_ev = active_session_id.clone();
 
+    // Deliver what the control engine produces. Its pictures come from
+    // here, so the browser does not have to share the screen.
+    let (sender_ctl, ui_tx_ctl) = (live_sender.clone(), ui_tx.clone());
+    let control_task = tokio::spawn(async move {
+        while let Some(out) = control_rx.recv().await {
+            match out {
+                skydive::Output::Frame(b64) => {
+                    let _ = sender_ctl.send_video_jpeg(&b64).await;
+                }
+                skydive::Output::Response(r) => {
+                    let _ = sender_ctl.send_tool_responses(&[r]).await;
+                }
+                skydive::Output::Ui(v) => {
+                    let _ = ui_tx_ctl.send(v).await;
+                }
+                skydive::Output::Overlay(mut v) => {
+                    v["op"] = serde_json::json!("overlay");
+                    if let Err(e) = primecortex_tools::desktop_app_request(v).await {
+                        tracing::warn!("overlay: {e}");
+                    }
+                }
+            }
+        }
+    });
+
+    let control_ev = control.clone();
     let ev_task = tokio::spawn(async move {
         while let Some(item) = live_events.recv().await {
             let ev = match item {
@@ -459,6 +533,9 @@ async fn handle_live_ws(
                         .await;
                 }
                 LiveServerEvent::Interrupted => {
+                    if let Some(c) = &control_ev {
+                        c.interrupt();
+                    }
                     let _ = ui_tx_ev
                         .send(serde_json::json!({ "type": "interrupted" }))
                         .await;
@@ -504,6 +581,13 @@ async fn handle_live_ws(
                 LiveServerEvent::ToolCall(calls) => {
                     let mut responses = Vec::with_capacity(calls.len());
                     for call in calls {
+                        // Queued: the engine answers when the steps are done.
+                        if let Some(c) = &control_ev
+                            && Skydive::handles(&call.name)
+                        {
+                            c.submit(call).await;
+                            continue;
+                        }
                         let resp_val = handle_live_bridge_tool(
                             &call.name,
                             &call.arguments,
@@ -521,7 +605,9 @@ async fn handle_live_ws(
                             response: resp_val,
                         });
                     }
-                    let _ = sender_ev.send_tool_responses(&responses).await;
+                    if !responses.is_empty() {
+                        let _ = sender_ev.send_tool_responses(&responses).await;
+                    }
                 }
             }
         }
@@ -548,6 +634,19 @@ async fn handle_live_ws(
                                 break;
                             }
                         }
+                        BrowserLiveCommand::Control { action } => {
+                            let Some(c) = &control else { continue };
+                            let state = if action == "resume" {
+                                c.resume();
+                                "watching"
+                            } else {
+                                c.stop();
+                                "stopped"
+                            };
+                            let _ = ui_tx
+                                .send(serde_json::json!({ "type": "control", "state": state }))
+                                .await;
+                        }
                         BrowserLiveCommand::Stop => break,
                         BrowserLiveCommand::Start(_) => {}
                     }
@@ -565,7 +664,14 @@ async fn handle_live_ws(
             tok.cancel();
         }
     }
+    if let Some(c) = &control {
+        c.stop();
+        let clear = serde_json::json!({ "op": "overlay", "items": [], "seconds": 1 });
+        let _ = primecortex_tools::desktop_app_request(clear).await;
+    }
+    drop(control);
     ev_task.abort();
+    control_task.abort();
     drop(live_sender);
     drop(ui_tx);
     let _ = writer_task.await;

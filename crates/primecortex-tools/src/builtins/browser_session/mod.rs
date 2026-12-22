@@ -163,6 +163,7 @@ pub(crate) use native::{
     AGENT_PROFILE, NativeTab, cursor_script, enable_native_target, isolated_profile,
     launch_native_session, native_browser, sync_native_viewport,
 };
+pub use native::{desktop_app_available, desktop_app_request};
 pub(crate) use pipe::{
     CdpTransport, PipeParent, chromium_argv_for_transport, preferred_cdp_transport,
     prepare_pipe_launch_std,

@@ -1960,6 +1960,7 @@ dependencies = [
  "primecortex-acp",
  "primecortex-core",
  "primecortex-db",
+ "primecortex-desktop-control",
  "primecortex-eval",
  "primecortex-memory",
  "primecortex-orchestrate",

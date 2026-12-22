@@ -85,6 +85,22 @@ pub(crate) fn native_browser() -> Option<NativeBrowser> {
     )
 }
 
+/// Whether this process belongs to the desktop app.
+#[must_use]
+pub fn desktop_app_available() -> bool {
+    native_browser().is_some()
+}
+
+/// Send one request to the desktop app's control channel.
+pub async fn desktop_app_request(body: serde_json::Value) -> Result<serde_json::Value> {
+    match native_browser() {
+        Some(shell) => shell.request(body).await,
+        None => Err(PrimeCortexError::Unsupported(
+            "only available in the desktop app".into(),
+        )),
+    }
+}
+
 /// Profile for an isolated agent session: stable per session key,
 /// never equal to [`USER_PROFILE`] or [`AGENT_PROFILE`].
 pub(crate) fn isolated_profile(key: &str) -> String {
