@@ -116,14 +116,14 @@ impl BrowserSession {
     }
 
     pub(crate) async fn start_screencast(&self) {
-        let max_w = ((f64::from(self.width) * self.dpr).round() as u32).clamp(360, 2560);
-        let max_h = ((f64::from(self.height) * self.dpr).round() as u32).clamp(300, 1600);
+        let max_w = ((f64::from(self.width) * self.dpr).round() as u32).clamp(360, 3840);
+        let max_h = ((f64::from(self.height) * self.dpr).round() as u32).clamp(300, 2160);
         let _ = self.conn.fire("Page.stopScreencast", serde_json::json!({}));
         let _ = self.conn.fire(
             "Page.startScreencast",
             serde_json::json!({
                 "format": "jpeg",
-                "quality": 82,
+                "quality": 94,
                 "maxWidth": max_w,
                 "maxHeight": max_h,
                 "everyNthFrame": 1

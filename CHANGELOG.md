@@ -4,6 +4,12 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+## 1.5.0 — 2026-12-22
+- **Real Native Child WebView in Desktop App (`desktop/src/main.rs`):** the right-hand Browser panel is now backed by a genuine GPU-rendered `wry::WebViewBuilder::build_as_child` (`WebView2` on Windows / `WebKitGTK` on Linux) synced on every `ResizeObserver` frame via `window.ipc.postMessage` — crisp HiDPI text, native scrolling, and instant CSS reflow while dragging (no blurry JPEG stream). Automatically yields to the live CDP view while the agent actively controls the shared browser.
+- **Crisper Agent Browser Stream (`session.rs`, `input.rs`, `split-browser-a.js`):** raised screencast quality (`82` → `94`), screenshot quality (`75` → `92`), cap (`2560x1600` → `3840x2160`), DPR cap (`2` → `3`), and lowered resize debounce (`120ms` → `30ms`).
+- **Removed `fake` / `fake-model` from UI & `/health`:** unconfigured installs now report `configured: false, provider: "none", model: ""` and display `"Connect provider"` cleanly instead of `"fake-model"` (never crashing).
+- **Removed `github-copilot` entries:** removed `github-copilot` from `catalog.rs` (+ `"copilot"` alias) and the `api.githubcopilot.com/mcp/` preset from `integrations.rs`.
+
 ## 1.4.1 — 2026-12-21
 - **Fix Windows & macOS browser auto-discovery (`launch.rs`):** `find_chromium_binary()` previously only checked Linux paths and called Unix `which`, causing `No Chromium found` on Windows even when Chrome, Microsoft Edge (`msedge.exe`), or Brave were installed. It now checks standard Chrome, Edge, Brave, and Chromium paths on Windows/macOS/Linux, uses `where` on Windows, and spawns Chromium with `CREATE_NO_WINDOW`.
 

@@ -110,17 +110,18 @@ function scheduleSplitBrowserResize() {
   clearTimeout(splitResizeDebounce);
   setSplitResizeDebounce(setTimeout(() => {
     if (!splitBrowserId || activeSplitTab !== "browser") return;
+    if (window.__pcNativeDesktop) return;
     const stage = $("split-browser-stage");
     if (!stage) return;
     const r = stage.getBoundingClientRect();
     const w = Math.round(r.width), h = Math.round(r.height);
-    const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-    if (w >= 360 && h >= 260) {
+    const dpr = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    if (w >= 320 && h >= 220) {
       setSplitNaturalW(w);
       setSplitNaturalH(h);
       sendSplitBrowserWs({ type: "resize", width: w, height: h, dpr });
     }
-  }, 120));
+  }, 30));
 }
 if (typeof ResizeObserver !== "undefined" && $("split-browser-stage")) {
   new ResizeObserver(scheduleSplitBrowserResize).observe($("split-browser-stage"));

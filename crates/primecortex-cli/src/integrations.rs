@@ -30,18 +30,6 @@ pub struct McpPreset {
 /// Curated catalog of popular remote HTTP & local stdio MCP servers.
 pub const MCP_PRESETS: &[McpPreset] = &[
     McpPreset {
-        id: "github",
-        name: "GitHub (Official Remote MCP)",
-        category: "Code & Git",
-        transport: "http",
-        target: "https://api.githubcopilot.com/mcp/",
-        args: &[],
-        requires_token: true,
-        token_hint: "GitHub Personal Access Token (ghp_... / github_pat_...)",
-        default_deferred: true,
-        description: "Issues, PRs, code search, reviews, repos, and GitHub Actions (zero local runtime).",
-    },
-    McpPreset {
         id: "context7",
         name: "Context7 Library Docs",
         category: "Docs",
