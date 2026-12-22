@@ -620,18 +620,19 @@ pub fn infer_reasoning_support(model_id: &str) -> ReasoningSupport {
         || m.starts_with("o4-")
         || m.contains("/o3")
         || m.contains("/o4-")
+        || m.starts_with("gpt-5")
+        || m.contains("/gpt-5")
+        || m.starts_with("gpt-6")
+        || m.contains("/gpt-6")
     {
-        return ReasoningSupport::Effort {
-            values: vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()],
-        };
+        let mut values = vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()];
+        if m.contains("gpt-5") || m.contains("gpt-6") {
+            values.push("xhigh".to_owned());
+        }
+        return ReasoningSupport::Effort { values };
     }
-    // Claude Opus 4.7/4.8/5.x effort API
-    if m.contains("claude-opus-4.7")
-        || m.contains("claude-opus-4-7")
-        || m.contains("claude-opus-4.8")
-        || m.contains("claude-opus-4-8")
-        || m.contains("claude-opus-5")
-    {
+    // Claude 5.x (Sonnet 5.5/5.6, Opus 5.x, Haiku 5.5, Fable 5.x) & Opus 4.7/4.8 adaptive effort API
+    if crate::effort::anthropic_uses_adaptive_thinking(&m) {
         return ReasoningSupport::Effort {
             values: vec![
                 "low".to_owned(),
@@ -654,8 +655,12 @@ pub fn infer_reasoning_support(model_id: &str) -> ReasoningSupport {
             max: 64_000,
         };
     }
-    // Gemini 2.5 / 3 / 4 thinking budget
-    if m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("gemini-4") {
+    // Gemini 2.5 / 3 / 4 / Helium thinking budget
+    if m.contains("gemini-2.5")
+        || m.contains("gemini-3")
+        || m.contains("gemini-4")
+        || m.contains("gemini-helium")
+    {
         return ReasoningSupport::BudgetTokens {
             min: 0,
             max: 24_576,

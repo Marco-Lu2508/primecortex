@@ -32,7 +32,38 @@ fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| PrimeCortexError::InvalidInput(format!("missing required field `{key}`")))
 }
 
-/// `skill.manage` — create, update, list, view, or delete `<data-dir>/skills/<name>/SKILL.md`.
+fn valid_subfile_rel(raw: &str) -> Result<(String, String)> {
+    let s = raw.trim().replace('\\', "/");
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() != 2 {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "supporting file `{raw}` must be exactly one level deep (<dir>/<file>)"
+        )));
+    }
+    let (dir, file) = (parts[0], parts[1]);
+    if !primecortex_skills::SKILL_SUBFILE_DIRS.contains(&dir) {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "supporting file dir `{dir}` must be one of {:?}",
+            primecortex_skills::SKILL_SUBFILE_DIRS
+        )));
+    }
+    if file.is_empty()
+        || file.len() > 80
+        || file.contains("..")
+        || !file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        || file.starts_with('.')
+    {
+        return Err(PrimeCortexError::InvalidInput(format!(
+            "invalid supporting filename `{file}`"
+        )));
+    }
+    Ok((dir.to_owned(), file.to_owned()))
+}
+
+/// `skill.manage` — create, update, list, view, or delete `<data-dir>/skills/<name>/SKILL.md`
+/// and one-level-deep supporting files (`references/`, `scripts/`, `templates/`).
 pub struct SkillManageTool {
     skills_dir: PathBuf,
 }
@@ -49,15 +80,22 @@ impl Tool for SkillManageTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "skill.manage".to_owned(),
-            description: "Manage persistent agent skills in the data directory \
-                (actions: list, view, save, delete)."
+            description: "Manage persistent agent skills (agentskills.io format). \
+                Actions: list, view, save, delete, write_file, remove_file. \
+                Authoring rules: (1) extract from real tasks/corrections, never generic fluff; \
+                (2) description must state clearly WHEN to load it (trigger); \
+                (3) keep SKILL.md under 500 lines and offload detail 1 level deep into references/, scripts/, or templates/; \
+                (4) match freedom to fragility (text guideline vs template vs strict script); \
+                (5) give one clear default + one working example; \
+                (6) revise from real execution traces. `save` validates YAML and rejects leaked secrets."
                 .to_owned(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "view", "save", "delete"] },
+                    "action": { "type": "string", "enum": ["list", "view", "save", "delete", "write_file", "remove_file"] },
                     "name": { "type": "string", "description": "Skill slug (A-Za-z0-9_-)." },
-                    "content": { "type": "string", "description": "Full SKILL.md markdown (for save)." }
+                    "content": { "type": "string", "description": "Full SKILL.md markdown (for save) or file text (for write_file)." },
+                    "file_path": { "type": "string", "description": "One-level relative path for write_file/remove_file (e.g. references/api.md)." }
                 },
                 "required": ["action"]
             }),
@@ -105,6 +143,20 @@ impl Tool for SkillManageTool {
                 let content = args.get("content").and_then(Value::as_str).ok_or_else(|| {
                     PrimeCortexError::InvalidInput("save requires `content`".into())
                 })?;
+                let doc = primecortex_skills::parse_skill_md(content).map_err(|e| {
+                    PrimeCortexError::InvalidInput(format!("invalid SKILL.md for `{slug}`: {e}"))
+                })?;
+                if let Some(hit) = primecortex_skills::scan_skill_for_secrets(content) {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "refusing to save skill `{slug}`: secret pattern detected ({hit})"
+                    )));
+                }
+                let lines = content.lines().count();
+                let warning = (lines > 500).then(|| {
+                    format!(
+                        "SKILL.md is {lines} lines (>500 recommended); move detail into references/, scripts/, or templates/ via write_file."
+                    )
+                });
                 let dir = self.skills_dir.join(&slug);
                 std::fs::create_dir_all(&dir).map_err(|e| {
                     PrimeCortexError::Tool(format!("create skill dir `{slug}` failed: {e}"))
@@ -115,8 +167,56 @@ impl Tool for SkillManageTool {
                 })?;
                 Ok(ToolOutput::ok(json!({
                     "saved": slug,
+                    "parsed_name": doc.name,
+                    "lines": lines,
                     "bytes": content.len(),
+                    "warning": warning,
                     "path": path
+                })))
+            }
+            "write_file" => {
+                let slug = valid_slug(require_str(&args, "name")?)?;
+                let rel = require_str(&args, "file_path")?;
+                let (sub, file) = valid_subfile_rel(rel)?;
+                let content = args.get("content").and_then(Value::as_str).ok_or_else(|| {
+                    PrimeCortexError::InvalidInput("write_file requires `content`".into())
+                })?;
+                if let Some(hit) = primecortex_skills::scan_skill_for_secrets(content) {
+                    return Err(PrimeCortexError::InvalidInput(format!(
+                        "refusing to write supporting file `{rel}`: secret pattern detected ({hit})"
+                    )));
+                }
+                let dir = self.skills_dir.join(&slug).join(&sub);
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    PrimeCortexError::Tool(format!("create skill subdir failed: {e}"))
+                })?;
+                let path = dir.join(&file);
+                std::fs::write(&path, content).map_err(|e| {
+                    PrimeCortexError::Tool(format!("write supporting file failed: {e}"))
+                })?;
+                Ok(ToolOutput::ok(json!({
+                    "skill": slug,
+                    "file_path": format!("{sub}/{file}"),
+                    "bytes": content.len()
+                })))
+            }
+            "remove_file" => {
+                let slug = valid_slug(require_str(&args, "name")?)?;
+                let rel = require_str(&args, "file_path")?;
+                let (sub, file) = valid_subfile_rel(rel)?;
+                let path = self.skills_dir.join(&slug).join(&sub).join(&file);
+                let removed = if path.is_file() {
+                    std::fs::remove_file(&path).map_err(|e| {
+                        PrimeCortexError::Tool(format!("remove supporting file failed: {e}"))
+                    })?;
+                    true
+                } else {
+                    false
+                };
+                Ok(ToolOutput::ok(json!({
+                    "skill": slug,
+                    "file_path": format!("{sub}/{file}"),
+                    "removed": removed
                 })))
             }
             "delete" => {
@@ -374,12 +474,50 @@ mod tests {
             .await
             .is_err()
         );
+        let valid_md =
+            "---\nname: demo-skill\ndescription: Use when testing skill.manage.\n---\n# Demo\n";
+        assert!(
+            tool.run(
+                &ctx,
+                json!({ "action": "save", "name": "bad-yaml", "content": "# Missing frontmatter\n" })
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tool.run(
+                &ctx,
+                json!({ "action": "save", "name": "leak", "content": "---\nname: leak\ndescription: d\n---\nkey=ghp_123456789012345678901234567890123456\n" })
+            )
+            .await
+            .is_err()
+        );
         tool.run(
             &ctx,
-            json!({ "action": "save", "name": "demo-skill", "content": "# Demo\n" }),
+            json!({ "action": "save", "name": "demo-skill", "content": valid_md }),
         )
         .await
         .expect("save");
+        tool.run(
+            &ctx,
+            json!({ "action": "write_file", "name": "demo-skill", "file_path": "references/api.md", "content": "details\n" }),
+        )
+        .await
+        .expect("write_file");
+        assert!(
+            tool.run(
+                &ctx,
+                json!({ "action": "write_file", "name": "demo-skill", "file_path": "references/a/b.md", "content": "x" })
+            )
+            .await
+            .is_err()
+        );
+        tool.run(
+            &ctx,
+            json!({ "action": "remove_file", "name": "demo-skill", "file_path": "references/api.md" }),
+        )
+        .await
+        .expect("remove_file");
         let listed = tool
             .run(&ctx, json!({ "action": "list" }))
             .await

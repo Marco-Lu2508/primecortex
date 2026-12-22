@@ -27,7 +27,9 @@
 //! such field (structured output travels via tool schemas); nothing is
 //! faked onto the wire.
 
-use super::effort::{anthropic_thinking, parse_effort};
+use super::effort::{
+    anthropic_effort, anthropic_thinking, anthropic_uses_adaptive_thinking, parse_effort,
+};
 use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
@@ -189,8 +191,12 @@ impl AnthropicProvider {
         // budget clamped (or thinking omitted when it cannot fit).
         // Unknown effort words error here (D4), never downgrade.
         let effort = parse_effort(&req.reasoning_effort)?;
-        let thinking =
-            effort.and_then(|level| anthropic_thinking(level, req.max_tokens, DEFAULT_MAX_TOKENS));
+        let use_adaptive = anthropic_uses_adaptive_thinking(&self.cfg.model);
+        let thinking = if use_adaptive {
+            None
+        } else {
+            effort.and_then(|level| anthropic_thinking(level, req.max_tokens, DEFAULT_MAX_TOKENS))
+        };
         let effective_max = thinking.map_or_else(
             || req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             |(max, _budget)| max,
@@ -219,7 +225,14 @@ impl AnthropicProvider {
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
         }
-        if let Some((_max, budget)) = thinking {
+        if use_adaptive {
+            if let Some(level) = effort {
+                body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                body["output_config"] = serde_json::json!({
+                    "effort": anthropic_effort(level),
+                });
+            }
+        } else if let Some((_max, budget)) = thinking {
             body["thinking"] = serde_json::json!({
                 "type": "enabled",
                 "budget_tokens": budget,

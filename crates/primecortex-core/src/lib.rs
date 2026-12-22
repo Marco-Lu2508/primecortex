@@ -8,6 +8,7 @@ pub mod agent;
 pub mod agent_tools;
 pub mod checkpoint;
 pub mod compaction;
+pub mod compression_guard;
 pub mod config_hooks;
 pub mod context;
 pub mod context_at;
@@ -25,6 +26,7 @@ pub mod rules;
 pub mod session_store;
 pub mod sink;
 pub mod subagent;
+pub mod tool_batch;
 pub mod trust;
 
 pub use agent::critic::{
