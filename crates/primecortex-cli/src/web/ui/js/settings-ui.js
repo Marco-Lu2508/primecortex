@@ -186,7 +186,7 @@ import { applyThemeState } from "./themes.js";
       if (!r.ok) return;
       const cfg = await r.json();
       const all = Array.from(new Set([...(cfg.vertex_models || []), ...(cfg.gemini_api_models || []), ...(cfg.openai_models || []), ...(cfg.standard_model ? [cfg.standard_model] : [])]));
-      picker.innerHTML = `<option value="">${t("dyn_live_auto_model")}</option>` +
+      picker.innerHTML = `<option value="" data-i18n="dyn_live_auto_model">${t("dyn_live_auto_model")}</option>` +
         all.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
       picker.onchange = () => {
         if ($("set-live-model")) $("set-live-model").value = picker.value;
