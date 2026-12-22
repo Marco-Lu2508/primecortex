@@ -1,0 +1,32 @@
+name: Desktop repro
+on:
+  push:
+    branches: ["feat/v180-desktop-real"]
+    paths: ["desktop/e2e/repro.mjs", ".github/workflows/desktop-repro.yml"]
+jobs:
+  repro:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "24" }
+      - name: Environment facts
+        shell: pwsh
+        run: |
+          Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue | Select-Object pv
+          Test-Path 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+          Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SystemInformation]::VirtualScreen
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { $_ }
+      - name: Install released v1.7.0
+        shell: pwsh
+        run: |
+          curl.exe -sSL -o setup.exe https://github.com/Marco-Lu2508/primecortex/releases/download/v1.7.0/PrimeCortex-v1.7.0-x86_64-windows-Setup.exe
+          Start-Process .\setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER' -Wait
+          Get-ChildItem -Recurse "$env:LOCALAPPDATA\Programs\PrimeCortex" | Select-Object FullName, Length
+      - name: Drive
+        shell: pwsh
+        run: node desktop/e2e/repro.mjs "$env:LOCALAPPDATA\Programs\PrimeCortex\PrimeCortex.exe"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: repro, path: e2e-out }
