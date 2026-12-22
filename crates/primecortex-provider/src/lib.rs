@@ -29,6 +29,7 @@ pub mod gemini;
 pub mod gemini_live;
 pub mod http_client;
 pub mod idempotency;
+pub mod media_guard;
 pub mod models_dev;
 pub mod oauth;
 pub mod oauth_refresh;

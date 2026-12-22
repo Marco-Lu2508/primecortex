@@ -17,6 +17,7 @@
 unsafe extern "C" {}
 
 mod sidecar;
+mod updater;
 
 use serde::Deserialize;
 use sidecar::{
@@ -36,6 +37,7 @@ enum UserEvent {
     BackendReady(String),
     BackendFailed(String),
     Ipc(String),
+    UpdateAvailable(updater::UpdateInfo),
 }
 
 #[derive(Debug, Deserialize)]
@@ -296,7 +298,14 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+    let upd_proxy = event_loop.create_proxy();
     let ipc_proxy = event_loop.create_proxy();
+
+    std::thread::spawn(move || {
+        if let Some(info) = updater::check_latest_update(env!("CARGO_PKG_VERSION"), 4000) {
+            let _ = upd_proxy.send_event(UserEvent::UpdateAvailable(info));
+        }
+    });
 
     let window = WindowBuilder::new()
         .with_title("PrimeCortex")
@@ -345,6 +354,19 @@ fn main() {
             }
             Event::UserEvent(UserEvent::BackendFailed(msg)) => {
                 let _ = webview.load_html(&error_html(&target_url, &msg));
+            }
+            Event::UserEvent(UserEvent::UpdateAvailable(info)) => {
+                let url = info.download_url.as_deref().unwrap_or(&info.release_url);
+                let safe_ver = info.latest_version.replace('\'', "");
+                let safe_url = url.replace('\'', "");
+                let js = format!(
+                    "(() => {{ if (document.getElementById('pc-update-banner')) return; \
+                     const b = document.createElement('div'); b.id = 'pc-update-banner'; \
+                     b.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:99999;background:#1a1816;color:#f3f4f6;border:1px solid #d98a5f;border-radius:10px;padding:10px 14px;font:13px/1.4 system-ui,sans-serif;display:flex;align-items:center;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,.45)'; \
+                     b.innerHTML = '<span>PrimeCortex <b>v{safe_ver}</b> available</span><a href=\"{safe_url}\" target=\"_blank\" style=\"color:#d98a5f;font-weight:600;text-decoration:none\">Download</a><button style=\"background:none;border:0;color:#969eb0;cursor:pointer;font-size:15px\" onclick=\"this.parentNode.remove()\">×</button>'; \
+                     document.body.appendChild(b); }})()"
+                );
+                let _ = webview.evaluate_script(&js);
             }
             Event::UserEvent(UserEvent::Ipc(raw)) => {
                 let Ok(msg) = serde_json::from_str::<IpcMsg>(&raw) else {
