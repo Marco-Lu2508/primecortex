@@ -15,7 +15,7 @@ const MAX_LINE: u64 = 16 * 1024;
 /// How long the UI thread may take to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlOp {
     Open {
@@ -32,6 +32,15 @@ pub enum ControlOp {
     },
     CloseProfile {
         profile: String,
+    },
+    /// Drawings on top of the screen (`overlay.rs`).
+    Overlay {
+        #[serde(default)]
+        screen: Option<(i32, i32, i32, i32)>,
+        #[serde(default)]
+        items: Vec<serde_json::Value>,
+        #[serde(default)]
+        seconds: u64,
     },
     /// A second app launch brings the running window to the front.
     Focus,

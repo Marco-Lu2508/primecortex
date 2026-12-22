@@ -1,0 +1,141 @@
+//! Click-through window on top of everything for the agent's drawings.
+//!
+//! It is excluded from screen capture, so the model never mistakes its
+//! own marks for something on the screen.
+
+use std::time::{Duration, Instant};
+use tao::dpi::{PhysicalPosition, PhysicalSize};
+use tao::event_loop::EventLoopWindowTarget;
+use tao::platform::windows::WindowBuilderExtWindows as _;
+use tao::window::{Window, WindowBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+/// Drawings on one screen; points are 0-1000 on both axes.
+#[derive(Debug, Clone, Default)]
+pub struct Drawing {
+    /// Left, top, width, height in physical pixels.
+    pub screen: Option<(i32, i32, i32, i32)>,
+    pub items: Vec<serde_json::Value>,
+    pub seconds: u64,
+}
+
+const PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;overflow:hidden;background:transparent}
+svg{position:fixed;inset:0;width:100%;height:100%}
+.line{fill:none;stroke:#e8834f;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 1px 3px rgba(0,0,0,.6))}
+.label{position:fixed;max-width:360px;padding:6px 12px;border-radius:9px;background:#17181d;color:#f6f4f0;border:1px solid #e8834f;font:600 15px/1.4 "Segoe UI",system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+</style></head><body><script>
+const NS = "http://www.w3.org/2000/svg";
+window.draw = (items) => {
+  document.body.replaceChildren();
+  const svg = document.createElementNS(NS, "svg");
+  document.body.append(svg);
+  const W = innerWidth, H = innerHeight;
+  const add = (tag, attrs) => {
+    const el = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    el.setAttribute("class", "line");
+    svg.append(el);
+  };
+  for (const it of items) {
+    const x = it.x / 1000 * W, y = it.y / 1000 * H, w = it.w / 1000 * W, h = it.h / 1000 * H;
+    let lx = x, ly = y;
+    if (it.kind === "box") { add("rect", { x, y, width: w, height: h, rx: 8 }); ly = y + h + 10; }
+    if (it.kind === "circle") {
+      add("ellipse", { cx: x + w / 2, cy: y + h / 2, rx: Math.max(w / 2, 14), ry: Math.max(h / 2, 14) });
+      ly = y + h + 10;
+    }
+    if (it.kind === "arrow") {
+      // Comes from the side with more room.
+      const sx = x < W / 2 ? 1 : -1, sy = y < H / 2 ? 1 : -1;
+      add("path", { d: `M${x + 90 * sx} ${y + 70 * sy}L${x + 6 * sx} ${y + 5 * sy}M${x + 30 * sx} ${y + 4 * sy}L${x + 6 * sx} ${y + 5 * sy}L${x + 12 * sx} ${y + 28 * sy}` });
+      lx = x + 90 * sx; ly = y + 74 * sy;
+    }
+    if (!it.text) continue;
+    const label = document.createElement("div");
+    label.className = "label";
+    label.textContent = it.text;
+    document.body.append(label);
+    const r = label.getBoundingClientRect();
+    label.style.left = Math.max(8, Math.min(lx, W - r.width - 8)) + "px";
+    label.style.top = Math.max(8, Math.min(ly, H - r.height - 8)) + "px";
+  }
+};
+</script></body></html>"##;
+
+pub struct Overlay {
+    // The webview must go before its window and context.
+    webview: WebView,
+    window: Window,
+    _context: WebContext,
+    until: Option<Instant>,
+}
+
+impl Overlay {
+    pub fn new<T>(
+        target: &EventLoopWindowTarget<T>,
+        data_dir: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        let window = WindowBuilder::new()
+            .with_title("PrimeCortex overlay")
+            .with_decorations(false)
+            .with_undecorated_shadow(false)
+            .with_transparent(true)
+            .with_always_on_top(true)
+            .with_skip_taskbar(true)
+            .with_focusable(false)
+            .with_content_protection(true)
+            .with_visible(false)
+            .build(target)
+            .map_err(|e| e.to_string())?;
+        window
+            .set_ignore_cursor_events(true)
+            .map_err(|e| e.to_string())?;
+        let mut context = WebContext::new(Some(data_dir));
+        let webview = WebViewBuilder::new_with_web_context(&mut context)
+            .with_transparent(true)
+            .with_focused(false)
+            .with_html(PAGE)
+            .build(&window)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            webview,
+            window,
+            _context: context,
+            until: None,
+        })
+    }
+
+    /// Show `drawing`; an empty one hides the overlay.
+    pub fn show(&mut self, drawing: &Drawing) {
+        let Some((x, y, w, h)) = drawing.screen.filter(|_| !drawing.items.is_empty()) else {
+            self.hide();
+            return;
+        };
+        self.window.set_outer_position(PhysicalPosition::new(x, y));
+        self.window
+            .set_inner_size(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
+        self.window.set_visible(true);
+        let items = serde_json::to_string(&drawing.items).unwrap_or_else(|_| "[]".into());
+        // Two frames later the page knows its new size. The first call
+        // may also arrive before the page has loaded.
+        let _ = self.webview.evaluate_script(&format!(
+            "(() => {{ const go = () => window.draw ? requestAnimationFrame(() => requestAnimationFrame(() => draw({items}))) : setTimeout(go, 30); go(); }})()"
+        ));
+        self.until = Some(Instant::now() + Duration::from_secs(drawing.seconds.clamp(1, 60)));
+    }
+
+    fn hide(&mut self) {
+        let _ = self.webview.evaluate_script("window.draw?.([])");
+        self.window.set_visible(false);
+        self.until = None;
+    }
+
+    /// Hide expired drawings; returns when to look again.
+    pub fn tick(&mut self) -> Option<Instant> {
+        if self.until.is_some_and(|t| Instant::now() >= t) {
+            self.hide();
+        }
+        self.until
+    }
+}

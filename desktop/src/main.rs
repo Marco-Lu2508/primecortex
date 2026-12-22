@@ -14,6 +14,8 @@ unsafe extern "C" {}
 #[cfg(windows)]
 mod browser;
 mod control;
+#[cfg(windows)]
+mod overlay;
 mod sidecar;
 mod updater;
 
@@ -229,6 +231,9 @@ struct App {
     webview: WebView,
     #[cfg(windows)]
     browser: browser::Browser,
+    /// Created with the first drawing.
+    #[cfg(windows)]
+    overlay: Option<overlay::Overlay>,
 }
 
 impl App {
@@ -323,10 +328,32 @@ impl App {
         self.browser_control(req);
     }
 
+    /// Drawings need the event loop to create their window.
+    #[cfg(windows)]
+    fn draw(
+        &mut self,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        drawing: &overlay::Drawing,
+    ) -> Result<(), String> {
+        if self.overlay.is_none() {
+            if drawing.items.is_empty() {
+                return Ok(());
+            }
+            let dir = sidecar::app_dir().join("overlay");
+            self.overlay = Some(overlay::Overlay::new(target, dir)?);
+        }
+        if let Some(o) = &mut self.overlay {
+            o.show(drawing);
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     fn browser_control(&mut self, req: ControlRequest) {
         let missing = || Reply::err("no such tab");
         let reply = match req.op {
+            // Handled in `draw`, which needs the event loop.
+            ControlOp::Overlay { .. } => Reply::err("no overlay"),
             ControlOp::Open { profile, private } => {
                 self.browser.open_for_backend(&profile, private, req.reply);
                 self.push_tabs(true);
@@ -509,8 +536,11 @@ fn main() {
         webview,
         #[cfg(windows)]
         browser,
+        #[cfg(windows)]
+        overlay: None,
     };
-    event_loop.run(move |event, _, control_flow| {
+    let main_window = app.window.id();
+    event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::BackendReady(url)) => {
@@ -527,6 +557,26 @@ fn main() {
                     app.ipc(msg);
                 }
             }
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Control(ControlRequest {
+                op:
+                    ControlOp::Overlay {
+                        screen,
+                        items,
+                        seconds,
+                    },
+                reply,
+            })) => {
+                let drawing = overlay::Drawing {
+                    screen,
+                    items,
+                    seconds,
+                };
+                let _ = reply.send(match app.draw(_target, &drawing) {
+                    Ok(()) => Reply::ok(),
+                    Err(e) => Reply::err(e),
+                });
+            }
             Event::UserEvent(UserEvent::Control(req)) => app.control(req),
             Event::UserEvent(UserEvent::OpenLink(url)) => app.open_link(&url),
             #[cfg(windows)]
@@ -538,8 +588,9 @@ fn main() {
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
+                window_id,
                 ..
-            } => {
+            } if window_id == main_window => {
                 app.window.set_visible(false);
                 let _ = std::fs::remove_file(instance_path());
                 if let Some(mut s) = backend
@@ -551,6 +602,12 @@ fn main() {
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
+        }
+        #[cfg(windows)]
+        if let Some(until) = app.overlay.as_mut().and_then(overlay::Overlay::tick)
+            && *control_flow == ControlFlow::Wait
+        {
+            *control_flow = ControlFlow::WaitUntil(until);
         }
     });
 }
