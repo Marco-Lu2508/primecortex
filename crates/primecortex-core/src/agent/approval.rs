@@ -223,7 +223,8 @@ impl Agent {
                 | ProviderEvent::ThoughtSignature { .. }
                 | ProviderEvent::ServedBy { .. }
                 | ProviderEvent::Done { .. }
-                | ProviderEvent::CacheUsage { .. } => {}
+                | ProviderEvent::CacheUsage { .. }
+                | ProviderEvent::ReasoningUsage { .. } => {}
             }
         }
         if cancel.is_cancelled() {

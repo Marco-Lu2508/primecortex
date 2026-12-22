@@ -358,6 +358,7 @@ impl Agent {
                 step_output_tokens,
                 step_cache_read_tokens,
                 step_cache_creation_tokens,
+                step_reasoning_tokens,
                 step_served_provider,
                 step_served_model,
                 cancelled_mid_stream,
@@ -462,6 +463,7 @@ impl Agent {
                 let mut step_output_tokens: Option<u32> = None;
                 let mut step_cache_read_tokens: Option<u32> = None;
                 let mut step_cache_creation_tokens: Option<u32> = None;
+                let mut step_reasoning_tokens: Option<u32> = None;
                 // D7: served-by defaults to this provider's own
                 // slug/model; a wrapper's ServedBy tag overrides.
                 let mut step_served_provider = self.provider.slug().to_owned();
@@ -648,6 +650,15 @@ impl Agent {
                             step_served_provider = provider;
                             step_served_model = model;
                         }
+                        ProviderEvent::ReasoningUsage { reasoning_tokens } => {
+                            step_reasoning_tokens = reasoning_tokens;
+                            if let Some(n) = reasoning_tokens
+                                && n > 0
+                                && let Some(observer) = &self.observer
+                            {
+                                observer.on_reasoning_usage(n);
+                            }
+                        }
                         ProviderEvent::CacheUsage {
                             cache_read_input_tokens,
                             cache_creation_input_tokens,
@@ -698,6 +709,7 @@ impl Agent {
                     step_output_tokens,
                     step_cache_read_tokens,
                     step_cache_creation_tokens,
+                    step_reasoning_tokens,
                     step_served_provider,
                     step_served_model,
                     cancelled_mid_stream,
@@ -730,6 +742,7 @@ impl Agent {
                     output_tokens: step_output_tokens,
                     cache_read_tokens: step_cache_read_tokens,
                     cache_creation_tokens: step_cache_creation_tokens,
+                    reasoning_tokens: step_reasoning_tokens,
                     finish_reason: finish_reason.clone(),
                     latency_ms: u64::try_from(model_call_started.elapsed().as_millis())
                         .unwrap_or(u64::MAX),

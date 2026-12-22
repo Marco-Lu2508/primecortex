@@ -39,6 +39,7 @@ fn rec(
         input_tokens: Some(1),
         cached_input_tokens: None,
         cache_creation_tokens: None,
+        reasoning_tokens: None,
         output_tokens: Some(1),
         model_latency_ms: Some(1),
         tools,

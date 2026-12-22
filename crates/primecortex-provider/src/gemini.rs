@@ -26,7 +26,7 @@
 //! partial calls rather than a merged one.
 
 use super::bedrock::percent_encode_path_segment;
-use super::effort::{gemini_thinking_budget as effort_budget, gemini_thinking_level, parse_effort};
+use super::effort::{gemini_thinking_budget as effort_budget, parse_effort};
 use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
@@ -261,7 +261,10 @@ pub(crate) fn is_gemini_3_or_newer(model: &str) -> bool {
 
 /// Build the Gemini `generationConfig.thinkingConfig` object for `model` and `reasoning_effort`.
 ///
-/// - Gemini 3/4+: uses `thinkingLevel` (`minimal` | `low` | `medium` | `high`) + `includeThoughts`.
+/// - Gemini 3/4+: uses `thinkingLevel` (`minimal` | `low` | `medium` |
+///   `high`, plus `xhigh` on the models that accept it — 4-Neon,
+///   4-Hydrogen, Helium; see `effort::gemini_thinking_level_for`) +
+///   `includeThoughts`.
 /// - Gemini 2.5 (fallback): uses `thinkingBudget` tokens.
 /// - Empty effort: `Ok(None)` (provider default). Explicit
 ///   `none`/`off`: thinking disabled (`thinkingBudget: 0` on 2.5,
@@ -287,7 +290,7 @@ pub(crate) fn gemini_thinking_config(
         return Ok(None);
     };
     if newer {
-        let mut tc = serde_json::json!({ "thinkingLevel": gemini_thinking_level(level) });
+        let mut tc = serde_json::json!({ "thinkingLevel": crate::effort::gemini_thinking_level_for(model, level) });
         tc["includeThoughts"] = serde_json::json!(true);
         return Ok(Some(tc));
     }
@@ -509,6 +512,13 @@ fn parse_chunk(payload: &serde_json::Value, state: &mut GeminiState) -> Vec<Resu
             events.push(Ok(ProviderEvent::CacheUsage {
                 cache_read_input_tokens: Some(cached),
                 cache_creation_input_tokens: None,
+            }));
+        }
+        // thoughtsTokenCount is already counted inside completion
+        // below (D10) — reported beside Done, never added again.
+        if let Some(thoughts) = usage_u32(usage, "thoughtsTokenCount") {
+            events.push(Ok(ProviderEvent::ReasoningUsage {
+                reasoning_tokens: Some(thoughts),
             }));
         }
         events.push(Ok(ProviderEvent::Done {
@@ -993,6 +1003,12 @@ mod tests {
                 completion_tokens: Some(15),
                 prompt_tokens: Some(7),
                 ..
+            })
+        )));
+        assert!(evts.iter().any(|e| matches!(
+            e,
+            Ok(ProviderEvent::ReasoningUsage {
+                reasoning_tokens: Some(5)
             })
         )));
     }

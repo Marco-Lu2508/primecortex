@@ -67,6 +67,12 @@ pub struct ModelStepFacts {
     /// for the cache-read share (`read / (prompt + read + creation)`),
     /// never estimated.
     pub cache_creation_tokens: Option<u32>,
+    /// Reasoning tokens reported for this step (subset of
+    /// `output_tokens`, from the `ReasoningUsage` event the loop
+    /// observes); `None` when the wire reported none. Lets hosts
+    /// show "thought (N tokens, no plain text)" for encrypted-only
+    /// reasoning instead of an absent thinking block.
+    pub reasoning_tokens: Option<u32>,
     /// Canonical finish reason (`""` when the stream ended without
     /// a `Done` event — never silently upgraded to `stop`).
     pub finish_reason: String,
@@ -162,6 +168,10 @@ pub trait TurnObserver: Send + Sync {
     /// One streamed thinking/reasoning delta arrived. Default no-op so
     /// existing hosts (ACP) are unaffected; the TUI opts in for display.
     fn on_thinking_delta(&self, _delta: &str) {}
+    /// One step reported a reasoning-token count (subset of its
+    /// output tokens). Default no-op; the web UI shows an honest
+    /// note when a turn reasoned without streaming thinking text.
+    fn on_reasoning_usage(&self, _reasoning_tokens: u32) {}
     /// One Self-Refine feedback arrived (round is 1-based). Default
     /// no-op; the web UI shows it in the transcript. `continue_` is
     /// the parsed stop-condition verdict.

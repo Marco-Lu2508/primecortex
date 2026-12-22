@@ -5,6 +5,7 @@ pub mod auth_providers;
 pub mod host_csp;
 pub mod memory;
 pub mod oauth_callback;
+pub mod reasoning_caps;
 pub mod security_headers;
 pub mod security_limits;
 pub mod security_privileged;

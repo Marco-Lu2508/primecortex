@@ -277,6 +277,7 @@ pub(crate) async fn chat(
                         cancelled: outcome.cancelled,
                         prompt_tokens: outcome.usage.prompt_tokens,
                         completion_tokens: outcome.usage.completion_tokens,
+                        reasoning_tokens: outcome.usage.reasoning_tokens,
                     })
                     .await;
                 // Proactive "Dot"-style completion notification when a turn finishes while

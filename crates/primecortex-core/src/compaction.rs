@@ -939,7 +939,8 @@ async fn collect_summary(
             | ProviderEvent::ToolCall(_)
             | ProviderEvent::ThoughtSignature { .. }
             | ProviderEvent::ServedBy { .. }
-            | ProviderEvent::CacheUsage { .. } => {}
+            | ProviderEvent::CacheUsage { .. }
+            | ProviderEvent::ReasoningUsage { .. } => {}
         }
     }
     Ok(text)

@@ -138,6 +138,36 @@ impl ReasoningSupport {
     }
 }
 
+/// Whether a provider streams readable reasoning text for a
+/// model, or only opaque (encrypted) reasoning. Serialized as
+/// the snake-case strings the UI picker consumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningVisibility {
+    /// The provider streams readable thinking/summary text.
+    #[default]
+    Text,
+    /// The model reasons but the provider returns only encrypted
+    /// content (e.g. Meta Muse on Vertex): the UI shows the
+    /// reasoning-token count instead of thinking text.
+    EncryptedOnly,
+    /// The model/wire exposes no reasoning control at all
+    /// (non-reasoning model, or a wire with no effort field).
+    None,
+}
+
+impl ReasoningVisibility {
+    /// Stable lowercase name (`text` | `encrypted_only` | `none`).
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::EncryptedOnly => "encrypted_only",
+            Self::None => "none",
+        }
+    }
+}
+
 /// Enriched metadata for one model across any provider.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -170,9 +200,79 @@ pub struct ModelInfo {
     pub reasoning: ReasoningSupport,
     /// Selectable UI/CLI levels derived from `reasoning`.
     pub reasoning_levels: Vec<String>,
+    /// Effort words this model accepts on its wire (spec shape:
+    /// `[]` when reasoning is unsupported or the wire has no
+    /// effort field). Derived from `reasoning` by
+    /// [`ModelInfo::with_capability_fields`] unless a discovery
+    /// entry overrides it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<String>,
+    /// Whether reasoning text is visible for this model
+    /// (`text` / `encrypted_only` / `none`).
+    #[serde(default)]
+    pub reasoning_visibility: ReasoningVisibility,
+    /// Requested level → wire value actually sent, for the
+    /// levels the wire caps (`max → xhigh`, `max → high`).
+    /// Only non-identity mappings are recorded; the UI shows
+    /// them instead of silently downgrading.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning_wire_map: BTreeMap<String, String>,
     /// Release date string (YYYY-MM-DD) for newest-first sorting.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub release_date: String,
+}
+
+impl ModelInfo {
+    /// Derive `reasoning_efforts`, `reasoning_visibility` and
+    /// `reasoning_wire_map` from `reasoning` + `wire` (a
+    /// `WireKind` snake-case name, `""` when unknown) unless a
+    /// discovery entry already set them. Visibility: Meta Muse
+    /// models reason encrypted-only; unsupported reasoning is
+    /// `none`; everything else streams text. The wire map
+    /// records only non-identity caps (`max → xhigh` on chat
+    /// wires, `max → high` on most Gemini models) so the UI
+    /// never silently downgrades.
+    pub fn with_capability_fields(mut self, wire: &str) -> Self {
+        if self.reasoning_efforts.is_empty() && self.reasoning.is_supported() {
+            self.reasoning_efforts = self
+                .reasoning
+                .selectable_levels()
+                .into_iter()
+                .filter(|v| !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("none"))
+                .collect();
+        }
+        let lower = self.id.trim().to_ascii_lowercase();
+        let bare = lower.rsplit('/').next().unwrap_or(&lower);
+        if bare.starts_with("muse-") || bare.starts_with("meta/muse-") {
+            self.reasoning_visibility = ReasoningVisibility::EncryptedOnly;
+            if self.reasoning_efforts.is_empty() {
+                self.reasoning_efforts = vec![
+                    "minimal".to_owned(),
+                    "low".to_owned(),
+                    "medium".to_owned(),
+                    "high".to_owned(),
+                    "xhigh".to_owned(),
+                    "max".to_owned(),
+                ];
+            }
+        } else if !self.reasoning.is_supported() || self.reasoning_efforts.is_empty() {
+            self.reasoning_visibility = ReasoningVisibility::None;
+        } else if self.reasoning_visibility == ReasoningVisibility::None {
+            self.reasoning_visibility = ReasoningVisibility::Text;
+        }
+        if self.reasoning_wire_map.is_empty() && self.reasoning.is_supported() {
+            for word in ["xhigh", "max"] {
+                if let Ok(Some(level)) = crate::effort::parse_effort(word) {
+                    let sent = crate::effort::mapped_wire_value(wire, &self.id, level);
+                    if sent != word {
+                        self.reasoning_wire_map
+                            .insert(word.to_owned(), sent.to_owned());
+                    }
+                }
+            }
+        }
+        self
+    }
 }
 
 const fn default_true() -> bool {
@@ -547,8 +647,7 @@ fn parse_model_entry(fallback_id: &str, val: &serde_json::Value) -> Option<Model
         obj.get("reasoning_options").and_then(|v| v.as_array()),
     );
     let reasoning_levels = reasoning.selectable_levels();
-
-    Some(ModelInfo {
+    let info = ModelInfo {
         id,
         name,
         description,
@@ -560,8 +659,12 @@ fn parse_model_entry(fallback_id: &str, val: &serde_json::Value) -> Option<Model
         attachment,
         reasoning,
         reasoning_levels,
+        reasoning_efforts: Vec::new(),
+        reasoning_visibility: ReasoningVisibility::Text,
+        reasoning_wire_map: BTreeMap::new(),
         release_date,
-    })
+    };
+    Some(info.with_capability_fields(""))
 }
 
 fn parse_reasoning_options(
@@ -611,7 +714,10 @@ fn parse_reasoning_options(
 pub fn infer_reasoning_support(model_id: &str) -> ReasoningSupport {
     let m = model_id.to_ascii_lowercase();
     // Explicit non-reasoning models
-    if m.contains("gpt-4o")
+    if m.contains("non-reasoning")
+        || m == "gpt-chat-latest"
+        || m.ends_with("/gpt-chat-latest")
+        || m.contains("gpt-4o")
         || m.contains("gpt-4.1")
         || m.contains("claude-3-5")
         || m.contains("claude-3.5")
@@ -623,6 +729,37 @@ pub fn infer_reasoning_support(model_id: &str) -> ReasoningSupport {
         || m.contains("fake-model")
     {
         return ReasoningSupport::None;
+    }
+    // Meta Muse (Vertex MetaMuseResponses): native effort
+    // ladder incl. `max`; reasoning text itself is encrypted.
+    if m.starts_with("meta/muse-") || m.starts_with("muse-") || m.contains("/muse-") {
+        return ReasoningSupport::Effort {
+            values: vec![
+                "minimal".to_owned(),
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ],
+        };
+    }
+    // GPT-5.x / 6.x generations accept `max` on Responses.
+    if m.contains("gpt-5.6")
+        || m.contains("gpt-5.7")
+        || m.contains("gpt-5.8")
+        || m.contains("gpt-5.9")
+        || m.contains("gpt-6")
+    {
+        return ReasoningSupport::Effort {
+            values: vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ],
+        };
     }
     // OpenAI GPT-5.x / o-series
     if m.contains("gpt-5") {
@@ -771,6 +908,37 @@ pub fn pretty_model_name(model_id: &str) -> String {
     }
 }
 
+/// Enrich a [`ModelInfo`] for `provider_id`: wire mapping plus
+/// provider/wire overrides (e.g. Mistral partner models on
+/// Vertex speak a wire with no effort field, so reasoning is
+/// honestly `none` there even when the model family reasons
+/// elsewhere). Discovery entries may override the fields
+/// afterwards via [`ModelInfo::with_capability_fields`].
+#[must_use]
+pub fn model_info_for_provider(provider_id: &str, wire: &str, mut info: ModelInfo) -> ModelInfo {
+    let pid = provider_id.trim().to_ascii_lowercase();
+    let lower = info.id.trim().to_ascii_lowercase();
+    let is_vertex = pid == "google-vertex" || pid == "vertex" || wire == "vertex";
+    let is_mistral_partner = is_vertex
+        && (lower.starts_with("mistralai/")
+            || lower.starts_with("publishers/mistralai/")
+            || lower.starts_with("mistral-")
+            || lower.starts_with("codestral")
+            || lower.starts_with("ministral")
+            || lower.starts_with("mixtral"));
+    if is_mistral_partner {
+        // `build_mistral_raw_predict_body` (vertex.rs) sends no
+        // effort field at all — the picker must not offer one.
+        info.reasoning_efforts = Vec::new();
+        info.reasoning_levels = Vec::new();
+        info.reasoning_visibility = ReasoningVisibility::None;
+        info.reasoning_wire_map = BTreeMap::new();
+        return info;
+    }
+    info = info.with_capability_fields(wire);
+    info
+}
+
 /// Build a [`ModelInfo`] for a raw model slug using `catalog` if cached,
 /// or deterministic offline heuristics otherwise.
 #[must_use]
@@ -779,27 +947,36 @@ pub fn resolve_model_info(
     provider_id: &str,
     model_id: &str,
 ) -> ModelInfo {
-    if let Some(cat) = catalog
+    let wire = catalog
+        .and_then(|cat| cat.providers.get(provider_id))
+        .map_or("", |p| p.wire.as_str());
+    let mut info = if let Some(cat) = catalog
         && let Some(found) = cat.find_model(provider_id, model_id)
     {
-        return found.clone();
-    }
-    let reasoning = infer_reasoning_support(model_id);
-    let reasoning_levels = reasoning.selectable_levels();
-    ModelInfo {
-        id: model_id.to_owned(),
-        name: pretty_model_name(model_id),
-        description: String::new(),
-        context_limit: None,
-        output_limit: None,
-        cost_input: None,
-        cost_output: None,
-        tool_call: true,
-        attachment: false,
-        reasoning,
-        reasoning_levels,
-        release_date: String::new(),
-    }
+        found.clone()
+    } else {
+        let reasoning = infer_reasoning_support(model_id);
+        let reasoning_levels = reasoning.selectable_levels();
+        ModelInfo {
+            id: model_id.to_owned(),
+            name: pretty_model_name(model_id),
+            description: String::new(),
+            context_limit: None,
+            output_limit: None,
+            cost_input: None,
+            cost_output: None,
+            tool_call: true,
+            attachment: false,
+            reasoning,
+            reasoning_levels,
+            reasoning_efforts: Vec::new(),
+            reasoning_visibility: ReasoningVisibility::Text,
+            reasoning_wire_map: BTreeMap::new(),
+            release_date: String::new(),
+        }
+    };
+    info = model_info_for_provider(provider_id, wire, info);
+    info
 }
 
 #[cfg(test)]
@@ -925,6 +1102,67 @@ mod tests {
             pretty_model_name("eu.anthropic.claude-sonnet-4-20250514-v1:0"),
             "Claude Sonnet 4"
         );
+    }
+
+    #[test]
+    fn capability_fields_and_provider_overrides() {
+        // Non-reasoning ids never offer a reasoning control,
+        // whatever the provider calls them.
+        for id in [
+            "xai/grok-4.20-non-reasoning",
+            "gpt-chat-latest",
+            "openai/gpt-chat-latest",
+        ] {
+            let info = resolve_model_info(None, "google-vertex", id);
+            assert!(info.reasoning_efforts.is_empty(), "{id}");
+            assert_eq!(info.reasoning_visibility, ReasoningVisibility::None, "{id}");
+        }
+        // Meta Muse: full effort ladder, encrypted-only text.
+        let muse = resolve_model_info(None, "google-vertex", "meta/muse-ember-1.1");
+        assert_eq!(
+            muse.reasoning_visibility,
+            ReasoningVisibility::EncryptedOnly
+        );
+        assert_eq!(
+            muse.reasoning_efforts.first().map(String::as_str),
+            Some("minimal")
+        );
+        assert_eq!(
+            muse.reasoning_efforts.last().map(String::as_str),
+            Some("max")
+        );
+        assert!(
+            muse.reasoning_wire_map.is_empty(),
+            "no wire known at resolve time -> no mapping invented: {muse:?}"
+        );
+        // With the vertex wire named, muse `max` is native there.
+        let muse_v = model_info_for_provider("google-vertex", "vertex", muse);
+        assert!(
+            muse_v.reasoning_wire_map.is_empty(),
+            "vertex muse sends max verbatim"
+        );
+        // Mistral partner models on Vertex have no effort field.
+        let mistral = resolve_model_info(None, "google-vertex", "mistralai/mistral-medium-3");
+        assert!(mistral.reasoning_efforts.is_empty());
+        assert_eq!(mistral.reasoning_visibility, ReasoningVisibility::None);
+        // GPT-5.5 (catalog): efforts exclude `none`; wire map
+        // shows the chat cap instead of hiding it.
+        let cat = ModelsDevCatalog::parse_raw_json(SAMPLE_JSON).expect("parse sample");
+        let gpt55 = resolve_model_info(Some(&cat), "openai", "gpt-5.5");
+        assert!(!gpt55.reasoning_efforts.iter().any(|v| v == "none"));
+        assert_eq!(
+            gpt55.reasoning_wire_map.get("max").map(String::as_str),
+            Some("xhigh"),
+            "responses wire caps gpt-5.5 max at xhigh: {gpt55:?}"
+        );
+        // Older cache JSON without the new fields still loads.
+        let old: ModelInfo = serde_json::from_str(
+            r#"{"id":"gpt-4o","name":"GPT-4o","tool_call":true,"reasoning":{"kind":"none"},"reasoning_levels":[]}"#,
+        )
+        .expect("old cache shape");
+        assert!(old.reasoning_efforts.is_empty());
+        assert_eq!(old.reasoning_visibility, ReasoningVisibility::Text);
+        assert!(old.reasoning_wire_map.is_empty());
     }
 
     #[test]

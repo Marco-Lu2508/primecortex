@@ -1,7 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
 import { t } from "./i18n.js";
-import { $, activeReasoningLevels, currentReasoningLevel, setCurrentReasoningLevel } from "./state.js";
+import { $, activeReasoningLevels, activeReasoningVisibility, activeReasoningWireMap, currentReasoningLevel, setCurrentReasoningLevel } from "./state.js";
 
 function formatEffortLabel(lvl) {
   const key = "dyn_effort_" + (lvl || "").toLowerCase();
@@ -45,16 +45,30 @@ function syncEffortUi() {
   // The chip label follows the language even before a provider load
   // fills activeReasoningLevels, so update it before the early return.
   if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
+  const hint = $("effort-hint");
+  const setHint = (txt) => { if (hint) { hint.textContent = txt; hint.style.display = txt ? "inline" : "none"; } };
   if (!activeReasoningLevels || activeReasoningLevels.length === 0) {
+    // No reasoning control for this model: hide the chip, keep a
+    // short honest note where the control would be.
+    setHint(t("dyn_reasoning_not_supported"));
     if (wrap) wrap.style.display = "none";
     btn.style.display = "none";
     return;
   }
+  setHint(activeReasoningVisibility === "encrypted_only" ? t("dyn_reasoning_no_text") : "");
   if (wrap) wrap.style.display = "inline-flex";
   btn.style.display = "inline-flex";
   if (!activeReasoningLevels.includes(currentReasoningLevel)) {
     setCurrentReasoningLevel(activeReasoningLevels[Math.min(activeReasoningLevels.length - 1, Math.floor(activeReasoningLevels.length / 2))]);
     if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
+  }
+  // No silent downgrade: when this wire caps the chosen level
+  // (max -> xhigh / max -> high), show the mapping on the chip.
+  const mapped = activeReasoningWireMap ? activeReasoningWireMap[String(currentReasoningLevel).toLowerCase()] : null;
+  if (mapped && mapped !== currentReasoningLevel) {
+    setHint(activeReasoningVisibility === "encrypted_only"
+      ? `${t("dyn_reasoning_mapped", currentReasoningLevel, mapped)} \u00b7 ${t("dyn_reasoning_no_text")}`
+      : t("dyn_reasoning_mapped", currentReasoningLevel, mapped));
   }
   renderEffortPopover();
 }

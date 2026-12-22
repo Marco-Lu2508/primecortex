@@ -52,6 +52,13 @@ pub enum TurnUiEvent {
     TextDelta(String),
     /// Reasoning/thinking delta from the provider.
     ThinkingDelta(String),
+    /// Reasoning-token count for a step (subset of output
+    /// tokens), when the wire reported one. The UI shows it
+    /// when the turn streamed no thinking text (encrypted-only).
+    ReasoningUsage {
+        /// Reasoning tokens consumed so far this turn.
+        reasoning_tokens: u64,
+    },
     /// A tool call started (approved/allowed).
     ToolStarted {
         /// Tool name.
@@ -102,6 +109,9 @@ pub enum TurnUiEvent {
         prompt_tokens: u64,
         /// Completion tokens reported by the provider.
         completion_tokens: u64,
+        /// Reasoning tokens reported by the provider (subset of
+        /// `completion_tokens`).
+        reasoning_tokens: u64,
     },
     /// The turn failed (provider/transport error).
     Error {
@@ -279,6 +289,16 @@ impl TurnObserver for SseObserver {
 
     fn on_thinking_delta(&self, delta: &str) {
         let ev = TurnUiEvent::ThinkingDelta(delta.to_owned());
+        let _ = self.tx.try_send(ev.clone());
+        if let Some((hub, sid)) = &self.remote {
+            hub.broadcast_blocking(*sid, ev);
+        }
+    }
+
+    fn on_reasoning_usage(&self, reasoning_tokens: u32) {
+        let ev = TurnUiEvent::ReasoningUsage {
+            reasoning_tokens: u64::from(reasoning_tokens),
+        };
         let _ = self.tx.try_send(ev.clone());
         if let Some((hub, sid)) = &self.remote {
             hub.broadcast_blocking(*sid, ev);
@@ -705,6 +725,7 @@ pub fn turn_event_is_activity(event: &TurnUiEvent) -> bool {
         event,
         TurnUiEvent::TextDelta(_)
             | TurnUiEvent::ThinkingDelta(_)
+            | TurnUiEvent::ReasoningUsage { .. }
             | TurnUiEvent::ToolStarted { .. }
             | TurnUiEvent::ToolFinished { .. }
             | TurnUiEvent::ToolResult { .. }

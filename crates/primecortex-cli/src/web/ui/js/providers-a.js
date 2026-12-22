@@ -4,7 +4,7 @@ import { syncEffortUi } from "./effort.js";
 import { escapeHtml } from "./markdown.js";
 import { renderProvidersGrid } from "./providers-b.js";
 import { t } from "./i18n.js";
-import { $, modelTierMode, picker, providersCache, safeLocalGet, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setCurrentReasoningLevel, setProvOnlyConfigured } from "./state.js";
+import { $, modelTierMode, picker, providersCache, safeLocalGet, setActiveModelId, setActiveProviderId, setActiveReasoningLevels, setActiveReasoningVisibility, setActiveReasoningWireMap, setCurrentReasoningLevel, setProvOnlyConfigured } from "./state.js";
 
 async function loadProviders() {
   try {
@@ -43,7 +43,14 @@ async function loadProviders() {
       ? t("dyn_connect_provider")
       : ((prettyName && data.active_model !== "-") ? prettyName : (data.active_provider || t("dyn_connect_provider")));
     if ($("provider-pill-text")) $("provider-pill-text").textContent = pillLabel;
-    setActiveReasoningLevels((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
+    // Prefer the explicit effort list (`reasoning_efforts`);
+    // fall back to the older derived levels for old payloads.
+    const reasLevels = (mi && Array.isArray(mi.reasoning_efforts) && mi.reasoning_efforts.length)
+      ? mi.reasoning_efforts
+      : ((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
+    setActiveReasoningLevels(reasLevels);
+    setActiveReasoningVisibility((mi && mi.reasoning_visibility) || "");
+    setActiveReasoningWireMap((mi && mi.reasoning_wire_map) || {});
     if (data.reasoning_effort) setCurrentReasoningLevel(data.reasoning_effort);
     syncEffortUi();
     if ($("models-dev-meta")) {

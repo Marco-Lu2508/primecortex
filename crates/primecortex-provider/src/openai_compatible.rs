@@ -399,6 +399,16 @@ fn usage_tokens(usage: Option<&serde_json::Value>) -> (Option<u32>, Option<u32>)
     (token("prompt_tokens"), token("completion_tokens"))
 }
 
+/// Reasoning subset of a chunk's usage object
+/// (`completion_tokens_details.reasoning_tokens`, OpenAI/Azure
+/// chat shape), when reported. Never added to completion.
+fn reasoning_tokens_of(usage: Option<&serde_json::Value>) -> Option<u32> {
+    usage
+        .and_then(|u| u.pointer("/completion_tokens_details/reasoning_tokens"))
+        .and_then(|x| x.as_u64())
+        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 /// A `Done` whose emission is deferred until its usage is known.
 ///
 /// With `stream_options.include_usage` the wire sends the finish
@@ -415,6 +425,7 @@ struct PendingDone {
     finish_reason: String,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
 }
 
 impl PendingDone {
@@ -465,6 +476,11 @@ impl ChunkParserState {
             && let Some(pending) = self.pending_done.take()
         {
             self.done_emitted = true;
+            if let Some(reasoning_tokens) = pending.reasoning_tokens {
+                events.push(Ok(ProviderEvent::ReasoningUsage {
+                    reasoning_tokens: Some(reasoning_tokens),
+                }));
+            }
             events.push(Ok(pending.into_event()));
         }
         events
@@ -507,9 +523,16 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
         let prompt_tokens = prompt_tokens.or_else(|| prior.as_ref().and_then(|p| p.prompt_tokens));
         let completion_tokens =
             completion_tokens.or_else(|| prior.as_ref().and_then(|p| p.completion_tokens));
+        let reasoning_tokens = reasoning_tokens_of(v.get("usage"))
+            .or_else(|| prior.as_ref().and_then(|p| p.reasoning_tokens));
         if prompt_tokens.is_some() && completion_tokens.is_some() {
             // Usage rode along on the finish chunk itself: emit now.
             state.done_emitted = true;
+            if let Some(reasoning_tokens) = reasoning_tokens {
+                events.push(Ok(ProviderEvent::ReasoningUsage {
+                    reasoning_tokens: Some(reasoning_tokens),
+                }));
+            }
             events.push(Ok(ProviderEvent::Done {
                 finish_reason,
                 prompt_tokens,
@@ -522,6 +545,7 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
                 finish_reason,
                 prompt_tokens,
                 completion_tokens,
+                reasoning_tokens,
             });
         }
         return events;
@@ -541,8 +565,15 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
             Some(mut pending) => {
                 pending.prompt_tokens = prompt_tokens.or(pending.prompt_tokens);
                 pending.completion_tokens = completion_tokens.or(pending.completion_tokens);
+                pending.reasoning_tokens =
+                    reasoning_tokens_of(v.get("usage")).or(pending.reasoning_tokens);
                 let mut events = state.drain_tool_calls();
                 state.done_emitted = true;
+                if let Some(reasoning_tokens) = pending.reasoning_tokens {
+                    events.push(Ok(ProviderEvent::ReasoningUsage {
+                        reasoning_tokens: Some(reasoning_tokens),
+                    }));
+                }
                 events.push(Ok(pending.into_event()));
                 events
             }
@@ -556,6 +587,7 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
                     finish_reason: String::new(),
                     prompt_tokens,
                     completion_tokens,
+                    reasoning_tokens: reasoning_tokens_of(v.get("usage")),
                 });
                 Vec::new()
             }

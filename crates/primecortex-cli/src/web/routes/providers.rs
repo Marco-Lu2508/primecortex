@@ -5,25 +5,249 @@ use super::*;
 
 pub(crate) const DISCOVERED_MODELS_FILE: &str = "discovered-models.json";
 
+/// One discovered model: either a legacy plain id string or an
+/// object carrying dynamic reasoning capabilities. Old
+/// `discovered-models.json` files (plain string arrays) keep
+/// loading; new writes use objects when capabilities are known
+/// (see [`DiscoveredModel::to_json`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DiscoveredModel {
+    /// Legacy plain model id (no capability overrides).
+    Id(String),
+    /// Model id plus capability overrides from discovery.
+    Rich {
+        /// Wire model id.
+        id: String,
+        /// Reasoning supported at all (`false` hides the control).
+        reasoning: Option<bool>,
+        /// Accepted effort words (`[]` = no effort field).
+        reasoning_efforts: Option<Vec<String>>,
+        /// `text` | `encrypted_only` | `none`.
+        reasoning_visibility: Option<String>,
+        /// Requested → actually-sent effort mapping (non-identity).
+        reasoning_wire_map: Option<std::collections::BTreeMap<String, String>>,
+    },
+}
+
+impl DiscoveredModel {
+    /// Model id regardless of shape.
+    #[must_use]
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Id(id) => id,
+            Self::Rich { id, .. } => id,
+        }
+    }
+
+    /// JSON shape written to disk: plain string when no
+    /// capability field is set (byte-compatible with old files),
+    /// object otherwise.
+    #[must_use]
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Id(id) => serde_json::json!(id),
+            Self::Rich {
+                id,
+                reasoning,
+                reasoning_efforts,
+                reasoning_visibility,
+                reasoning_wire_map,
+            } => {
+                let has_caps = reasoning.is_some_and(|r| !r)
+                    || reasoning_efforts.as_ref().is_some_and(|v| !v.is_empty())
+                    || reasoning_visibility.as_ref().is_some_and(|v| v != "text")
+                    || reasoning_wire_map.as_ref().is_some_and(|m| !m.is_empty());
+                if !has_caps {
+                    return serde_json::json!(id);
+                }
+                let mut obj = serde_json::json!({ "id": id });
+                if let Some(r) = reasoning {
+                    obj["reasoning"] = serde_json::json!(r);
+                }
+                if let Some(e) = reasoning_efforts {
+                    obj["reasoning_efforts"] = serde_json::json!(e);
+                }
+                if let Some(v) = reasoning_visibility {
+                    obj["reasoning_visibility"] = serde_json::json!(v);
+                }
+                if let Some(m) = reasoning_wire_map
+                    && !m.is_empty()
+                {
+                    obj["reasoning_wire_map"] = serde_json::json!(m);
+                }
+                obj
+            }
+        }
+    }
+
+    /// Parse one array element (string or capability object).
+    fn from_json(v: &serde_json::Value) -> Option<Self> {
+        if let Some(s) = v.as_str() {
+            let s = s.trim();
+            return (!s.is_empty()).then(|| Self::Id(s.to_owned()));
+        }
+        let obj = v.as_object()?;
+        let id = obj.get("id")?.as_str()?.trim().to_owned();
+        if id.is_empty() {
+            return None;
+        }
+        Some(Self::Rich {
+            id,
+            reasoning: obj.get("reasoning").and_then(|x| x.as_bool()),
+            reasoning_efforts: obj
+                .get("reasoning_efforts")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                }),
+            reasoning_visibility: obj
+                .get("reasoning_visibility")
+                .and_then(|x| x.as_str())
+                .map(ToOwned::to_owned),
+            reasoning_wire_map: obj
+                .get("reasoning_wire_map")
+                .and_then(|x| x.as_object())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect()
+                }),
+        })
+    }
+}
+
+/// Load cached discovered models (with any stored capability
+/// overrides) from `<data_dir>/discovered-models.json`. Both the
+/// legacy string-array shape and the object shape parse.
+pub(crate) fn load_discovered_entries(
+    data_dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<DiscoveredModel>> {
+    let raw = match std::fs::read_to_string(data_dir.join(DISCOVERED_MODELS_FILE)) {
+        Ok(s) => s,
+        Err(_) => return std::collections::BTreeMap::new(),
+    };
+    let Ok(map) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Some(obj) = map.as_object() else {
+        return std::collections::BTreeMap::new();
+    };
+    obj.iter()
+        .map(|(pid, v)| {
+            let entries = v
+                .as_array()
+                .map(|a| a.iter().filter_map(DiscoveredModel::from_json).collect())
+                .unwrap_or_default();
+            (pid.clone(), entries)
+        })
+        .collect()
+}
+
+/// Apply stored discovery capability overrides onto an enriched
+/// [`primecortex_provider::models_dev::ModelInfo`]: an explicit
+/// `reasoning: false` / empty efforts list / `none` visibility
+/// from discovery wins over heuristics (the account proved the
+/// model has no reasoning control); an explicit non-empty
+/// efforts list replaces the derived one.
+pub(crate) fn apply_discovered_caps(
+    mut info: primecortex_provider::models_dev::ModelInfo,
+    entry: Option<&DiscoveredModel>,
+) -> primecortex_provider::models_dev::ModelInfo {
+    use primecortex_provider::models_dev::ReasoningVisibility;
+    let Some(DiscoveredModel::Rich {
+        reasoning,
+        reasoning_efforts,
+        reasoning_visibility,
+        reasoning_wire_map,
+        ..
+    }) = entry
+    else {
+        return info;
+    };
+    if *reasoning == Some(false) {
+        info.reasoning_efforts = Vec::new();
+        info.reasoning_levels = Vec::new();
+        info.reasoning_visibility = ReasoningVisibility::None;
+        info.reasoning_wire_map = std::collections::BTreeMap::new();
+        return info;
+    }
+    if let Some(efforts) = reasoning_efforts {
+        info.reasoning_efforts = efforts.clone();
+        if efforts.is_empty() {
+            info.reasoning_levels = Vec::new();
+            info.reasoning_visibility = ReasoningVisibility::None;
+            return info;
+        }
+    }
+    if let Some(vis) = reasoning_visibility {
+        info.reasoning_visibility = match vis.trim().to_ascii_lowercase().as_str() {
+            "encrypted_only" => ReasoningVisibility::EncryptedOnly,
+            "none" => ReasoningVisibility::None,
+            _ => ReasoningVisibility::Text,
+        };
+    }
+    if let Some(map) = reasoning_wire_map
+        && !map.is_empty()
+    {
+        info.reasoning_wire_map = map.clone();
+    }
+    info
+}
+
+/// Build a capability-carrying [`DiscoveredModel`] from an
+/// enriched `ModelInfo` (plain id when nothing overrides).
+pub(crate) fn discovered_from_info(
+    info: &primecortex_provider::models_dev::ModelInfo,
+) -> DiscoveredModel {
+    DiscoveredModel::Rich {
+        id: info.id.clone(),
+        reasoning: Some(info.reasoning.is_supported()),
+        reasoning_efforts: Some(info.reasoning_efforts.clone()),
+        reasoning_visibility: Some(info.reasoning_visibility.as_str().to_owned()),
+        reasoning_wire_map: Some(info.reasoning_wire_map.clone()),
+    }
+}
+
 /// Load cached per-provider live-discovered model IDs from `<data_dir>/discovered-models.json`.
+/// Both the legacy string-array shape and the capability-object
+/// shape load; ids are returned either way.
 pub(crate) fn load_discovered_models(
     data_dir: &std::path::Path,
 ) -> std::collections::BTreeMap<String, Vec<String>> {
-    std::fs::read_to_string(data_dir.join(DISCOVERED_MODELS_FILE))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_discovered_entries(data_dir)
+        .into_iter()
+        .map(|(pid, entries)| {
+            (
+                pid,
+                entries.into_iter().map(|e| e.id().to_owned()).collect(),
+            )
+        })
+        .collect()
 }
 
-/// Persist live-discovered model IDs atomically (`0o600` on Unix) under `<data_dir>/discovered-models.json`.
-pub(crate) fn save_discovered_models(
+/// Persist discovered entries atomically (`0o600` on Unix) under
+/// `<data_dir>/discovered-models.json`. Entries without
+/// capability overrides serialize as plain id strings, so old
+/// readers keep working unchanged.
+pub(crate) fn save_discovered_entries(
     data_dir: &std::path::Path,
-    map: &std::collections::BTreeMap<String, Vec<String>>,
+    map: &std::collections::BTreeMap<String, Vec<DiscoveredModel>>,
 ) -> std::result::Result<(), String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("mkdir {}: {e}", data_dir.display()))?;
     let path = data_dir.join(DISCOVERED_MODELS_FILE);
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-    let json = serde_json::to_string_pretty(map).map_err(|e| format!("serialize: {e}"))?;
+    let shaped: std::collections::BTreeMap<String, Vec<serde_json::Value>> = map
+        .iter()
+        .map(|(pid, entries)| {
+            (
+                pid.clone(),
+                entries.iter().map(DiscoveredModel::to_json).collect(),
+            )
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&shaped).map_err(|e| format!("serialize: {e}"))?;
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -201,9 +425,23 @@ pub(crate) async fn discover_provider_models_handler(
     })?;
 
     let ids: Vec<String> = discovered_infos.into_iter().map(|m| m.id).collect();
-    let mut cache = load_discovered_models(dir);
-    cache.insert(pid.clone(), ids.clone());
-    let _ = save_discovered_models(dir, &cache);
+    let wire_name = wire.as_str();
+    let infos: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            primecortex_provider::models_dev::model_info_for_provider(
+                &pid,
+                wire_name,
+                resolve_model_info(Some(&mcat), &pid, id),
+            )
+        })
+        .collect();
+    let mut cache = load_discovered_entries(dir);
+    cache.insert(
+        pid.clone(),
+        infos.iter().map(discovered_from_info).collect(),
+    );
+    let _ = save_discovered_entries(dir, &cache);
 
     // Enable `only_discovered` on the saved provider so the chat picker shows real
     // account models exclusively (models.dev serves metadata only).
@@ -215,10 +453,6 @@ pub(crate) async fn discover_provider_models_handler(
         let _ = cfg.save(dir);
     }
 
-    let infos: Vec<_> = ids
-        .iter()
-        .map(|id| resolve_model_info(Some(&mcat), &pid, id))
-        .collect();
     Ok(Json(serde_json::json!({
         "ok": true,
         "provider_id": pid,
@@ -337,11 +571,33 @@ pub(crate) async fn list_providers(
         .as_deref()
         .and_then(|d| OAuthTokenStore::load(d).ok())
         .unwrap_or_default();
-    let discovered_map = state
+    let discovered_entries = state
         .data_dir
         .as_deref()
-        .map(load_discovered_models)
+        .map(load_discovered_entries)
         .unwrap_or_default();
+    let discovered_map: std::collections::BTreeMap<String, Vec<String>> = discovered_entries
+        .iter()
+        .map(|(pid, entries)| {
+            (
+                pid.clone(),
+                entries.iter().map(|e| e.id().to_owned()).collect(),
+            )
+        })
+        .collect();
+    // Enrich one model for `pid` on its wire, then let stored
+    // discovery capabilities override the heuristics.
+    let enrich = |pid: &str, wire_name: &str, id: &str| {
+        let info = primecortex_provider::models_dev::model_info_for_provider(
+            pid,
+            wire_name,
+            resolve_model_info(Some(&mcat), pid, id),
+        );
+        let entry = discovered_entries
+            .get(pid)
+            .and_then(|es| es.iter().find(|e| e.id() == id));
+        apply_discovered_caps(info, entry)
+    };
 
     let active_resolved = cfg.resolve_active_any(None);
     let active_provider = cfg
@@ -354,7 +610,7 @@ pub(crate) async fn list_providers(
         .clone()
         .or_else(|| active_resolved.as_ref().map(|r| r.model.clone()))
         .unwrap_or_else(|| state.model.clone());
-    let active_model_info = resolve_model_info(Some(&mcat), &active_provider, &active_model);
+    let active_model_info = enrich(&active_provider, "", &active_model);
 
     let mut seen_ids = std::collections::HashSet::new();
     let mut list: Vec<serde_json::Value> = cfg
@@ -370,7 +626,7 @@ pub(crate) async fn list_providers(
                 for id in allowed_ids {
                     if !model_ids.iter().any(|x| x == id) {
                         model_ids.push(id.clone());
-                        models_info.push(resolve_model_info(Some(&mcat), &c.id, id));
+                        models_info.push(enrich(&c.id, c.wire.as_str(), id));
                     }
                 }
                 "custom"
@@ -378,7 +634,7 @@ pub(crate) async fn list_providers(
                 for id in disc_ids {
                     if !model_ids.iter().any(|x| x == id) {
                         model_ids.push(id.clone());
-                        models_info.push(resolve_model_info(Some(&mcat), &c.id, id));
+                        models_info.push(enrich(&c.id, c.wire.as_str(), id));
                     }
                 }
                 "discovered"
@@ -389,7 +645,7 @@ pub(crate) async fn list_providers(
                 && !model_ids.iter().any(|x| x == &c.default_model)
             {
                 model_ids.insert(0, c.default_model.clone());
-                models_info.insert(0, resolve_model_info(Some(&mcat), &c.id, &c.default_model));
+                models_info.insert(0, enrich(&c.id, c.wire.as_str(), &c.default_model));
             }
             let chat_models_info: Vec<_> = models_info
                 .iter()
@@ -447,7 +703,7 @@ pub(crate) async fn list_providers(
             for id in allowed_ids {
                 if !model_ids.iter().any(|x| x == id) {
                     model_ids.push(id.clone());
-                    models_info.push(resolve_model_info(Some(&mcat), spec.id, id));
+                    models_info.push(enrich(spec.id, spec.wire.as_str(), id));
                 }
             }
             "custom"
@@ -455,7 +711,7 @@ pub(crate) async fn list_providers(
             for id in disc_ids {
                 if !model_ids.iter().any(|x| x == id) {
                     model_ids.push(id.clone());
-                    models_info.push(resolve_model_info(Some(&mcat), spec.id, id));
+                    models_info.push(enrich(spec.id, spec.wire.as_str(), id));
                 }
             }
             "discovered"
@@ -464,7 +720,7 @@ pub(crate) async fn list_providers(
                 for m in &de.models {
                     if !model_ids.iter().any(|x| x == &m.id) {
                         model_ids.push(m.id.clone());
-                        models_info.push(m.clone());
+                        models_info.push(enrich(spec.id, de.wire.as_str(), &m.id));
                     }
                 }
             }
@@ -472,7 +728,7 @@ pub(crate) async fn list_providers(
                 for &m in spec.models {
                     if !model_ids.iter().any(|x| x == m) {
                         model_ids.push(m.to_owned());
-                        models_info.push(resolve_model_info(Some(&mcat), spec.id, m));
+                        models_info.push(enrich(spec.id, spec.wire.as_str(), m));
                     }
                 }
             }
@@ -485,7 +741,7 @@ pub(crate) async fn list_providers(
         let eff_model = cfg.effective_model(spec);
         if !eff_model.trim().is_empty() && !model_ids.iter().any(|x| x == &eff_model) {
             model_ids.insert(0, eff_model.clone());
-            models_info.insert(0, resolve_model_info(Some(&mcat), spec.id, &eff_model));
+            models_info.insert(0, enrich(spec.id, spec.wire.as_str(), &eff_model));
         }
 
         // Chat picker list filters out embedding / pure-TTS / pure-image-or-video / moderation models
@@ -561,7 +817,11 @@ pub(crate) async fn list_providers(
             .or_else(|| de.models.first().map(|m| m.id.clone()))
             .unwrap_or_default();
         let model_ids: Vec<String> = de.models.iter().map(|m| m.id.clone()).collect();
-        let models_info: Vec<_> = de.models.clone();
+        let models_info: Vec<_> = de
+            .models
+            .iter()
+            .map(|m| enrich(&de.id, de.wire.as_str(), &m.id))
+            .collect();
         list.push(serde_json::json!({
             "id": de.id,
             "name": de.name,

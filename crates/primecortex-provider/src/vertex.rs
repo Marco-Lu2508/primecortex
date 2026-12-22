@@ -1095,8 +1095,142 @@ impl Provider for VertexProvider {
                 break;
             }
         }
-        Ok(out)
+        // Region/reachability pruning: the global publisher
+        // listing also contains partner models that are not
+        // reachable from this location (e.g. a Mistral model
+        // that 404s at call time). A metadata GET per partner
+        // model (never a generation) drops the unreachable
+        // ones; network failures keep the id (see helper).
+        let ids: Vec<String> = out.into_iter().map(|m| m.id).collect();
+        let reachable = filter_reachable_publisher_models(
+            &client,
+            &base,
+            &token,
+            self.cfg.project_id.trim(),
+            self.cfg.location.trim(),
+            &ids,
+        )
+        .await;
+        Ok(reachable
+            .into_iter()
+            .map(|id| crate::ModelInfo {
+                id,
+                owned_by: Some("google-vertex".to_owned()),
+            })
+            .collect())
     }
+}
+
+/// Publisher segment of a Vertex model id (`mistralai`,
+/// `anthropic`, `google`, `meta`, ...) for the metadata GET,
+/// when the id carries one.
+fn publisher_of(model_id: &str) -> Option<String> {
+    let m = model_id.trim();
+    if let Some(rest) = m.strip_prefix("publishers/") {
+        return rest
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+    }
+    match m.split('/').collect::<Vec<_>>().as_slice() {
+        [pub_name, _bare] if !pub_name.is_empty() => Some((*pub_name).to_owned()),
+        _ => None,
+    }
+}
+
+/// Vertex publisher models that need a reachability probe:
+/// partner/MaaS ids (`publisher/model`), which are the ones a
+/// regional endpoint can 404 on. Bare Google model ids are
+/// served from the global host and are not probed.
+fn needs_reachability_probe(model_id: &str) -> bool {
+    match publisher_of(model_id) {
+        Some(pub_name) => !pub_name.eq_ignore_ascii_case("google"),
+        None => false,
+    }
+}
+
+/// Metadata GET URL for one publisher model in this
+/// project/location (no generation, no model cost).
+fn publisher_model_metadata_url(
+    base: &str,
+    project: &str,
+    location: &str,
+    model_id: &str,
+) -> String {
+    let bare = model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .trim()
+        .to_owned();
+    match publisher_of(model_id) {
+        Some(pub_name) if !project.trim().is_empty() => {
+            let loc = if location.trim().is_empty() {
+                "global"
+            } else {
+                location.trim()
+            };
+            format!(
+                "{base}/v1beta1/projects/{project}/locations/{loc}/publishers/{pub_name}/models/{bare}"
+            )
+        }
+        Some(pub_name) => {
+            format!("{base}/v1beta1/publishers/{pub_name}/models/{bare}")
+        }
+        None => format!("{base}/v1beta1/publishers/google/models/{bare}"),
+    }
+}
+
+/// Drop publisher-model ids whose metadata GET answers 404 in
+/// this project/location. Bounded concurrency (4) and per-id
+/// timeout (8s); any other outcome — success, other statuses,
+/// network/timeout failure — KEEPS the id, so a flaky probe
+/// never wipes a working catalog. Order is preserved.
+pub async fn filter_reachable_publisher_models(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    project_id: &str,
+    location: &str,
+    ids: &[String],
+) -> Vec<String> {
+    use futures::StreamExt as _;
+    let base = base.trim_end_matches('/');
+    let probe = |id: String| {
+        let client = client.clone();
+        let url = publisher_model_metadata_url(base, project_id, location, &id);
+        let token = token.to_owned();
+        async move {
+            let keep = if !needs_reachability_probe(&id) {
+                true
+            } else {
+                let req = client.get(&url).bearer_auth(&token);
+                match tokio::time::timeout(std::time::Duration::from_secs(8), req.send()).await {
+                    Ok(Ok(resp)) => resp.status().as_u16() != 404,
+                    // Network/timeout failure: keep the id.
+                    _ => true,
+                }
+            };
+            (id, keep)
+        }
+    };
+    let indexed: Vec<(usize, String)> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (i, id.clone()))
+        .collect();
+    let mut out: Vec<(usize, String)> = futures::stream::iter(indexed)
+        .map(|(i, id)| async move {
+            let (id, keep) = probe(id).await;
+            (i, id, keep)
+        })
+        .buffer_unordered(4)
+        .filter_map(|(i, id, keep)| async move { keep.then_some((i, id)) })
+        .collect()
+        .await;
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, id)| id).collect()
 }
 
 #[derive(Default)]
@@ -1198,6 +1332,10 @@ impl VertexStreamState {
                             .and_then(|x| x.as_u64())
                             .unwrap_or(0);
                         self.completion_tokens = u32::try_from(c.saturating_add(thoughts)).ok();
+                        if thoughts > 0 {
+                            self.reasoning_tokens =
+                                u32::try_from(thoughts).ok().or(self.reasoning_tokens);
+                        }
                     }
                     if let Some(cr) = u.get("cachedContentTokenCount").and_then(|x| x.as_u64()) {
                         self.cache_read_tokens = u32::try_from(cr).ok();
@@ -1284,6 +1422,12 @@ impl VertexStreamState {
                         .and_then(|x| x.as_u64())
                     {
                         self.cache_read_tokens = u32::try_from(cr).ok();
+                    }
+                    if let Some(rt) = u
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.reasoning_tokens = u32::try_from(rt).ok();
                     }
                 }
                 if let Some(fr) = v
@@ -1645,6 +1789,11 @@ impl VertexStreamState {
                     .prompt_tokens
                     .map(|p| p.saturating_sub(self.cache_read_tokens.unwrap_or(0))),
             };
+            if let Some(reasoning_tokens) = self.reasoning_tokens {
+                out.push_back(ProviderEvent::ReasoningUsage {
+                    reasoning_tokens: Some(reasoning_tokens),
+                });
+            }
             out.push_back(ProviderEvent::Done {
                 finish_reason: self.finish_reason.clone(),
                 prompt_tokens,
@@ -2403,6 +2552,72 @@ mod tests {
         assert_eq!(
             abody["messages"][0]["content"][1]["source"]["media_type"],
             "application/pdf"
+        );
+    }
+
+    #[tokio::test]
+    async fn reachability_pruning_drops_404_and_keeps_on_network_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Two probes: mistral (404 -> dropped), anthropic (200 -> kept).
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let status = if req.contains("mistral-medium-3") {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let client = reqwest::Client::new();
+        let ids = vec![
+            "gemini-3.5-flash".to_owned(),
+            "mistralai/mistral-medium-3".to_owned(),
+            "anthropic/claude-sonnet-5-5".to_owned(),
+        ];
+        let kept = filter_reachable_publisher_models(
+            &client,
+            &format!("http://{addr}"),
+            "tok",
+            "proj-1",
+            "global",
+            &ids,
+        )
+        .await;
+        let _ = server.await;
+        assert_eq!(
+            kept,
+            vec![
+                "gemini-3.5-flash".to_owned(),
+                "anthropic/claude-sonnet-5-5".to_owned()
+            ],
+            "404 partner model dropped; order preserved"
+        );
+        // Network failure keeps every id (probe must never wipe
+        // a working catalog): point at a closed port.
+        let kept2 = filter_reachable_publisher_models(
+            &client,
+            "http://127.0.0.1:9",
+            "tok",
+            "proj-1",
+            "global",
+            &ids,
+        )
+        .await;
+        assert_eq!(kept2, ids, "network failure keeps all ids");
+        assert!(needs_reachability_probe("mistralai/mistral-medium-3"));
+        assert!(!needs_reachability_probe("gemini-3.5-flash"));
+        assert_eq!(
+            publisher_model_metadata_url("https://h", "p1", "global", "mistralai/mistral-medium-3"),
+            "https://h/v1beta1/projects/p1/locations/global/publishers/mistralai/models/mistral-medium-3"
         );
     }
 

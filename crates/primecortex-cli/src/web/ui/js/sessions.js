@@ -181,6 +181,16 @@ async function attachLiveSessionStream(id) {
           assistantText += payload.text;
           assistantNode.innerHTML = renderMarkdown(assistantText);
           transcript.scrollTop = transcript.scrollHeight;
+        } else if (evName === "reasoning_usage") {
+          const rt = Number(payload.reasoning_tokens || 0);
+          if (rt > 0 && !reattachThinkingText.trim()) {
+            reattachThinkingText = t("dyn_reasoning_encrypted", rt);
+            if (!reattachThinkingNode) {
+              reattachThinkingNode = addThinkingBlock(reattachThinkingText, false);
+            } else {
+              reattachThinkingNode.querySelector(".thinking-body").textContent = reattachThinkingText;
+            }
+          }
         } else if (evName === "thinking_delta" && payload.text) {
           reattachThinkingText += payload.text;
           if (!reattachThinkingNode) {

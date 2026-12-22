@@ -104,6 +104,10 @@ pub struct TurnTraceRecord {
     /// as `None` (unknown), never as a fabricated 0.
     #[serde(default)]
     pub cache_creation_tokens: Option<u64>,
+    /// Reasoning tokens reported for this step (subset of
+    /// `output_tokens`); `None` when the wire reported none.
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
     /// Completion tokens reported by the provider for this step;
     /// `None` when reported none (never estimated).
     pub output_tokens: Option<u64>,
@@ -354,6 +358,7 @@ struct PendingStep {
     input_tokens: Option<u32>,
     cache_read_tokens: Option<u32>,
     cache_creation_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
     output_tokens: Option<u32>,
     finish_reason: String,
     latency_ms: u64,
@@ -437,6 +442,7 @@ impl TraceRecorder {
                 // absent report stays honest None, never derived.
                 cached_input_tokens: pending.cache_read_tokens.map(u64::from),
                 cache_creation_tokens: pending.cache_creation_tokens.map(u64::from),
+                reasoning_tokens: pending.reasoning_tokens.map(u64::from),
                 output_tokens: pending.output_tokens.map(u64::from),
                 model_latency_ms: Some(pending.latency_ms),
                 tools: pending.tools,
@@ -484,6 +490,7 @@ impl TurnObserver for TraceRecorder {
             input_tokens: facts.input_tokens,
             cache_read_tokens: facts.cache_read_tokens,
             cache_creation_tokens: facts.cache_creation_tokens,
+            reasoning_tokens: facts.reasoning_tokens,
             output_tokens: facts.output_tokens,
             finish_reason: facts.finish_reason.clone(),
             latency_ms: facts.latency_ms,
@@ -534,6 +541,7 @@ mod tests {
             input_tokens: Some(42),
             cached_input_tokens: None,
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             output_tokens: Some(9),
             model_latency_ms: Some(3),
             tools: vec![ToolTraceFact {
@@ -564,6 +572,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&line).expect("json");
         assert_eq!(value["cached_input_tokens"], serde_json::Value::Null);
         assert_eq!(value["cache_creation_tokens"], serde_json::Value::Null);
+        assert_eq!(value["reasoning_tokens"], serde_json::Value::Null);
         assert_eq!(value["input_tokens"], 42);
     }
 
@@ -618,6 +627,7 @@ mod tests {
             latency_ms: 1,
             config_hash: String::new(),
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             served_provider: String::new(),
             served_model: String::new(),
         });
@@ -648,6 +658,7 @@ mod tests {
             latency_ms: 2,
             config_hash: "turn-cfg-hash".to_owned(),
             cache_creation_tokens: Some(5),
+            reasoning_tokens: Some(3),
             served_provider: "exp-fallback".to_owned(),
             served_model: "exp-model".to_owned(),
         });
@@ -676,6 +687,7 @@ mod tests {
             latency_ms: 1,
             config_hash: "turn-cfg-hash".to_owned(),
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             served_provider: String::new(),
             served_model: String::new(),
         });
@@ -697,6 +709,7 @@ mod tests {
         assert_eq!(records[0].cached_input_tokens, Some(7));
         // Creation count maps through too (pc28); unreported stays None.
         assert_eq!(records[0].cache_creation_tokens, Some(5));
+        assert_eq!(records[0].reasoning_tokens, Some(3));
         assert_eq!(records[0].model_latency_ms, Some(2));
         // D7: served-by pair lands on the record (fallback, not requested label).
         assert_eq!(records[0].served_provider, "exp-fallback");
@@ -750,6 +763,7 @@ mod tests {
             latency_ms: 1,
             config_hash: hash.to_owned(),
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             served_provider: String::new(),
             served_model: String::new(),
         };

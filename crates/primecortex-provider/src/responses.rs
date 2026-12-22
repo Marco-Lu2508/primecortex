@@ -13,7 +13,7 @@
 //! `...arguments.delta` and emitted once `response.output_item.done`
 //! arrives; text and reasoning deltas stream immediately.
 
-use super::effort::{parse_effort, responses_effort};
+use super::effort::{parse_effort, responses_effort_for};
 use super::http_client::{ClientSlot, with_idle_timeout};
 use super::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
 use super::sse::{SseFrame, sse_frames};
@@ -104,6 +104,56 @@ impl ResponsesProvider {
     }
 
     fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
+        self.build_body_with_summary(req, Self::summary_accepted(&self.cfg))
+    }
+
+    /// Endpoints (base_url + model) that rejected `reasoning.summary`
+    /// with HTTP 400 once: remembered for the process lifetime so
+    /// every later turn does not pay a failed request first.
+    fn summary_rejected() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static REJECTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        REJECTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn summary_key(cfg: &ResponsesConfig) -> String {
+        format!("{}#{}", cfg.base_url.trim_end_matches('/'), cfg.model)
+    }
+
+    /// Whether this endpoint+model should be sent `summary: "auto"`.
+    fn summary_accepted(cfg: &ResponsesConfig) -> bool {
+        let set = Self::summary_rejected()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        !set.contains(&Self::summary_key(cfg))
+    }
+
+    /// Remember a summary rejection for `cfg`'s endpoint+model.
+    fn remember_summary_rejection(cfg: &ResponsesConfig) {
+        let mut set = Self::summary_rejected()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.insert(Self::summary_key(cfg));
+    }
+
+    /// True only for an HTTP 400 whose message concerns the
+    /// `reasoning.summary` field — every other 400 (model, tools,
+    /// sampling) must NOT trigger the summary-less retry.
+    pub(crate) fn is_summary_rejection(status: Option<u16>, message: &str) -> bool {
+        if status != Some(400) {
+            return false;
+        }
+        let m = message.to_ascii_lowercase();
+        m.contains("reasoning.summary")
+            || m.contains("reasoning summary")
+            || (m.contains("summary") && m.contains("reasoning"))
+    }
+
+    fn build_body_with_summary(
+        &self,
+        req: &CompletionRequest,
+        include_summary: bool,
+    ) -> Result<serde_json::Value> {
         let mut input: Vec<serde_json::Value> = Vec::new();
         for m in &req.messages {
             input.extend(message_to_input(m));
@@ -132,7 +182,18 @@ impl ResponsesProvider {
             body["tools"] = serde_json::json!(tools);
         }
         if let Some(level) = parse_effort(&req.reasoning_effort)? {
-            body["reasoning"] = serde_json::json!({ "effort": responses_effort(level) });
+            // `summary: "auto"` opts into visible reasoning summaries
+            // (`response.reasoning_summary_text.delta`); without it
+            // summary-capable models (e.g. Azure gpt-6.2-sol) stream
+            // no thinking text at all. Endpoints that reject the
+            // field with HTTP 400 are retried once without it and
+            // remembered (see `stream`).
+            let effort = responses_effort_for(&self.cfg.model, level);
+            body["reasoning"] = if include_summary {
+                serde_json::json!({ "effort": effort, "summary": "auto" })
+            } else {
+                serde_json::json!({ "effort": effort })
+            };
         }
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = serde_json::json!(max);
@@ -399,11 +460,27 @@ fn parse_payload(payload: &serde_json::Value, calls: &mut CallTable) -> Vec<Resu
                     })
                     .to_owned()
             };
-            vec![Ok(ProviderEvent::Done {
+            let mut events = vec![Ok(ProviderEvent::Done {
                 finish_reason: canonical_finish_reason(&finish),
                 prompt_tokens: usage_u32(usage, "input_tokens"),
                 completion_tokens: usage_u32(usage, "output_tokens"),
-            })]
+            })];
+            // Reasoning tokens are a subset of output_tokens (never
+            // added on top): report them beside Done so encrypted-
+            // only reasoning still shows an honest count.
+            if let Some(reasoning_tokens) = usage
+                .and_then(|u| u.pointer("/output_tokens_details/reasoning_tokens"))
+                .and_then(|v| v.as_u64())
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+            {
+                events.insert(
+                    0,
+                    Ok(ProviderEvent::ReasoningUsage {
+                        reasoning_tokens: Some(reasoning_tokens),
+                    }),
+                );
+            }
+            events
         }
         "response.failed" | "error" => {
             let message = payload
@@ -508,13 +585,40 @@ impl Provider for ResponsesProvider {
         let body = self.build_body(&req)?;
         // D6: one idempotency key per logical call, reused on retries.
         let idempotency_key = crate::idempotency::generate_idempotency_key();
-        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
-            let body = body.clone();
+        let post = |body: serde_json::Value, key: String| {
             let url = url.clone();
-            let idempotency_key = idempotency_key.clone();
-            async move { self.post_once(&url, &body, Some(&idempotency_key)).await }
+            async move { self.post_once(&url, &body, Some(&key)).await }
+        };
+        let resp = match retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+            post(body.clone(), idempotency_key.clone())
         })
-        .await?;
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // `summary` rejected (HTTP 400 about the field):
+                // remember endpoint+model, retry ONCE without it.
+                // Any other error keeps its original meaning.
+                let (status, message) = match &err {
+                    PrimeCortexError::ProviderDetailed { status, message } => {
+                        (*status, message.clone())
+                    }
+                    _ => (None, String::new()),
+                };
+                if body.pointer("/reasoning/summary").is_some()
+                    && Self::is_summary_rejection(status, &message)
+                {
+                    Self::remember_summary_rejection(&self.cfg);
+                    let bare = self.build_body_with_summary(&req, false)?;
+                    retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+                        post(bare.clone(), idempotency_key.clone())
+                    })
+                    .await?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         Ok(names.decode(events_stream(sse_frames(with_idle_timeout(
             resp.bytes_stream(),
             self.cfg.retry.idle_timeout,
@@ -592,13 +696,21 @@ mod tests {
     fn completed_carries_usage_and_unknown_events_are_ignored() {
         let mut calls = no_calls();
         let v: serde_json::Value = serde_json::from_str(
-            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7}}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":11,"output_tokens":7,"output_tokens_details":{"reasoning_tokens":5}}}}"#,
         )
         .expect("json");
         let evts = parse_payload(&v, &mut calls);
-        assert_eq!(evts.len(), 1);
+        // ReasoningUsage rides immediately before Done; the count
+        // stays a subset of completion (7), never added on top.
+        assert_eq!(evts.len(), 2, "{evts:?}");
         assert!(matches!(
             &evts[0],
+            Ok(ProviderEvent::ReasoningUsage {
+                reasoning_tokens: Some(5)
+            })
+        ));
+        assert!(matches!(
+            &evts[1],
             Ok(ProviderEvent::Done { finish_reason, prompt_tokens: Some(11), completion_tokens: Some(7) })
             if finish_reason == "stop"
         ));
@@ -668,8 +780,24 @@ mod tests {
         let body = p.build_body(&req).expect("body");
         assert_eq!(body["instructions"], serde_json::json!("SYS"));
         assert_eq!(body["tools"][0]["name"], serde_json::json!("fs.read"));
-        // D4: "max" has no Responses value; mapped to the ceiling.
+        // `summary: "auto"` opts into visible reasoning summaries.
+        assert_eq!(body["reasoning"]["summary"], serde_json::json!("auto"));
+        // D4: default model gpt-4o caps "max" at the xhigh ceiling.
         assert_eq!(body["reasoning"]["effort"], serde_json::json!("xhigh"));
+        // GPT-6 generation accepts native `max` on Responses
+        // (OpenAI reasoning guide); the summary fallback body drops
+        // only the summary field.
+        let mut p6 = ResponsesProvider::new(ResponsesConfig {
+            model: "gpt-6.2-sol".into(),
+            ..ResponsesConfig::default()
+        });
+        p6.prompt_cache_key = None;
+        let body6 = p6.build_body(&req).expect("body6");
+        assert_eq!(body6["reasoning"]["effort"], serde_json::json!("max"));
+        assert_eq!(body6["reasoning"]["summary"], serde_json::json!("auto"));
+        let bare6 = p6.build_body_with_summary(&req, false).expect("bare6");
+        assert_eq!(bare6["reasoning"]["effort"], serde_json::json!("max"));
+        assert!(bare6["reasoning"].get("summary").is_none());
         assert_eq!(body["max_output_tokens"], serde_json::json!(99));
         assert_eq!(body["input"][0]["role"], serde_json::json!("user"));
     }
@@ -742,6 +870,34 @@ mod tests {
         assert!(matches!(
             &evts[0],
             Err(PrimeCortexError::ProviderDetailed { message, .. }) if message.contains("boom")
+        ));
+    }
+    #[test]
+    fn summary_rejection_only_for_400_about_summary() {
+        assert!(ResponsesProvider::is_summary_rejection(
+            Some(400),
+            "unknown field reasoning.summary"
+        ));
+        assert!(ResponsesProvider::is_summary_rejection(
+            Some(400),
+            "reasoning summary is not supported for this model"
+        ));
+        // Other 400s and other statuses never trigger the retry.
+        assert!(!ResponsesProvider::is_summary_rejection(
+            Some(400),
+            "model not found"
+        ));
+        assert!(!ResponsesProvider::is_summary_rejection(
+            Some(400),
+            "invalid `effort` value"
+        ));
+        assert!(!ResponsesProvider::is_summary_rejection(
+            Some(500),
+            "reasoning.summary failed"
+        ));
+        assert!(!ResponsesProvider::is_summary_rejection(
+            None,
+            "reasoning.summary failed"
         ));
     }
 }

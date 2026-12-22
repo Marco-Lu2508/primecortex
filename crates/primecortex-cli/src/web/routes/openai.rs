@@ -167,6 +167,7 @@ pub(crate) async fn openai_chat_completions(
                         cancelled: outcome.cancelled,
                         prompt_tokens: outcome.usage.prompt_tokens,
                         completion_tokens: outcome.usage.completion_tokens,
+                        reasoning_tokens: outcome.usage.reasoning_tokens,
                     })
                     .await;
             }
@@ -213,7 +214,9 @@ pub(crate) async fn openai_chat_completions(
                         let c = chunk_json(&model, serde_json::json!({"content": t}), None);
                         format!("data: {c}\n\n")
                     }
-                    TurnUiEvent::ThinkingDelta(_) => String::new(),
+                    TurnUiEvent::ThinkingDelta(_) | TurnUiEvent::ReasoningUsage { .. } => {
+                        String::new()
+                    }
                     TurnUiEvent::ToolResult { .. } => String::new(),
                     TurnUiEvent::SelfRefineFeedback { feedback, .. } => {
                         let c = chunk_json(
@@ -298,7 +301,9 @@ pub(crate) async fn openai_chat_completions(
                 TurnUiEvent::TextDelta(t) => {
                     full.push_str(&t);
                 }
-                TurnUiEvent::ThinkingDelta(_) | TurnUiEvent::ToolResult { .. } => {}
+                TurnUiEvent::ThinkingDelta(_)
+                | TurnUiEvent::ReasoningUsage { .. }
+                | TurnUiEvent::ToolResult { .. } => {}
                 TurnUiEvent::Done {
                     prompt_tokens,
                     completion_tokens,

@@ -50,6 +50,7 @@ mod tests {
             input_tokens: Some(10),
             cached_input_tokens: None,
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             output_tokens: output,
             model_latency_ms: None,
             tools: Vec::new(),

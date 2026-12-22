@@ -153,6 +153,96 @@ pub const fn gemini_thinking_level(level: EffortLevel) -> &'static str {
     }
 }
 
+/// Whether an OpenAI/Azure model id accepts the native `"max"`
+/// effort on the Responses wire. Vendor docs (OpenAI reasoning
+/// guide; Azure Foundry reasoning guide, Dec 2026): `max` is
+/// listed only for the GPT-5.6/6 generation on Responses;
+/// everywhere else the ladder stops at `xhigh`. GPT-5.6 is the first
+/// documented `max` family; GPT-6 ids qualify by the same
+/// generation rule, and callers clamp any other family to
+/// `xhigh` with a visible UI note (never silently).
+#[must_use]
+pub fn model_accepts_responses_max(model_id: &str) -> bool {
+    let m = model_id.trim().to_ascii_lowercase();
+    let bare = m.rsplit('/').next().unwrap_or(&m);
+    bare.starts_with("gpt-5.6")
+        || bare.starts_with("gpt-5.7")
+        || bare.starts_with("gpt-5.8")
+        || bare.starts_with("gpt-5.9")
+        || bare.starts_with("gpt-6")
+}
+
+/// Responses-wire effort for `model_id`: native `"max"` only
+/// where [`model_accepts_responses_max`] holds, else the
+/// `xhigh` ceiling. Chat-completions wires never use this
+/// helper — their ladder tops out at `xhigh` ([`openai_effort`]).
+#[must_use]
+pub fn responses_effort_for(model_id: &str, level: EffortLevel) -> &'static str {
+    if level == EffortLevel::Max && model_accepts_responses_max(model_id) {
+        return "max";
+    }
+    responses_effort(level)
+}
+
+/// Whether a Gemini model accepts `thinkingLevel: "xhigh"`.
+/// Vendor docs (Gemini thinking guide, Dec 2026): `XHIGH` is
+/// documented only for Gemini 4 Neon, Gemini 4 Hydrogen and
+/// Gemini Helium; every other Gemini model's ladder stops at
+/// `high`. `max` has no Gemini thinking level at all.
+#[must_use]
+pub fn gemini_accepts_xhigh(model_id: &str) -> bool {
+    let m = model_id.trim().to_ascii_lowercase();
+    let bare = m.rsplit('/').next().unwrap_or(&m);
+    bare.contains("gemini-4-neon")
+        || bare.contains("gemini-4-hydrogen")
+        || bare.contains("gemini-helium")
+        || bare == "4-neon"
+}
+
+/// Gemini 3/4 `thinkingLevel` for `model_id`: `xhigh` passes
+/// through only where [`gemini_accepts_xhigh`] holds; `max`
+/// and unsupported `xhigh` map to `high` (the caller shows
+/// the mapping in the UI — no silent downgrade).
+#[must_use]
+pub fn gemini_thinking_level_for(model_id: &str, level: EffortLevel) -> &'static str {
+    if level == EffortLevel::XHigh && gemini_accepts_xhigh(model_id) {
+        return "xhigh";
+    }
+    gemini_thinking_level(level)
+}
+
+/// The wire value a requested level is actually sent as, for
+/// the UI's mapping note (`max → xhigh` on chat wires,
+/// `max → high` on most Gemini models). `wire` is a
+/// `WireKind` snake-case name; unknown wires report the
+/// canonical word unchanged (no invented mapping).
+#[must_use]
+pub fn mapped_wire_value(wire: &str, model_id: &str, level: EffortLevel) -> &'static str {
+    match wire.trim().to_ascii_lowercase().as_str() {
+        "responses" => responses_effort_for(model_id, level),
+        "gemini" | "vertex" => {
+            // Vertex serves several wire families; the Gemini
+            // family is the only one whose ladder differs from
+            // the chat ladder below, decided by the model id.
+            let lower = model_id.trim().to_ascii_lowercase();
+            if lower.contains("gemini") {
+                gemini_thinking_level_for(model_id, level)
+            } else if lower.starts_with("meta/muse-") || lower.starts_with("muse-") {
+                // MetaMuseResponses accepts native `max`.
+                if level == EffortLevel::Max {
+                    "max"
+                } else {
+                    responses_effort(level)
+                }
+            } else {
+                openai_effort(level)
+            }
+        }
+        "messages" => anthropic_effort(level),
+        _ => openai_effort(level),
+    }
+}
+
 /// Gemini 2.5 `thinkingBudget` tokens for `level`.
 #[must_use]
 pub const fn gemini_thinking_budget(level: EffortLevel) -> u32 {
@@ -244,6 +334,80 @@ mod tests {
                 "{level:?}: budget {budget} must be < max {max}"
             );
         }
+    }
+
+    #[test]
+    fn responses_max_only_for_documented_generations() {
+        // OpenAI reasoning guide: Responses accepts `max`
+        // (Chat rejects it); the documented families are
+        // GPT-5.6 and the GPT-6 generation.
+        assert!(model_accepts_responses_max("gpt-5.6-sol"));
+        assert!(model_accepts_responses_max("gpt-6.2-sol"));
+        assert!(model_accepts_responses_max("gpt-6.3-astra"));
+        assert!(!model_accepts_responses_max("gpt-5.5"));
+        assert!(!model_accepts_responses_max("gpt-5.2"));
+        assert!(!model_accepts_responses_max("o4-mini"));
+        assert_eq!(responses_effort_for("gpt-6.2-sol", EffortLevel::Max), "max");
+        assert_eq!(responses_effort_for("gpt-5.5", EffortLevel::Max), "xhigh");
+        assert_eq!(
+            responses_effort_for("gpt-6.2-sol", EffortLevel::XHigh),
+            "xhigh"
+        );
+        // Chat ladder never carries `max` (OpenAI Chat guide:
+        // HTTP 400 unsupported_value for gpt-6.3-astra).
+        assert_eq!(openai_effort(EffortLevel::Max), "xhigh");
+    }
+
+    #[test]
+    fn gemini_xhigh_only_for_documented_models() {
+        // Gemini thinking guide: XHIGH only on 4-Neon,
+        // 4-Hydrogen and Helium; everything else caps at high.
+        assert_eq!(
+            gemini_thinking_level_for("gemini-4-neon", EffortLevel::XHigh),
+            "xhigh"
+        );
+        assert_eq!(
+            gemini_thinking_level_for("gemini-helium", EffortLevel::Max),
+            "high"
+        );
+        assert_eq!(
+            gemini_thinking_level_for("gemini-3.5-flash", EffortLevel::XHigh),
+            "high"
+        );
+        assert_eq!(
+            gemini_thinking_level_for("gemini-3.5-flash", EffortLevel::Max),
+            "high"
+        );
+        assert!(gemini_accepts_xhigh("gemini-4-hydrogen"));
+        assert!(!gemini_accepts_xhigh("gemini-4-carbon"));
+    }
+
+    #[test]
+    fn mapped_wire_value_names_the_actual_wire_word() {
+        assert_eq!(
+            mapped_wire_value("chat_completions", "gpt-6.3-astra", EffortLevel::Max),
+            "xhigh"
+        );
+        assert_eq!(
+            mapped_wire_value("responses", "gpt-6.3-astra", EffortLevel::Max),
+            "max"
+        );
+        assert_eq!(
+            mapped_wire_value("gemini", "gemini-3.5-flash", EffortLevel::Max),
+            "high"
+        );
+        assert_eq!(
+            mapped_wire_value("messages", "claude-opus-4-8", EffortLevel::Max),
+            "max"
+        );
+        assert_eq!(
+            mapped_wire_value("vertex", "meta/muse-ember-1.1", EffortLevel::Max),
+            "max"
+        );
+        assert_eq!(
+            mapped_wire_value("vertex", "gemini-4-neon", EffortLevel::XHigh),
+            "xhigh"
+        );
     }
 
     #[test]

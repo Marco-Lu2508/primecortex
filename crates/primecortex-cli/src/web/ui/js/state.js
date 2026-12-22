@@ -24,6 +24,8 @@ let lastSettingsView = "general-settings";
 let inspTab = "git";
 let currentReasoningLevel = "high";
 let activeReasoningLevels = [];
+let activeReasoningVisibility = "";
+let activeReasoningWireMap = {};
 let userPickedTheme = null;
 let currentApprovalMode = "ask";
 let currentLang = "en";
@@ -89,6 +91,8 @@ export { safeLocalGet, safeLocalSet };
 export function setCurrentApprovalMode(v) { currentApprovalMode = v; }
 export function setCurrentReasoningLevel(v) { currentReasoningLevel = v; }
 export function setActiveReasoningLevels(v) { activeReasoningLevels = v; }
+export function setActiveReasoningVisibility(v) { activeReasoningVisibility = v || ""; }
+export function setActiveReasoningWireMap(v) { activeReasoningWireMap = v || {}; }
 export function setInspTab(v) { inspTab = v; }
 export function setCurrentLang(v) { currentLang = v; }
 export function setLastHarnessRev(v) { lastHarnessRev = v; }
@@ -129,7 +133,7 @@ export function setMcpLastServers(v) { mcpLastServers = v; }
 // Extra setters for the two localStorage-backed filter flags.
 export function setProvOnlyConfigured(v) { provOnlyConfigured = v; }
 export function setModelTierMode(v) { modelTierMode = v; }
-export { $, transcript, providersCache, currentId, sessionsCache, busy, promptEl, picker, openToolCards, activeProviderId, activeModelId, editingAllowedModels, provOnlyConfigured, modelTierMode, userPickedTheme, themeState, currentApprovalMode, currentReasoningLevel, activeReasoningLevels, inspTab, currentLang, lastHarnessRev, currentView, lastWorkspaceView, lastSettingsView, mpSelectedIdx, splitBrowserLaunching, activeTermId, termWs, termPollTimer, termHistory, termHistoryIdx, activeBrowserId, browserWs, activeSplitTab, splitBrowserWs, splitBrowserId, splitNaturalW, splitNaturalH, splitCursorHideTimer, splitResizeDebounce, splitBannerHideTimer, splitWsAutoRetryTimer, splitCanvasDecoding, splitCanvasQueuedBuf, pendingAttachments, inboxItemsCache, nativePluginsCache, oauthFamiliesCache, nativePluginFilterCat, canvasArtifactsCache, workspaceFiles, selectedWorkspaceFile, mcpPresetFilter, mcpLastPresets, mcpLastServers };
+export { $, transcript, providersCache, currentId, sessionsCache, busy, promptEl, picker, openToolCards, activeProviderId, activeModelId, editingAllowedModels, provOnlyConfigured, modelTierMode, userPickedTheme, themeState, currentApprovalMode, currentReasoningLevel, activeReasoningLevels, activeReasoningVisibility, activeReasoningWireMap, inspTab, currentLang, lastHarnessRev, currentView, lastWorkspaceView, lastSettingsView, mpSelectedIdx, splitBrowserLaunching, activeTermId, termWs, termPollTimer, termHistory, termHistoryIdx, activeBrowserId, browserWs, activeSplitTab, splitBrowserWs, splitBrowserId, splitNaturalW, splitNaturalH, splitCursorHideTimer, splitResizeDebounce, splitBannerHideTimer, splitWsAutoRetryTimer, splitCanvasDecoding, splitCanvasQueuedBuf, pendingAttachments, inboxItemsCache, nativePluginsCache, oauthFamiliesCache, nativePluginFilterCat, canvasArtifactsCache, workspaceFiles, selectedWorkspaceFile, mcpPresetFilter, mcpLastPresets, mcpLastServers };
 
 // Hook slots replacing cross-module function rebinding (split-tabs and
 // split-mirror in the monolith reassigned functions declared elsewhere).

@@ -49,6 +49,59 @@ impl Provider for FinishScriptProvider {
     }
 }
 
+/// Encrypted-only provider: reasoning tokens, no thinking text.
+pub(super) struct EncryptedReasoningProvider;
+
+#[async_trait::async_trait]
+impl Provider for EncryptedReasoningProvider {
+    fn slug(&self) -> &str {
+        "encrypted-fixture"
+    }
+    fn default_model(&self) -> &str {
+        "muse-fixture"
+    }
+    async fn stream(
+        &self,
+        _req: CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>> {
+        let events = vec![
+            Ok(ProviderEvent::ReasoningUsage {
+                reasoning_tokens: Some(42),
+            }),
+            Ok(ProviderEvent::TextDelta("answer".to_owned())),
+            Ok(ProviderEvent::Done {
+                finish_reason: "stop".to_owned(),
+                prompt_tokens: Some(10),
+                completion_tokens: Some(50),
+            }),
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn reasoning_tokens_fold_without_double_counting() {
+    let agent = Agent::new(
+        Arc::new(EncryptedReasoningProvider),
+        registry(),
+        AgentConfig::default(),
+    );
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "s".into(),
+    };
+    let mut history = Vec::new();
+    let out = agent
+        .run_turn(&mut history, "hi", &ctx)
+        .await
+        .expect("turn");
+    assert_eq!(out.usage.reasoning_tokens, 42);
+    assert_eq!(out.usage.reasoning_turns_reported, 1);
+    // Subset semantics: completion stays 50, never 50 + 42.
+    assert_eq!(out.usage.completion_tokens, 50);
+    assert_eq!(agent.session_usage().reasoning_tokens, 42);
+}
+
 #[tokio::test]
 async fn text_turn_completes() {
     let agent = Agent::new(

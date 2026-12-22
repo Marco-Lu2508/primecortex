@@ -453,6 +453,8 @@ struct AnthropicState {
     cache_read_input_tokens: Option<u32>,
     /// `cache_creation_input_tokens` as last reported on the wire.
     cache_creation_input_tokens: Option<u32>,
+    /// `output_tokens_details.thinking_tokens` (subset of output).
+    thinking_tokens: Option<u32>,
     /// Exactly one `Done` (and its `CacheUsage`) per stream (PROV-9).
     done_emitted: bool,
 }
@@ -584,6 +586,13 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                 if let Some(n) = usage_u32(usage, "cache_creation_input_tokens") {
                     state.cache_creation_input_tokens = Some(n);
                 }
+                if let Some(n) = usage
+                    .pointer("/output_tokens_details/thinking_tokens")
+                    .and_then(|x| x.as_u64())
+                    .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+                {
+                    state.thinking_tokens = Some(n);
+                }
             }
             // PROV-9: only a real (non-null) stop_reason terminates
             // the turn. Usage-only deltas (compat gateways send
@@ -614,6 +623,11 @@ fn parse_event(frame: &SseFrame, state: &mut AnthropicState) -> Vec<Result<Provi
                 events.push(Ok(ProviderEvent::CacheUsage {
                     cache_read_input_tokens: state.cache_read_input_tokens,
                     cache_creation_input_tokens: state.cache_creation_input_tokens,
+                }));
+            }
+            if let Some(thinking_tokens) = state.thinking_tokens {
+                events.push(Ok(ProviderEvent::ReasoningUsage {
+                    reasoning_tokens: Some(thinking_tokens),
                 }));
             }
             events.push(Ok(ProviderEvent::Done {

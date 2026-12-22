@@ -96,6 +96,7 @@ mod tests {
             output_tokens: Some(2),
             cache_read_tokens: None,
             cache_creation_tokens: None,
+            reasoning_tokens: None,
             finish_reason: "stop".to_owned(),
             latency_ms: 3,
             config_hash: String::new(),

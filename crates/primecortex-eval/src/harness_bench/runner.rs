@@ -648,6 +648,7 @@ mod tests {
             input_tokens: input,
             cached_input_tokens: cached,
             cache_creation_tokens: creation,
+            reasoning_tokens: None,
             output_tokens: output,
             model_latency_ms: None,
             tools: Vec::new(),

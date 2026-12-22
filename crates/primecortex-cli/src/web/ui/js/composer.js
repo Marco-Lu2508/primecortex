@@ -58,6 +58,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
   let usedBrowserThisTurn = false;
   let thinkingStartMs = null;
   let thinkingFinalized = false;
+  let reasoningTokens = 0;
   const finishThinking = () => {
     if (!thinkingNode || thinkingFinalized) return;
     thinkingFinalized = true;
@@ -122,6 +123,13 @@ $("chat-form").addEventListener("submit", async (ev) => {
         } else if (event === "thinking_delta") {
           thinkingText += payload.text || "";
           ensureThinking().textContent = thinkingText;
+        } else if (event === "reasoning_usage") {
+          reasoningTokens = Math.max(reasoningTokens, Number(payload.reasoning_tokens || 0));
+          // Encrypted-only reasoning: no thinking text will come,
+          // so show the honest token note as its own card now.
+          if (!thinkingText.trim() && reasoningTokens > 0) {
+            ensureThinking().textContent = t("dyn_reasoning_encrypted", reasoningTokens);
+          }
         } else if (event === "tool_started") {
           // Start a fresh assistant message bubble AFTER the tool cards so final replies appear below them cleanly!
           assistantNode = null;
@@ -150,6 +158,11 @@ $("chat-form").addEventListener("submit", async (ev) => {
         } else if (event === "error") {
           addMsg("system", "Error: " + (payload.error || "unknown"));
         } else if (event === "done") {
+          const doneReasoning = Number(payload?.usage?.reasoning_tokens || 0);
+          if (!thinkingText.trim() && doneReasoning > 0) {
+            reasoningTokens = Math.max(reasoningTokens, doneReasoning);
+            ensureThinking().textContent = t("dyn_reasoning_encrypted", reasoningTokens);
+          }
           finishThinking();
           finalizeOpenToolCards();
           if (usedBrowserThisTurn) {

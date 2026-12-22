@@ -237,6 +237,12 @@ impl Agent {
             cache_turns_reported: turn
                 .cache_turns_reported
                 .saturating_sub(folded.cache_turns_reported),
+            reasoning_tokens: turn
+                .reasoning_tokens
+                .saturating_sub(folded.reasoning_tokens),
+            reasoning_turns_reported: turn
+                .reasoning_turns_reported
+                .saturating_sub(folded.reasoning_turns_reported),
         };
         *folded = *turn;
         {
@@ -258,6 +264,12 @@ impl Agent {
             guard.cache_turns_reported = guard
                 .cache_turns_reported
                 .saturating_add(delta.cache_turns_reported);
+            guard.reasoning_tokens = guard
+                .reasoning_tokens
+                .saturating_add(delta.reasoning_tokens);
+            guard.reasoning_turns_reported = guard
+                .reasoning_turns_reported
+                .saturating_add(delta.reasoning_turns_reported);
         }
         self.cfg
             .budget

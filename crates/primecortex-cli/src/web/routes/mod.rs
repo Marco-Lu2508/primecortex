@@ -37,6 +37,10 @@ pub(crate) fn sse_frame(event: &TurnUiEvent) -> String {
     let (name, payload) = match event {
         TurnUiEvent::TextDelta(t) => ("text_delta", serde_json::json!({"text": t})),
         TurnUiEvent::ThinkingDelta(t) => ("thinking_delta", serde_json::json!({"text": t})),
+        TurnUiEvent::ReasoningUsage { reasoning_tokens } => (
+            "reasoning_usage",
+            serde_json::json!({"reasoning_tokens": reasoning_tokens}),
+        ),
         TurnUiEvent::ToolStarted { tool, arguments } => (
             "tool_started",
             serde_json::json!({"tool": tool, "arguments": arguments}),
@@ -74,6 +78,7 @@ pub(crate) fn sse_frame(event: &TurnUiEvent) -> String {
             cancelled,
             prompt_tokens,
             completion_tokens,
+            reasoning_tokens,
         } => (
             "done",
             serde_json::json!({
@@ -86,6 +91,7 @@ pub(crate) fn sse_frame(event: &TurnUiEvent) -> String {
                 "usage": {
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
+                    "reasoning_tokens": reasoning_tokens,
                     "total_tokens": prompt_tokens + completion_tokens,
                 },
             }),

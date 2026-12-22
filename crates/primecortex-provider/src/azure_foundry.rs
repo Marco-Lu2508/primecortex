@@ -12,7 +12,7 @@
 
 use crate::effort::{
     anthropic_effort, anthropic_thinking, anthropic_uses_adaptive_thinking, openai_effort,
-    parse_effort, responses_effort,
+    parse_effort, responses_effort_for,
 };
 use crate::http_client::{ClientSlot, with_idle_timeout};
 use crate::retry::{ClockJitter, JitterSource, RetryConfig, Sleeper, TokioSleeper};
@@ -285,6 +285,33 @@ impl AzureFoundryProvider {
         }
     }
 
+    /// Endpoints (request URL + deployment) that rejected
+    /// `reasoning.summary` with HTTP 400 once: remembered for the
+    /// process lifetime so later turns skip the failed request.
+    fn summary_rejected_keys() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+        static REJECTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        REJECTED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    }
+
+    fn summary_key(&self) -> String {
+        format!("{}#{}", self.cfg.request_url(), self.cfg.deployment)
+    }
+
+    fn summary_rejected(&self) -> bool {
+        let set = Self::summary_rejected_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.contains(&self.summary_key())
+    }
+
+    fn remember_summary_rejection(&self) {
+        let mut set = Self::summary_rejected_keys()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set.insert(self.summary_key());
+    }
+
     pub fn build_body(&self, req: &CompletionRequest) -> Result<serde_json::Value> {
         match self.cfg.wire {
             AzureFoundryWire::ChatCompletions | AzureFoundryWire::ModelInference => {
@@ -368,10 +395,17 @@ impl AzureFoundryProvider {
             body["tools"] = serde_json::json!(tools);
         }
         if let Some(level) = parse_effort(&req.reasoning_effort)? {
-            body["reasoning"] = serde_json::json!({
-                "effort": responses_effort(level),
-                "summary": "auto",
-            });
+            // Native `max` only where the Responses ladder has it
+            // (GPT-5.6/6 generation per Azure docs); `summary:
+            // "auto"` unlocks visible reasoning summaries. The
+            // stream() retry drops `summary` once if this
+            // endpoint rejects it and remembers that here.
+            let effort = responses_effort_for(&self.cfg.deployment, level);
+            let mut reasoning = serde_json::json!({ "effort": effort });
+            if !self.summary_rejected() {
+                reasoning["summary"] = serde_json::json!("auto");
+            }
+            body["reasoning"] = reasoning;
         }
         if let Some(max) = req.max_tokens {
             body["max_output_tokens"] = serde_json::json!(max);
@@ -625,12 +659,45 @@ impl Provider for AzureFoundryProvider {
         let body = self.build_body(&req)?;
         let wire = self.cfg.wire;
 
-        let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+        let post = |body: serde_json::Value| {
             let url = url.clone();
-            let body = body.clone();
             async move { self.post_once(&url, &body).await }
+        };
+        let resp = match retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+            post(body.clone())
         })
-        .await?;
+        .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                // Same one-time summary fallback as responses.rs:
+                // HTTP 400 about `reasoning.summary` only, then
+                // remembered per endpoint+deployment.
+                let (status, message) = match &err {
+                    PrimeCortexError::ProviderDetailed { status, message } => {
+                        (*status, message.clone())
+                    }
+                    _ => (None, String::new()),
+                };
+                if body.pointer("/reasoning/summary").is_some()
+                    && crate::responses::ResponsesProvider::is_summary_rejection(status, &message)
+                {
+                    self.remember_summary_rejection();
+                    let mut bare = body.clone();
+                    if let Some(reasoning) =
+                        bare.get_mut("reasoning").and_then(|r| r.as_object_mut())
+                    {
+                        reasoning.remove("summary");
+                    }
+                    retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
+                        post(bare.clone())
+                    })
+                    .await?
+                } else {
+                    return Err(err);
+                }
+            }
+        };
 
         let bytes = resp
             .bytes_stream()
@@ -698,6 +765,7 @@ struct AzureStreamState {
     anthropic_tools: BTreeMap<usize, PartialToolCall>,
     prompt_tokens: Option<u32>,
     completion_tokens: Option<u32>,
+    reasoning_tokens: Option<u32>,
     finish_reason: String,
     /// Explicit wire finish seen (vs the `"stop"` default a bare
     /// `message_stop` must never fabricate, D2 residual).
@@ -718,6 +786,7 @@ impl AzureStreamState {
             anthropic_tools: BTreeMap::new(),
             prompt_tokens: None,
             completion_tokens: None,
+            reasoning_tokens: None,
             finish_reason: "stop".to_owned(),
             finish_reason_known: false,
             done_emitted: false,
@@ -762,6 +831,12 @@ impl AzureStreamState {
                     }
                     if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
                         self.completion_tokens = u32::try_from(c).ok();
+                    }
+                    if let Some(rt) = u
+                        .pointer("/completion_tokens_details/reasoning_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.reasoning_tokens = u32::try_from(rt).ok();
                     }
                 }
                 if let Some(fr) = v
@@ -868,6 +943,12 @@ impl AzureStreamState {
                         }
                         if let Some(c) = u.get("output_tokens").and_then(|x| x.as_u64()) {
                             self.completion_tokens = u32::try_from(c).ok();
+                        }
+                        if let Some(rt) = u
+                            .pointer("/output_tokens_details/reasoning_tokens")
+                            .and_then(|x| x.as_u64())
+                        {
+                            self.reasoning_tokens = u32::try_from(rt).ok();
                         }
                     }
                 }
@@ -1014,6 +1095,11 @@ impl AzureStreamState {
         }
         // D2: no Done without a terminal event.
         if self.terminal_seen {
+            if let Some(reasoning_tokens) = self.reasoning_tokens {
+                out.push_back(ProviderEvent::ReasoningUsage {
+                    reasoning_tokens: Some(reasoning_tokens),
+                });
+            }
             out.push_back(ProviderEvent::Done {
                 finish_reason: self.finish_reason.clone(),
                 prompt_tokens: self.prompt_tokens,

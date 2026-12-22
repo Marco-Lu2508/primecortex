@@ -122,6 +122,25 @@ pub enum ProviderEvent {
         /// Input tokens written into the prompt cache, when reported.
         cache_creation_input_tokens: Option<u32>,
     },
+    /// Reasoning-token count for this step, when the wire reports
+    /// one (`output_tokens_details.reasoning_tokens` on Responses,
+    /// `completion_tokens_details.reasoning_tokens` on chat wires,
+    /// `thoughtsTokenCount` on Gemini, `thinking_tokens` on
+    /// Anthropic). Emitted immediately before [`ProviderEvent::Done`]
+    /// by wires that know the number; absence means "not reported"
+    /// (honest `None` downstream), never an implicit zero.
+    ///
+    /// Reasoning tokens are a SUBSET of the completion tokens the
+    /// same turn reports — [`UsageAccounting::observe`] folds them
+    /// into [`Usage::reasoning_tokens`] only, never into completion,
+    /// so totals never double-count. Workspace consumers use this
+    /// to show an honest "thought (N tokens, provider gives no
+    /// plain text)" note when a turn reasoned but streamed no
+    /// [`ProviderEvent::ThinkingDelta`] text (encrypted-only models).
+    ReasoningUsage {
+        /// Reasoning tokens consumed by this step, when reported.
+        reasoning_tokens: Option<u32>,
+    },
     /// Which provider/model actually served this call (D7): emitted
     /// first by fallback/pool wrappers for the answering child, so
     /// attribution follows the serving model, never the failed
@@ -339,6 +358,13 @@ pub struct Usage {
     /// in this accounting ever reported cache numbers — the honest
     /// "unknown" state behind [`Usage::cache_rate`] returning `None`.
     pub cache_turns_reported: u64,
+    /// Sum of reported reasoning tokens across steps (subset of
+    /// `completion_tokens`, never added on top — see
+    /// [`ProviderEvent::ReasoningUsage`]). `0` when no wire reported
+    /// reasoning counts.
+    pub reasoning_tokens: u64,
+    /// Steps that reported a reasoning-token count.
+    pub reasoning_turns_reported: u64,
 }
 
 impl Usage {
@@ -371,6 +397,16 @@ impl Usage {
         }
         self.cache_read_input_tokens += u64::from(cache_read_input_tokens.unwrap_or(0));
         self.cache_creation_input_tokens += u64::from(cache_creation_input_tokens.unwrap_or(0));
+    }
+
+    /// Fold one step's reasoning-token count into the totals. The
+    /// count is a subset of the completion tokens already folded
+    /// from `Done`; it is tracked beside them, never added on top.
+    pub fn add_reasoning(&mut self, reasoning_tokens: Option<u32>) {
+        if let Some(n) = reasoning_tokens {
+            self.reasoning_turns_reported += 1;
+            self.reasoning_tokens += u64::from(n);
+        }
     }
 
     /// Cache-read share of all input tokens processed:
@@ -420,6 +456,8 @@ impl UsageAccounting {
                 cache_read_input_tokens: 0,
                 cache_creation_input_tokens: 0,
                 cache_turns_reported: 0,
+                reasoning_tokens: 0,
+                reasoning_turns_reported: 0,
             },
             served_provider: None,
             served_model: None,
@@ -442,6 +480,9 @@ impl UsageAccounting {
             } => {
                 self.usage
                     .add_cache(*cache_read_input_tokens, *cache_creation_input_tokens);
+            }
+            ProviderEvent::ReasoningUsage { reasoning_tokens } => {
+                self.usage.add_reasoning(*reasoning_tokens);
             }
             ProviderEvent::ServedBy { provider, model } => {
                 self.served_provider = Some(provider.clone());
@@ -518,6 +559,30 @@ pub trait Provider: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reasoning_usage_folds_as_subset_never_added() {
+        let mut a = UsageAccounting::new();
+        a.observe(&ProviderEvent::ReasoningUsage {
+            reasoning_tokens: Some(30),
+        });
+        a.observe(&ProviderEvent::ReasoningUsage {
+            reasoning_tokens: None,
+        });
+        a.observe(&ProviderEvent::Done {
+            finish_reason: "stop".to_owned(),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(40),
+        });
+        let u = a.usage();
+        assert_eq!(u.reasoning_tokens, 30);
+        assert_eq!(u.reasoning_turns_reported, 1);
+        assert_eq!(
+            u.completion_tokens, 40,
+            "reasoning is already inside completion"
+        );
+        assert_eq!(u.total(), 50);
+    }
+
     use super::*;
 
     #[test]

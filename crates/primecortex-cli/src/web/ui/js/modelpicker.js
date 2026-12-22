@@ -205,7 +205,10 @@ function renderModelPickerList() {
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", isCur ? "true" : "false");
       const ctxBadge = m.context_limit ? `${Math.round(m.context_limit / 1000)}k` : "";
-      const reasBadge = Array.isArray(m.reasoning_levels) && m.reasoning_levels.length ? "Reasoning" : "";
+      const hasReas = (Array.isArray(m.reasoning_efforts) && m.reasoning_efforts.length)
+        || (Array.isArray(m.reasoning_levels) && m.reasoning_levels.length);
+      const reasBadge = hasReas ? "Reasoning" : "";
+      const encBadge = m.reasoning_visibility === "encrypted_only" ? t("dyn_reasoning_no_text") : "";
       const visBadge = m.vision ? "Vision" : "";
       const showSubId = m.name && m.name !== m.id;
       btn.innerHTML = `
@@ -217,6 +220,7 @@ function renderModelPickerList() {
           ${ctxBadge ? `<span>${ctxBadge}</span>` : ""}
           ${visBadge ? `<span title="Vision">${visBadge}</span>` : ""}
           ${reasBadge ? `<span title="Reasoning">${reasBadge}</span>` : ""}
+          ${encBadge ? `<span title="${escapeHtml(encBadge)}">🔒</span>` : ""}
           ${isCur ? `<span style="color:var(--accent);font-weight:700;">✓</span>` : ""}
         </span>
       `;

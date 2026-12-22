@@ -58,6 +58,7 @@ fn trace(session_id: &str, step: u64, tools: &[&str]) -> TurnTraceRecord {
         input_tokens: None,
         cached_input_tokens: None,
         cache_creation_tokens: None,
+        reasoning_tokens: None,
         output_tokens: None,
         model_latency_ms: Some(1),
         tools: tools.iter().map(|n| tool(n)).collect(),
