@@ -97,7 +97,7 @@ const SPLASH_HTML: &str = r#"<!doctype html>
 /// Injected into the main PrimeCortex WebView so the right-hand Browser panel
 /// is backed by a REAL native GPU child WebView (`build_as_child`) with instant
 /// 0ms `ResizeObserver` geometry sync whenever the user drags or resizes.
-const NATIVE_BROWSER_BRIDGE_JS: &str = r#"
+const NATIVE_BROWSER_BRIDGE_JS: &str = r##"
 (() => {
   if (window.__pcNativeDesktopBridge) return;
   window.__pcNativeDesktopBridge = true;
@@ -116,6 +116,22 @@ const NATIVE_BROWSER_BRIDGE_JS: &str = r#"
     const b = document.getElementById("split-agent-banner");
     return !!(b && b.classList.contains("working") && b.classList.contains("visible"));
   };
+  const hasVisibleOverlay = () => {
+    const sels = [
+      ".modal.open",
+      ".modal-backdrop.open",
+      ".plugin-modal.open",
+      ".cmd-overlay.open",
+      "#model-picker.open",
+      ".popover.open",
+      "[role='dialog'].open"
+    ];
+    for (const sel of sels) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) return true;
+    }
+    return false;
+  };
   const syncBounds = () => {
     rafQueued = false;
     const shell = document.querySelector(".shell");
@@ -124,6 +140,7 @@ const NATIVE_BROWSER_BRIDGE_JS: &str = r#"
     const visible = !!(
       nativeOpen &&
       !isAgentActive() &&
+      !hasVisibleOverlay() &&
       shell && shell.classList.contains("inspector-open") &&
       panel && panel.classList.contains("active") &&
       stage
@@ -181,6 +198,7 @@ const NATIVE_BROWSER_BRIDGE_JS: &str = r#"
     if (panel) new MutationObserver(scheduleSync).observe(panel, { attributes: true, attributeFilter: ["class", "style"] });
     const banner = document.getElementById("split-agent-banner");
     if (banner) new MutationObserver(scheduleSync).observe(banner, { attributes: true, attributeFilter: ["class"] });
+    new MutationObserver(scheduleSync).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["class", "style"] });
     window.addEventListener("resize", scheduleSync);
     form.addEventListener("submit", (e) => {
       if (isAgentActive()) return;
@@ -218,7 +236,7 @@ const NATIVE_BROWSER_BRIDGE_JS: &str = r#"
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", hook);
   else hook();
 })();
-"#;
+"##;
 
 fn error_html(url: &str, msg: &str) -> String {
     let u = url.replace('<', "&lt;").replace('>', "&gt;");

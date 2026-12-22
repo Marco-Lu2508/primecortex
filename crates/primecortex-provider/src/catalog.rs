@@ -88,8 +88,11 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         base_url: "https://api.anthropic.com/v1",
         env_var: "ANTHROPIC_API_KEY",
         alt_env_vars: &[],
-        default_model: "claude-sonnet-4-20250514",
+        default_model: "claude-sonnet-4-6",
         models: &[
+            "claude-sonnet-4-6",
+            "claude-opus-4-7",
+            "claude-haiku-4-5",
             "claude-sonnet-4-20250514",
             "claude-opus-4-20250514",
             "claude-3-7-sonnet-20250219",
@@ -106,8 +109,8 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         base_url: "https://api.openai.com/v1",
         env_var: "OPENAI_API_KEY",
         alt_env_vars: &[],
-        default_model: "gpt-4.1",
-        models: &["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o3", "o4-mini"],
+        default_model: "gpt-5.5",
+        models: &["gpt-5.5", "gpt-5.6-terra", "gpt-4.1", "o3", "o4-mini"],
         key_optional: false,
         category: ProviderCategory::Major,
         note: "Native OpenAI Responses API",
@@ -119,7 +122,7 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         base_url: "https://openrouter.ai/api/v1",
         env_var: "OPENROUTER_API_KEY",
         alt_env_vars: &[],
-        default_model: "anthropic/claude-sonnet-4",
+        default_model: "anthropic/claude-sonnet-4-6",
         models: &[
             "anthropic/claude-sonnet-4",
             "anthropic/claude-opus-4",
@@ -154,7 +157,7 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         base_url: "https://api.x.ai/v1",
         env_var: "XAI_API_KEY",
         alt_env_vars: &[],
-        default_model: "grok-3-beta",
+        default_model: "grok-4",
         models: &[
             "grok-3-beta",
             "grok-3-mini-beta",
@@ -403,7 +406,7 @@ pub const PROVIDER_CATALOG: &[ProviderSpec] = &[
         base_url: "https://ai-gateway.vercel.sh/v1",
         env_var: "VERCEL_AI_API_KEY",
         alt_env_vars: &["AI_GATEWAY_API_KEY"],
-        default_model: "anthropic/claude-sonnet-4",
+        default_model: "anthropic/claude-sonnet-4-6",
         models: &["anthropic/claude-sonnet-4", "openai/gpt-4.1"],
         key_optional: false,
         category: ProviderCategory::Cloud,
@@ -1021,12 +1024,20 @@ pub fn is_non_chat_model(id: &str) -> bool {
         || tail.starts_with("dall-e")
         || tail.starts_with("gpt-image")
         || tail.starts_with("imagen")
+        || tail.contains("nano-banana")
+        || tail.contains("-image-")
+        || tail.ends_with("-image")
+        || tail.contains("image-preview")
+        || tail.starts_with("ideogram")
+        || tail.starts_with("recraft")
         || tail.starts_with("veo-")
         || tail.starts_with("veo@")
         || tail.starts_with("sora-")
+        || tail.starts_with("kling")
         || tail.starts_with("flux-")
         || tail.starts_with("stable-diffusion")
         || tail.starts_with("sdxl")
+        || tail.contains("audio-preview")
         || tail.contains("moderation")
         || tail.starts_with("chirp")
         || tail.starts_with("lyria")
