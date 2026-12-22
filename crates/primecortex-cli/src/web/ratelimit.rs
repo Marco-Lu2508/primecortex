@@ -98,7 +98,7 @@ pub fn ws_ticket_scope_for_path(path: &str) -> Option<&'static str> {
         Some("terminal")
     } else if path.starts_with("/api/browser/ws/") {
         Some("browser")
-    } else if path == "/api/live/ws" || path == "/api/live/openai/ws" {
+    } else if path == "/api/live/ws" {
         Some("live")
     } else {
         None

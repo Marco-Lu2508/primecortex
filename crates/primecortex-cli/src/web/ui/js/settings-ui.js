@@ -48,7 +48,7 @@ import { applyThemeState } from "./themes.js";
     }
     // Live call badge preview
     if ($("live-defaults-badge")) {
-      const bLabel = s.live_backend === "vertex" ? "Vertex" : (s.live_backend === "gemini_api" ? "Gemini" : "Auto");
+      const bLabel = t(`dyn_live_backend_${s.live_backend || "auto"}`);
       const vLabel = s.live_vad_profile === "calm" ? t("dyn_vad_calm") : (s.live_vad_profile === "balanced" ? t("dyn_vad_balanced") : t("dyn_vad_fast"));
       $("live-defaults-badge").textContent = `${bLabel}, ${s.live_voice || "Puck"}, ${vLabel}`;
     }
@@ -185,7 +185,7 @@ import { applyThemeState } from "./themes.js";
       const r = await apiFetch("/api/live/config");
       if (!r.ok) return;
       const cfg = await r.json();
-      const all = Array.from(new Set([...(cfg.vertex_models || []), ...(cfg.gemini_api_models || [])]));
+      const all = Array.from(new Set([...(cfg.vertex_models || []), ...(cfg.gemini_api_models || []), ...(cfg.openai_models || []), ...(cfg.standard_model ? [cfg.standard_model] : [])]));
       picker.innerHTML = `<option value="">${t("dyn_live_auto_model")}</option>` +
         all.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join("");
       picker.onchange = () => {

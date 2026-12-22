@@ -9,7 +9,7 @@ const SCREEN: ScreenRect = ScreenRect {
 };
 
 #[derive(Default)]
-struct FakeDesktop {
+pub(in crate::web) struct FakeDesktop {
     performed: Mutex<Vec<(Action, ScreenRect)>>,
     /// Results of the next actions; empty = success.
     results: Mutex<VecDeque<ControlError>>,

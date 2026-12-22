@@ -421,6 +421,8 @@ pub enum LiveServerEvent {
     GoAway {
         time_left: Option<String>,
     },
+    /// Something the user should know; the session goes on.
+    Notice(String),
     /// Handle that continues this session on a new connection.
     ResumptionHandle(String),
     /// Billed usage reported in `usageMetadata` (PROV-24): Live

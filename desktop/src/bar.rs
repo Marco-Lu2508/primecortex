@@ -172,9 +172,10 @@ impl Bar {
         true
     }
 
-    pub fn hide(&mut self) {
-        self.shown = false;
+    /// Returns whether it was visible.
+    pub fn hide(&mut self) -> bool {
         self.window.set_visible(false);
+        std::mem::replace(&mut self.shown, false)
     }
 
     pub fn drag(&self) {

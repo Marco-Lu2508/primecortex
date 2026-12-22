@@ -29,6 +29,8 @@ pub mod gemini;
 pub mod gemini_live;
 pub mod http_client;
 pub mod idempotency;
+pub mod live_session;
+pub mod live_standard;
 pub mod media_guard;
 pub mod models_dev;
 pub mod oauth;
@@ -48,7 +50,9 @@ pub mod slug;
 pub mod sse;
 pub mod vertex;
 pub mod vertex_token_cache;
+mod vision_support;
 pub mod wire_error;
+mod wire_names;
 
 pub use airgap::{AirGapPolicy, sha256_hex_bytes, verify_sha256_manifest};
 pub use env_template::{expand_env_templates, expand_env_templates_lossy, expand_env_with};
@@ -64,6 +68,7 @@ pub use side_call::{
     side_call_budget_for,
 };
 pub use slug::{canonical_provider_slug, provider_slugs_equal};
+pub use vision_support::{is_image_refusal, without_images};
 
 use async_trait::async_trait;
 use futures::stream::Stream;

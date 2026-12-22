@@ -56,7 +56,14 @@ pub(super) trait Desktop: Send + Sync {
     fn resume(&self);
 }
 
-struct LocalDesktop(Guard);
+pub(super) struct LocalDesktop(Guard);
+
+impl LocalDesktop {
+    pub(super) fn start() -> Result<Arc<dyn Desktop>, String> {
+        let guard = Guard::start().map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self(guard)))
+    }
+}
 
 impl Desktop for LocalDesktop {
     fn capture(&self) -> Result<Frame, ControlError> {
@@ -92,6 +99,41 @@ pub(super) enum Output {
     Overlay(serde_json::Value),
 }
 
+/// Schema of `steps`, shared with `computer.use`.
+pub(super) fn act_steps_schema() -> serde_json::Value {
+    let number = |d: &str| serde_json::json!({ "type": "number", "description": d });
+    let integer = |d: &str| serde_json::json!({ "type": "integer", "description": d });
+    serde_json::json!({
+        "type": "array",
+        "description": "1 to 12 steps.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["move", "click", "drag", "scroll", "type", "keys"]
+                },
+                "x": number("0-1000 from the left. Not for type and keys."),
+                "y": number("0-1000 from the top. Not for type and keys."),
+                "to_x": number("drag: target from the left."),
+                "to_y": number("drag: target from the top."),
+                "button": {
+                    "type": "string", "enum": ["left", "right", "middle"]
+                },
+                "count": integer("click: 2 for a double click."),
+                "dx": integer("scroll: notches to the right."),
+                "dy": integer("scroll: notches down, negative for up."),
+                "text": { "type": "string", "description": "type: the text." },
+                "keys": {
+                    "type": "string",
+                    "description": "keys: for example ctrl+shift+t or enter."
+                }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
 pub(super) fn tool_definitions() -> Vec<ToolDefinition> {
     let number = |d: &str| serde_json::json!({ "type": "number", "description": d });
     let integer = |d: &str| serde_json::json!({ "type": "integer", "description": d });
@@ -104,35 +146,7 @@ pub(super) fn tool_definitions() -> Vec<ToolDefinition> {
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "steps": {
-                        "type": "array",
-                        "description": "1 to 12 steps.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "action": {
-                                    "type": "string",
-                                    "enum": ["move", "click", "drag", "scroll", "type", "keys"]
-                                },
-                                "x": number("0-1000 from the left. Not for type and keys."),
-                                "y": number("0-1000 from the top. Not for type and keys."),
-                                "to_x": number("drag: target from the left."),
-                                "to_y": number("drag: target from the top."),
-                                "button": {
-                                    "type": "string", "enum": ["left", "right", "middle"]
-                                },
-                                "count": integer("click: 2 for a double click."),
-                                "dx": integer("scroll: notches to the right."),
-                                "dy": integer("scroll: notches down, negative for up."),
-                                "text": { "type": "string", "description": "type: the text." },
-                                "keys": {
-                                    "type": "string",
-                                    "description": "keys: for example ctrl+shift+t or enter."
-                                }
-                            },
-                            "required": ["action"]
-                        }
-                    }
+                    "steps": act_steps_schema()
                 },
                 "required": ["steps"]
             }),
@@ -175,7 +189,7 @@ pub(super) fn tool_definitions() -> Vec<ToolDefinition> {
 }
 
 /// Read `steps`. Models send `null` for fields they do not use.
-fn parse_steps(args: &serde_json::Value) -> Result<Vec<Action>, String> {
+pub(super) fn parse_steps(args: &serde_json::Value) -> Result<Vec<Action>, String> {
     let steps = args["steps"].as_array().ok_or("steps must be a list")?;
     if steps.is_empty() || steps.len() > MAX_STEPS {
         return Err(format!("steps must have 1 to {MAX_STEPS} entries"));
@@ -238,12 +252,7 @@ pub(super) struct Skydive {
 impl Skydive {
     /// Take control of this computer for one call.
     pub(super) fn start(glide_ms: u32, out: mpsc::Sender<Output>) -> Result<Arc<Self>, String> {
-        let guard = Guard::start().map_err(|e| e.to_string())?;
-        Ok(Self::with_desktop(
-            Arc::new(LocalDesktop(guard)),
-            glide_ms,
-            out,
-        ))
+        Ok(Self::with_desktop(LocalDesktop::start()?, glide_ms, out))
     }
 
     fn with_desktop(
@@ -450,4 +459,4 @@ impl Skydive {
 
 #[cfg(test)]
 #[path = "skydive_tests.rs"]
-mod tests;
+pub(super) mod tests;

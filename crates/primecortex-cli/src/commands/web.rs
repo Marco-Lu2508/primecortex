@@ -17,6 +17,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     let _browser_guard = BrowserCleanupGuard;
     let flags = parse_flags(args)?;
     let dir = data_dir(&flags);
+    primecortex_tools::builtins::media_suite::use_saved_provider_keys(&dir);
     let store = open_session_store(&dir)?;
     let provider = pick_provider_for_role(&flags, flags_role(&flags))?;
     let (tools, _mcp) = registry_with_mcp(&dir).await?;

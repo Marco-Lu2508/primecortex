@@ -39,13 +39,14 @@
 //! `POST /api/sessions/:id/approve` (the browser buttons).
 
 pub mod auth;
+mod computer_use;
 mod contacts_api;
 mod control_plane;
 mod control_plane_ui;
 mod dlq_api;
 pub mod gate;
 pub mod live;
-mod live_openai;
+mod live_backend;
 mod loops_api;
 pub mod media_api;
 mod metrics;

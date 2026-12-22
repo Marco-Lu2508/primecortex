@@ -109,9 +109,11 @@
               <div class="field" style="flex:1;min-width:190px;">
                 <label for="set-live-backend" data-i18n="standard_backend">Default backend</label>
                 <select id="set-live-backend" class="input">
-                  <option value="auto" data-i18n="automatisch_vertex_bevorzugt">Automatic (Vertex preferred)</option>
+                  <option value="auto" data-i18n="automatisch_vertex_bevorzugt">Automatic (live model, else chat model)</option>
                   <option value="vertex" data-i18n="google_vertex_ai_llmbidiservice">Google Vertex AI (LlmBidiService)</option>
                   <option value="gemini_api" data-i18n="gemini_api_ai_studio">Gemini API (AI Studio)</option>
+                  <option value="openai">OpenAI Realtime</option>
+                  <option value="standard" data-i18n="live_backend_standard">Active chat model (any provider)</option>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:190px;">
@@ -125,6 +127,18 @@
                   <option value="Zephyr" data-i18n="zephyr_hell_amp_locker">Zephyr (Bright &amp; easygoing)</option>
                   <option value="Leda" data-i18n="leda_sanft">Leda (Soft)</option>
                   <option value="Orus" data-i18n="orus_direkt">Orus (Direct)</option>
+                  <optgroup label="OpenAI Realtime">
+                    <option value="marin">Marin</option>
+                    <option value="cedar">Cedar</option>
+                    <option value="alloy">Alloy</option>
+                    <option value="ash">Ash</option>
+                    <option value="ballad">Ballad</option>
+                    <option value="coral">Coral</option>
+                    <option value="echo">Echo</option>
+                    <option value="sage">Sage</option>
+                    <option value="shimmer">Shimmer</option>
+                    <option value="verse">Verse</option>
+                  </optgroup>
                 </select>
               </div>
               <div class="field" style="flex:1;min-width:190px;">

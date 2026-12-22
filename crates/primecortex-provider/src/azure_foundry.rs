@@ -618,9 +618,10 @@ impl Provider for AzureFoundryProvider {
 
     async fn stream(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = self.cfg.request_url();
+        let names = crate::wire_names::WireNames::apply(&mut req);
         let body = self.build_body(&req)?;
         let wire = self.cfg.wire;
 
@@ -680,7 +681,7 @@ impl Provider for AzureFoundryProvider {
                 }
             },
         );
-        Ok(Box::pin(stream))
+        Ok(names.decode(Box::pin(stream)))
     }
 }
 

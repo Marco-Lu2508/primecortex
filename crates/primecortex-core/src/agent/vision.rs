@@ -89,12 +89,12 @@ pub(super) fn promote_latest_tool_vision_to_media(messages: &mut Vec<Message>) {
         }
         let media_msg = Message::user_with_parts(vec![
             ContentPart::Text {
-                text: "[Latest browser screenshot attached — inspect visually for colors, marks, graphs, or layout.]".to_owned(),
+                text: "[Latest screenshot attached — inspect visually for colors, marks, graphs, or layout.]".to_owned(),
             },
             ContentPart::Media {
                 mime_type: mime.to_owned(),
                 data_base64: b64.to_owned(),
-                filename: Some("browser-screenshot.jpg".to_owned()),
+                filename: Some("screenshot.jpg".to_owned()),
             },
         ]);
         messages.insert(insert_at, media_msg);

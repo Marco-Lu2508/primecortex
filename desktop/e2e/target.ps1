@@ -10,6 +10,8 @@ $form.Location = New-Object System.Drawing.Point(120, 90)
 $form.ClientSize = New-Object System.Drawing.Size(560, 300)
 $box = New-Object System.Windows.Forms.TextBox
 $box.SetBounds(30, 30, 400, 30)
+# Old text boxes have no Ctrl+A of their own.
+$box.Add_KeyDown({ if ($_.Control -and $_.KeyCode -eq 'A') { $box.SelectAll(); $_.SuppressKeyPress = $true } })
 $button = New-Object System.Windows.Forms.Button
 $button.Text = 'Save'; $button.SetBounds(30, 90, 120, 40)
 $list = New-Object System.Windows.Forms.ListBox

@@ -21,11 +21,11 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    GetDoubleClickTime, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
@@ -48,6 +48,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
 static LAST_USER_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_ESC_MS: AtomicU64 = AtomicU64::new(0);
+/// Time and place of the last own click.
+static LAST_CLICK: std::sync::Mutex<Option<(u64, (i32, i32))>> = std::sync::Mutex::new(None);
 static ANCHOR_X: AtomicI32 = AtomicI32::new(i32::MIN);
 static ANCHOR_Y: AtomicI32 = AtomicI32::new(i32::MIN);
 
@@ -485,6 +487,22 @@ pub(crate) fn perform(
                 Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
                 Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             };
+            // Two separate clicks on one spot must not become a double
+            // click, which would select a word instead.
+            let at = Point { x: *x, y: *y }.to_pixel(screen);
+            // SAFETY: reads a system setting.
+            let pause = u64::from(unsafe { GetDoubleClickTime() }) + 20;
+            let last = LAST_CLICK.lock().ok().and_then(|l| *l);
+            if let Some((when, spot)) = last
+                && (spot.0 - at.0).abs() <= 4
+                && (spot.1 - at.1).abs() <= 4
+            {
+                let passed = now_ms().saturating_sub(when);
+                std::thread::sleep(Duration::from_millis(pause.saturating_sub(passed)));
+            }
+            if let Ok(mut l) = LAST_CLICK.lock() {
+                *l = Some((now_ms(), at));
+            }
             for _ in 0..*count {
                 guard.check()?;
                 send(&[mouse(down, 0, (0, 0)), mouse(up, 0, (0, 0))])?;

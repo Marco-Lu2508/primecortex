@@ -911,9 +911,15 @@ impl Provider for VertexProvider {
 
     async fn stream(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = self.cfg.endpoint_url();
+        // Gemini accepts dots; the Claude wire maps names itself.
+        let names = (!matches!(
+            self.cfg.wire,
+            VertexWire::Gemini | VertexWire::AnthropicClaude
+        ))
+        .then(|| crate::wire_names::WireNames::apply(&mut req));
         let body = self.build_body(&req)?;
         let wire = self.cfg.wire;
 
@@ -1002,7 +1008,11 @@ impl Provider for VertexProvider {
                 }
             },
         );
-        Ok(Box::pin(stream))
+        let stream: Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>> = Box::pin(stream);
+        Ok(match names {
+            Some(names) => names.decode(stream),
+            None => stream,
+        })
     }
 
     /// Live discovery of available publisher models on Vertex AI Model Garden.

@@ -276,6 +276,11 @@ impl ToolRegistry {
         self.tools_write().insert(tool.definition().name, tool);
     }
 
+    /// Remove an eagerly visible tool.
+    pub fn unregister(&mut self, name: &str) {
+        self.tools_write().remove(name);
+    }
+
     /// Register an eagerly visible tool, failing on a name collision
     /// instead of silently replacing the tool already registered
     /// under that name. Use [`Self::register_replacing`] when

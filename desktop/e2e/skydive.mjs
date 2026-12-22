@@ -1,6 +1,7 @@
 // Desktop control through the real app: a fake model clicks and types in
 // another program's window, then the user stops it and takes over.
 import { spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -119,6 +120,49 @@ export async function skydiveChecks(check, ui, gemini) {
     const n = gemini.frames.length;
     await sleep(2500);
     assert(gemini.frames.length <= n + 1, "still sending the screen");
+  });
+  await check("an ordinary chat model controls the desktop too", async () => {
+    const requests = [];
+    const chat = createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        requests.push(JSON.parse(body));
+        const steps = [{ action: "click", ...at.box }, { action: "keys", keys: "ctrl+a" }, { action: "type", text: "vom Chat-Modell" }, { action: "click", ...at.button }];
+        const delta = requests.length === 1
+          ? { tool_calls: [{ index: 0, id: "c1", function: { name: "screen__act", arguments: JSON.stringify({ steps }) } }] }
+          : { content: "Ist gespeichert." };
+        const finish_reason = requests.length === 1 ? "tool_calls" : "stop";
+        res.setHeader("content-type", "text/event-stream");
+        res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason }] })}\n\ndata: [DONE]\n\n`);
+      });
+    });
+    await new Promise((ok) => chat.listen(0, "127.0.0.1", ok));
+    const base_url = `http://127.0.0.1:${chat.address().port}/v1`;
+    writeFileSync(join(process.env.LOCALAPPDATA, "primecortex", "providers.json"), JSON.stringify({
+      active_provider: "test", active_model: "plain-model",
+      custom_providers: { test: { id: "test", name: "Test", base_url, api_key: "k", wire: "chat_completions", default_model: "plain-model", enabled: true } },
+    }));
+    rmSync(saved, { force: true });
+    await ui.eval(`window.pcAppSettings = { ...window.pcAppSettings, live_backend: "standard" }`);
+    await command({ action: "toggle" });
+    await until("control", async () => (await state()) !== "" && !(await state()).includes("…"), 15000);
+    await sleep(1200);
+    const start = Date.now();
+    await command({ action: "text", text: "speichere das" });
+    const text = await until("saved", () => existsSync(saved) && readFileSync(saved, "utf8"), 15000);
+    const ms = Date.now() - start;
+    assert(text.startsWith("vom Chat-Modell|"), text);
+    await until("answer", () => requests.length >= 2);
+    for (const r of requests.slice(0, 2)) {
+      const images = JSON.stringify(r.messages).split('"image_url":{').length - 1;
+      assert(images === 1, `${images} pictures in a request`);
+    }
+    await until("transcript", () => ui.eval(`document.getElementById("live-transcript-box").textContent.includes("Ist gespeichert.")`));
+    await command({ action: "end" });
+    await until("off", async () => (await state()) === "");
+    chat.close();
+    return `request to saved file in ${ms} ms`;
   });
   target.kill();
 }

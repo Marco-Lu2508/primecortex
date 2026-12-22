@@ -106,7 +106,12 @@ await check("second launch focuses the running app", async () => {
 if (ui) await skydiveChecks(check, ui, gemini);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${app.pid}).CloseMainWindow()`]);
+  // By title: the process also owns the overlay and the control bar.
+  const closed = execFileSync("powershell.exe", ["-NoProfile", "-Command", `
+    Add-Type -Namespace Pc -Name Win -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'
+    $p = Get-Process -Id ${app.pid}; $h = [Pc.Win]::FindWindow([NullString]::Value, 'PrimeCortex')
+    "main window per .NET: '$($p.MainWindowTitle)', found: $h, posted: $([Pc.Win]::PostMessage($h, 16, 0, 0))"`]);
+  console.log(closed.toString().trim());
   await until("app exit", () => exited !== null, 15000);
   const left = execFileSync("powershell.exe", ["-NoProfile", "-Command", "@(Get-Process primecortex,PrimeCortex -ErrorAction SilentlyContinue).Count"]).toString().trim();
   assert(left === "0", `${left} processes left`);

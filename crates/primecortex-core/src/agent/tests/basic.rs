@@ -755,3 +755,82 @@ async fn cancel_during_streaming_aborts_turn() {
     assert!(out.cancelled);
     assert_eq!(out.stop_reason(), "cancelled");
 }
+
+/// Refuses images like a text-only model.
+struct BlindProvider {
+    calls: Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for BlindProvider {
+    fn slug(&self) -> &str {
+        "blind"
+    }
+    fn default_model(&self) -> &str {
+        "blind"
+    }
+    async fn stream(
+        &self,
+        req: CompletionRequest,
+    ) -> Result<std::pin::Pin<Box<dyn futures::Stream<Item = Result<ProviderEvent>> + Send>>> {
+        let has_image = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|p| matches!(p, ContentPart::Media { .. }));
+        self.calls.lock().expect("calls").push(has_image);
+        if has_image {
+            return Err(PrimeCortexError::ProviderDetailed {
+                status: Some(404),
+                message: "No endpoints found that support image input".into(),
+            });
+        }
+        assert!(
+            req.messages
+                .iter()
+                .any(|m| m.plain_text().contains("cannot see images"))
+        );
+        FakeProvider::text_only("read it as text").stream(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_model_without_eyes_continues_with_text() {
+    let provider = Arc::new(BlindProvider {
+        calls: Mutex::new(Vec::new()),
+    });
+    let agent = Agent::new(
+        Arc::clone(&provider) as Arc<dyn Provider>,
+        registry(),
+        AgentConfig::default(),
+    );
+    let ctx = ToolContext {
+        cwd: "/tmp".into(),
+        session_id: "blind".into(),
+    };
+    let image = ContentPart::Media {
+        mime_type: "image/png".into(),
+        data_base64: "QUJD".into(),
+        filename: None,
+    };
+    let mut history = Vec::new();
+    let out = agent
+        .run_turn_cancellable_with_media(
+            &mut history,
+            "what is this?",
+            vec![image],
+            &ctx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn");
+    assert_eq!(out.text, "read it as text");
+    assert_eq!(*provider.calls.lock().expect("calls"), [true, false]);
+    assert!(
+        history
+            .iter()
+            .flat_map(|m| &m.content)
+            .any(|p| matches!(p, ContentPart::Media { .. })),
+        "a later model may still see the image"
+    );
+}

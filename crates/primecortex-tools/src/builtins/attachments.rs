@@ -148,7 +148,7 @@ impl ModelMediaCapabilities {
             }
             AttachmentWire::OpenAiChat | AttachmentWire::AzureChat => (true, false, true, false),
             AttachmentWire::VertexOpenAiPartner => (true, false, false, false),
-            AttachmentWire::Bedrock => (false, false, false, false),
+            AttachmentWire::Bedrock => (true, true, false, false),
         };
 
         Self {

@@ -709,9 +709,10 @@ impl Provider for AnthropicProvider {
 
     async fn stream(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = format!("{}/messages", self.cfg.base_url.trim_end_matches('/'));
+        let names = crate::wire_names::WireNames::apply(&mut req);
         let body = self.build_body(&req)?;
         // D6: one idempotency key per logical call, reused on retries.
         let idempotency_key = crate::idempotency::generate_idempotency_key();
@@ -722,10 +723,10 @@ impl Provider for AnthropicProvider {
             async move { self.post_once(&url, &body, Some(&idempotency_key)).await }
         })
         .await?;
-        Ok(events_stream(sse_frames(with_idle_timeout(
+        Ok(names.decode(events_stream(sse_frames(with_idle_timeout(
             resp.bytes_stream(),
             self.cfg.retry.idle_timeout,
-        ))))
+        )))))
     }
 }
 

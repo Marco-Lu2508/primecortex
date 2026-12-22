@@ -334,10 +334,8 @@ impl App {
         state: &bar::BarState,
     ) {
         if state.state == "off" || state.state == "error" {
-            if let Some(b) = &mut self.bar {
-                b.hide();
-            }
-            if state.state == "error" {
+            // Undo the minimizing below, with the transcript in view.
+            if self.bar.as_mut().is_some_and(bar::Bar::hide) || state.state == "error" {
                 self.focus();
             }
             return;

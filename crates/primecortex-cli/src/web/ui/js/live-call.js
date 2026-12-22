@@ -62,19 +62,46 @@ import { $, currentId, transcript } from "./state.js";
     if (t) t.textContent = text;
     if (d) d.style.background = color || "var(--text-3)";
   };
-  const appendLiveLine = (who, text) => {
+  // Speech arrives in fragments: `open` keeps adding to the same line.
+  let openLine = null;
+  const appendLiveLine = (who, text, open = false) => {
     const box = $("live-transcript-box");
     if (!box || !text) return;
-    const row = document.createElement("div");
-    row.innerHTML = `<strong>${escapeHtml(who)}:</strong> ${escapeHtml(text)}`;
-    box.appendChild(row);
+    if (open && openLine) {
+      openLine.append(text);
+    } else {
+      const row = document.createElement("div");
+      row.innerHTML = `<strong>${escapeHtml(who)}:</strong> ${escapeHtml(text)}`;
+      box.appendChild(row);
+      openLine = open ? row : null;
+    }
     box.scrollTop = box.scrollHeight;
+  };
+  // Chat models answer with text; read it aloud sentence by sentence.
+  const synth = window.speechSynthesis;
+  let speakReplies = false;
+  let unspoken = "";
+  const speak = (delta, done = false) => {
+    if (!speakReplies || !synth) return;
+    unspoken += delta;
+    const end = done ? unspoken.length : Math.max(...[". ", "! ", "? ", "\n"].map((e) => unspoken.lastIndexOf(e))) + 1;
+    const say = unspoken.slice(0, end).trim();
+    if (!say) return;
+    unspoken = unspoken.slice(end);
+    const u = new SpeechSynthesisUtterance(say);
+    u.lang = document.documentElement.lang || navigator.language;
+    synth.speak(u);
+  };
+  const stopSpeaking = () => {
+    unspoken = "";
+    synth?.cancel();
   };
   const flushPlaybackBargeIn = () => {
     for (const src of activeSources) {
       try { src.stop(); } catch (_) {}
     }
     activeSources = [];
+    stopSpeaking();
     if (audioCtx) nextPlayTime = audioCtx.currentTime;
   };
   const playPcm24kB64 = (b64) => {
@@ -131,6 +158,7 @@ import { $, currentId, transcript } from "./state.js";
       audioCtx = null;
     }
     micMuted = false;
+    speakReplies = false;
     if ($("live-start-btn")) $("live-start-btn").style.display = "";
     if ($("live-mute-btn")) $("live-mute-btn").style.display = "none";
     if ($("live-cam-btn")) $("live-cam-btn").style.display = "none";
@@ -169,34 +197,21 @@ import { $, currentId, transcript } from "./state.js";
     }
   };
 
-  let cachedLiveServerCfg = null;
-  const ensureLiveServerCfg = async () => {
-    try {
-      const r = await apiFetch("/api/live/config");
-      if (r.ok) cachedLiveServerCfg = await r.json();
-    } catch (_) {}
-    return cachedLiveServerCfg || {};
-  };
-
   const resolveEffectiveLiveParams = async () => {
     const s = window.pcAppSettings || {};
-    const srv = await ensureLiveServerCfg();
-    const backend = (!s.live_backend || s.live_backend === "auto")
-      ? (srv.default_backend || "vertex")
-      : s.live_backend;
-    const dynList = backend === "vertex" ? (srv.vertex_models || []) : (srv.gemini_api_models || []);
-    const model = (s.live_model && s.live_model.trim())
-      ? s.live_model.trim()
-      : (dynList[0] || "gemini-live-1");
+    // The server picks the best connected model for "auto" and falls
+    // back when it does not work.
+    const backend = s.live_backend || "auto";
+    const model = (s.live_model || "").trim();
     const voice = s.live_voice || "Puck";
     const vadMap = {
-      fast: ["high", "high", 450, "Schnell"],
-      balanced: ["high", "high", 650, "Ausgewogen"],
-      calm: ["low", "low", 800, "Ruhig"],
+      fast: ["high", "high", 450, "dyn_vad_fast"],
+      balanced: ["high", "high", 650, "dyn_vad_balanced"],
+      calm: ["low", "low", 800, "dyn_vad_calm"],
     };
     const [vadStart, vadEnd, sil, vadLabel] = vadMap[s.live_vad_profile || "fast"] || vadMap.fast;
     if ($("live-defaults-badge")) {
-      $("live-defaults-badge").textContent = `${backend === "vertex" ? "Vertex" : "Gemini"}, ${voice}, ${vadLabel}`;
+      $("live-defaults-badge").textContent = `${t(`dyn_live_backend_${backend}`)}, ${voice}, ${t(vadLabel)}`;
     }
     return { backend, model, voice, vadStart, vadEnd, sil };
   };
@@ -234,7 +249,8 @@ import { $, currentId, transcript } from "./state.js";
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
         if (msg.type === "ready") {
-          setStatus(t("dyn_live_active", msg.model, msg.voice), "#22c55e");
+          speakReplies = Boolean(msg.speak);
+          setStatus(t("dyn_live_active", msg.model, msg.voice || t("dyn_live_system_voice")), "#22c55e");
           $("live-start-btn").style.display = "none";
           $("live-mute-btn").style.display = "";
           $("live-cam-btn").style.display = "";
@@ -248,12 +264,17 @@ import { $, currentId, transcript } from "./state.js";
           flushPlaybackBargeIn();
         } else if (msg.type === "input_transcript") {
           appendLiveLine(t("dyn_you"), msg.text);
-        } else if (msg.type === "output_transcript") {
-          appendLiveLine("PrimeCortex", msg.text);
+        } else if (msg.type === "output_transcript" || msg.type === "text") {
+          appendLiveLine("PrimeCortex", msg.text, true);
+          if (msg.type === "text") speak(msg.text);
           spoken = (spoken + msg.text).slice(-160);
           if (control !== "off") setControl(control, spoken);
         } else if (msg.type === "turn_complete") {
+          speak("", true);
+          openLine = null;
           spoken = "";
+        } else if (msg.type === "notice") {
+          appendLiveLine(t("dyn_live_notice"), msg.message);
         } else if (msg.type === "control") {
           setControl(msg.state, spoken);
         } else if (msg.type === "task_status") {
@@ -283,7 +304,8 @@ import { $, currentId, transcript } from "./state.js";
         const srcNode = audioCtx.createMediaStreamSource(micStream);
         const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
         workletNode.port.onmessage = (ev) => {
-          if (micMuted || !liveWs || liveWs.readyState !== 1) return;
+          // The system voice is not covered by echo cancellation.
+          if (micMuted || (speakReplies && synth?.speaking) || !liveWs || liveWs.readyState !== 1) return;
           const u8 = new Uint8Array(ev.data);
           let bin = "";
           for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);

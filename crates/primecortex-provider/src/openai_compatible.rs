@@ -483,6 +483,12 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
     };
     let (prompt_tokens, completion_tokens) = usage_tokens(v.get("usage"));
     let has_usage = prompt_tokens.is_some() || completion_tokens.is_some();
+    // First, because the finish chunk may carry content too: servers
+    // that do not stream send the whole answer in it.
+    let mut events = v
+        .pointer("/choices/0")
+        .map(|choice| parse_delta(choice, state))
+        .unwrap_or_default();
     if let Some(finish) = v
         .pointer("/choices/0/finish_reason")
         .and_then(|x| x.as_str())
@@ -490,7 +496,7 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
         // Assembled tool calls go out BEFORE `Done`: `Done` means the
         // model turn is finished, so consumers that stop at `Done`
         // must already hold every call of this step.
-        let mut events = state.drain_tool_calls();
+        events.extend(state.drain_tool_calls());
         if state.done_emitted {
             return events;
         }
@@ -555,9 +561,14 @@ fn parse_chunk(payload: &str, state: &mut ChunkParserState) -> Vec<Result<Provid
             }
         };
     }
-    let Some(choice) = v.pointer("/choices/0") else {
-        return Vec::new();
-    };
+    events
+}
+
+/// Text, thinking and tool-call fragments of one choice.
+fn parse_delta(
+    choice: &serde_json::Value,
+    state: &mut ChunkParserState,
+) -> Vec<Result<ProviderEvent>> {
     let mut events = Vec::new();
     // D11: read BOTH `reasoning_content` (DeepSeek-style) and
     // `reasoning` (OpenRouter-style); content on either key is
@@ -693,12 +704,13 @@ impl Provider for OpenAiCompatibleProvider {
 
     async fn stream(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = format!(
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
         );
+        let names = crate::wire_names::WireNames::apply(&mut req);
         let body = self.build_body(&req)?;
         // D6: one idempotency key per logical call, reused on retries.
         let idempotency_key = crate::idempotency::generate_idempotency_key();
@@ -709,7 +721,7 @@ impl Provider for OpenAiCompatibleProvider {
             async move { self.post_once(&url, &body, Some(&idempotency_key)).await }
         })
         .await?;
-        Ok(sse_stream(resp.bytes_stream(), self.cfg.retry.idle_timeout))
+        Ok(names.decode(sse_stream(resp.bytes_stream(), self.cfg.retry.idle_timeout)))
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -798,6 +810,21 @@ mod tests {
             Arc::new(NoopSleeper),
             Arc::new(FixedJitter(0.5)),
         )
+    }
+
+    #[test]
+    fn content_of_the_finish_chunk_is_not_lost() {
+        let mut state = ChunkParserState::default();
+        let mut events = parse_chunk(
+            r#"{"choices":[{"delta":{"content":"ok","tool_calls":[{"index":0,"id":"c1","function":{"name":"x","arguments":"{\"a\":1}"}}]},"finish_reason":"tool_calls"}]}"#,
+            &mut state,
+        );
+        events.extend(parse_chunk("[DONE]", &mut state));
+        let events: Vec<ProviderEvent> = events.into_iter().map(|e| e.expect("event")).collect();
+        assert_eq!(events[0], ProviderEvent::TextDelta("ok".into()));
+        assert!(matches!(&events[1], ProviderEvent::ToolCall(c) if c.arguments["a"] == 1));
+        assert!(matches!(&events[2], ProviderEvent::Done { .. }));
+        assert_eq!(events.len(), 3);
     }
 
     #[test]

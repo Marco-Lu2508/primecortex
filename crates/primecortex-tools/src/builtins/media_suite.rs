@@ -118,7 +118,48 @@ impl MediaModelsConfig {
     }
 }
 
+/// Data directory whose saved provider keys the media tools may use.
+static SAVED_KEYS_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+/// Let speech, images and video use the keys saved in the app, not only
+/// those in the environment.
+pub fn use_saved_provider_keys(data_dir: &Path) {
+    if let Ok(mut dir) = SAVED_KEYS_DIR.write() {
+        *dir = Some(data_dir.to_path_buf());
+    }
+}
+
+fn saved_keys_dir() -> Option<std::path::PathBuf> {
+    SAVED_KEYS_DIR.read().ok().and_then(|dir| dir.clone())
+}
+
+/// Saved key and base URL of a catalog provider.
+fn saved_provider(id: &str) -> Option<(String, String)> {
+    let cfg = primecortex_provider::catalog::ProvidersConfig::load(&saved_keys_dir()?).ok()?;
+    let spec = primecortex_provider::catalog::find_provider(id)?;
+    cfg.providers
+        .get(spec.id)
+        .filter(|p| !p.api_key.trim().is_empty())?;
+    Some((cfg.effective_key(spec)?, cfg.effective_base_url(spec)))
+}
+
+fn saved_vertex_auth() -> Option<(VertexAuth, Option<String>)> {
+    let (key, _) = saved_provider("google-vertex")?;
+    let key = key.trim();
+    if key.starts_with('{') {
+        VertexAuth::from_json_str(key).ok()
+    } else if Path::new(key).is_file() {
+        VertexAuth::from_file(key).ok()
+    } else {
+        let token = key.strip_prefix("Bearer ").unwrap_or(key).trim();
+        Some((VertexAuth::StaticBearer(token.to_owned()), None))
+    }
+}
+
 fn load_runtime_media_config() -> MediaModelsConfig {
+    if let Some(dir) = saved_keys_dir() {
+        return MediaModelsConfig::load(&dir);
+    }
     if let Ok(dir) = std::env::var("PRIMECORTEX_DATA_DIR") {
         let t = dir.trim();
         if !t.is_empty() {
@@ -425,7 +466,9 @@ pub async fn resolve_google_media(
         let auth_pair = if let Ok(pair) = VertexAuth::from_adc() {
             Some(pair)
         } else {
-            env_nonempty("GOOGLE_VERTEX_API_KEY").map(|t| (VertexAuth::StaticBearer(t), None))
+            env_nonempty("GOOGLE_VERTEX_API_KEY")
+                .map(|t| (VertexAuth::StaticBearer(t), None))
+                .or_else(saved_vertex_auth)
         };
         if let Some((auth, sa_proj)) = auth_pair
             && let Some(project_id) = env_nonempty("GOOGLE_CLOUD_PROJECT")
@@ -476,6 +519,13 @@ pub async fn resolve_google_media(
         });
     }
 
+    if let Some((api_key, base_url)) = saved_provider("google") {
+        return Ok(GoogleMediaEndpoint::GeminiApi {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            api_key,
+        });
+    }
+
     Err(PrimeCortexError::Unsupported(
         "Google media backend not configured: set GOOGLE_APPLICATION_CREDENTIALS + GOOGLE_CLOUD_PROJECT (Vertex AI) or GEMINI_API_KEY (Gemini API)".into(),
     ))
@@ -523,6 +573,15 @@ pub fn resolve_azure_or_openai_media() -> Result<AzureMediaEndpoint> {
         return Ok(AzureMediaEndpoint {
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key: key,
+            is_bearer: true,
+            api_version: String::new(),
+            is_azure: false,
+        });
+    }
+    if let Some((api_key, base_url)) = saved_provider("openai") {
+        return Ok(AzureMediaEndpoint {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            api_key,
             is_bearer: true,
             api_version: String::new(),
             is_azure: false,

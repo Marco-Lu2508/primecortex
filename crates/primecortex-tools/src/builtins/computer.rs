@@ -47,6 +47,8 @@ const MAX_TIMEOUT_SECS: u64 = 120;
 const MAX_OUTPUT_CHARS: usize = 30_000;
 /// Hard cap on the produced screenshot (bytes, 32 MiB).
 const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest picture sent to the model (providers accept 5 MB of base64).
+const MAX_VISION_BYTES: usize = 3_700_000;
 /// Cap on typed text (characters).
 const MAX_TYPE_CHARS: usize = 10_000;
 /// Default xdotool mouse button (1 = left).
@@ -489,7 +491,7 @@ impl Tool for ComputerScreenshotTool {
                  Requires approval. Without any backend this honestly returns \
                  Unsupported naming what is missing (env var, display, tool) and \
                  captures nothing — PrimeCortex fakes no GUI automation. Output is \
-                 verified by magic bytes and capped at 32 MiB."
+                 verified by magic bytes and capped at 32 MiB. You see the picture."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -568,7 +570,7 @@ impl Tool for ComputerScreenshotTool {
         let base = Path::new(&ctx.cwd)
             .canonicalize()
             .map_err(|e| PrimeCortexError::Storage(e.to_string()))?;
-        Ok(ToolOutput::ok(serde_json::json!({
+        let mut result = serde_json::json!({
             "backend": backend.kind_label(),
             "bin": backend.bin(),
             "output_path": relative_display(&base, &out_path),
@@ -581,7 +583,18 @@ impl Tool for ComputerScreenshotTool {
             "stdout": run.stdout,
             "stderr": run.stderr,
             "truncated": run.truncated,
-        })))
+        });
+        // Without this the model only learns a file name.
+        if bytes.len() <= MAX_VISION_BYTES
+            && ["image/png", "image/jpeg", "image/webp"].contains(&info.media_type)
+        {
+            result["_vision_image_data_url"] = serde_json::json!(format!(
+                "data:{};base64,{}",
+                info.media_type,
+                super::image::base64_encode(&bytes)
+            ));
+        }
+        Ok(ToolOutput::ok(result))
     }
 }
 

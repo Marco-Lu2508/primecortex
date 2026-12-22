@@ -954,7 +954,20 @@ impl BedrockProvider {
         let _ = parse_effort(&req.reasoning_effort)?;
         let mut messages: Vec<serde_json::Value> = Vec::new();
         for m in &req.messages {
-            if let Some(wire) = message_to_wire(m) {
+            let Some(mut wire) = message_to_wire(m) else {
+                continue;
+            };
+            // Converse wants alternating roles, and tool results are
+            // user messages here: join neighbours of the same role.
+            if let Some(last) = messages.last_mut()
+                && last["role"] == wire["role"]
+                && let (Some(to), Some(from)) = (
+                    last["content"].as_array_mut(),
+                    wire["content"].as_array_mut(),
+                )
+            {
+                to.append(from);
+            } else {
                 messages.push(wire);
             }
         }
@@ -1126,6 +1139,24 @@ pub fn format_amz_date(unix_secs: u64) -> String {
 /// Map one internal message to a Converse message (`user`/`assistant`).
 /// Tool results become `user` messages with `toolResult` blocks; system
 /// messages are dropped (they travel in the top-level `system` field).
+/// Image or PDF as a Converse block; `None` for other types.
+fn media_block(mime_type: &str, data_base64: &str) -> Option<serde_json::Value> {
+    let source = serde_json::json!({ "bytes": data_base64 });
+    let format = match mime_type {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "application/pdf" => {
+            return Some(serde_json::json!({
+                "document": { "format": "pdf", "name": "document", "source": source }
+            }));
+        }
+        _ => return None,
+    };
+    Some(serde_json::json!({ "image": { "format": format, "source": source } }))
+}
+
 fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
     match m.role {
         Role::System => None,
@@ -1161,15 +1192,25 @@ fn message_to_wire(m: &Message) -> Option<serde_json::Value> {
         }
         Role::User => {
             let mut text = String::new();
+            let mut media = Vec::new();
             for part in &m.content {
-                if let ContentPart::Text { text: t } = part {
-                    text.push_str(t);
+                match part {
+                    ContentPart::Text { text: t } => text.push_str(t),
+                    ContentPart::Media {
+                        mime_type,
+                        data_base64,
+                        ..
+                    } => media.extend(media_block(mime_type, data_base64)),
+                    _ => {}
                 }
             }
-            Some(serde_json::json!({
-                "role": "user",
-                "content": [{ "text": text }],
-            }))
+            // Converse refuses empty text next to other blocks.
+            let mut blocks = Vec::new();
+            if !text.is_empty() || media.is_empty() {
+                blocks.push(serde_json::json!({ "text": text }));
+            }
+            blocks.append(&mut media);
+            Some(serde_json::json!({ "role": "user", "content": blocks }))
         }
         Role::Assistant => {
             let mut blocks: Vec<serde_json::Value> = Vec::new();
@@ -1227,9 +1268,10 @@ impl Provider for BedrockProvider {
 
     async fn stream(
         &self,
-        req: CompletionRequest,
+        mut req: CompletionRequest,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<ProviderEvent>> + Send>>> {
         let url = self.cfg.endpoint_url();
+        let names = crate::wire_names::WireNames::apply(&mut req);
         let body = self.build_body(&req)?;
         let amz_date = bedrock_amz_date_now();
         let resp = retry_http(&self.cfg.retry, &self.sleeper, &self.jitter, |_attempt| {
@@ -1239,10 +1281,10 @@ impl Provider for BedrockProvider {
             async move { self.post_once(&url, &body, &amz_date).await }
         })
         .await?;
-        Ok(converse_stream(with_idle_timeout(
+        Ok(names.decode(converse_stream(with_idle_timeout(
             resp.bytes_stream(),
             self.cfg.retry.idle_timeout,
-        )))
+        ))))
     }
 }
 
@@ -1609,6 +1651,51 @@ mod tests {
         let last = frame.len() - 1;
         frame[last] ^= 0xFF;
         assert!(decode_event_stream_frame(&frame).is_err());
+    }
+
+    #[test]
+    fn images_reach_the_model_and_roles_alternate() {
+        let p = BedrockProvider::new(BedrockConfig::default());
+        let result = |id: &str| Message {
+            role: Role::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: id.into(),
+                name: "browser.act".into(),
+                content: serde_json::json!("ok"),
+                is_error: false,
+            }],
+        };
+        let req = CompletionRequest {
+            system: String::new(),
+            messages: vec![
+                result("a"),
+                result("b"),
+                Message::user_with_parts(vec![
+                    ContentPart::Text {
+                        text: "look".into(),
+                    },
+                    ContentPart::Media {
+                        mime_type: "image/jpeg".into(),
+                        data_base64: "QUJD".into(),
+                        filename: None,
+                    },
+                ]),
+            ],
+            tools: vec![],
+            reasoning_effort: "max".into(),
+            max_tokens: None,
+            response_format: None,
+        };
+        let body = p.build_body(&req).expect("body");
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 1);
+        let blocks = messages[0]["content"].as_array().expect("content");
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[1]["toolResult"]["toolUseId"], "b");
+        assert_eq!(
+            blocks[3],
+            serde_json::json!({ "image": { "format": "jpeg", "source": { "bytes": "QUJD" } } })
+        );
     }
 
     #[test]

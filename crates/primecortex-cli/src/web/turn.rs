@@ -381,6 +381,9 @@ impl TurnRunner for AgentTurnRunner {
                     cfg.system.push_str(&extra);
                 }
                 let app_cfg = settings_api::AppSettings::load(dir);
+                if primecortex_tools::desktop_app_available() {
+                    super::computer_use::register(&mut turn_tools, app_cfg.skydive_pointer_ms);
+                }
                 cfg.guardrails.max_steps = app_cfg.max_steps_per_turn.clamp(10, 5_000);
                 if !app_cfg.system_prompt_append.trim().is_empty() {
                     cfg.system.push_str("\n\n[User Settings Instructions]\n");

@@ -1,7 +1,8 @@
-//! Full-duplex Gemini Live API WebSocket relay (`/api/live/ws`) with
+//! Full-duplex live call WebSocket relay (`/api/live/ws`) with
 //! one-time ticket auth, strict Same-Origin validation, and a non-blocking
 //! asynchronous Agent Lane (`live.run_task`, `live.task_status`, `live.task_update`).
 
+use super::live_backend::{CallRequest, Kind, live_models, open_call, standard_model};
 use super::skydive::{self, Skydive};
 use super::{TurnUiEvent, WebState, validate_ws_origin};
 use axum::Json;
@@ -11,10 +12,11 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures::{SinkExt, StreamExt};
 use primecortex_provider::gemini_live::{
-    DEFAULT_GEMINI_API_LIVE_MODEL, DEFAULT_VERTEX_LIVE_MODEL, GEMINI_LIVE_VOICES,
-    GeminiLiveBackend, GeminiLiveConfig, GeminiLiveSession, LiveServerEvent, LiveTaskRegistry,
-    LiveTaskStatus, LiveToolResponseItem, VadSensitivity, live_bridge_tool_definitions,
+    GEMINI_LIVE_VOICES, GeminiLiveBackend, LiveServerEvent, LiveTaskRegistry, LiveTaskStatus,
+    LiveToolResponseItem, live_bridge_tool_definitions,
 };
+use primecortex_provider::live_session::{LiveCommand, LiveSender};
+use primecortex_provider::openai_realtime::OPENAI_REALTIME_VOICES;
 use primecortex_provider::vertex::VertexAuth;
 use primecortex_types::{Message, SessionId};
 use serde::Deserialize;
@@ -52,90 +54,23 @@ pub(super) async fn issue_live_ticket_handler(
     }))
 }
 
-/// `GET /api/live/config` — dynamically collect available Gemini Live models from `models.dev`,
+/// `GET /api/live/config` — connected call backends and their models from `models.dev`,
 /// live account discovery, and user `media-models.json` / env overrides (minimal fallback only when offline).
 pub(super) async fn get_live_config_handler(
     State(state): State<Arc<WebState>>,
 ) -> Json<serde_json::Value> {
-    let vertex_ready = resolve_vertex_live_backend(&state, None, None).is_ok();
-    let gemini_ready = resolve_gemini_api_live_backend(&state).is_ok();
-    let mcfg = state
-        .data_dir
-        .as_deref()
-        .map(primecortex_tools::builtins::media_suite::MediaModelsConfig::load)
-        .unwrap_or_default();
-    let mcat = state
-        .data_dir
-        .as_deref()
-        .map(primecortex_provider::models_dev::ModelsDevCatalog::load_cached)
-        .unwrap_or_default();
-    let disc = state
-        .data_dir
-        .as_deref()
-        .map(super::load_discovered_models)
-        .unwrap_or_default();
-
-    let collect_live =
-        |prov_ids: &[&str], override_id: Option<&str>, env_key: &str, fallback: &str| {
-            let mut out: Vec<String> = Vec::new();
-            if let Ok(env_v) = std::env::var(env_key)
-                && !env_v.trim().is_empty()
-            {
-                out.push(env_v.trim().to_owned());
-            }
-            if let Some(ov) = override_id.map(str::trim).filter(|s| !s.is_empty())
-                && !out.iter().any(|x| x == ov)
-            {
-                out.push(ov.to_owned());
-            }
-            for pid in prov_ids {
-                if let Some(ids) = disc.get(*pid) {
-                    for id in ids {
-                        if primecortex_provider::gemini_live::is_live_capable_model(id)
-                            && !out.iter().any(|x| x == id)
-                        {
-                            out.push(id.clone());
-                        }
-                    }
-                }
-                if let Some(pe) = mcat.providers.get(*pid) {
-                    for m in &pe.models {
-                        if primecortex_provider::gemini_live::is_live_capable_model(&m.id)
-                            && !out.iter().any(|x| x == &m.id)
-                        {
-                            out.push(m.id.clone());
-                        }
-                    }
-                }
-            }
-            if out.is_empty() {
-                out.push(fallback.to_owned());
-            }
-            out
-        };
-
-    let vertex_models = collect_live(
-        &["google-vertex", "vertex"],
-        mcfg.live_vertex_model.as_deref(),
-        "PRIMECORTEX_LIVE_VERTEX_MODEL",
-        primecortex_provider::gemini_live::DEFAULT_VERTEX_LIVE_MODEL,
-    );
-    let gemini_api_models = collect_live(
-        &["google"],
-        mcfg.live_gemini_model.as_deref(),
-        "PRIMECORTEX_LIVE_GEMINI_MODEL",
-        primecortex_provider::gemini_live::DEFAULT_GEMINI_API_LIVE_MODEL,
-    );
-
     Json(serde_json::json!({
-        "vertex_ready": vertex_ready,
-        "gemini_api_ready": gemini_ready,
-        "openai_realtime_ready": super::live_openai::openai_realtime_api_key().is_some(),
-        "openai_realtime_ws_path": "/api/live/openai/ws",
-        "default_backend": if vertex_ready { "vertex" } else { "gemini_api" },
-        "vertex_models": vertex_models,
-        "gemini_api_models": gemini_api_models,
+        "vertex_ready": Kind::Vertex.connected(&state),
+        "gemini_api_ready": Kind::GeminiApi.connected(&state),
+        "openai_ready": Kind::OpenAi.connected(&state),
+        "standard_ready": Kind::Standard.connected(&state),
+        "default_backend": "auto",
+        "vertex_models": live_models(&state, Kind::Vertex),
+        "gemini_api_models": live_models(&state, Kind::GeminiApi),
+        "openai_models": live_models(&state, Kind::OpenAi),
+        "standard_model": standard_model(&state),
         "voices": GEMINI_LIVE_VOICES,
+        "openai_voices": OPENAI_REALTIME_VOICES,
         "allow_custom_model_id": true,
     }))
 }
@@ -320,53 +255,6 @@ async fn handle_live_ws(
     } = *start_box;
 
     let active_session_id = session_id.or(initial_session_id);
-    let backend_kind = backend
-        .as_deref()
-        .unwrap_or("vertex")
-        .trim()
-        .to_ascii_lowercase();
-    let live_backend = if backend_kind == "gemini" || backend_kind == "gemini_api" {
-        match resolve_gemini_api_live_backend(&state) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = ui_tx
-                    .send(serde_json::json!({ "type": "error", "message": e }))
-                    .await;
-                drop(ui_tx);
-                let _ = writer_task.await;
-                return;
-            }
-        }
-    } else {
-        match resolve_vertex_live_backend(&state, project_id.as_deref(), location.as_deref()) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = ui_tx
-                    .send(serde_json::json!({ "type": "error", "message": e }))
-                    .await;
-                drop(ui_tx);
-                let _ = writer_task.await;
-                return;
-            }
-        }
-    };
-
-    let default_model = match &live_backend {
-        GeminiLiveBackend::VertexAi { .. } => DEFAULT_VERTEX_LIVE_MODEL,
-        GeminiLiveBackend::GeminiApi { .. } => DEFAULT_GEMINI_API_LIVE_MODEL,
-    };
-    let chosen_model = model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_model)
-        .to_owned();
-    let chosen_voice = voice
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Puck")
-        .to_owned();
     let sys = system_instruction
         .as_deref()
         .map(str::trim)
@@ -423,36 +311,49 @@ async fn handle_live_ws(
         .or_else(|| std::env::var("PRIMECORTEX_LIVE_WS_OVERRIDE").ok())
         .and_then(|u| safe_loopback_ws_override(&u));
 
-    let cfg = GeminiLiveConfig {
-        backend: live_backend,
-        model: chosen_model.clone(),
-        voice: chosen_voice.clone(),
-        system_instruction: sys,
-        vad_start_sensitivity: VadSensitivity::from_str_lossy(
-            vad_start.as_deref().unwrap_or("high"),
-        ),
-        vad_end_sensitivity: VadSensitivity::from_str_lossy(vad_end.as_deref().unwrap_or("high")),
-        vad_silence_duration_ms: silence_ms.unwrap_or(450),
-        enable_input_transcription: true,
-        enable_output_transcription: true,
+    let request = CallRequest {
+        backend,
+        model,
+        voice,
+        location,
+        project_id,
+        vad_start,
+        vad_end,
+        silence_ms: silence_ms.unwrap_or(450),
+        system: sys,
         tools,
+        needs_vision: control.is_some(),
         ws_url_override: safe_override,
     };
-
-    let live = match GeminiLiveSession::connect(cfg).await {
-        Ok(s) => s,
+    let call = match open_call(&state, request).await {
+        Ok(c) => c,
         Err(e) => {
             let _ = ui_tx
-                .send(serde_json::json!({ "type": "error", "message": e.to_string() }))
+                .send(serde_json::json!({ "type": "error", "message": e }))
                 .await;
             drop(ui_tx);
             let _ = writer_task.await;
             return;
         }
     };
+    let _ = ui_tx
+        .send(serde_json::json!({
+            "type": "ready",
+            "backend": call.kind.id(),
+            "model": call.model,
+            "voice": call.voice,
+            // Chat models answer with text; the browser reads it aloud.
+            "speak": call.kind == Kind::Standard,
+        }))
+        .await;
+    for notice in call.notices {
+        let _ = ui_tx
+            .send(serde_json::json!({ "type": "notice", "message": notice }))
+            .await;
+    }
 
-    let live_sender = live.sender.clone();
-    let mut live_events = live.events;
+    let live_sender = call.session.sender.clone();
+    let mut live_events = call.session.events;
     let task_registry = LiveTaskRegistry::new();
     let task_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -472,10 +373,10 @@ async fn handle_live_ws(
         while let Some(out) = control_rx.recv().await {
             match out {
                 skydive::Output::Frame(b64) => {
-                    let _ = sender_ctl.send_video_jpeg(&b64).await;
+                    let _ = sender_ctl.send(LiveCommand::Frame(b64)).await;
                 }
                 skydive::Output::Response(r) => {
-                    let _ = sender_ctl.send_tool_responses(&[r]).await;
+                    let _ = sender_ctl.send(LiveCommand::ToolResponses(vec![r])).await;
                 }
                 skydive::Output::Ui(v) => {
                     let _ = ui_tx_ctl.send(v).await;
@@ -503,13 +404,10 @@ async fn handle_live_ws(
                 }
             };
             match ev {
-                LiveServerEvent::SetupComplete => {
+                LiveServerEvent::SetupComplete => {}
+                LiveServerEvent::Notice(message) => {
                     let _ = ui_tx_ev
-                        .send(serde_json::json!({
-                            "type": "ready",
-                            "model": chosen_model,
-                            "voice": chosen_voice,
-                        }))
+                        .send(serde_json::json!({ "type": "notice", "message": message }))
                         .await;
                 }
                 LiveServerEvent::AudioChunk {
@@ -613,31 +511,31 @@ async fn handle_live_ws(
                         });
                     }
                     if !responses.is_empty() {
-                        let _ = sender_ev.send_tool_responses(&responses).await;
+                        let _ = sender_ev.send(LiveCommand::ToolResponses(responses)).await;
                     }
                 }
             }
         }
     });
 
-    // Forward browser commands into Gemini Live until hangup.
+    // Forward browser commands into the session until hangup.
     while let Some(msg) = ws_rx.next().await {
         match msg {
             Ok(AxumWsMsg::Text(txt)) => {
                 if let Ok(cmd) = serde_json::from_str::<BrowserLiveCommand>(&txt) {
                     match cmd {
                         BrowserLiveCommand::Audio { data } => {
-                            if live_sender.send_audio_pcm16(&data).await.is_err() {
+                            if live_sender.send(LiveCommand::Audio(data)).await.is_err() {
                                 break;
                             }
                         }
                         BrowserLiveCommand::Video { data } => {
-                            if live_sender.send_video_jpeg(&data).await.is_err() {
+                            if live_sender.send(LiveCommand::Frame(data)).await.is_err() {
                                 break;
                             }
                         }
                         BrowserLiveCommand::Text { text } => {
-                            if live_sender.send_text(&text, true).await.is_err() {
+                            if live_sender.send(LiveCommand::Text(text)).await.is_err() {
                                 break;
                             }
                         }
@@ -691,7 +589,7 @@ async fn handle_live_bridge_tool(
     state: &Arc<WebState>,
     registry: &LiveTaskRegistry,
     cancels: &Arc<Mutex<HashMap<String, CancellationToken>>>,
-    live_sender: &primecortex_provider::gemini_live::GeminiLiveSender,
+    live_sender: &LiveSender,
     ui_tx: &tokio::sync::mpsc::Sender<serde_json::Value>,
     session_id: Option<&str>,
 ) -> serde_json::Value {
@@ -824,7 +722,7 @@ async fn handle_live_bridge_tool(
                      Summarize this result naturally and briefly for the user in the ongoing voice call.",
                     goal_bg
                 );
-                let _ = sender_bg.send_text(&update_msg, true).await;
+                let _ = sender_bg.send(LiveCommand::Note(update_msg)).await;
             });
 
             serde_json::json!({
@@ -870,7 +768,7 @@ async fn handle_live_bridge_tool(
     }
 }
 
-fn resolve_vertex_live_backend(
+pub(super) fn resolve_vertex_live_backend(
     state: &WebState,
     project_override: Option<&str>,
     location_override: Option<&str>,
@@ -965,7 +863,7 @@ fn resolve_vertex_live_backend(
     })
 }
 
-fn resolve_gemini_api_live_backend(
+pub(super) fn resolve_gemini_api_live_backend(
     state: &WebState,
 ) -> std::result::Result<GeminiLiveBackend, String> {
     if let Some(ref dir) = state.data_dir {
@@ -1004,7 +902,7 @@ fn resolve_gemini_api_live_backend(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::web::{ApprovalHub, TurnRunner, WebState, router};
     use primecortex_core::{SessionStore, TurnOutcome};
@@ -1013,7 +911,7 @@ mod tests {
     use std::sync::Arc;
     use tokio::net::TcpListener;
 
-    struct DummyRunner;
+    pub(in crate::web) struct DummyRunner;
     impl TurnRunner for DummyRunner {
         fn run_turn<'a>(
             &'a self,

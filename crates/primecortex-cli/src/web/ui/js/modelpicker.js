@@ -43,13 +43,13 @@ function isNonChatModelJs(id) {
 
 function modelSourceLabel(p) {
   if (p.models_source === "custom" && Array.isArray(p.allowed_models) && p.allowed_models.length) {
-    return `Meine Modelle (${p.allowed_models.length})`;
+    return t("dyn_source_own", p.allowed_models.length);
   }
   if (p.models_source === "discovered" && (p.discovered_count || 0) > 0) {
-    return `Account Live (${p.discovered_count})`;
+    return t("dyn_source_account", p.discovered_count);
   }
   if (p.is_custom) return "Custom";
-  return "Katalog";
+  return t("dyn_catalog_word");
 }
 
 function renderAllowedChips() {

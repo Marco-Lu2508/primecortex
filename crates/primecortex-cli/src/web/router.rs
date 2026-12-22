@@ -188,10 +188,6 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/live/ticket", post(live::issue_live_ticket_handler))
         .route("/api/live/ws", get(live::ws_live_handler))
         .route(
-            "/api/live/openai/ws",
-            get(live_openai::ws_openai_realtime_handler),
-        )
-        .route(
             "/api/media/artifacts/{session_id}/{filename}",
             get(media_api::get_media_artifact_handler),
         )

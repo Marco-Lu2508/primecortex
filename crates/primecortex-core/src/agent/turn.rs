@@ -155,6 +155,8 @@ impl Agent {
         let turn_initial_tool_names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
         let mut rstate = RunawayStepState::default();
         let mut review_state = critic_run::ReviewTurnState::new(ctx, &cancel, &turn_user_text); // W6 T45
+        // Set once the model has refused images.
+        let mut blind = false;
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
                 let steps = step;
@@ -367,7 +369,7 @@ impl Agent {
                 // the full history + definitions into every attempt.
                 // Retries are rare, so rebuilding there is cheaper than
                 // cloning on the common path.
-                let req = CompletionRequest {
+                let mut req = CompletionRequest {
                     system: corrective_system(&system, rstate.retry_done()),
                     messages: build_request_messages(
                         history,
@@ -384,12 +386,27 @@ impl Agent {
                     max_tokens: self.cfg.max_output_tokens,
                     response_format: None,
                 };
+                let sent_images = if blind {
+                    primecortex_provider::without_images(&mut req.messages);
+                    false
+                } else {
+                    req.messages.iter().flat_map(|m| &m.content).any(|p| {
+                        matches!(p, ContentPart::Media { mime_type, .. } if mime_type.starts_with("image/"))
+                    })
+                };
                 let mut stream = match tokio::select! {
                     biased;
                     _ = cancel.cancelled() => None,
                     opened = self.provider.stream(req) => Some(opened),
                 } {
                     Some(Ok(stream)) => stream,
+                    // The model cannot see: go on with text for the
+                    // rest of the turn instead of failing it.
+                    Some(Err(e)) if sent_images && primecortex_provider::is_image_refusal(&e) => {
+                        tracing::info!("model refused images, continuing with text: {e}");
+                        blind = true;
+                        continue;
+                    }
                     Some(Err(e)) => {
                         if stream_attempt < MAX_MID_STREAM_RETRIES
                             && primecortex_provider::retry::is_retryable(&e)
