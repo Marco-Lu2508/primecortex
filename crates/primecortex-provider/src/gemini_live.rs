@@ -37,11 +37,11 @@ pub const GEMINI_LIVE_VOICES: &[&str] = &[
 
 /// Minimal offline fallback model for Vertex AI Live (override via `PRIMECORTEX_LIVE_VERTEX_MODEL`,
 /// `media-models.json` settings, or dynamic `models.dev` / live discovery).
-pub const DEFAULT_VERTEX_LIVE_MODEL: &str = "gemini-live-2.5-flash-native-audio";
+pub const DEFAULT_VERTEX_LIVE_MODEL: &str = "gemini-live-1";
 
 /// Minimal offline fallback model for Gemini API Live (override via `PRIMECORTEX_LIVE_GEMINI_MODEL`,
 /// `media-models.json` settings, or dynamic `models.dev` / live discovery).
-pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-live-2.5-flash-native-audio";
+pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-live-1";
 
 /// Minimal offline fallback slice for Vertex AI Live (dynamic discovery populates the full list).
 pub const VERTEX_LIVE_MODELS: &[&str] = &[DEFAULT_VERTEX_LIVE_MODEL];
@@ -295,7 +295,12 @@ pub fn build_setup_frame(cfg: &GeminiLiveConfig) -> serde_json::Value {
                 "endOfSpeechSensitivity": cfg.vad_end_sensitivity.end_wire_value(),
                 "silenceDurationMs": cfg.vad_silence_duration_ms.clamp(100, 3000)
             }
-        }
+        },
+        // Without compression a session with video ends after about two
+        // minutes, when its context window is full.
+        "contextWindowCompression": { "slidingWindow": {} },
+        // Asks for handles, so a dropped connection can be continued.
+        "sessionResumption": {}
     });
     if !cfg.system_instruction.trim().is_empty() {
         setup["systemInstruction"] = serde_json::json!({
@@ -416,6 +421,8 @@ pub enum LiveServerEvent {
     GoAway {
         time_left: Option<String>,
     },
+    /// Handle that continues this session on a new connection.
+    ResumptionHandle(String),
     /// Billed usage reported in `usageMetadata` (PROV-24): Live
     /// sessions are metered per token/minute, so consumers must
     /// debit budget/ledger from these counts instead of running
@@ -612,6 +619,13 @@ pub fn parse_server_frame(v: &serde_json::Value) -> Vec<LiveServerEvent> {
             .map(ToOwned::to_owned);
         out.push(LiveServerEvent::GoAway { time_left });
     }
+    if let Some(update) = v.get("sessionResumptionUpdate")
+        && update.get("resumable").and_then(|x| x.as_bool()) == Some(true)
+        && let Some(handle) = update.get("newHandle").and_then(|x| x.as_str())
+        && !handle.is_empty()
+    {
+        out.push(LiveServerEvent::ResumptionHandle(handle.to_owned()));
+    }
     // PROV-24: billed usage — Live frames carry usageMetadata
     // alongside serverContent/toolCall frames; emit it whenever
     // any field is present so sessions are never unaccounted.
@@ -695,109 +709,182 @@ pub struct GeminiLiveSession {
     pub events: mpsc::Receiver<Result<LiveServerEvent>>,
 }
 
-impl GeminiLiveSession {
-    /// Open a full-duplex WebSocket to Vertex AI or Gemini API, send `setup`, and spawn reader/writer loops.
-    pub async fn connect(cfg: GeminiLiveConfig) -> Result<Self> {
-        let ws_url = cfg.ws_url();
-        let mut req = ws_url.into_client_request().map_err(|e| {
-            PrimeCortexError::InvalidInput(format!("invalid Gemini Live WS URL: {e}"))
-        })?;
-        if let GeminiLiveBackend::VertexAi {
-            ref project_id,
-            ref location,
-            ref auth,
-        } = cfg.backend
-        {
-            let vp = VertexProvider::new(VertexConfig {
-                project_id: project_id.clone(),
-                location: location.clone(),
-                model: cfg.model.clone(),
-                wire: VertexWire::Gemini,
-                auth: auth.clone(),
-                api_version: DEFAULT_VERTEX_API_VERSION.to_owned(),
-                endpoint_override: None,
-                labels: BTreeMap::new(),
-                retry: RetryConfig::default(),
-            });
-            let token = vp.bearer_token().await?;
-            let hv = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!(
-                "Bearer {token}"
-            ))
-            .map_err(|e| PrimeCortexError::Provider(format!("invalid bearer header: {e}")))?;
-            req.headers_mut().insert("Authorization", hv);
-        }
+type LiveSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-        // PROV-24/D5: WS connect + setup are time-bounded so a
-        // silent endpoint cannot hang session setup forever.
-        let (mut ws, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio_tungstenite::connect_async(req),
-        )
+/// Reconnects in a row without a working session before giving up.
+const MAX_RESUME_ATTEMPTS: u32 = 3;
+const LIVE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Connect and send `setup`. `resume` continues an earlier session.
+async fn open_live_socket(cfg: &GeminiLiveConfig, resume: Option<&str>) -> Result<LiveSocket> {
+    let mut req = cfg
+        .ws_url()
+        .into_client_request()
+        .map_err(|e| PrimeCortexError::InvalidInput(format!("invalid Gemini Live WS URL: {e}")))?;
+    if let GeminiLiveBackend::VertexAi {
+        ref project_id,
+        ref location,
+        ref auth,
+    } = cfg.backend
+    {
+        let vp = VertexProvider::new(VertexConfig {
+            project_id: project_id.clone(),
+            location: location.clone(),
+            model: cfg.model.clone(),
+            wire: VertexWire::Gemini,
+            auth: auth.clone(),
+            api_version: DEFAULT_VERTEX_API_VERSION.to_owned(),
+            endpoint_override: None,
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        });
+        let token = vp.bearer_token().await?;
+        let hv =
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|e| PrimeCortexError::Provider(format!("invalid bearer header: {e}")))?;
+        req.headers_mut().insert("Authorization", hv);
+    }
+
+    // PROV-24/D5: WS connect + setup are time-bounded so a
+    // silent endpoint cannot hang session setup forever.
+    let (mut ws, _) = tokio::time::timeout(LIVE_IO_TIMEOUT, tokio_tungstenite::connect_async(req))
         .await
         .map_err(|_| PrimeCortexError::Provider("Gemini Live WS connect timed out".into()))?
         .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live WS connect: {e}")))?;
 
-        let setup_json = build_setup_frame(&cfg).to_string();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            ws.send(WsMessage::Text(setup_json.into())),
-        )
-        .await
-        .map_err(|_| PrimeCortexError::Provider("Gemini Live setup send timed out".into()))?
-        .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live setup send: {e}")))?;
+    let mut setup = build_setup_frame(cfg);
+    if let Some(handle) = resume {
+        setup["setup"]["sessionResumption"]["handle"] = serde_json::json!(handle);
+    }
+    tokio::time::timeout(
+        LIVE_IO_TIMEOUT,
+        ws.send(WsMessage::Text(setup.to_string().into())),
+    )
+    .await
+    .map_err(|_| PrimeCortexError::Provider("Gemini Live setup send timed out".into()))?
+    .map_err(|e| PrimeCortexError::Provider(format!("Gemini Live setup send: {e}")))?;
+    Ok(ws)
+}
 
-        let (mut ws_write, mut ws_read) = ws.split();
-        let (out_tx, mut out_rx) = mpsc::channel::<serde_json::Value>(64);
-        let (ev_tx, ev_rx) = mpsc::channel::<Result<LiveServerEvent>>(128);
+/// Continue a session and wait until the server accepts input again.
+async fn resume_live_socket(cfg: &GeminiLiveConfig, handle: &str) -> Result<LiveSocket> {
+    let mut ws = open_live_socket(cfg, Some(handle)).await?;
+    let ready = async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if live_frame(&msg).is_some_and(|v| v.get("setupComplete").is_some()) {
+                return true;
+            }
+        }
+        false
+    };
+    match tokio::time::timeout(LIVE_IO_TIMEOUT, ready).await {
+        Ok(true) => Ok(ws),
+        _ => Err(PrimeCortexError::Provider(
+            "Gemini Live session could not be resumed".into(),
+        )),
+    }
+}
 
-        tokio::spawn(async move {
-            while let Some(frame) = out_rx.recv().await {
-                if ws_write
+/// JSON frames arrive as text or binary messages.
+fn live_frame(msg: &WsMessage) -> Option<serde_json::Value> {
+    match msg {
+        WsMessage::Text(txt) => serde_json::from_str(txt).ok(),
+        WsMessage::Binary(bin) => serde_json::from_slice(bin).ok(),
+        _ => None,
+    }
+}
+
+/// Pump one session over as many connections as it needs. The server
+/// closes connections after about ten minutes; callers never notice.
+async fn run_live_session(
+    cfg: GeminiLiveConfig,
+    mut ws: LiveSocket,
+    mut outgoing: mpsc::Receiver<serde_json::Value>,
+    events: mpsc::Sender<Result<LiveServerEvent>>,
+) {
+    let mut handle: Option<String> = None;
+    let mut leaving = false;
+    let mut attempts = 0;
+    loop {
+        // `Some(error)` when the connection is gone.
+        let lost: Option<Option<String>> = tokio::select! {
+            () = events.closed() => break,
+            frame = outgoing.recv() => match frame {
+                None => break,
+                Some(frame) => ws
                     .send(WsMessage::Text(frame.to_string().into()))
                     .await
-                    .is_err()
-                {
+                    .err()
+                    .map(|e| Some(format!("Gemini Live WS send: {e}"))),
+            },
+            msg = ws.next() => match msg {
+                Some(Ok(WsMessage::Close(frame))) => Some(frame.and_then(|f| {
+                    let reason = f.reason.to_string();
+                    (!reason.is_empty()).then(|| format!("Gemini Live closed: {reason}"))
+                })),
+                None => Some(None),
+                Some(Err(e)) => Some(Some(format!("Gemini Live WS read: {e}"))),
+                Some(Ok(msg)) => {
+                    let mut turn_done = false;
+                    for ev in live_frame(&msg).iter().flat_map(parse_server_frame) {
+                        attempts = 0;
+                        match &ev {
+                            LiveServerEvent::ResumptionHandle(h) => handle = Some(h.clone()),
+                            LiveServerEvent::GoAway { .. } => leaving = true,
+                            LiveServerEvent::TurnComplete => turn_done = true,
+                            _ => {}
+                        }
+                        if events.send(Ok(ev)).await.is_err() {
+                            return;
+                        }
+                    }
+                    // Move over between two turns, not in mid-sentence.
+                    (leaving && turn_done && handle.is_some()).then_some(None)
+                }
+            },
+        };
+        let Some(error) = lost else { continue };
+        let mut error = error;
+        let mut resumed = None;
+        while let Some(h) = handle.as_deref()
+            && attempts < MAX_RESUME_ATTEMPTS
+        {
+            attempts += 1;
+            match resume_live_socket(&cfg, h).await {
+                Ok(next) => {
+                    resumed = Some(next);
                     break;
                 }
+                Err(e) => error = Some(e.to_string()),
             }
-            let _ = ws_write.close().await;
-        });
-
-        tokio::spawn(async move {
-            while let Some(msg) = ws_read.next().await {
-                match msg {
-                    Ok(WsMessage::Text(txt)) => {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                            for ev in parse_server_frame(&val) {
-                                if ev_tx.send(Ok(ev)).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Ok(WsMessage::Binary(bin)) => {
-                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bin) {
-                            for ev in parse_server_frame(&val) {
-                                if ev_tx.send(Ok(ev)).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Ok(WsMessage::Close(_)) => break,
-                    Ok(_) => {}
-                    Err(e) => {
-                        let _ = ev_tx
-                            .send(Err(PrimeCortexError::Provider(format!(
-                                "Gemini Live WS read: {e}"
-                            ))))
-                            .await;
-                        break;
-                    }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        match resumed {
+            Some(next) => {
+                let _ = ws.close(None).await;
+                ws = next;
+                leaving = false;
+            }
+            None => {
+                if let Some(e) = error {
+                    let _ = events.send(Err(PrimeCortexError::Provider(e))).await;
                 }
+                return;
             }
-        });
+        }
+    }
+    let _ = ws.close(None).await;
+}
 
+impl GeminiLiveSession {
+    /// Open a full-duplex session on Vertex AI or the Gemini API. It
+    /// reconnects by itself when the server ends a connection.
+    pub async fn connect(cfg: GeminiLiveConfig) -> Result<Self> {
+        let ws = open_live_socket(&cfg, None).await?;
+        let (out_tx, out_rx) = mpsc::channel::<serde_json::Value>(64);
+        let (ev_tx, ev_rx) = mpsc::channel::<Result<LiveServerEvent>>(128);
+        tokio::spawn(run_live_session(cfg, ws, out_rx, ev_tx));
         Ok(Self {
             sender: GeminiLiveSender { tx: out_tx },
             events: ev_rx,
@@ -1294,6 +1381,81 @@ mod tests {
         assert_eq!(
             resolve_live_model(true, None, None, &["gemini-4-neon".to_owned()]),
             DEFAULT_VERTEX_LIVE_MODEL
+        );
+    }
+
+    /// The server drops the connection after handing out a handle: the
+    /// session continues on a second one and callers see no gap.
+    #[tokio::test]
+    async fn dropped_connection_is_resumed_with_the_last_handle() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let mut setups = Vec::new();
+            for round in 0..2 {
+                let (tcp, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+                let setup = ws.next().await.expect("setup").expect("frame");
+                setups.push(live_frame(&setup).expect("json"));
+                let mut frames = vec![serde_json::json!({ "setupComplete": {} })];
+                if round == 0 {
+                    frames.push(serde_json::json!({
+                        "sessionResumptionUpdate": { "newHandle": "h-1", "resumable": true }
+                    }));
+                }
+                for f in frames {
+                    ws.send(WsMessage::Text(f.to_string().into()))
+                        .await
+                        .expect("send");
+                }
+                if round == 1 {
+                    let got = ws.next().await.expect("text").expect("frame");
+                    setups.push(live_frame(&got).expect("json"));
+                }
+            }
+            setups
+        });
+        let mut session = GeminiLiveSession::connect(GeminiLiveConfig {
+            backend: GeminiLiveBackend::GeminiApi {
+                api_key: "test".into(),
+            },
+            model: DEFAULT_GEMINI_API_LIVE_MODEL.into(),
+            voice: "Puck".into(),
+            system_instruction: String::new(),
+            vad_start_sensitivity: VadSensitivity::High,
+            vad_end_sensitivity: VadSensitivity::High,
+            vad_silence_duration_ms: 450,
+            enable_input_transcription: true,
+            enable_output_transcription: true,
+            tools: vec![],
+            ws_url_override: Some(format!("ws://{addr}")),
+        })
+        .await
+        .expect("connect");
+        for want in [
+            LiveServerEvent::SetupComplete,
+            LiveServerEvent::ResumptionHandle("h-1".into()),
+        ] {
+            assert_eq!(
+                session.events.recv().await.expect("event").expect("ok"),
+                want
+            );
+        }
+        session
+            .sender
+            .send_text("still here", true)
+            .await
+            .expect("send");
+        // A frame written into the dying connection may be lost.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let _ = session.sender.send_text("still here", true).await;
+        let setups = server.await.expect("server");
+        assert!(setups[0]["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
+        assert!(setups[0]["setup"]["sessionResumption"]["handle"].is_null());
+        assert_eq!(setups[1]["setup"]["sessionResumption"]["handle"], "h-1");
+        assert_eq!(
+            setups[2]["clientContent"]["turns"][0]["parts"][0]["text"],
+            "still here"
         );
     }
 }

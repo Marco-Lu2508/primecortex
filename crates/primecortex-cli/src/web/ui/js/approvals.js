@@ -2,7 +2,7 @@
 import { t } from "./i18n.js";
 import { currentId, transcript } from "./state.js";
 
-async function askApproval(payload) {
+async function askApproval(payload, target = transcript, sessionId = currentId) {
   const box = document.createElement("div"); box.className = "approval";
   const label = document.createElement("div");
   label.textContent = t("dyn_approval_needed", payload.tool, JSON.stringify(payload.arguments || {}));
@@ -12,13 +12,13 @@ async function askApproval(payload) {
     yes.remove(); no.remove();
     box.style.opacity = "0.75";
     label.textContent = (approved ? t("dyn_approved_prefix", payload.tool) : t("dyn_denied_prefix", payload.tool));
-    await fetch("/api/sessions/" + encodeURIComponent(currentId) + "/approve", {
+    await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/approve", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approval_id: payload.approval_id, approved }),
     });
   };
   yes.onclick = () => answer(true); no.onclick = () => answer(false);
-  box.append(label, yes, no); transcript.appendChild(box); transcript.scrollTop = transcript.scrollHeight;
+  box.append(label, yes, no); target.appendChild(box); target.scrollTop = target.scrollHeight;
 }
 
 const taskCards = new Map();

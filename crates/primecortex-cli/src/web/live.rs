@@ -468,6 +468,7 @@ async fn handle_live_ws(
                         .send(serde_json::json!({ "type": "turn_complete" }))
                         .await;
                 }
+                LiveServerEvent::ResumptionHandle(_) => {}
                 LiveServerEvent::GoAway { time_left } => {
                     let _ = ui_tx_ev
                         .send(serde_json::json!({ "type": "go_away", "time_left": time_left }))
@@ -626,7 +627,32 @@ async fn handle_live_bridge_tool(
                     Some((s, h)) => (s.id, h, true),
                     None => (SessionId::new_v4(), Vec::<Message>::new(), false),
                 };
-                let (sink_tx, _sink_rx) = tokio::sync::mpsc::channel::<TurnUiEvent>(64);
+                // Drain the turn's events: a full channel would block the
+                // turn, and approvals must reach the user in the call.
+                let (sink_tx, mut sink_rx) = tokio::sync::mpsc::channel::<TurnUiEvent>(64);
+                let ui_approvals = ui_bg.clone();
+                let task_for_approval = tid_bg.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = sink_rx.recv().await {
+                        if let TurnUiEvent::ApprovalRequested {
+                            approval_id,
+                            tool,
+                            arguments,
+                        } = ev
+                        {
+                            let _ = ui_approvals
+                                .send(serde_json::json!({
+                                    "type": "approval",
+                                    "task_id": task_for_approval,
+                                    "session_id": sid.to_string(),
+                                    "approval_id": approval_id,
+                                    "tool": tool,
+                                    "arguments": arguments,
+                                }))
+                                .await;
+                        }
+                    }
+                });
                 let turn_fut = state_bg.runner.run_turn(
                     sid,
                     &mut history,
@@ -1021,5 +1047,132 @@ mod tests {
                 "{good}"
             );
         }
+    }
+
+    /// Runner that floods its event channel, then needs an approval.
+    struct GatedRunner;
+    impl TurnRunner for GatedRunner {
+        fn run_turn<'a>(
+            &'a self,
+            session_id: SessionId,
+            _history: &'a mut Vec<Message>,
+            _text: String,
+            events: tokio::sync::mpsc::Sender<TurnUiEvent>,
+            approvals: Arc<ApprovalHub>,
+            _cwd: &'a str,
+            _persist: bool,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<Output = std::result::Result<TurnOutcome, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                use primecortex_core::AsyncApprover as _;
+                for _ in 0..200 {
+                    let _ = events.send(TurnUiEvent::TextDelta("x".into())).await;
+                }
+                let approver = crate::web::gate::HubApprover {
+                    hub: approvals,
+                    events,
+                };
+                let ok = approver
+                    .approve(
+                        &session_id.to_string(),
+                        "shell.run",
+                        &serde_json::json!({ "command": "dir" }),
+                    )
+                    .await;
+                Ok(TurnOutcome {
+                    text: format!("approved={ok}"),
+                    finished_cleanly: true,
+                    ..Default::default()
+                })
+            })
+        }
+    }
+
+    /// A task started from a call used to hang forever in "ask" mode:
+    /// its approval was never shown.
+    #[tokio::test]
+    async fn approvals_of_call_tasks_reach_the_user() {
+        use tokio_tungstenite::tungstenite::Message as Ws;
+        let gemini = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let gemini_addr = gemini.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (tcp, _) = gemini.accept().await.expect("accept");
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("ws");
+            let _setup = ws.next().await;
+            for frame in [
+                serde_json::json!({ "setupComplete": {} }),
+                serde_json::json!({ "toolCall": { "functionCalls": [
+                    { "id": "c1", "name": "live.run_task", "args": { "goal": "list files" } }
+                ]}}),
+            ] {
+                let _ = ws.send(Ws::Text(frame.to_string().into())).await;
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let dir = std::env::temp_dir().join(format!("pc-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(
+            dir.join("providers.json"),
+            r#"{"providers":{"google":{"api_key":"test"}}}"#,
+        )
+        .expect("providers");
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let mut state = WebState::new(store, Arc::new(GatedRunner), "fake", "fake", None, ".");
+        state.data_dir = Some(dir.clone());
+        let app = router(Arc::new(state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/live/ws"))
+            .await
+            .expect("connect");
+        let start = serde_json::json!({
+            "type": "start", "backend": "gemini_api",
+            "ws_url_override": format!("ws://{gemini_addr}"),
+        });
+        ws.send(Ws::Text(start.to_string().into()))
+            .await
+            .expect("start");
+        let client = reqwest::Client::new();
+        let run = async {
+            while let Some(Ok(msg)) = ws.next().await {
+                let Ok(text) = msg.into_text() else { continue };
+                let Ok(ev) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if ev["type"] == "approval" {
+                    assert_eq!(ev["tool"], "shell.run");
+                    let sid = ev["session_id"].as_str().expect("session");
+                    let res = client
+                        .post(format!("http://{addr}/api/sessions/{sid}/approve"))
+                        .json(&serde_json::json!({
+                            "approval_id": ev["approval_id"], "approved": true
+                        }))
+                        .send()
+                        .await
+                        .expect("approve");
+                    assert_eq!(res.status(), 200);
+                }
+                if ev["type"] == "task_status" && ev["status"] == "completed" {
+                    return ev["summary"].as_str().unwrap_or_default().to_owned();
+                }
+            }
+            String::new()
+        };
+        let summary = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("task must not hang");
+        assert_eq!(summary, "approved=true");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { apiFetch, ticketedWsUrl } from "./api.js";
+import { askApproval } from "./approvals.js";
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { t } from "./i18n.js";
@@ -148,7 +149,7 @@ import { $, currentId, transcript } from "./state.js";
     const dynList = backend === "vertex" ? (srv.vertex_models || []) : (srv.gemini_api_models || []);
     const model = (s.live_model && s.live_model.trim())
       ? s.live_model.trim()
-      : (dynList[0] || "gemini-live-2.5-flash-native-audio");
+      : (dynList[0] || "gemini-live-1");
     const voice = s.live_voice || "Puck";
     const vadMap = {
       fast: ["high", "high", 450, "Schnell"],
@@ -224,6 +225,8 @@ import { $, currentId, transcript } from "./state.js";
           appendLiveLine("PrimeCortex", msg.text);
         } else if (msg.type === "task_status") {
           appendLiveLine(t("dyn_agent_task", msg.task_id, msg.status), msg.summary || msg.goal);
+        } else if (msg.type === "approval") {
+          void askApproval(msg, $("live-transcript-box"), msg.session_id);
         } else if (msg.type === "error") {
           setStatus(t("dyn_error", msg.message), "#ef4444");
           appendLiveLine(t("dyn_error_word"), msg.message);
