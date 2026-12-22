@@ -13,6 +13,25 @@ function resetWorkGroup() {
 
 function thinkingLabel() { return t("dyn_thinking"); }
 
+/** Heading of a thinking card. Without readable text it names what the
+ * provider reported, so reasoning does not look switched off. */
+function setThinkingSummary(node, tokens = 0) {
+  const label = tokens > 0 ? t("dyn_reasoning_encrypted", tokens) : thinkingLabel();
+  node.querySelector(":scope > summary").innerHTML = `<span class="thinking-pulse"></span><span>${label}</span>${tokens > 0 ? "" : CHEVRON_SVG}`;
+  node.classList.toggle("no-text", tokens > 0);
+}
+
+/** Empty card for a step; goes above the answer it belongs to. */
+function newThinkingCard(before) {
+  hideHero();
+  const node = document.createElement("details");
+  node.className = "thinking-card";
+  node.innerHTML = `<summary></summary><div class="thinking-body"></div>`;
+  setThinkingSummary(node);
+  transcript.insertBefore(node, before?.parentNode === transcript ? before : null);
+  return node;
+}
+
 function updateWorkGroupSummary(group, finished) {
   if (!group) return;
   const count = Number(group.dataset.toolCount || 0);
@@ -43,12 +62,9 @@ function ensureWorkGroup(initialDone) {
 
 function addThinkingBlock(text, done) {
   if (!text || !text.trim()) return null;
-  hideHero();
-  const node = document.createElement("details");
-  node.className = "thinking-card" + (done ? " done" : "");
-  node.innerHTML = `<summary><span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
+  const node = newThinkingCard(null);
+  node.classList.toggle("done", Boolean(done));
   node.querySelector(".thinking-body").textContent = text;
-  transcript.appendChild(node);
   return node;
 }
 
@@ -124,4 +140,4 @@ function finalizeOpenToolCards() {
   }
 }
 
-export { CHEVRON_SVG, activeWorkGroup, addThinkingBlock, addToolCard, ensureWorkGroup, finalizeOpenToolCards, resetWorkGroup, thinkingLabel, toolStatusPrefix, updateWorkGroupSummary };
+export { CHEVRON_SVG, activeWorkGroup, addThinkingBlock, addToolCard, ensureWorkGroup, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary, thinkingLabel, toolStatusPrefix, updateWorkGroupSummary };

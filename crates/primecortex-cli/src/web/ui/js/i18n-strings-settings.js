@@ -78,8 +78,8 @@ export const STRINGS_SETTINGS = {
     "wenn_sofort_starten_aktiv_ist_startet_ein_klick": "When “Start immediately” is on, clicking the phone icon in chat starts the call with these settings right away — no need to choose every time.", "werkseinstellungen_zurucksetzen": "Reset to factory defaults",
     "when": "When", "workspace_explorer_amp_git_status": "Workspace explorer & Git status",
     "z_b_antworte_immer_direkt_auf_deutsch_erklare": "e.g. Always answer directly in English, briefly explain your commands, avoid filler...", "zephyr_hell_amp_locker": "Zephyr (Bright & easygoing)",
-    "dyn_reasoning_encrypted": "Thought ({0} tokens, provider gives no plain text)", "dyn_reasoning_mapped": "{0} \u2192 {1} on this wire",
-    "dyn_reasoning_no_text": "no plain text from provider", "dyn_reasoning_not_supported": "not supported",
+    "dyn_reasoning_encrypted": "Thought ({0} tokens, provider gives no plain text)", "dyn_reasoning_mapped": "{0} \u2192 {1} for this model",
+    "dyn_reasoning_no_text": "thinking not readable", "dyn_reasoning_not_supported": "Reasoning not supported",
   },
   de: {
     "0_5_fps_sparsam": "0,5 FPS (Sparsam)", "1_fps_standard": "1 FPS (Standard)",
@@ -158,8 +158,8 @@ export const STRINGS_SETTINGS = {
     "wenn_sofort_starten_aktiv_ist_startet_ein_klick": "Wenn „Sofort starten“ aktiv ist, startet ein Klick auf das Telefon-Symbol im Chat direkt den Anruf mit diesen Einstellungen — ohne jedes Mal neu wählen zu müssen.", "werkseinstellungen_zurucksetzen": "Werkseinstellungen zurücksetzen",
     "when": "Wann", "workspace_explorer_amp_git_status": "Workspace-Explorer & Git-Status",
     "z_b_antworte_immer_direkt_auf_deutsch_erklare": "z. B. Antworte immer direkt auf Deutsch, erkläre kurz deine Befehle, verwende keine Floskeln...", "zephyr_hell_amp_locker": "Zephyr (Hell & locker)",
-    "dyn_reasoning_encrypted": "Gedacht ({0} Tokens, Anbieter liefert keinen Klartext)", "dyn_reasoning_mapped": "{0} \u2192 {1} auf diesem Wire",
-    "dyn_reasoning_no_text": "kein Klartext vom Anbieter", "dyn_reasoning_not_supported": "nicht unterstützt",
+    "dyn_reasoning_encrypted": "Gedacht ({0} Tokens, Anbieter liefert keinen Klartext)", "dyn_reasoning_mapped": "{0} \u2192 {1} bei diesem Modell",
+    "dyn_reasoning_no_text": "Denken nicht lesbar", "dyn_reasoning_not_supported": "Reasoning nicht unterstützt",
   },
   fr: {
     "0_5_fps_sparsam": "0,5 IPS (Économique)", "1_fps_standard": "1 IPS (Par défaut)",
@@ -238,7 +238,7 @@ export const STRINGS_SETTINGS = {
     "wenn_sofort_starten_aktiv_ist_startet_ein_klick": "Quand « Démarrer immédiatement » est actif, un clic sur l'icône téléphone démarre l'appel avec ces paramètres — sans avoir à choisir à chaque fois.", "werkseinstellungen_zurucksetzen": "Réinitialiser les réglages d'usine",
     "when": "Quand", "workspace_explorer_amp_git_status": "Explorateur d'espace & état Git",
     "z_b_antworte_immer_direkt_auf_deutsch_erklare": "ex. Répondez toujours directement en français, expliquez brièvement vos commandes, évitez les formules...", "zephyr_hell_amp_locker": "Zephyr (Claire & décontractée)",
-    "dyn_reasoning_encrypted": "Réfléchi ({0} tokens, le fournisseur ne fournit aucun texte clair)", "dyn_reasoning_mapped": "{0} \u2192 {1} sur ce wire",
-    "dyn_reasoning_no_text": "aucun texte clair du fournisseur", "dyn_reasoning_not_supported": "non pris en charge",
+    "dyn_reasoning_encrypted": "Réflexion ({0} tokens, texte non fourni)", "dyn_reasoning_mapped": "{0} \u2192 {1} pour ce modèle",
+    "dyn_reasoning_no_text": "réflexion non lisible", "dyn_reasoning_not_supported": "Raisonnement non pris en charge",
   },
 };

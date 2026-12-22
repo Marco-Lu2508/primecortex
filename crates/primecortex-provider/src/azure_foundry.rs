@@ -461,7 +461,7 @@ impl AzureFoundryProvider {
         }
         if use_adaptive {
             if let Some(level) = effort {
-                body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                body["thinking"] = crate::effort::anthropic_adaptive_thinking();
                 body["output_config"] = serde_json::json!({
                     "effort": anthropic_effort(level),
                 });
@@ -1047,6 +1047,12 @@ impl AzureStreamState {
                     }
                     if let Some(c) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
                         self.completion_tokens = u32::try_from(c).ok();
+                    }
+                    if let Some(n) = v
+                        .pointer("/usage/output_tokens_details/thinking_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.reasoning_tokens = u32::try_from(n).ok();
                     }
                 }
                 Some("message_stop") => {

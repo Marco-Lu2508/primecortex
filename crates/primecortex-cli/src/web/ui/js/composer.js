@@ -8,7 +8,7 @@ import { attachLiveSessionStream, loadSessions, newSession } from "./sessions.js
 import { notifyBrowserAgentState, setSplitAgentBanner } from "./split-browser-a.js";
 import { t } from "./i18n.js";
 import { $, busy, currentApprovalMode, currentId, openToolCards, pendingAttachments, picker, setBusy, setPendingAttachments, transcript } from "./state.js";
-import { CHEVRON_SVG, addToolCard, finalizeOpenToolCards, resetWorkGroup, thinkingLabel } from "./workgroup.js";
+import { addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
 
 $("prompt").addEventListener("keydown", (ev) => {
   if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("chat-form").requestSubmit(); }
@@ -56,15 +56,19 @@ $("chat-form").addEventListener("submit", async (ev) => {
   let thinkingNode = null;
   let thinkingText = "";
   let usedBrowserThisTurn = false;
-  let thinkingStartMs = null;
   let thinkingFinalized = false;
   let reasoningTokens = 0;
   const finishThinking = () => {
     if (!thinkingNode || thinkingFinalized) return;
     thinkingFinalized = true;
     thinkingNode.classList.add("done");
-    const sum = thinkingNode.querySelector(":scope > summary");
-    if (sum) sum.innerHTML = `<span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}`;
+  };
+  // Reasoned, but the provider sent no text to read.
+  const showReasoningTokens = (tokens) => {
+    reasoningTokens = tokens;
+    if (thinkingText.trim() || reasoningTokens <= 0) return;
+    ensureThinking();
+    setThinkingSummary(thinkingNode, reasoningTokens);
   };
   const ensureAssistant = () => {
     finishThinking();
@@ -73,12 +77,10 @@ $("chat-form").addEventListener("submit", async (ev) => {
   };
   const ensureThinking = () => {
     if (!thinkingNode) {
-      thinkingStartMs = Date.now();
-      thinkingNode = document.createElement("details");
-      thinkingNode.className = "thinking-card";
-      thinkingNode.innerHTML = `<summary><span class="thinking-pulse"></span><span>${thinkingLabel()}</span>${CHEVRON_SVG}</summary><div class="thinking-body"></div>`;
-      transcript.appendChild(thinkingNode);
+      thinkingNode = newThinkingCard(assistantNode);
     }
+    // Text arrived after all: back to the ordinary heading.
+    if (thinkingText.trim() && thinkingNode.classList.contains("no-text")) setThinkingSummary(thinkingNode);
     return thinkingNode.querySelector(".thinking-body");
   };
   resetWorkGroup();
@@ -124,12 +126,8 @@ $("chat-form").addEventListener("submit", async (ev) => {
           thinkingText += payload.text || "";
           ensureThinking().textContent = thinkingText;
         } else if (event === "reasoning_usage") {
-          reasoningTokens = Math.max(reasoningTokens, Number(payload.reasoning_tokens || 0));
-          // Encrypted-only reasoning: no thinking text will come,
-          // so show the honest token note as its own card now.
-          if (!thinkingText.trim() && reasoningTokens > 0) {
-            ensureThinking().textContent = t("dyn_reasoning_encrypted", reasoningTokens);
-          }
+          // One event per step.
+          showReasoningTokens(reasoningTokens + Number(payload.reasoning_tokens || 0));
         } else if (event === "tool_started") {
           // Start a fresh assistant message bubble AFTER the tool cards so final replies appear below them cleanly!
           assistantNode = null;
@@ -158,11 +156,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
         } else if (event === "error") {
           addMsg("system", "Error: " + (payload.error || "unknown"));
         } else if (event === "done") {
-          const doneReasoning = Number(payload?.usage?.reasoning_tokens || 0);
-          if (!thinkingText.trim() && doneReasoning > 0) {
-            reasoningTokens = Math.max(reasoningTokens, doneReasoning);
-            ensureThinking().textContent = t("dyn_reasoning_encrypted", reasoningTokens);
-          }
+          showReasoningTokens(Number(payload?.usage?.reasoning_tokens || 0) || reasoningTokens);
           finishThinking();
           finalizeOpenToolCards();
           if (usedBrowserThisTurn) {

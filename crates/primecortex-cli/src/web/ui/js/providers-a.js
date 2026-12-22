@@ -43,12 +43,7 @@ async function loadProviders() {
       ? t("dyn_connect_provider")
       : ((prettyName && data.active_model !== "-") ? prettyName : (data.active_provider || t("dyn_connect_provider")));
     if ($("provider-pill-text")) $("provider-pill-text").textContent = pillLabel;
-    // Prefer the explicit effort list (`reasoning_efforts`);
-    // fall back to the older derived levels for old payloads.
-    const reasLevels = (mi && Array.isArray(mi.reasoning_efforts) && mi.reasoning_efforts.length)
-      ? mi.reasoning_efforts
-      : ((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
-    setActiveReasoningLevels(reasLevels);
+    setActiveReasoningLevels((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
     setActiveReasoningVisibility((mi && mi.reasoning_visibility) || "");
     setActiveReasoningWireMap((mi && mi.reasoning_wire_map) || {});
     if (data.reasoning_effort) setCurrentReasoningLevel(data.reasoning_effort);

@@ -226,9 +226,8 @@ impl ModelInfo {
     /// Derive `reasoning_efforts`, `reasoning_visibility` and
     /// `reasoning_wire_map` from `reasoning` + `wire` (a
     /// `WireKind` snake-case name, `""` when unknown) unless a
-    /// discovery entry already set them. Visibility: Meta Muse
-    /// models reason encrypted-only; unsupported reasoning is
-    /// `none`; everything else streams text. The wire map
+    /// discovery entry already set them. Unsupported reasoning is
+    /// `none`, everything else streams text. The wire map
     /// records only non-identity caps (`max → xhigh` on chat
     /// wires, `max → high` on most Gemini models) so the UI
     /// never silently downgrades.
@@ -241,29 +240,14 @@ impl ModelInfo {
                 .filter(|v| !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("none"))
                 .collect();
         }
-        let lower = self.id.trim().to_ascii_lowercase();
-        let bare = lower.rsplit('/').next().unwrap_or(&lower);
-        if bare.starts_with("muse-") || bare.starts_with("meta/muse-") {
-            self.reasoning_visibility = ReasoningVisibility::EncryptedOnly;
-            if self.reasoning_efforts.is_empty() {
-                self.reasoning_efforts = vec![
-                    "minimal".to_owned(),
-                    "low".to_owned(),
-                    "medium".to_owned(),
-                    "high".to_owned(),
-                    "xhigh".to_owned(),
-                    "max".to_owned(),
-                ];
-            }
-        } else if !self.reasoning.is_supported() || self.reasoning_efforts.is_empty() {
+        if !self.reasoning.is_supported() || self.reasoning_efforts.is_empty() {
             self.reasoning_visibility = ReasoningVisibility::None;
         } else if self.reasoning_visibility == ReasoningVisibility::None {
             self.reasoning_visibility = ReasoningVisibility::Text;
         }
-        if self.reasoning_wire_map.is_empty()
-            && self.reasoning.is_supported()
-            && !wire.trim().is_empty()
-        {
+        if self.reasoning.is_supported() && !wire.trim().is_empty() {
+            // The wire in use decides, not the one the catalog names.
+            self.reasoning_wire_map.clear();
             for word in ["xhigh", "max"] {
                 if let Ok(Some(level)) = crate::effort::parse_effort(word) {
                     let sent = crate::effort::mapped_wire_value(wire, &self.id, level);
@@ -920,18 +904,11 @@ pub fn pretty_model_name(model_id: &str) -> String {
 #[must_use]
 pub fn model_info_for_provider(provider_id: &str, wire: &str, mut info: ModelInfo) -> ModelInfo {
     let pid = provider_id.trim().to_ascii_lowercase();
-    let lower = info.id.trim().to_ascii_lowercase();
-    let is_vertex = pid == "google-vertex" || pid == "vertex" || wire == "vertex";
-    let is_mistral_partner = is_vertex
-        && (lower.starts_with("mistralai/")
-            || lower.starts_with("publishers/mistralai/")
-            || lower.starts_with("mistral-")
-            || lower.starts_with("codestral")
-            || lower.starts_with("ministral")
-            || lower.starts_with("mixtral"));
-    if is_mistral_partner {
-        // `build_mistral_raw_predict_body` (vertex.rs) sends no
-        // effort field at all — the picker must not offer one.
+    let vertex_wire = (wire == "vertex" || matches!(pid.as_str(), "google-vertex" | "vertex"))
+        .then(|| crate::vertex::VertexWire::infer_for_model(&info.id));
+    // Neither Mistral's rawPredict nor Bedrock's Converse has a field for
+    // the effort, so the picker must not offer one.
+    if wire == "bedrock" || vertex_wire == Some(crate::vertex::VertexWire::MistralRawPredict) {
         info.reasoning_efforts = Vec::new();
         info.reasoning_levels = Vec::new();
         info.reasoning_visibility = ReasoningVisibility::None;
@@ -939,6 +916,10 @@ pub fn model_info_for_provider(provider_id: &str, wire: &str, mut info: ModelInf
         return info;
     }
     info = info.with_capability_fields(wire);
+    // Vertex returns Muse's reasoning encrypted; other hosts may not.
+    if vertex_wire == Some(crate::vertex::VertexWire::MetaMuseResponses) {
+        info.reasoning_visibility = ReasoningVisibility::EncryptedOnly;
+    }
     info
 }
 
@@ -1141,6 +1122,14 @@ mod tests {
             muse.reasoning_wire_map.is_empty(),
             "no wire known at resolve time -> no mapping invented: {muse:?}"
         );
+        assert_eq!(
+            resolve_model_info(Some(&empty), "other", "meta/muse-ember-1.1").reasoning_visibility,
+            ReasoningVisibility::Text,
+            "only Vertex is known to encrypt it"
+        );
+        let bedrock = resolve_model_info(Some(&empty), "x", "anthropic.claude-opus-5-6-v1:0");
+        let bedrock = model_info_for_provider("x", "bedrock", bedrock);
+        assert!(bedrock.reasoning_levels.is_empty());
         // With the vertex wire named, muse `max` is native there.
         let muse_v = model_info_for_provider("google-vertex", "vertex", muse);
         assert!(

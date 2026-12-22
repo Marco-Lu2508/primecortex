@@ -227,7 +227,7 @@ impl AnthropicProvider {
         }
         if use_adaptive {
             if let Some(level) = effort {
-                body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                body["thinking"] = crate::effort::anthropic_adaptive_thinking();
                 body["output_config"] = serde_json::json!({
                     "effort": anthropic_effort(level),
                 });

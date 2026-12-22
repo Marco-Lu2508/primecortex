@@ -874,7 +874,7 @@ impl VertexProvider {
         }
         if use_adaptive {
             if let Some(level) = effort {
-                body["thinking"] = serde_json::json!({ "type": "adaptive" });
+                body["thinking"] = crate::effort::anthropic_adaptive_thinking();
                 body["output_config"] = serde_json::json!({
                     "effort": anthropic_effort(level),
                 });
@@ -1009,27 +1009,95 @@ impl Provider for VertexProvider {
     /// Uses `/v1beta1/publishers/google/models` (the project/location-scoped path
     /// returns HTTP 404 on Google Vertex Model Garden).
     async fn list_models(&self) -> Result<Vec<crate::ModelInfo>> {
-        let token = self.bearer_token().await?;
-        let base = self
-            .cfg
+        self.discover_models(&[]).await
+    }
+}
+
+/// Publishers whose models Model Garden lists next to Google's own.
+/// Partner models it does not list come from `known` (models.dev).
+const LISTED_PARTNERS: [&str; 4] = ["anthropic", "mistralai", "xai", "meta"];
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Same model under its different spellings (`anthropic/claude-x`,
+/// `claude-x@default`, `publishers/anthropic/models/claude-x`).
+fn model_key(id: &str) -> String {
+    let bare = id.trim().rsplit('/').next().unwrap_or_default();
+    bare.split('@')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+impl VertexProvider {
+    fn api_base(&self) -> String {
+        self.cfg
             .endpoint_override
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| format!("https://{}", vertex_host_for_location(&self.cfg.location)));
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("https://{}", vertex_host_for_location(&self.cfg.location)))
+    }
+
+    /// Every model this project can call from its location: Google's own,
+    /// the listed partners and `known` ids, minus those Vertex does not
+    /// serve there.
+    pub async fn discover_models(&self, known: &[String]) -> Result<Vec<crate::ModelInfo>> {
+        let token = self.bearer_token().await?;
         let client = self.client.clone_client()?;
+        let google = self.list_publisher(&client, &token, "google").await?;
+        let partners = futures::future::join_all(
+            LISTED_PARTNERS.map(|publisher| self.list_publisher(&client, &token, publisher)),
+        )
+        .await;
+        let listed = google
+            .into_iter()
+            .chain(
+                LISTED_PARTNERS
+                    .iter()
+                    .zip(partners)
+                    .flat_map(|(publisher, ids)| {
+                        ids.unwrap_or_default()
+                            .into_iter()
+                            .map(move |id| format!("{publisher}/{id}"))
+                    }),
+            );
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<String> = known
+            .iter()
+            .cloned()
+            .chain(listed)
+            .filter(|id| seen.insert(model_key(id)))
+            .collect();
+        Ok(self
+            .reachable_models(&client, &token, ids)
+            .await
+            .into_iter()
+            .map(|id| crate::ModelInfo {
+                id,
+                owned_by: Some("google-vertex".to_owned()),
+            })
+            .collect())
+    }
+
+    /// Bare model names of one publisher.
+    async fn list_publisher(
+        &self,
+        client: &reqwest::Client,
+        token: &str,
+        publisher: &str,
+    ) -> Result<Vec<String>> {
+        let base = self.api_base();
         let mut out = Vec::new();
         // D19: follow nextPageToken pagination (bounded).
         let mut page_token: Option<String> = None;
         for _page in 0..20 {
-            let url = match &page_token {
-                Some(token) => format!(
-                    "{base}/v1beta1/publishers/google/models?pageSize=200&pageToken={}",
-                    crate::bedrock::percent_encode_path_segment(token)
-                ),
-                None => format!("{base}/v1beta1/publishers/google/models?pageSize=200"),
-            };
-            let mut req = client.get(&url).bearer_auth(&token);
+            let mut url = format!("{base}/v1beta1/publishers/{publisher}/models?pageSize=200");
+            if let Some(token) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(&crate::bedrock::percent_encode_path_segment(token));
+            }
+            let mut req = client.get(&url).bearer_auth(token);
             if !self.cfg.project_id.trim().is_empty() {
                 req = req.header("x-goog-user-project", self.cfg.project_id.trim());
             }
@@ -1064,27 +1132,16 @@ impl Provider for VertexProvider {
                     ));
                 }
             };
-            let arr = body
+            let models = body
                 .get("publisherModels")
                 .or_else(|| body.get("models"))
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for item in arr {
-                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let id = raw_name
-                    .rsplit("/models/")
-                    .next()
-                    .unwrap_or(raw_name)
-                    .trim()
-                    .to_owned();
-                if id.is_empty() {
-                    continue;
+                .and_then(|v| v.as_array());
+            for item in models.into_iter().flatten() {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let id = name.rsplit("/models/").next().unwrap_or(name).trim();
+                if !id.is_empty() {
+                    out.push(id.to_owned());
                 }
-                out.push(crate::ModelInfo {
-                    id,
-                    owned_by: Some("google-vertex".to_owned()),
-                });
             }
             page_token = body
                 .get("nextPageToken")
@@ -1095,142 +1152,73 @@ impl Provider for VertexProvider {
                 break;
             }
         }
-        // Region/reachability pruning: the global publisher
-        // listing also contains partner models that are not
-        // reachable from this location (e.g. a Mistral model
-        // that 404s at call time). A metadata GET per partner
-        // model (never a generation) drops the unreachable
-        // ones; network failures keep the id (see helper).
-        let ids: Vec<String> = out.into_iter().map(|m| m.id).collect();
-        let reachable = filter_reachable_publisher_models(
-            &client,
-            &base,
-            &token,
-            self.cfg.project_id.trim(),
-            self.cfg.location.trim(),
-            &ids,
-        )
-        .await;
-        Ok(reachable
-            .into_iter()
-            .map(|id| crate::ModelInfo {
-                id,
-                owned_by: Some("google-vertex".to_owned()),
-            })
-            .collect())
+        Ok(out)
     }
-}
 
-/// Publisher segment of a Vertex model id (`mistralai`,
-/// `anthropic`, `google`, `meta`, ...) for the metadata GET,
-/// when the id carries one.
-fn publisher_of(model_id: &str) -> Option<String> {
-    let m = model_id.trim();
-    if let Some(rest) = m.strip_prefix("publishers/") {
-        return rest
-            .split('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-    }
-    match m.split('/').collect::<Vec<_>>().as_slice() {
-        [pub_name, _bare] if !pub_name.is_empty() => Some((*pub_name).to_owned()),
-        _ => None,
-    }
-}
-
-/// Vertex publisher models that need a reachability probe:
-/// partner/MaaS ids (`publisher/model`), which are the ones a
-/// regional endpoint can 404 on. Bare Google model ids are
-/// served from the global host and are not probed.
-fn needs_reachability_probe(model_id: &str) -> bool {
-    match publisher_of(model_id) {
-        Some(pub_name) => !pub_name.eq_ignore_ascii_case("google"),
-        None => false,
-    }
-}
-
-/// Metadata GET URL for one publisher model in this
-/// project/location (no generation, no model cost).
-fn publisher_model_metadata_url(
-    base: &str,
-    project: &str,
-    location: &str,
-    model_id: &str,
-) -> String {
-    let bare = model_id
-        .rsplit('/')
-        .next()
-        .unwrap_or(model_id)
-        .trim()
-        .to_owned();
-    match publisher_of(model_id) {
-        Some(pub_name) if !project.trim().is_empty() => {
-            let loc = if location.trim().is_empty() {
-                "global"
-            } else {
-                location.trim()
-            };
-            format!(
-                "{base}/v1beta1/projects/{project}/locations/{loc}/publishers/{pub_name}/models/{bare}"
-            )
+    /// Request that Vertex refuses before generating anything, sent to the
+    /// URL a chat with `model` would use. The model lookup happens first,
+    /// so a model that is not served here answers 404. The metadata of a
+    /// model cannot tell: it exists for models no location serves, and is
+    /// missing for some that work.
+    fn probe_request(&self, model: &str) -> (String, serde_json::Value) {
+        let wire = VertexWire::infer_for_model(model);
+        let url = VertexConfig {
+            model: model.to_owned(),
+            wire,
+            ..self.cfg.clone()
         }
-        Some(pub_name) => {
-            format!("{base}/v1beta1/publishers/{pub_name}/models/{bare}")
-        }
-        None => format!("{base}/v1beta1/publishers/google/models/{bare}"),
+        .endpoint_url();
+        let body = match wire {
+            VertexWire::Gemini | VertexWire::AnthropicClaude | VertexWire::MistralRawPredict => {
+                serde_json::json!({})
+            }
+            VertexWire::OpenAiPartner => serde_json::json!({
+                "model": normalize_vertex_partner_model(model),
+                "messages": [],
+                "max_tokens": -1,
+            }),
+            VertexWire::MetaMuseResponses => serde_json::json!({
+                "model": model.trim().rsplit('/').next().unwrap_or_default(),
+                "input": [],
+                "max_output_tokens": -1,
+            }),
+        };
+        (url, body)
     }
-}
 
-/// Drop publisher-model ids whose metadata GET answers 404 in
-/// this project/location. Bounded concurrency (4) and per-id
-/// timeout (8s); any other outcome — success, other statuses,
-/// network/timeout failure — KEEPS the id, so a flaky probe
-/// never wipes a working catalog. Order is preserved.
-pub async fn filter_reachable_publisher_models(
-    client: &reqwest::Client,
-    base: &str,
-    token: &str,
-    project_id: &str,
-    location: &str,
-    ids: &[String],
-) -> Vec<String> {
-    use futures::StreamExt as _;
-    let base = base.trim_end_matches('/');
-    let probe = |id: String| {
-        let client = client.clone();
-        let url = publisher_model_metadata_url(base, project_id, location, &id);
-        let token = token.to_owned();
-        async move {
-            let keep = if !needs_reachability_probe(&id) {
-                true
-            } else {
-                let req = client.get(&url).bearer_auth(&token);
-                match tokio::time::timeout(std::time::Duration::from_secs(8), req.send()).await {
+    /// Drop the ids that answer 404. Any other answer, a timeout or a
+    /// network error keeps the id, and so does a 404 for every single one
+    /// (then the project or location is wrong, not the models).
+    async fn reachable_models(
+        &self,
+        client: &reqwest::Client,
+        token: &str,
+        ids: Vec<String>,
+    ) -> Vec<String> {
+        use futures::StreamExt as _;
+        if self.cfg.project_id.trim().is_empty() {
+            return ids;
+        }
+        let mut checks = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let (url, body) = self.probe_request(id);
+            let request = client.post(url).bearer_auth(token).json(&body).send();
+            checks.push(async move {
+                match tokio::time::timeout(PROBE_TIMEOUT, request).await {
                     Ok(Ok(resp)) => resp.status().as_u16() != 404,
-                    // Network/timeout failure: keep the id.
                     _ => true,
                 }
-            };
-            (id, keep)
+            });
         }
-    };
-    let indexed: Vec<(usize, String)> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (i, id.clone()))
-        .collect();
-    let mut out: Vec<(usize, String)> = futures::stream::iter(indexed)
-        .map(|(i, id)| async move {
-            let (id, keep) = probe(id).await;
-            (i, id, keep)
-        })
-        .buffer_unordered(4)
-        .filter_map(|(i, id, keep)| async move { keep.then_some((i, id)) })
-        .collect()
-        .await;
-    out.sort_by_key(|(i, _)| *i);
-    out.into_iter().map(|(_, id)| id).collect()
+        let keep: Vec<bool> = futures::stream::iter(checks).buffered(8).collect().await;
+        if !keep.contains(&true) {
+            return ids;
+        }
+        ids.into_iter()
+            .zip(keep)
+            .filter_map(|(id, keep)| keep.then_some(id))
+            .collect()
+    }
 }
 
 #[derive(Default)]
@@ -1711,6 +1699,12 @@ impl VertexStreamState {
                     }
                     if let Some(c) = v.pointer("/usage/output_tokens").and_then(|x| x.as_u64()) {
                         self.completion_tokens = u32::try_from(c).ok();
+                    }
+                    if let Some(n) = v
+                        .pointer("/usage/output_tokens_details/thinking_tokens")
+                        .and_then(|x| x.as_u64())
+                    {
+                        self.reasoning_tokens = u32::try_from(n).ok();
                     }
                 }
                 Some("message_stop") => {
@@ -2555,70 +2549,163 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn reachability_pruning_drops_404_and_keeps_on_network_failure() {
+    /// Answers like Vertex does: listings per publisher, and 404 for a
+    /// chat request to a model that is not served from this location.
+    async fn fake_vertex(missing: &'static [&'static str]) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            // Two probes: mistral (404 -> dropped), anthropic (200 -> kept).
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 8192];
-                let n = sock.read(&mut buf).await.unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let status = if req.contains("mistral-medium-3") {
-                    "404 Not Found"
+                let line = req.lines().next().unwrap_or_default();
+                let names: &[&str] = if line.contains("/publishers/google/models?") {
+                    &["gemini-3.5-flash", "gemini-2.5-pro"]
+                } else if line.contains("/publishers/anthropic/models?") {
+                    &["claude-opus-5-6", "claude-opus-4-8"]
+                } else if line.contains("/publishers/mistralai/models?") {
+                    &["mistral-medium-3"]
                 } else {
-                    "200 OK"
+                    &[]
+                };
+                let models: Vec<_> = names
+                    .iter()
+                    .map(|n| serde_json::json!({ "name": format!("publishers/p/models/{n}") }))
+                    .collect();
+                let (status, body) = if line.starts_with("GET") {
+                    let body = serde_json::json!({ "publisherModels": models });
+                    ("200 OK", body.to_string())
+                } else if missing.iter().any(|m| req.contains(m)) {
+                    ("404 Not Found", "{}".to_owned())
+                } else {
+                    ("400 Bad Request", "{}".to_owned())
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
             }
         });
-        let client = reqwest::Client::new();
-        let ids = vec![
-            "gemini-3.5-flash".to_owned(),
-            "mistralai/mistral-medium-3".to_owned(),
-            "anthropic/claude-sonnet-5-5".to_owned(),
-        ];
-        let kept = filter_reachable_publisher_models(
-            &client,
-            &format!("http://{addr}"),
-            "tok",
-            "proj-1",
-            "global",
-            &ids,
-        )
-        .await;
-        let _ = server.await;
+        format!("http://{addr}")
+    }
+
+    fn discovery_provider(base: &str, project: &str) -> VertexProvider {
+        VertexProvider::new(VertexConfig {
+            project_id: project.into(),
+            location: "global".into(),
+            model: "gemini-3.5-flash".into(),
+            wire: VertexWire::Gemini,
+            auth: VertexAuth::StaticBearer("tok".into()),
+            api_version: DEFAULT_VERTEX_API_VERSION.into(),
+            endpoint_override: Some(base.to_owned()),
+            labels: BTreeMap::new(),
+            retry: RetryConfig::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn discovery_lists_partners_and_drops_models_not_served_here() {
+        let base = fake_vertex(&["mistral-medium-3", "claude-opus-4-8", "muse-gone"]).await;
+        let known = [
+            "claude-opus-5-6@default",
+            "meta/muse-ember-1.1",
+            "meta/muse-gone",
+        ]
+        .map(ToOwned::to_owned);
+        let ids = |models: Vec<crate::ModelInfo>| -> Vec<String> {
+            models.into_iter().map(|m| m.id).collect()
+        };
+        let found = discovery_provider(&base, "proj-1")
+            .discover_models(&known)
+            .await
+            .unwrap();
         assert_eq!(
-            kept,
-            vec![
-                "gemini-3.5-flash".to_owned(),
-                "anthropic/claude-sonnet-5-5".to_owned()
+            ids(found),
+            [
+                "claude-opus-5-6@default",
+                "meta/muse-ember-1.1",
+                "gemini-3.5-flash",
+                "gemini-2.5-pro",
             ],
-            "404 partner model dropped; order preserved"
+            "one spelling per model, order kept, unreachable ones gone"
         );
-        // Network failure keeps every id (probe must never wipe
-        // a working catalog): point at a closed port.
-        let kept2 = filter_reachable_publisher_models(
-            &client,
-            "http://127.0.0.1:9",
-            "tok",
-            "proj-1",
-            "global",
-            &ids,
-        )
-        .await;
-        assert_eq!(kept2, ids, "network failure keeps all ids");
-        assert!(needs_reachability_probe("mistralai/mistral-medium-3"));
-        assert!(!needs_reachability_probe("gemini-3.5-flash"));
+        // Without a project no chat URL exists: nothing can be judged.
+        let found = discovery_provider(&base, "")
+            .discover_models(&[])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_failing_check_never_empties_the_list() {
+        let base = fake_vertex(&["models/", "\"model\""]).await;
+        let found = discovery_provider(&base, "proj-1")
+            .discover_models(&[])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 5, "404 for everything means wrong location");
+        let offline = discovery_provider("http://127.0.0.1:9", "proj-1");
+        let ids = vec!["mistralai/mistral-medium-3".to_owned()];
+        let client = reqwest::Client::new();
         assert_eq!(
-            publisher_model_metadata_url("https://h", "p1", "global", "mistralai/mistral-medium-3"),
-            "https://h/v1beta1/projects/p1/locations/global/publishers/mistralai/models/mistral-medium-3"
+            offline.reachable_models(&client, "tok", ids.clone()).await,
+            ids
         );
+    }
+
+    #[test]
+    fn a_check_can_never_generate_text() {
+        let p = discovery_provider("https://h", "p1");
+        for model in ["gemini-4-neon", "claude-opus-5-6", "mistralai/codestral-2"] {
+            assert_eq!(p.probe_request(model).1, serde_json::json!({}), "{model}");
+        }
+        let (url, body) = p.probe_request("xai/grok-4.7");
+        assert!(url.ends_with("/endpoints/openapi/chat/completions"));
+        assert_eq!(body["max_tokens"], -1);
+        assert_eq!(body["messages"], serde_json::json!([]));
+        let (url, body) = p.probe_request("meta/muse-ember-1.1");
+        assert!(url.ends_with("/publishers/meta/v1/responses"));
+        assert_eq!(body["model"], "muse-ember-1.1");
+        assert_eq!(body["max_output_tokens"], -1);
+    }
+
+    #[test]
+    fn claude_thinking_is_readable_and_counted() {
+        let mut p = discovery_provider("https://h", "p1");
+        p.cfg.model = "claude-opus-5-6".into();
+        p.cfg.wire = VertexWire::AnthropicClaude;
+        let body = p
+            .build_body(&CompletionRequest {
+                system: String::new(),
+                messages: vec![],
+                tools: vec![],
+                reasoning_effort: "max".into(),
+                max_tokens: None,
+                response_format: None,
+            })
+            .unwrap();
+        // Without `display` Claude 4.7 and later send empty thinking blocks.
+        assert_eq!(body["thinking"]["display"], "summarized");
+        assert_eq!(body["output_config"]["effort"], "max");
+        let mut st = VertexStreamState::new(VertexWire::AnthropicClaude);
+        let mut out = std::collections::VecDeque::new();
+        st.ingest(
+            &SseFrame {
+                event: None,
+                data: r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":30,"output_tokens_details":{"thinking_tokens":21}}}"#.to_owned(),
+            },
+            &mut out,
+        );
+        st.flush(&mut out);
+        assert!(out.iter().any(|e| matches!(
+            e,
+            ProviderEvent::ReasoningUsage {
+                reasoning_tokens: Some(21)
+            }
+        )));
     }
 
     #[tokio::test]

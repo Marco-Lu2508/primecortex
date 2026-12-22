@@ -251,6 +251,8 @@
     width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
     animation: pc-pulse 1.3s ease-in-out infinite;
   }
+  .thinking-card.no-text > summary { cursor: default; pointer-events: none; }
+  .thinking-card.no-text > .thinking-body { display: none; }
   .thinking-card.done .thinking-pulse { animation: none; background: var(--muted); opacity: 0.55; }
   .work-group.done .thinking-pulse { animation: none; background: #3fb950; opacity: 0.85; }
   @keyframes pc-pulse { 0%, 100% { opacity: 0.35; transform: scale(0.9); } 50% { opacity: 1; transform: scale(1.15); } }

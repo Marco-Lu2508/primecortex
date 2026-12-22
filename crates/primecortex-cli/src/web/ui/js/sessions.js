@@ -4,7 +4,7 @@ import { addMsg, renderMarkdown } from "./markdown.js";
 import { t } from "./i18n.js";
 import { $, busy, currentId, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
 import { formatRelativeTime } from "./ui-helpers.js";
-import { addThinkingBlock, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
+import { addThinkingBlock, addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
 
 async function loadModelsHeader() {
   try {
@@ -151,6 +151,7 @@ async function attachLiveSessionStream(id) {
   let assistantText = "";
   let reattachThinkingNode = null;
   let reattachThinkingText = "";
+  let reasoningTokens = 0;
   resetWorkGroup();
   try {
     const res = await fetch("/api/sessions/" + encodeURIComponent(id) + "/stream");
@@ -182,14 +183,10 @@ async function attachLiveSessionStream(id) {
           assistantNode.innerHTML = renderMarkdown(assistantText);
           transcript.scrollTop = transcript.scrollHeight;
         } else if (evName === "reasoning_usage") {
-          const rt = Number(payload.reasoning_tokens || 0);
-          if (rt > 0 && !reattachThinkingText.trim()) {
-            reattachThinkingText = t("dyn_reasoning_encrypted", rt);
-            if (!reattachThinkingNode) {
-              reattachThinkingNode = addThinkingBlock(reattachThinkingText, false);
-            } else {
-              reattachThinkingNode.querySelector(".thinking-body").textContent = reattachThinkingText;
-            }
+          reasoningTokens += Number(payload.reasoning_tokens || 0);
+          if (reasoningTokens > 0 && !reattachThinkingText.trim()) {
+            reattachThinkingNode ||= newThinkingCard(assistantNode);
+            setThinkingSummary(reattachThinkingNode, reasoningTokens);
           }
         } else if (evName === "thinking_delta" && payload.text) {
           reattachThinkingText += payload.text;
@@ -197,6 +194,7 @@ async function attachLiveSessionStream(id) {
             reattachThinkingNode = addThinkingBlock(reattachThinkingText, false);
           } else {
             reattachThinkingNode.querySelector(".thinking-body").textContent = reattachThinkingText;
+            if (reattachThinkingNode.classList.contains("no-text")) setThinkingSummary(reattachThinkingNode);
           }
         } else if (evName === "tool_started") {
           assistantNode = null;

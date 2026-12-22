@@ -388,6 +388,7 @@ impl TurnRunner for AgentTurnRunner {
             // to completion (loop-guard + stall-detector + live Stop button handle stuck states).
             cfg.guardrails.max_steps = cfg.guardrails.max_steps.max(1000);
             let mut turn_tools = (*self.tools).clone();
+            let mut visible_tools = Vec::new();
             if let Some(dir) = &self.data_dir {
                 primecortex_tools::register_native_plugin_tools(&mut turn_tools, dir);
                 primecortex_tools::register_harness_tools(&mut turn_tools, dir);
@@ -409,6 +410,7 @@ impl TurnRunner for AgentTurnRunner {
                 let full_access = approvals.mode() == ApprovalMode::FullAuto;
                 primecortex_tools::allow_user_browser(&session_id.to_string(), full_access);
                 cfg.system.push_str(&surface_prompt(desktop, full_access));
+                visible_tools = surface_tools(desktop, full_access);
                 cfg.guardrails.max_steps = app_cfg.max_steps_per_turn.clamp(10, 5_000);
                 if !app_cfg.system_prompt_append.trim().is_empty() {
                     cfg.system.push_str("\n\n[User Settings Instructions]\n");
@@ -595,7 +597,8 @@ impl TurnRunner for AgentTurnRunner {
                     extra_parts.push(routed.part);
                 }
             }
-            let mut agent = Agent::new(Arc::clone(&active_provider), Arc::new(turn_tools), cfg);
+            let mut agent = Agent::new(Arc::clone(&active_provider), Arc::new(turn_tools), cfg)
+                .with_visible_tools(&visible_tools);
             let steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
             let cancel_token = tokio_util::sync::CancellationToken::new();
             if let Some(hub) = &self.remote {
@@ -827,8 +830,20 @@ impl std::fmt::Display for TurnWatchdogError {
 
 impl std::error::Error for TurnWatchdogError {}
 
-/// Provider streaming convenience used by tests that drive the
-/// runner directly (keeps the `ProviderEvent` import honest).
+/// The tools [`surface_prompt`] names. A model has to see them at once:
+/// one that must search for them first may just claim it did the job.
+fn surface_tools(desktop: bool, full_access: bool) -> Vec<&'static str> {
+    let mut out = vec![if full_access {
+        "browser.open"
+    } else {
+        "browser.open_profile"
+    }];
+    if desktop {
+        out.extend(["desktop.skydive", "computer.use"]);
+    }
+    out
+}
+
 /// What the user sees and what the agent can reach from here. Without it
 /// models open pages in a hidden browser or ask the user to switch
 /// something on first.
@@ -860,6 +875,8 @@ fn surface_prompt(desktop: bool, full_access: bool) -> String {
     out
 }
 
+/// Provider streaming convenience used by tests that drive the
+/// runner directly (keeps the `ProviderEvent` import honest).
 #[cfg(test)]
 pub(crate) async fn collect_text(provider: &dyn Provider) -> String {
     use primecortex_provider::{CompletionRequest, ProviderEvent};
@@ -886,7 +903,7 @@ pub(crate) async fn collect_text(provider: &dyn Provider) -> String {
 
 #[cfg(test)]
 mod surface_tests {
-    use super::surface_prompt;
+    use super::{surface_prompt, surface_tools};
 
     #[test]
     fn the_model_learns_where_the_user_looks_and_what_it_can_reach() {
@@ -898,5 +915,11 @@ mod surface_tests {
         let web = surface_prompt(false, true);
         assert!(web.contains("only in the PrimeCortex desktop app"));
         assert!(!web.contains("`desktop.skydive`"));
+        for (desktop, full) in [(true, true), (true, false), (false, true), (false, false)] {
+            let prompt = surface_prompt(desktop, full);
+            for tool in surface_tools(desktop, full) {
+                assert!(prompt.contains(&format!("`{tool}`")), "{tool}");
+            }
+        }
     }
 }

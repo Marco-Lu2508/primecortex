@@ -175,8 +175,8 @@ pub(crate) fn apply_discovered_caps(
     }
     if let Some(efforts) = reasoning_efforts {
         info.reasoning_efforts = efforts.clone();
+        info.reasoning_levels = efforts.clone();
         if efforts.is_empty() {
-            info.reasoning_levels = Vec::new();
             info.reasoning_visibility = ReasoningVisibility::None;
             return info;
         }
@@ -196,18 +196,18 @@ pub(crate) fn apply_discovered_caps(
     info
 }
 
-/// Build a capability-carrying [`DiscoveredModel`] from an
-/// enriched `ModelInfo` (plain id when nothing overrides).
-pub(crate) fn discovered_from_info(
-    info: &primecortex_provider::models_dev::ModelInfo,
-) -> DiscoveredModel {
-    DiscoveredModel::Rich {
-        id: info.id.clone(),
-        reasoning: Some(info.reasoning.is_supported()),
-        reasoning_efforts: Some(info.reasoning_efforts.clone()),
-        reasoning_visibility: Some(info.reasoning_visibility.as_str().to_owned()),
-        reasoning_wire_map: Some(info.reasoning_wire_map.clone()),
-    }
+/// Entries to store after a discovery: plain ids, plus the overrides that
+/// were already there. What PrimeCortex works out itself is not stored, it
+/// would hide newer data from models.dev for good.
+pub(crate) fn merge_discovered(old: &[DiscoveredModel], ids: &[String]) -> Vec<DiscoveredModel> {
+    ids.iter()
+        .map(|id| {
+            old.iter()
+                .find(|e| e.id() == id)
+                .cloned()
+                .unwrap_or_else(|| DiscoveredModel::Id(id.clone()))
+        })
+        .collect()
 }
 
 /// Load cached per-provider live-discovered model IDs from `<data_dir>/discovered-models.json`.
@@ -362,6 +362,12 @@ pub(crate) async fn discover_provider_models_handler(
                 "https://{}",
                 primecortex_provider::vertex::vertex_host_for_location(&loc)
             );
+            // Presets carry the API version, the provider adds it itself.
+            let base_url = base_url
+                .trim()
+                .trim_end_matches('/')
+                .trim_end_matches("/v1beta1")
+                .trim_end_matches("/v1");
             let normalized_base = if base_url.trim().is_empty() {
                 host
             } else if base_url.trim().starts_with("http://")
@@ -371,19 +377,13 @@ pub(crate) async fn discover_provider_models_handler(
             } else {
                 format!("https://{}", base_url.trim())
             };
-            let (auth, sa_project) =
-                if !api_key.trim().is_empty() && api_key.trim().starts_with('{') {
-                    primecortex_provider::vertex::VertexAuth::from_json_str(&api_key)
-                        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
-                } else if !api_key.trim().is_empty() {
-                    (
-                        primecortex_provider::vertex::VertexAuth::StaticBearer(api_key),
-                        None,
-                    )
-                } else {
-                    primecortex_provider::vertex::VertexAuth::from_adc()
-                        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
-                };
+            let (auth, sa_project) = if !api_key.trim().is_empty() {
+                // JSON, path of a credentials file or a token, as in chat.
+                primecortex_provider::vertex::VertexAuth::from_stored_key(api_key.trim())
+            } else {
+                primecortex_provider::vertex::VertexAuth::from_adc()
+                    .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))?
+            };
             let project_id = sa_project
                 .or_else(|| std::env::var("GOOGLE_CLOUD_PROJECT").ok())
                 .or_else(|| std::env::var("VERTEX_PROJECT_ID").ok())
@@ -402,7 +402,18 @@ pub(crate) async fn discover_provider_models_handler(
                     retry: primecortex_provider::retry::RetryConfig::default(),
                 },
             );
-            prov.list_models().await
+            // Google does not list every partner. Muse is missing from its
+            // models.dev entry too, so take the ids other hosts use.
+            let listed = mcat.providers.get("google-vertex").into_iter();
+            let muse = mcat.providers.values().flat_map(|p| &p.models);
+            let known: Vec<String> = listed
+                .flat_map(|p| &p.models)
+                .chain(muse.filter(|m| m.id.starts_with("meta/muse-")))
+                .map(|m| m.id.clone())
+                .chain(load_discovered_models(dir).remove(&pid).unwrap_or_default())
+                .chain((!model_name.trim().is_empty()).then(|| model_name.clone()))
+                .collect();
+            prov.discover_models(&known).await
         }
         _ => {
             let prov = primecortex_provider::openai_compatible::OpenAiCompatibleProvider::new(
@@ -425,22 +436,21 @@ pub(crate) async fn discover_provider_models_handler(
     })?;
 
     let ids: Vec<String> = discovered_infos.into_iter().map(|m| m.id).collect();
-    let wire_name = wire.as_str();
-    let infos: Vec<_> = ids
+    let mut cache = load_discovered_entries(dir);
+    let entries = merge_discovered(cache.get(&pid).map_or(&[][..], |e| e), &ids);
+    let infos: Vec<_> = entries
         .iter()
-        .map(|id| {
-            primecortex_provider::models_dev::model_info_for_provider(
+        .map(|entry| {
+            let info = resolve_model_info(Some(&mcat), &pid, entry.id());
+            let info = primecortex_provider::models_dev::model_info_for_provider(
                 &pid,
-                wire_name,
-                resolve_model_info(Some(&mcat), &pid, id),
-            )
+                wire.as_str(),
+                info,
+            );
+            apply_discovered_caps(info, Some(entry))
         })
         .collect();
-    let mut cache = load_discovered_entries(dir);
-    cache.insert(
-        pid.clone(),
-        infos.iter().map(discovered_from_info).collect(),
-    );
+    cache.insert(pid.clone(), entries);
     let _ = save_discovered_entries(dir, &cache);
 
     // Enable `only_discovered` on the saved provider so the chat picker shows real
@@ -610,7 +620,11 @@ pub(crate) async fn list_providers(
         .clone()
         .or_else(|| active_resolved.as_ref().map(|r| r.model.clone()))
         .unwrap_or_else(|| state.model.clone());
-    let active_model_info = enrich(&active_provider, "", &active_model);
+    let active_wire = active_resolved
+        .as_ref()
+        .filter(|r| r.id == active_provider)
+        .map_or("", |r| r.wire.as_str());
+    let active_model_info = enrich(&active_provider, active_wire, &active_model);
 
     let mut seen_ids = std::collections::HashSet::new();
     let mut list: Vec<serde_json::Value> = cfg

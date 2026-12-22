@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::web::routes::providers::{
-    DiscoveredModel, apply_discovered_caps, discovered_from_info, load_discovered_entries,
-    load_discovered_models, save_discovered_entries,
+    DiscoveredModel, apply_discovered_caps, load_discovered_entries, load_discovered_models,
+    merge_discovered, save_discovered_entries,
 };
 use crate::web::routes::sse_frame;
 use primecortex_provider::models_dev::{ReasoningVisibility, resolve_model_info};
@@ -88,33 +88,25 @@ fn discovered_models_old_strings_and_new_objects_both_load() {
 }
 
 #[test]
-fn discovered_roundtrip_writes_objects_only_for_caps() {
+fn a_new_discovery_keeps_overrides_and_stores_nothing_derived() {
     let dir = tmpdir("roundtrip");
-    let mut map = std::collections::BTreeMap::new();
-    let plain = resolve_model_info(None, "openai", "gpt-4o");
-    let capped = resolve_model_info(None, "google-vertex", "meta/muse-ember-1.1");
-    map.insert(
-        "x".to_owned(),
-        vec![
-            DiscoveredModel::Id("plain-1".to_owned()),
-            discovered_from_info(&plain),
-            discovered_from_info(&capped),
-        ],
-    );
+    let old = DiscoveredModel::Rich {
+        id: "own-model".to_owned(),
+        reasoning: Some(false),
+        reasoning_efforts: None,
+        reasoning_visibility: None,
+        reasoning_wire_map: None,
+    };
+    let ids = ["gpt-6.2-sol".to_owned(), "own-model".to_owned()];
+    let merged = merge_discovered(&[old, DiscoveredModel::Id("gone".to_owned())], &ids);
+    let map = std::collections::BTreeMap::from([("x".to_owned(), merged)]);
     save_discovered_entries(&dir, &map).expect("save");
     let raw = std::fs::read_to_string(dir.join("discovered-models.json")).expect("read");
     let value: serde_json::Value = serde_json::from_str(&raw).expect("json");
-    let arr = value["x"].as_array().expect("array");
-    // Legacy entry stays a plain string (old readers unaffected).
-    assert_eq!(arr[0], serde_json::json!("plain-1"));
-    // gpt-4o has no reasoning: stored as an override object so
-    // the picker keeps the control hidden across restarts.
-    assert_eq!(arr[1]["reasoning"], serde_json::json!(false));
     assert_eq!(
-        arr[2]["reasoning_visibility"],
-        serde_json::json!("encrypted_only")
+        value["x"],
+        serde_json::json!(["gpt-6.2-sol", { "id": "own-model", "reasoning": false }])
     );
-    let loaded = load_discovered_models(&dir);
-    assert_eq!(loaded["x"].len(), 3);
+    assert_eq!(load_discovered_models(&dir)["x"], ids);
     let _ = std::fs::remove_dir_all(&dir);
 }

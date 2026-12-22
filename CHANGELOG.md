@@ -8,11 +8,18 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 - **`desktop.skydive`** (Windows app): the agent switches Skydive on when you ask for it, hands over the task, and tells you when it could not start.
 - **The browser panel shows the browser the agent works in.** Before, it could show the title of the agent's hidden page above the picture of yours. With two browsers open you can switch between them.
 - `browser.close` leaves your own browser open.
-- **Reasoning/thinking display is honest now.** OpenAI/Responses and Azure Responses bodies send `reasoning: { effort, summary: "auto" }`, so models like Azure `gpt-6.2-sol` stream visible reasoning summaries; an endpoint that rejects `summary` with HTTP 400 is retried once without it and remembered per endpoint+model. Reasoning-token counts (`reasoning_tokens` / `thoughtsTokenCount` / `thinking_tokens` per wire) travel as a subset of output tokens to the turn UI, session usage and trace records, so encrypted-only models (Meta Muse on Vertex) show "Gedacht (N Tokens, Anbieter liefert keinen Klartext)" instead of looking switched off.
-- **Effort levels map visibly, never silently.** Responses accepts native `max` only for the GPT-5.6/6 generation, chat wires cap at `xhigh`, Gemini `thinkingLevel: xhigh` passes only on 4-Neon/4-Hydrogen/Helium (everything else `high`); the picker shows the actual mapping (`max → xhigh`, `max → high`) from vendor docs (OpenAI/Azure reasoning guides, Gemini thinking guide).
-- **Model capabilities in the picker.** `/api/providers` model info now carries `reasoning_efforts`, `reasoning_visibility` (`text`/`encrypted_only`/`none`) and `reasoning_wire_map` per model (from models.dev + heuristics + stored discovery overrides; old plain-string `discovered-models.json` files still load). Non-reasoning models (`xai/grok-4.20-non-reasoning`, `gpt-chat-latest`) and Vertex Mistral partner models (wire has no effort field) hide the reasoning control with a "not supported" note; encrypted-only models show "no plain text from provider".
-- **Vertex discovery drops unreachable partner models.** After the publisher listing, partner models get a cost-free metadata GET in the configured location (bounded concurrency/timeout); HTTP 404 ids are dropped from `discovered-models.json`, network failures keep the id.
+- The agent sees the tools for this from the first request. Before, a model had to search for them first, and some answered "done" without doing anything.
 
+### Reasoning
+- **Claude's thinking is visible.** Claude 4.7 and later send empty thinking blocks unless a summary is requested; now it is, with an API key, on Vertex AI and on Azure. GPT models on the Responses API get the same (`summary: "auto"`); an endpoint that refuses the field is asked once more without it.
+- **Models that keep their thinking to themselves** (Muse on Vertex AI) show how many tokens they thought, above the answer, instead of nothing.
+- **The effort you pick is the effort that is sent, or you see the difference.** `max` reaches GPT-5.6, GPT-6, Claude and Muse unchanged, `xhigh` reaches Gemini 4 Neon, 4 Hydrogen and Helium. Where a model has fewer levels the chat shows it, for example `max → high`. Models without a reasoning setting no longer offer one.
+
+### Models on Vertex AI
+- **The model search finds partner models** (Claude, Grok, Muse and others), not only Gemini, and lists only what your project can call from its location. It checks with requests that are refused before anything is generated, so it costs nothing.
+- The search works with a credentials file. It used to send the path of the file as the password.
+
+### Other fixes
 - **Google Gemini works again with tools.** The Gemini API refuses tool descriptions with fields it does not know (`additionalProperties` and others), so every request with tools failed with error 400, and so did Gemini Live with an API key. Descriptions are now translated for Google, including those of MCP servers.
 - Automatic mode no longer picks a Gemini Live model that can only transcribe or translate. The default is `gemini-3.8-live`; `gemini-live-1` was not available on Vertex AI in our tests.
 - The offline fallback model for Google is `gemini-3.5-flash`; Google no longer offers `gemini-2.5-flash` to new users.

@@ -130,6 +130,17 @@ impl Agent {
         }
     }
 
+    /// Offer these tools from the first request on, although the Smart
+    /// profile holds them back behind `tool_search`.
+    #[must_use]
+    pub fn with_visible_tools(self, names: &[&str]) -> Self {
+        let search = self.tools.get("tool_search");
+        if let Some(store) = search.and_then(|t| t.deferred_store()) {
+            let _ = store.activate_names(names);
+        }
+        self
+    }
+
     /// Attach the `@url:` fetcher used by `@`-reference expansion in
     /// every turn (CORE-18). Without one, `@url:` references expand
     /// to an honest unresolved marker.

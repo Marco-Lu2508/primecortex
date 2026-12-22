@@ -96,6 +96,13 @@ pub const fn anthropic_effort(level: EffortLevel) -> &'static str {
     }
 }
 
+/// `thinking` for adaptive models. Claude 4.7 and later leave the text
+/// of their thinking blocks empty unless a summary is asked for.
+#[must_use]
+pub fn anthropic_adaptive_thinking() -> serde_json::Value {
+    serde_json::json!({ "type": "adaptive", "display": "summarized" })
+}
+
 /// Whether an Anthropic/Vertex/Azure model ID uses adaptive thinking +
 /// `output_config.effort` instead of legacy `budget_tokens`.
 #[must_use]
@@ -199,46 +206,43 @@ pub fn gemini_accepts_xhigh(model_id: &str) -> bool {
         || bare == "4-neon"
 }
 
-/// Gemini 3/4 `thinkingLevel` for `model_id`: `xhigh` passes
-/// through only where [`gemini_accepts_xhigh`] holds; `max`
-/// and unsupported `xhigh` map to `high` (the caller shows
-/// the mapping in the UI — no silent downgrade).
+/// Gemini 3/4 `thinkingLevel` for `model_id`: `xhigh` and `max` become
+/// the model's highest level, `xhigh` where [`gemini_accepts_xhigh`]
+/// holds and `high` elsewhere (the UI shows the mapping).
 #[must_use]
 pub fn gemini_thinking_level_for(model_id: &str, level: EffortLevel) -> &'static str {
-    if level == EffortLevel::XHigh && gemini_accepts_xhigh(model_id) {
+    if matches!(level, EffortLevel::XHigh | EffortLevel::Max) && gemini_accepts_xhigh(model_id) {
         return "xhigh";
     }
     gemini_thinking_level(level)
 }
 
-/// The wire value a requested level is actually sent as, for
-/// the UI's mapping note (`max → xhigh` on chat wires,
-/// `max → high` on most Gemini models). `wire` is a
-/// `WireKind` snake-case name; unknown wires report the
-/// canonical word unchanged (no invented mapping).
+/// The word a requested level is actually sent as, for the UI's mapping
+/// note (`max → xhigh`). `wire` is a `WireKind` name; Vertex and Azure
+/// serve several APIs, so there the model decides, exactly as it does for
+/// the request itself.
 #[must_use]
 pub fn mapped_wire_value(wire: &str, model_id: &str, level: EffortLevel) -> &'static str {
+    use crate::azure_foundry::AzureFoundryWire;
+    use crate::vertex::VertexWire;
     match wire.trim().to_ascii_lowercase().as_str() {
         "responses" => responses_effort_for(model_id, level),
-        "gemini" | "vertex" => {
-            // Vertex serves several wire families; the Gemini
-            // family is the only one whose ladder differs from
-            // the chat ladder below, decided by the model id.
-            let lower = model_id.trim().to_ascii_lowercase();
-            if lower.contains("gemini") {
-                gemini_thinking_level_for(model_id, level)
-            } else if lower.starts_with("meta/muse-") || lower.starts_with("muse-") {
-                // MetaMuseResponses accepts native `max`.
-                if level == EffortLevel::Max {
-                    "max"
-                } else {
-                    responses_effort(level)
-                }
-            } else {
+        "messages" => anthropic_effort(level),
+        "gemini" => gemini_thinking_level_for(model_id, level),
+        "vertex" => match VertexWire::infer_for_model(model_id) {
+            VertexWire::Gemini => gemini_thinking_level_for(model_id, level),
+            VertexWire::AnthropicClaude => anthropic_effort(level),
+            VertexWire::MetaMuseResponses if level == EffortLevel::Max => "max",
+            VertexWire::MetaMuseResponses => responses_effort(level),
+            VertexWire::OpenAiPartner | VertexWire::MistralRawPredict => openai_effort(level),
+        },
+        "azure_foundry" => match AzureFoundryWire::infer_for_model(model_id) {
+            AzureFoundryWire::Responses => responses_effort_for(model_id, level),
+            AzureFoundryWire::AnthropicMessages => anthropic_effort(level),
+            AzureFoundryWire::ChatCompletions | AzureFoundryWire::ModelInference => {
                 openai_effort(level)
             }
-        }
-        "messages" => anthropic_effort(level),
+        },
         _ => openai_effort(level),
     }
 }
@@ -368,7 +372,7 @@ mod tests {
         );
         assert_eq!(
             gemini_thinking_level_for("gemini-helium", EffortLevel::Max),
-            "high"
+            "xhigh"
         );
         assert_eq!(
             gemini_thinking_level_for("gemini-3.5-flash", EffortLevel::XHigh),
@@ -408,6 +412,21 @@ mod tests {
             mapped_wire_value("vertex", "gemini-4-neon", EffortLevel::XHigh),
             "xhigh"
         );
+        // The model picks the API behind Vertex and Azure.
+        for (wire, model, sent) in [
+            ("vertex", "claude-opus-5-6@default", "max"),
+            ("vertex", "xai/grok-4.7", "xhigh"),
+            ("vertex", "gemini-3.8-flash", "high"),
+            ("azure_foundry", "gpt-6.2-sol", "max"),
+            ("azure_foundry", "gpt-5.5", "xhigh"),
+            ("azure_foundry", "claude-opus-5-6", "max"),
+        ] {
+            assert_eq!(
+                mapped_wire_value(wire, model, EffortLevel::Max),
+                sent,
+                "{wire} {model}"
+            );
+        }
     }
 
     #[test]
