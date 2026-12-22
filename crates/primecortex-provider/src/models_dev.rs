@@ -260,7 +260,10 @@ impl ModelInfo {
         } else if self.reasoning_visibility == ReasoningVisibility::None {
             self.reasoning_visibility = ReasoningVisibility::Text;
         }
-        if self.reasoning_wire_map.is_empty() && self.reasoning.is_supported() {
+        if self.reasoning_wire_map.is_empty()
+            && self.reasoning.is_supported()
+            && !wire.trim().is_empty()
+        {
             for word in ["xhigh", "max"] {
                 if let Ok(Some(level)) = crate::effort::parse_effort(word) {
                     let sent = crate::effort::mapped_wire_value(wire, &self.id, level);
@@ -1118,7 +1121,10 @@ mod tests {
             assert_eq!(info.reasoning_visibility, ReasoningVisibility::None, "{id}");
         }
         // Meta Muse: full effort ladder, encrypted-only text.
-        let muse = resolve_model_info(None, "google-vertex", "meta/muse-ember-1.1");
+        // Hermetic: an explicit empty catalog, so a synced real
+        // models.dev cache on this machine cannot change the wire.
+        let empty = ModelsDevCatalog::default();
+        let muse = resolve_model_info(Some(&empty), "google-vertex", "meta/muse-ember-1.1");
         assert_eq!(
             muse.reasoning_visibility,
             ReasoningVisibility::EncryptedOnly
