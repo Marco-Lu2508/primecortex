@@ -1,7 +1,8 @@
 [package]
 name = "primecortex-desktop"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2024"
+rust-version = "1.92"
 license = "Apache-2.0"
 
 [workspace]
@@ -11,12 +12,19 @@ name = "PrimeCortex"
 path = "src/main.rs"
 
 [dependencies]
-tao = "0.34"
-wry = "0.51"
+tao = "0.38"
+wry = "0.58"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+# The operating system's TLS stack: honours the system certificate store.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+# Same versions as wry: the COM types must match.
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_WinRT"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

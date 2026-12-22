@@ -396,6 +396,47 @@ pub fn router(state: Arc<WebState>) -> Router {
         .with_state(state)
 }
 
+/// Resolves when the process is asked to stop.
+async fn stop_signal() {
+    // Ctrl-C, plus SIGTERM on Unix so service stops (systemd,
+    // containers) also run the graceful path below instead of
+    // killing the process with browser sessions still open.
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Resolves when stdin closes: the desktop app holds the other end, so
+/// this also fires when the app crashes. Open connections (the UI's
+/// event streams) must not keep the backend alive, hence the deadline.
+async fn parent_gone() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    let _ = rx.await;
+    tokio::spawn(async {
+        primecortex_tools::close_all_browser_sessions().await;
+        std::process::exit(0);
+    });
+}
+
 /// Bind + serve until the process is killed (production path).
 pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String> {
     // Proactive ticker: exactly one 60 s task, spawned here when a
@@ -471,26 +512,13 @@ pub async fn serve(state: Arc<WebState>, addr: SocketAddr) -> Result<(), String>
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
-        // Ctrl-C, plus SIGTERM on Unix so service stops (systemd,
-        // containers) also run the graceful path below instead of
-        // killing the process with browser sessions still open.
-        #[cfg(unix)]
-        {
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(mut term) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = term.recv() => {}
-                    }
-                }
-                Err(_) => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
+        if std::env::var("PRIMECORTEX_EXIT_WITH_PARENT").as_deref() == Ok("1") {
+            tokio::select! {
+                () = stop_signal() => {}
+                () = parent_gone() => {}
             }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
+        } else {
+            stop_signal().await;
         }
     })
     .await

@@ -1,0 +1,49 @@
+name: Desktop e2e
+on:
+  workflow_dispatch:
+  push:
+    branches: ["feat/v180-desktop-real"]
+permissions:
+  contents: read
+concurrency:
+  group: desktop-e2e-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows:
+    name: Windows app
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: "24" }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: "1.100.1" }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            desktop
+      - name: Build backend and app
+        shell: pwsh
+        run: |
+          cargo build --release -p primecortex-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location desktop
+          cargo test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path app/sidecar | Out-Null
+          Copy-Item desktop/target/release/PrimeCortex.exe app/PrimeCortex.exe
+          Copy-Item target/release/primecortex.exe app/sidecar/primecortex.exe
+      - name: Drive the app
+        shell: pwsh
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { $_ }
+          node desktop/e2e/run.mjs "$PWD\app\PrimeCortex.exe"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with: { name: desktop-e2e, path: e2e-out }

@@ -2,6 +2,7 @@
 import { activeSplitBrowserSurface, scheduleSplitBrowserResize, sendSplitBrowserWs, showAgentCursor } from "./split-browser-a.js";
 import { ticketedWsUrl } from "./api.js";
 import { t } from "./i18n.js";
+import { nativeBrowser, sendNative } from "./native-browser.js";
 import { $, activeSplitTab, getSyncSplitBrowserHook, setSplitBrowserId, setSplitBrowserLaunching, setSplitBrowserWs, setSplitCanvasDecoding, setSplitCanvasQueuedBuf, setSplitNaturalH, setSplitNaturalW, splitBrowserId, splitBrowserLaunching, splitBrowserWs, splitCanvasDecoding, splitCanvasQueuedBuf, splitNaturalH, splitNaturalW } from "./state.js";
 
 // GPU-accelerated 60-FPS Binary JPEG Screencast renderer (drops stale frames during decode -> zero backlog!)
@@ -106,6 +107,7 @@ async function connectSplitBrowserWs(id) {
 }
 
 async function syncSplitBrowserSessions(autoLaunch = true) {
+  if (nativeBrowser) { sendNative({ type: "browser_show" }); return; }
   try {
     const res = await fetch("/api/browser/sessions");
     if (!res.ok) return;
@@ -144,6 +146,10 @@ async function syncSplitBrowserSessions(autoLaunch = true) {
 }
 
 async function launchSplitBrowser(customUrl) {
+  if (nativeBrowser) {
+    sendNative(customUrl ? { type: "browser_navigate", url: customUrl } : { type: "browser_show" });
+    return;
+  }
   const stage = $("split-browser-stage");
   const r = stage ? stage.getBoundingClientRect() : { width: 960, height: 720 };
   const w = Math.max(480, Math.round(r.width || 960));
@@ -160,9 +166,15 @@ async function launchSplitBrowser(customUrl) {
     setSplitBrowserId(d.session?.id || "shared");
     connectSplitBrowserWs(splitBrowserId);
     await syncSplitBrowserSessions();
+  } else {
+    const err = await res.json().catch(() => ({}));
+    const why = err.error?.message || err.error || err.message || `HTTP ${res.status}`;
+    if ($("split-browser-hint")) $("split-browser-hint").textContent = t("dyn_browser_failed", String(why));
+    if ($("split-browser-empty")) $("split-browser-empty").style.display = "block";
   }
 }
 async function navigateSplitBrowser(url) {
+  if (nativeBrowser) { sendNative({ type: "browser_navigate", url }); return; }
   if (!splitBrowserId) { await launchSplitBrowser(url); return; }
   if (!sendSplitBrowserWs({ type: "navigate", url })) {
     const res = await fetch("/api/browser/navigate", {
@@ -197,7 +209,8 @@ $("split-browser-form")?.addEventListener("submit", (e) => {
 });
 for (const [bid, act] of [["split-b-back", "back"], ["split-b-fwd", "forward"], ["split-b-reload", "reload"]]) {
   $(bid)?.addEventListener("click", () => {
-    if (splitBrowserId) sendSplitBrowserWs({ type: "action", action: act });
+    if (nativeBrowser) sendNative({ type: "browser_action", action: act });
+    else if (splitBrowserId) sendSplitBrowserWs({ type: "action", action: act });
   });
 }
 function splitBrowserCoords(ev) {

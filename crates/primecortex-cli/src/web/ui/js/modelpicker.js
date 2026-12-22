@@ -270,8 +270,13 @@ $("mp-search-input")?.addEventListener("keydown", (ev) => {
     items[mpSelectedIdx].click();
   }
 });
-$("mp-custom-form")?.addEventListener("submit", (ev) => {
+// Not a <form>: it sits inside the chat form, and HTML drops nested forms.
+$("mp-custom-input")?.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter") return;
   ev.preventDefault();
+  $("mp-custom-use")?.click();
+});
+$("mp-custom-use")?.addEventListener("click", () => {
   const v = ($("mp-custom-input")?.value || "").trim();
   if (!v) return;
   if ($("mp-custom-input")) $("mp-custom-input").value = "";

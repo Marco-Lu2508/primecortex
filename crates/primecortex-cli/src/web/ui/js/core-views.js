@@ -5,6 +5,7 @@ import { VIEW_TITLES, WORKSPACE_VIEWS } from "./core-head.js";
 import { loadMcpIntegrations } from "./mcp.js";
 import { loadMemoryGraph } from "./memory-graph.js";
 import { loadMemory } from "./memory.js";
+import { nativeBrowser } from "./native-browser.js";
 import { loadPlugins } from "./plugins-view.js";
 import { loadProviders } from "./providers-a.js";
 import { loadDevices } from "./remote.js";
@@ -20,6 +21,11 @@ import { loadVault } from "./vault.js";
 import { loadWorkspaceFiles } from "./workspace.js";
 
 function activateView(target) {
+  // The desktop app has one real browser: the panel beside the chat.
+  if (target === "browser" && nativeBrowser) {
+    document.dispatchEvent(new CustomEvent("pc:reveal-browser"));
+    return;
+  }
   setCurrentView(target);
   const mode = target === "chat" ? "chat" : (WORKSPACE_VIEWS.has(target) ? "workspace" : "settings");
   if (mode === "workspace") setLastWorkspaceView(target);

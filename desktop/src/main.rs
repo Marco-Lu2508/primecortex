@@ -1,62 +1,115 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Unified PrimeCortex Desktop App (`tao` + `wry`).
+//! PrimeCortex desktop app (`tao` + `wry`).
 //!
-//! Same architecture as ChatGPT Desktop / Claude Desktop / Hermes Desktop:
-//! - One native OS window (no browser tabs, no outer address bar, own icon)
-//!   rendering the **exact same full PrimeCortex UI** as Docker/Browser.
-//! - A **real native child WebView (`wry::WebViewBuilder::build_as_child`)**
-//!   docked over the right-hand Browser panel (`#split-browser-stage`) with
-//!   0ms `ResizeObserver` bounds sync — crisp GPU text, native scrolling,
-//!   instant CSS reflow while dragging (no blurry JPEG stream for browsing).
-//! - Falls back seamlessly to the high-DPI CDP stream whenever the agent
-//!   is actively controlling the shared browser.
+//! One native window renders the same UI as the web version, served by
+//! the bundled backend. On Windows the Browser panel holds real
+//! WebView2 tabs (`browser.rs`) that the agent can drive as well; on
+//! other systems the panel shows the backend's own Chromium.
 
 #[cfg(windows)]
 #[link(name = "advapi32")]
 unsafe extern "C" {}
 
+#[cfg(windows)]
+mod browser;
+mod control;
 mod sidecar;
 mod updater;
 
-use serde::Deserialize;
-use sidecar::{
-    DEFAULT_HOST, DEFAULT_PORT, SidecarHandle, is_healthy, is_local_default_url, load_config,
-};
-use std::time::Duration;
+use control::{ControlOp, ControlRequest, Reply};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::rc::Rc;
 use tao::{
-    dpi::{LogicalPosition, LogicalSize},
+    dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
+    window::{Window, WindowBuilder},
 };
-use wry::{Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 #[derive(Debug)]
-enum UserEvent {
+pub enum UserEvent {
     BackendReady(String),
     BackendFailed(String),
     Ipc(String),
+    Control(ControlRequest),
+    OpenLink(String),
     UpdateAvailable(updater::UpdateInfo),
+    #[cfg(windows)]
+    Tab(u64, browser::TabEvent),
 }
 
-#[derive(Debug, Deserialize)]
+/// Messages of the UI (`js/native-browser.js`).
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "type")]
 enum IpcMsg {
-    #[serde(rename = "native_browser_bounds")]
+    #[serde(rename = "browser_bounds")]
     Bounds {
         visible: bool,
+        #[serde(default)]
         x: f64,
+        #[serde(default)]
         y: f64,
+        #[serde(default)]
         w: f64,
+        #[serde(default)]
         h: f64,
     },
-    #[serde(rename = "native_browser_nav")]
-    Nav { url: String },
-    #[serde(rename = "native_browser_action")]
+    /// The panel was opened: show a tab and report the state.
+    #[serde(rename = "browser_show")]
+    Show,
+    #[serde(rename = "browser_navigate")]
+    Navigate { url: String },
+    #[serde(rename = "browser_action")]
     Action { action: String },
-    #[serde(rename = "native_browser_close")]
-    Close,
+    #[serde(rename = "browser_new_tab")]
+    NewTab {
+        #[serde(default)]
+        url: Option<String>,
+    },
+    #[serde(rename = "browser_activate")]
+    Activate { id: u64 },
+    #[serde(rename = "browser_close")]
+    Close { id: u64 },
+}
+
+/// Port and token of the running app, for a second launch.
+#[derive(Serialize, Deserialize)]
+struct Instance {
+    port: u16,
+    token: String,
+}
+
+fn instance_path() -> PathBuf {
+    sidecar::app_dir().join("instance.json")
+}
+
+/// Hand over to an app that is already running.
+fn focus_running_instance() -> bool {
+    std::fs::read_to_string(instance_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Instance>(&s).ok())
+        .is_some_and(|i| control::send(i.port, &i.token, "focus").is_ok())
+}
+
+fn write_instance(instance: &Instance) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let path = instance_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options
+        .open(path)?
+        .write_all(serde_json::to_string(instance)?.as_bytes())
 }
 
 const SPLASH_HTML: &str = r#"<!doctype html>
@@ -96,185 +149,32 @@ const SPLASH_HTML: &str = r#"<!doctype html>
 </body>
 </html>"#;
 
-/// Injected into the main PrimeCortex WebView so the right-hand Browser panel
-/// is backed by a REAL native GPU child WebView (`build_as_child`) with instant
-/// 0ms `ResizeObserver` geometry sync whenever the user drags or resizes.
-const NATIVE_BROWSER_BRIDGE_JS: &str = r##"
-(() => {
-  if (window.__pcNativeDesktopBridge) return;
-  window.__pcNativeDesktopBridge = true;
-  window.__pcNativeDesktop = true;
-  const send = (obj) => {
-    try {
-      if (window.ipc && typeof window.ipc.postMessage === "function") {
-        window.ipc.postMessage(JSON.stringify(obj));
-      }
-    } catch (_) {}
-  };
-  let nativeOpen = false;
-  let lastKey = "";
-  let rafQueued = false;
-  const isAgentActive = () => {
-    const b = document.getElementById("split-agent-banner");
-    return !!(b && b.classList.contains("working") && b.classList.contains("visible"));
-  };
-  const hasVisibleOverlay = () => {
-    const sels = [
-      ".modal.open",
-      ".modal-backdrop.open",
-      ".plugin-modal.open",
-      ".cmd-overlay.open",
-      "#model-picker.open",
-      ".popover.open",
-      "[role='dialog'].open"
-    ];
-    for (const sel of sels) {
-      const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) return true;
-    }
-    return false;
-  };
-  const syncBounds = () => {
-    rafQueued = false;
-    const shell = document.querySelector(".shell");
-    const panel = document.getElementById("split-panel-browser");
-    const stage = document.getElementById("split-browser-stage");
-    const visible = !!(
-      nativeOpen &&
-      !isAgentActive() &&
-      !hasVisibleOverlay() &&
-      shell && shell.classList.contains("inspector-open") &&
-      panel && panel.classList.contains("active") &&
-      stage
-    );
-    if (!visible) {
-      const k = "hidden";
-      if (k !== lastKey) { lastKey = k; send({ type: "native_browser_bounds", visible: false, x: 0, y: 0, w: 0, h: 0 }); }
-      return;
-    }
-    const r = stage.getBoundingClientRect();
-    const x = Math.round(r.left), y = Math.round(r.top);
-    const w = Math.round(r.width), h = Math.round(r.height);
-    if (w < 40 || h < 40) return;
-    const k = `${x},${y},${w},${h}`;
-    if (k !== lastKey) {
-      lastKey = k;
-      send({ type: "native_browser_bounds", visible: true, x, y, w, h });
-    }
-  };
-  const scheduleSync = () => {
-    if (!rafQueued) { rafQueued = true; requestAnimationFrame(syncBounds); }
-  };
-  const normalizeUrl = (raw) => {
-    const u = String(raw || "").trim();
-    if (!u) return "https://www.google.com";
-    if (/^https?:\/\//i.test(u)) return u;
-    if (/\s/.test(u) || !u.includes(".")) return "https://www.google.com/search?q=" + encodeURIComponent(u);
-    return "https://" + u;
-  };
-  const openNative = (rawUrl) => {
-    nativeOpen = true;
-    const url = normalizeUrl(rawUrl || document.getElementById("split-b-url")?.value);
-    const inp = document.getElementById("split-b-url");
-    if (inp) inp.value = url;
-    for (const id of ["split-b-back", "split-b-fwd", "split-b-reload"]) {
-      const el = document.getElementById(id);
-      if (el) el.disabled = false;
-    }
-    const closeBtn = document.getElementById("split-b-close");
-    if (closeBtn) closeBtn.style.display = "inline-flex";
-    const empty = document.getElementById("split-browser-empty");
-    if (empty) empty.style.display = "none";
-    send({ type: "native_browser_nav", url });
-    lastKey = "";
-    syncBounds();
-  };
-  const hook = () => {
-    const stage = document.getElementById("split-browser-stage");
-    const form = document.getElementById("split-browser-form");
-    const shell = document.querySelector(".shell");
-    if (!stage || !form) { setTimeout(hook, 250); return; }
-    new ResizeObserver(scheduleSync).observe(stage);
-    if (shell) new MutationObserver(scheduleSync).observe(shell, { attributes: true, attributeFilter: ["class", "style"] });
-    const panel = document.getElementById("split-panel-browser");
-    if (panel) new MutationObserver(scheduleSync).observe(panel, { attributes: true, attributeFilter: ["class", "style"] });
-    const banner = document.getElementById("split-agent-banner");
-    if (banner) new MutationObserver(scheduleSync).observe(banner, { attributes: true, attributeFilter: ["class"] });
-    new MutationObserver(scheduleSync).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["class", "style"] });
-    window.addEventListener("resize", scheduleSync);
-    form.addEventListener("submit", (e) => {
-      if (isAgentActive()) return;
-      e.preventDefault(); e.stopImmediatePropagation();
-      openNative(document.getElementById("split-b-url")?.value);
-    }, true);
-    for (const id of ["split-b-launch", "split-b-empty-launch"]) {
-      const btn = document.getElementById(id);
-      if (btn) btn.addEventListener("click", (e) => {
-        if (isAgentActive()) return;
-        e.preventDefault(); e.stopImmediatePropagation();
-        openNative(document.getElementById("split-b-url")?.value);
-      }, true);
-    }
-    for (const [id, act] of [["split-b-back", "back"], ["split-b-fwd", "forward"], ["split-b-reload", "reload"]]) {
-      const btn = document.getElementById(id);
-      if (btn) btn.addEventListener("click", (e) => {
-        if (!nativeOpen || isAgentActive()) return;
-        e.preventDefault(); e.stopImmediatePropagation();
-        send({ type: "native_browser_action", action: act });
-      }, true);
-    }
-    const closeBtn = document.getElementById("split-b-close");
-    if (closeBtn) closeBtn.addEventListener("click", (e) => {
-      if (!nativeOpen) return;
-      e.preventDefault(); e.stopImmediatePropagation();
-      nativeOpen = false;
-      lastKey = "";
-      send({ type: "native_browser_close" });
-      const empty = document.getElementById("split-browser-empty");
-      if (empty) empty.style.display = "block";
-    }, true);
-    document.addEventListener("pointermove", () => { if (nativeOpen) scheduleSync(); }, { passive: true });
-  };
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", hook);
-  else hook();
-})();
-"##;
+/// Marks the page as running inside the app.
+const DESKTOP_FLAG_JS: &str = if cfg!(windows) {
+    "window.__pcDesktop = true; window.__pcNativeBrowser = true;"
+} else {
+    "window.__pcDesktop = true;"
+};
 
-fn error_html(url: &str, msg: &str) -> String {
-    let u = url.replace('<', "&lt;").replace('>', "&gt;");
-    let m = msg.replace('<', "&lt;").replace('>', "&gt;");
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn error_html(msg: &str) -> String {
+    let m = escape_html(msg);
+    let log = escape_html(&sidecar::app_dir().join("backend.log").to_string_lossy());
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
 html,body{{margin:0;height:100%;background:#0c0d10;color:#f3f4f6;font-family:Inter,system-ui,sans-serif;display:flex;align-items:center;justify-content:center}}
-.card{{max-width:460px;padding:30px;border-radius:14px;background:#14161c;border:1px solid #252934;text-align:center}}
+.card{{max-width:640px;padding:30px;border-radius:14px;background:#14161c;border:1px solid #252934}}
 h2{{margin:0 0 8px;color:#d98a5f}}p{{font-size:13px;color:#969eb0;line-height:1.5}}
-code{{color:#f3f4f6;background:#0c0d10;padding:2px 6px;border-radius:6px}}
+pre{{white-space:pre-wrap;word-break:break-word;font-size:12px;max-height:50vh;overflow:auto;background:#0c0d10;padding:12px;border-radius:8px}}
 </style></head><body><div class="card"><h2>PrimeCortex could not start</h2>
-<p>{m}</p><p>Target: <code>{u}</code></p>
-<p>To connect to your Docker server, set <code>PRIMECORTEX_DESKTOP_URL</code> or <code>server_url</code> in <code>desktop.json</code>.</p>
+<pre>{m}</pre><p>Log file: {log}</p>
 </div></body></html>"#
     )
-}
-
-fn ensure_child_webview<'a>(
-    window: &tao::window::Window,
-    slot: &'a mut Option<WebView>,
-    url: &str,
-) -> Option<&'a WebView> {
-    if slot.is_none() {
-        let initial = Rect {
-            position: LogicalPosition::new(720.0, 80.0).into(),
-            size: LogicalSize::new(640.0, 760.0).into(),
-        };
-        let child = WebViewBuilder::new()
-            .with_bounds(initial)
-            .with_url(url)
-            .with_visible(false)
-            .build_as_child(window)
-            .ok()?;
-        *slot = Some(child);
-    }
-    slot.as_ref()
 }
 
 fn load_app_icon() -> Option<tao::window::Icon> {
@@ -285,147 +185,407 @@ fn load_app_icon() -> Option<tao::window::Icon> {
     tao::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
 }
 
-fn main() {
-    let cfg = load_config();
-    let target_url = cfg.server_url.clone();
-
-    let mut sidecar = if is_local_default_url(&target_url) && !is_healthy(&target_url) {
-        SidecarHandle::try_spawn_local(DEFAULT_HOST, DEFAULT_PORT)
-            .unwrap_or_else(SidecarHandle::none)
+/// Open a link outside the app (systems without the built-in browser).
+#[cfg(not(windows))]
+fn open_external(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
     } else {
-        SidecarHandle::none()
+        "xdg-open"
     };
+    let _ = std::process::Command::new(opener).arg(url).spawn();
+}
 
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+fn update_banner_js(info: &updater::UpdateInfo) -> String {
+    let url = info.download_url.as_deref().unwrap_or(&info.release_url);
+    let data = serde_json::json!({ "version": info.latest_version, "url": url });
+    format!(
+        r#"((d) => {{
+  if (document.getElementById("pc-update-banner")) return;
+  const b = document.createElement("div");
+  b.id = "pc-update-banner";
+  b.style.cssText = "position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:99999;background:#1a1816;color:#f3f4f6;border:1px solid #d98a5f;border-radius:10px;padding:10px 14px;font:13px/1.4 system-ui,sans-serif;display:flex;align-items:center;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,.45)";
+  const text = document.createElement("span");
+  text.textContent = "PrimeCortex " + d.version;
+  const link = document.createElement("a");
+  link.href = d.url; link.target = "_blank"; link.textContent = "Download";
+  link.style.cssText = "color:#d98a5f;font-weight:600;text-decoration:none";
+  const close = document.createElement("button");
+  close.textContent = "×";
+  close.style.cssText = "background:none;border:0;color:#969eb0;cursor:pointer;font-size:15px";
+  close.onclick = () => b.remove();
+  b.append(text, link, close);
+  document.body.appendChild(b);
+}})({data})"#
+    )
+}
+
+struct App {
+    window: Rc<Window>,
+    webview: WebView,
+    #[cfg(windows)]
+    browser: browser::Browser,
+}
+
+impl App {
+    fn focus(&self) {
+        self.window.set_minimized(false);
+        self.window.set_focus();
+    }
+
+    /// Send the tab list to the UI. `reveal` opens the Browser panel.
+    #[cfg(windows)]
+    fn push_tabs(&self, reveal: bool) {
+        let js = format!(
+            "window.__pcBrowserState?.({}, {reveal})",
+            self.browser.ui_state()
+        );
+        let _ = self.webview.evaluate_script(&js);
+    }
+
+    #[cfg(windows)]
+    fn report(&self, result: Result<(), String>) {
+        if let Err(e) = result {
+            let msg = serde_json::json!(e);
+            let _ = self
+                .webview
+                .evaluate_script(&format!("window.__pcBrowserError?.({msg})"));
+        }
+    }
+
+    #[cfg(windows)]
+    fn ipc(&mut self, msg: IpcMsg) {
+        use browser::USER_PROFILE;
+        match msg {
+            IpcMsg::Bounds {
+                visible,
+                x,
+                y,
+                w,
+                h,
+            } => {
+                let shown = visible && w >= 40.0 && h >= 40.0;
+                self.browser.set_bounds(shown.then_some((x, y, w, h)));
+                return;
+            }
+            IpcMsg::Show => {
+                let r = self.browser.ensure_tab();
+                self.report(r);
+            }
+            IpcMsg::Navigate { url } => {
+                let r = self.browser.navigate(&url);
+                self.report(r);
+            }
+            IpcMsg::Action { action } => self.browser.history(&action),
+            IpcMsg::NewTab { url } => {
+                let url = url.as_deref().unwrap_or("https://www.google.com");
+                let r = self.browser.open(USER_PROFILE, false, Some(url));
+                self.report(r.map(|_| ()));
+            }
+            IpcMsg::Activate { id } => self.browser.activate(id),
+            IpcMsg::Close { id } => self.browser.close(id),
+        }
+        self.push_tabs(false);
+    }
+
+    #[cfg(not(windows))]
+    fn ipc(&mut self, _msg: IpcMsg) {}
+
+    fn open_link(&mut self, url: &str) {
+        if !is_web_url(url) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let r = self.browser.open(browser::USER_PROFILE, false, Some(url));
+            self.report(r.map(|_| ()));
+            self.push_tabs(true);
+        }
+        #[cfg(not(windows))]
+        open_external(url);
+    }
+
+    fn control(&mut self, req: ControlRequest) {
+        if req.op == ControlOp::Focus {
+            self.focus();
+            let _ = req.reply.send(Reply::ok());
+            return;
+        }
+        #[cfg(not(windows))]
+        let _ = req
+            .reply
+            .send(Reply::err("no built-in browser on this system"));
+        #[cfg(windows)]
+        self.browser_control(req);
+    }
+
+    #[cfg(windows)]
+    fn browser_control(&mut self, req: ControlRequest) {
+        let missing = || Reply::err("no such tab");
+        let reply = match req.op {
+            ControlOp::Open { profile, private } => {
+                self.browser.open_for_backend(&profile, private, req.reply);
+                self.push_tabs(true);
+                return;
+            }
+            ControlOp::List => Reply {
+                tabs: Some(self.browser.list()),
+                ..Reply::ok()
+            },
+            ControlOp::Activate { target_id } => match self.browser.id_of(&target_id) {
+                Some(id) => {
+                    self.browser.activate(id);
+                    Reply::ok()
+                }
+                None => missing(),
+            },
+            ControlOp::Close { target_id } => match self.browser.id_of(&target_id) {
+                Some(id) => {
+                    self.browser.close(id);
+                    Reply::ok()
+                }
+                None => missing(),
+            },
+            ControlOp::CloseProfile { profile } => {
+                self.browser.close_profile(&profile);
+                Reply::ok()
+            }
+            ControlOp::Focus => Reply::ok(),
+        };
+        let _ = req.reply.send(reply);
+        self.push_tabs(false);
+    }
+}
+
+/// Start the bundled backend off the UI thread; the handle returns
+/// through the channel so the app can stop it on exit.
+fn start_backend(
+    proxy: EventLoopProxy<UserEvent>,
+    native: Option<sidecar::NativeBrowserEnv>,
+) -> std::sync::Arc<std::sync::Mutex<Option<sidecar::Sidecar>>> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let store = std::sync::Arc::clone(&slot);
+    std::thread::spawn(move || {
+        let started = sidecar::Sidecar::spawn(native.as_ref()).and_then(|mut s| {
+            let ready = s.wait_ready().map(|()| s.url());
+            if let Ok(mut guard) = store.lock() {
+                *guard = Some(s);
+            }
+            ready
+        });
+        let _ = proxy.send_event(match started {
+            Ok(url) => UserEvent::BackendReady(url),
+            Err(e) => UserEvent::BackendFailed(e),
+        });
+    });
+    slot
+}
+
+/// CDP port for the app's own UI; set only by the end-to-end test.
+#[cfg(windows)]
+fn ui_debug_port() -> Option<u16> {
+    std::env::var("PRIMECORTEX_DESKTOP_UI_DEBUG_PORT")
+        .ok()?
+        .parse()
+        .ok()
+}
+
+fn main() {
+    if focus_running_instance() {
+        return;
+    }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
-    let upd_proxy = event_loop.create_proxy();
-    let ipc_proxy = event_loop.create_proxy();
 
-    std::thread::spawn(move || {
-        if let Some(info) = updater::check_latest_update(env!("CARGO_PKG_VERSION"), 4000) {
-            let _ = upd_proxy.send_event(UserEvent::UpdateAvailable(info));
-        }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let control_proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    let control_port = control::start(token.clone(), move |req| {
+        control_proxy
+            .lock()
+            .is_ok_and(|p| p.send_event(UserEvent::Control(req)).is_ok())
     });
-
-    let window = WindowBuilder::new()
-        .with_title("PrimeCortex")
-        .with_window_icon(load_app_icon())
-        .with_inner_size(LogicalSize::new(1440.0, 900.0))
-        .with_min_inner_size(LogicalSize::new(960.0, 640.0))
-        .build(&event_loop)
-        .expect("create PrimeCortex window");
-
-    let already_up = is_healthy(&target_url);
-    let builder = WebViewBuilder::new()
-        .with_initialization_script(NATIVE_BROWSER_BRIDGE_JS)
-        .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_owned()));
-        });
-    let builder = if already_up {
-        builder.with_url(&target_url)
-    } else {
-        builder.with_html(SPLASH_HTML)
-    };
-    let webview = builder.build(&window).expect("create PrimeCortex webview");
-
-    let mut browser_child: Option<WebView> = None;
-
-    if !already_up {
-        let probe_url = target_url.clone();
-        std::thread::spawn(move || {
-            for _ in 0..48 {
-                if is_healthy(&probe_url) {
-                    let _ = proxy.send_event(UserEvent::BackendReady(probe_url));
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            let _ = proxy.send_event(UserEvent::BackendFailed(format!(
-                "No PrimeCortex backend answered at {probe_url}/health within 12s."
-            )));
+    if let Ok(port) = &control_port {
+        let _ = write_instance(&Instance {
+            port: *port,
+            token: token.clone(),
         });
     }
 
+    let window = Rc::new(
+        WindowBuilder::new()
+            .with_title("PrimeCortex")
+            .with_window_icon(load_app_icon())
+            .with_inner_size(LogicalSize::new(1440.0, 900.0))
+            .with_min_inner_size(LogicalSize::new(960.0, 640.0))
+            .build(&event_loop)
+            .expect("create PrimeCortex window"),
+    );
+
+    let ipc_proxy = event_loop.create_proxy();
+    let link_proxy = event_loop.create_proxy();
+    let mut ui_context = WebContext::new(Some(sidecar::app_dir().join("ui")));
+    let builder = WebViewBuilder::new_with_web_context(&mut ui_context)
+        .with_initialization_script(DESKTOP_FLAG_JS)
+        .with_ipc_handler(move |req| {
+            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_owned()));
+        })
+        .with_new_window_req_handler(move |url, _| {
+            let _ = link_proxy.send_event(UserEvent::OpenLink(url));
+            NewWindowResponse::Deny
+        })
+        .with_html(SPLASH_HTML);
+    #[cfg(windows)]
+    let builder = match ui_debug_port() {
+        Some(port) => {
+            use wry::WebViewBuilderExtWindows as _;
+            builder.with_additional_browser_args(format!(
+                "--disable-features=msWebOOUI,msPdfOOUI --remote-debugging-port={port}"
+            ))
+        }
+        None => builder,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let webview = builder.build(&*window);
+    #[cfg(target_os = "linux")]
+    let webview = {
+        use tao::platform::unix::WindowExtUnix as _;
+        use wry::WebViewBuilderExtUnix as _;
+        builder.build_gtk(window.default_vbox().expect("window box"))
+    };
+    let webview = webview.expect("create PrimeCortex webview");
+
+    #[cfg(windows)]
+    let (browser, native_env) = {
+        let cdp_port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_or(0, |a| a.port());
+        let browser = browser::Browser::new(
+            Rc::clone(&window),
+            event_loop.create_proxy(),
+            sidecar::app_dir().join("browser"),
+            cdp_port,
+        );
+        let env = control_port
+            .as_ref()
+            .ok()
+            .filter(|_| cdp_port != 0)
+            .map(|port| sidecar::NativeBrowserEnv {
+                cdp_port,
+                control_port: *port,
+                token: token.clone(),
+            });
+        (browser, env)
+    };
+    #[cfg(not(windows))]
+    let native_env = None;
+
+    let backend = match sidecar::remote_server() {
+        Some(url) => {
+            let _ = proxy.send_event(UserEvent::BackendReady(url));
+            None
+        }
+        None => Some(start_backend(proxy, native_env)),
+    };
+
+    let update_proxy = event_loop.create_proxy();
+    std::thread::spawn(move || {
+        if let Some(info) = updater::check_latest_update(env!("CARGO_PKG_VERSION"), 8000) {
+            // The banner needs the loaded UI, not the splash screen.
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            let _ = update_proxy.send_event(UserEvent::UpdateAvailable(info));
+        }
+    });
+
+    let mut app = App {
+        window,
+        webview,
+        #[cfg(windows)]
+        browser,
+    };
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::UserEvent(UserEvent::BackendReady(url)) => {
-                let _ = webview.load_url(&url);
+                let _ = app.webview.load_url(&url);
             }
             Event::UserEvent(UserEvent::BackendFailed(msg)) => {
-                let _ = webview.load_html(&error_html(&target_url, &msg));
+                let _ = app.webview.load_html(&error_html(&msg));
             }
             Event::UserEvent(UserEvent::UpdateAvailable(info)) => {
-                let url = info.download_url.as_deref().unwrap_or(&info.release_url);
-                let safe_ver = info.latest_version.replace('\'', "");
-                let safe_url = url.replace('\'', "");
-                let js = format!(
-                    "(() => {{ if (document.getElementById('pc-update-banner')) return; \
-                     const b = document.createElement('div'); b.id = 'pc-update-banner'; \
-                     b.style.cssText = 'position:fixed;bottom:14px;right:14px;z-index:99999;background:#1a1816;color:#f3f4f6;border:1px solid #d98a5f;border-radius:10px;padding:10px 14px;font:13px/1.4 system-ui,sans-serif;display:flex;align-items:center;gap:10px;box-shadow:0 8px 24px rgba(0,0,0,.45)'; \
-                     b.innerHTML = '<span>PrimeCortex <b>v{safe_ver}</b> available</span><a href=\"{safe_url}\" target=\"_blank\" style=\"color:#d98a5f;font-weight:600;text-decoration:none\">Download</a><button style=\"background:none;border:0;color:#969eb0;cursor:pointer;font-size:15px\" onclick=\"this.parentNode.remove()\">×</button>'; \
-                     document.body.appendChild(b); }})()"
-                );
-                let _ = webview.evaluate_script(&js);
+                let _ = app.webview.evaluate_script(&update_banner_js(&info));
             }
             Event::UserEvent(UserEvent::Ipc(raw)) => {
-                let Ok(msg) = serde_json::from_str::<IpcMsg>(&raw) else {
-                    return;
-                };
-                match msg {
-                    IpcMsg::Bounds {
-                        visible,
-                        x,
-                        y,
-                        w,
-                        h,
-                    } => {
-                        if let Some(child) = browser_child.as_ref() {
-                            if visible && w >= 40.0 && h >= 40.0 {
-                                let _ = child.set_bounds(Rect {
-                                    position: LogicalPosition::new(x, y).into(),
-                                    size: LogicalSize::new(w, h).into(),
-                                });
-                                let _ = child.set_visible(true);
-                            } else {
-                                let _ = child.set_visible(false);
-                            }
-                        }
-                    }
-                    IpcMsg::Nav { url } => {
-                        if (url.starts_with("http://") || url.starts_with("https://"))
-                            && let Some(child) =
-                                ensure_child_webview(&window, &mut browser_child, &url)
-                        {
-                            let _ = child.load_url(&url);
-                            let _ = child.set_visible(true);
-                        }
-                    }
-                    IpcMsg::Action { action } => {
-                        if let Some(child) = browser_child.as_ref() {
-                            let js = match action.as_str() {
-                                "back" => "history.back()",
-                                "forward" => "history.forward()",
-                                "reload" => "location.reload()",
-                                _ => return,
-                            };
-                            let _ = child.evaluate_script(js);
-                        }
-                    }
-                    IpcMsg::Close => {
-                        browser_child = None;
-                    }
+                if let Ok(msg) = serde_json::from_str::<IpcMsg>(&raw) {
+                    app.ipc(msg);
+                }
+            }
+            Event::UserEvent(UserEvent::Control(req)) => app.control(req),
+            Event::UserEvent(UserEvent::OpenLink(url)) => app.open_link(&url),
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Tab(id, event)) => {
+                let adopted = matches!(event, browser::TabEvent::Adopt);
+                if app.browser.on_event(id, event) {
+                    app.push_tabs(adopted);
                 }
             }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                browser_child = None;
-                sidecar.stop();
+                app.window.set_visible(false);
+                let _ = std::fs::remove_file(instance_path());
+                if let Some(mut s) = backend
+                    .as_ref()
+                    .and_then(|b| b.lock().ok().and_then(|mut g| g.take()))
+                {
+                    s.stop();
+                }
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_messages_parse_and_unknown_ones_are_refused() {
+        let parse = |s: &str| serde_json::from_str::<IpcMsg>(s).ok();
+        assert_eq!(
+            parse(r#"{"type":"browser_navigate","url":"https://a.b"}"#),
+            Some(IpcMsg::Navigate {
+                url: "https://a.b".into()
+            })
+        );
+        assert_eq!(
+            parse(r#"{"type":"browser_new_tab"}"#),
+            Some(IpcMsg::NewTab { url: None })
+        );
+        assert!(parse(r#"{"type":"browser_bounds","visible":false}"#).is_some());
+        assert!(parse(r#"{"type":"run_shell"}"#).is_none());
+    }
+
+    #[test]
+    fn banner_and_error_page_escape_their_input() {
+        let info = updater::UpdateInfo {
+            current_version: "1.0.0".into(),
+            latest_version: "\"</script>".into(),
+            release_url: "https://example.com".into(),
+            download_url: None,
+            asset_name: None,
+        };
+        assert!(update_banner_js(&info).contains(r#"\"</script>"#));
+        assert!(error_html("<b>x</b>").contains("&lt;b&gt;x"));
+    }
 }

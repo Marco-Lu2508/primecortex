@@ -140,23 +140,6 @@ fn strip_verbatim_prefix(path: &std::path::Path) -> PathBuf {
     }
 }
 
-#[cfg(test)]
-mod path_tests {
-    use super::strip_verbatim_prefix;
-    use std::path::Path;
-
-    #[test]
-    fn verbatim_drive_paths_lose_the_prefix_and_others_stay() {
-        for (input, want) in [
-            (r"\\?\C:\Users\a\profile", r"C:\Users\a\profile"),
-            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
-            ("/home/a/profile", "/home/a/profile"),
-        ] {
-            assert_eq!(strip_verbatim_prefix(Path::new(input)), Path::new(want));
-        }
-    }
-}
-
 /// Reclaim any orphaned Chromium/Chrome processes still holding the same persistent
 /// `--user-data-dir` (e.g. left over from a prior server restart/crash) and remove stale
 /// `Singleton*` lock files. Without this, a second Chrome instance sharing the profile
@@ -510,4 +493,21 @@ async fn register_isolated_session(
         payload["profile"] = serde_json::json!(name);
     }
     Ok(ToolOutput::ok(payload))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::strip_verbatim_prefix;
+    use std::path::Path;
+
+    #[test]
+    fn verbatim_drive_paths_lose_the_prefix_and_others_stay() {
+        for (input, want) in [
+            (r"\\?\C:\Users\a\profile", r"C:\Users\a\profile"),
+            (r"\\?\UNC\server\share", r"\\?\UNC\server\share"),
+            ("/home/a/profile", "/home/a/profile"),
+        ] {
+            assert_eq!(strip_verbatim_prefix(Path::new(input)), Path::new(want));
+        }
+    }
 }

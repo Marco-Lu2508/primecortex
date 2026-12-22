@@ -2,6 +2,7 @@
 import { connectSplitBrowserWs } from "./split-browser-b.js";
 import { openSplitPane } from "./split-pane.js";
 import { t } from "./i18n.js";
+import { nativeBrowser } from "./native-browser.js";
 import { $, activeSplitTab, setSplitBannerHideTimer, setSplitBrowserId, setSplitCursorHideTimer, setSplitNaturalH, setSplitNaturalW, setSplitResizeDebounce, setSplitWsAutoRetryTimer, splitBannerHideTimer, splitBrowserId, splitBrowserWs, splitCursorHideTimer, splitNaturalH, splitNaturalW, splitResizeDebounce, splitWsAutoRetryTimer } from "./state.js";
 
 // Animated Agent Mouse Cursor inside Shared Browser
@@ -31,6 +32,7 @@ function setSplitAgentBanner(mode, text) {
 }
 
 function ensureSplitBrowserStreamConnected(attempt = 0) {
+  if (nativeBrowser) return;
   clearTimeout(splitWsAutoRetryTimer);
   if (splitBrowserWs && splitBrowserWs.readyState === WebSocket.OPEN) return;
   if (attempt > 18) return;
@@ -110,7 +112,7 @@ function scheduleSplitBrowserResize() {
   clearTimeout(splitResizeDebounce);
   setSplitResizeDebounce(setTimeout(() => {
     if (!splitBrowserId || activeSplitTab !== "browser") return;
-    if (window.__pcNativeDesktop) return;
+    if (nativeBrowser) return;
     const stage = $("split-browser-stage");
     if (!stage) return;
     const r = stage.getBoundingClientRect();

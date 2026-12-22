@@ -40,8 +40,8 @@ async function loadProviders() {
     const isUnconfigured = !rawProv || rawProv === "fake" || rawProv === "none" || rawModel === "fake-model";
     const prettyName = (mi && mi.name) ? mi.name : (data.active_model || "");
     const pillLabel = isUnconfigured
-      ? "Connect provider"
-      : ((prettyName && data.active_model !== "-") ? prettyName : (data.active_provider || "Connect provider"));
+      ? t("dyn_connect_provider")
+      : ((prettyName && data.active_model !== "-") ? prettyName : (data.active_provider || t("dyn_connect_provider")));
     if ($("provider-pill-text")) $("provider-pill-text").textContent = pillLabel;
     setActiveReasoningLevels((mi && Array.isArray(mi.reasoning_levels)) ? mi.reasoning_levels : []);
     if (data.reasoning_effort) setCurrentReasoningLevel(data.reasoning_effort);

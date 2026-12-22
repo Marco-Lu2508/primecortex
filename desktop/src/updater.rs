@@ -55,10 +55,7 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
-pub fn pick_platform_asset<'a>(
-    assets: &'a [(String, String)],
-    is_windows: bool,
-) -> Option<(&'a str, &'a str)> {
+pub fn pick_platform_asset(assets: &[(String, String)], is_windows: bool) -> Option<(&str, &str)> {
     let suffix = if is_windows {
         "-windows-Setup.exe"
     } else {

@@ -74,6 +74,13 @@ $("open-split-browser-rail")?.addEventListener("click", () => {
   activateView("chat");
   openSplitPane("browser");
 });
+// The desktop app opened a tab (agent, link or popup).
+document.addEventListener("pc:reveal-browser", () => {
+  const open = $("codeg-inspector")?.classList.contains("open");
+  if (open && activeSplitTab === "browser") return;
+  activateView("chat");
+  openSplitPane("browser");
+});
 $("split-fullscreen")?.addEventListener("click", () => {
   $("codeg-inspector")?.classList.toggle("fullscreen");
   scheduleSplitBrowserResize();

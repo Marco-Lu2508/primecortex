@@ -286,6 +286,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/skills.js"),
     ),
     (
+        "js/native-browser.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/native-browser.js"),
+    ),
+    (
         "js/split-browser-a.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/split-browser-a.js"),

@@ -1,0 +1,104 @@
+// Windows end-to-end run of the real desktop app: UI, native browser tabs,
+// agent-side automation, single instance and clean shutdown.
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Cdp, shot, sleep, targets, until } from "./lib.mjs";
+
+const exe = process.argv[2];
+const UI = 9333;
+const data = join(process.env.LOCALAPPDATA, "primecortex", "desktop");
+let failed = 0;
+async function check(name, fn) {
+  const t0 = Date.now();
+  try {
+    const note = await fn();
+    console.log(`PASS ${name} (${Date.now() - t0} ms)${note ? " " + note : ""}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}: ${e.message}`);
+    try { shot(`fail-${name.replace(/\W+/g, "-")}`); } catch {}
+  }
+}
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+
+const app = spawn(exe, [], { env: { ...process.env, PRIMECORTEX_DESKTOP_UI_DEBUG_PORT: String(UI) }, stdio: "inherit" });
+let exited = null;
+app.on("exit", (c) => { exited = c; });
+
+let ui, base;
+const strip = () => ui.eval(`[...document.querySelectorAll("[data-native-tab]")].map((e) => ({ id: e.dataset.nativeTab, text: e.innerText, active: e.classList.contains("active"), url: e.title }))`);
+const api = async (path, body, method = body ? "POST" : "GET") => {
+  const r = await fetch(base + path, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+  const text = await r.text();
+  assert(r.ok, `${path}: ${r.status} ${text}`);
+  return text ? JSON.parse(text) : {};
+};
+
+await check("app starts and shows the UI", async () => {
+  const t = await until("ui target", async () => (await targets(UI)).find((x) => x.type === "page" && x.url.startsWith("http://127.0.0.1:")), 90000);
+  base = new URL(t.url).origin;
+  ui = await Cdp.connect(t.webSocketDebuggerUrl);
+  await until("ui ready", () => ui.eval(`Boolean(window.__pcBrowserState)`));
+  await sleep(1500);
+  shot("01-start");
+  return base;
+});
+await check("browser panel shows a real page", async () => {
+  await ui.eval(`document.getElementById("open-split-browser-rail").click()`);
+  await until("google tab", async () => (await strip()).find((x) => x.url.includes("google")));
+  await sleep(2500);
+  shot("02-browser");
+});
+await check("address bar navigates", async () => {
+  await ui.eval(`document.getElementById("split-b-url").value = "example.com"; document.getElementById("split-browser-form").requestSubmit()`);
+  await until("example tab", async () => (await strip()).find((x) => x.active && x.text.includes("Example Domain")));
+  await sleep(800);
+  shot("03-navigate");
+});
+await check("back button works", async () => {
+  await ui.eval(`document.getElementById("split-b-back").click()`);
+  await until("back", async () => (await strip()).find((x) => x.active && x.url.includes("google")));
+});
+await check("model menu opens and accepts a custom id", async () => {
+  await ui.eval(`document.getElementById("provider-pill").click()`);
+  await sleep(700);
+  shot("04-model-menu");
+  const s = await ui.eval(`(() => { const i = document.getElementById("mp-custom-input"); const b = document.getElementById("mp-custom-use"); const a = i.getBoundingClientRect(), c = b.getBoundingClientRect(); return { sameRow: Math.abs(a.top - c.top) < 6, radius: getComputedStyle(i).borderRadius }; })()`);
+  assert(s.sameRow && s.radius === "7px", JSON.stringify(s));
+  await ui.eval(`document.body.click()`);
+});
+await check("agent drives its own private tab", async () => {
+  await api("/api/browser/open", { id: "shared", url: "https://example.com", width: 960, height: 720 });
+  const tabs = await until("two tabs", async () => { const s = await strip(); return s.length === 2 && s; });
+  assert(tabs[1].active, "agent tab is not in front");
+  const mine = (await api("/api/browser/tabs/shared")).tabs;
+  assert(mine.length === 1 && mine[0].url.includes("example.com"), JSON.stringify(mine));
+  await sleep(1200);
+  shot("05-agent-tab");
+});
+await check("closing the agent session keeps the user's tab", async () => {
+  await api("/api/browser/shared", undefined, "DELETE");
+  await until("one tab", async () => { const s = await strip(); return s.length === 1 && s[0].url.includes("google"); });
+});
+await check("new tab and close", async () => {
+  await ui.eval(`document.getElementById("split-b-newtab").click()`);
+  const s = await until("two tabs", async () => { const x = await strip(); return x.length === 2 && x; });
+  await ui.eval(`document.querySelector('[data-native-close="${s[1].id}"]').click()`);
+  await until("one tab", async () => (await strip()).length === 1);
+});
+await check("second launch focuses the running app", async () => {
+  const r = spawnSync(exe, [], { timeout: 15000 });
+  assert(r.status === 0, `second instance: status ${r.status} ${r.error || ""}`);
+});
+console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
+await check("closing the window stops everything", async () => {
+  execFileSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${app.pid}).CloseMainWindow()`]);
+  await until("app exit", () => exited !== null, 15000);
+  const left = execFileSync("powershell.exe", ["-NoProfile", "-Command", "@(Get-Process primecortex,PrimeCortex -ErrorAction SilentlyContinue).Count"]).toString().trim();
+  assert(left === "0", `${left} processes left`);
+});
+try { console.log("BACKEND LOG\n" + readFileSync(join(data, "backend.log"), "utf8").slice(-3000)); } catch (e) { console.log("no backend log", e.message); }
+app.kill();
+console.log(failed ? `RESULT ${failed} failed` : "RESULT all passed");
+process.exit(failed ? 1 : 0);

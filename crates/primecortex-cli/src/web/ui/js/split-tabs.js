@@ -7,10 +7,12 @@ import { loadNativePlugins, renderNativePluginsGrid } from "./plugins-b.js";
 import { scheduleSplitBrowserResize } from "./split-browser-a.js";
 import { launchSplitBrowser, syncSplitBrowserSessions } from "./split-browser-b.js";
 import { t } from "./i18n.js";
+import { nativeBrowser, sendNative } from "./native-browser.js";
 import { $, activeSplitTab, setSyncSplitBrowserHook, splitBrowserId } from "./state.js";
 
 // ---- Multi-Tab Chromium Strip inside Split-Pane Browser ----
 async function refreshSplitBrowserTabs() {
+  if (nativeBrowser) return;
   const strip = $("split-browser-tabs-strip");
   const addBtn = $("split-b-newtab");
   if (!strip) return;
@@ -62,6 +64,7 @@ async function refreshSplitBrowserTabs() {
   } catch (e) {}
 }
 async function openNewBrowserTab(url) {
+  if (nativeBrowser) { sendNative({ type: "browser_new_tab", url: url || null }); return; }
   if (!splitBrowserId) { await launchSplitBrowser(url || "https://www.google.com"); return; }
   await fetch("/api/browser/tab/new", {
     method: "POST", headers: { "Content-Type": "application/json" },

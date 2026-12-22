@@ -262,7 +262,7 @@ function applyLanguage(lang) {
   if ($("mp-search-input")) $("mp-search-input").placeholder = t.mp_search_ph;
   if ($("mp-custom-input")) $("mp-custom-input").placeholder = t.mp_custom_ph;
   setText("#mp-manage-providers-btn span:first-child", t.mp_manage);
-  const mpUseBtn = document.querySelector("#mp-custom-form button[type=\"submit\"]");
+  const mpUseBtn = $("mp-custom-use");
   if (mpUseBtn) mpUseBtn.textContent = t.mp_use;
   // Generic catalog pass (F2): every data-i18n/data-i18n-ph/-title/-aria
   // element in the static shell. Mixed-content elements keep their
