@@ -64,6 +64,10 @@ pub struct AppSettings {
     pub live_auto_transcript_to_chat: bool,
     /// Video/Screen-share frame rate in frames per second (`0.5` | `1.0` | `2.0`).
     pub live_video_fps: f32,
+    /// Pointer travel time during desktop control, in milliseconds.
+    pub skydive_pointer_ms: u32,
+    /// The user's own rules for desktop control.
+    pub skydive_instructions: String,
 
     // ---- 3. Agent, Sicherheit & Verhalten ----
     /// `"ask"` | `"auto_edits"` | `"full_auto"`
@@ -132,6 +136,8 @@ impl Default for AppSettings {
             live_barge_in: true,
             live_auto_transcript_to_chat: true,
             live_video_fps: 1.0,
+            skydive_pointer_ms: 140,
+            skydive_instructions: String::new(),
 
             approval_mode: "ask".to_owned(),
             default_reasoning_effort: "high".to_owned(),
@@ -379,6 +385,7 @@ pub(super) async fn set_settings_handler(
     body.terminal_font_size = body.terminal_font_size.clamp(10.0, 22.0);
     body.terminal_scrollback_kb = body.terminal_scrollback_kb.clamp(16, 1024);
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
+    body.skydive_pointer_ms = body.skydive_pointer_ms.clamp(0, 1_000);
     normalize_theme_fields(&mut body);
 
     // 1. Apply approval mode live (step-up-gated for full_auto)

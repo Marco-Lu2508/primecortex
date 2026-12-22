@@ -184,9 +184,6 @@ struct BrowserLiveStart {
     /// Let the model see this computer's screen and control it.
     #[serde(default)]
     skydive: bool,
-    /// Pointer travel time in milliseconds.
-    #[serde(default)]
-    pointer_ms: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,7 +317,6 @@ async fn handle_live_ws(
         session_id,
         ws_url_override,
         skydive: want_control,
-        pointer_ms,
     } = *start_box;
 
     let active_session_id = session_id.or(initial_session_id);
@@ -386,9 +382,14 @@ async fn handle_live_ws(
     // on the computer the user sits at, not on some server.
     let (control_tx, mut control_rx) = tokio::sync::mpsc::channel::<skydive::Output>(32);
     let mut control = None;
+    let settings = state
+        .data_dir
+        .as_deref()
+        .map(super::settings_api::AppSettings::load)
+        .unwrap_or_default();
     if want_control {
         let started = if primecortex_tools::desktop_app_available() {
-            Skydive::start(pointer_ms.unwrap_or(140), control_tx)
+            Skydive::start(settings.skydive_pointer_ms, control_tx)
         } else {
             Err("desktop control needs the PrimeCortex desktop app".to_owned())
         };
@@ -409,12 +410,18 @@ async fn handle_live_ws(
     if control.is_some() {
         tools.extend(skydive::tool_definitions());
         sys = format!("{sys}\n\n{}", skydive::INSTRUCTIONS);
+        let own = settings.skydive_instructions.trim();
+        if !own.is_empty() {
+            sys = format!("{sys}\n\nThe user's own rules:\n{own}");
+        }
     }
 
     // Only allow a parsed loopback ws_url_override in debug/tests
     // (never let untrusted clients redirect auth headers — the
     // authority must parse to a loopback host with no userinfo).
-    let safe_override = ws_url_override.and_then(|u| safe_loopback_ws_override(&u));
+    let safe_override = ws_url_override
+        .or_else(|| std::env::var("PRIMECORTEX_LIVE_WS_OVERRIDE").ok())
+        .and_then(|u| safe_loopback_ws_override(&u));
 
     let cfg = GeminiLiveConfig {
         backend: live_backend,

@@ -12,6 +12,8 @@
 unsafe extern "C" {}
 
 #[cfg(windows)]
+mod bar;
+#[cfg(windows)]
 mod browser;
 mod control;
 #[cfg(windows)]
@@ -41,6 +43,10 @@ pub enum UserEvent {
     UpdateAvailable(updater::UpdateInfo),
     #[cfg(windows)]
     Tab(u64, browser::TabEvent),
+    #[cfg(windows)]
+    Bar(bar::BarAction),
+    #[cfg(windows)]
+    Hotkey,
 }
 
 /// Messages of the UI (`js/native-browser.js`).
@@ -75,6 +81,13 @@ enum IpcMsg {
     Activate { id: u64 },
     #[serde(rename = "browser_close")]
     Close { id: u64 },
+    /// The app is needed, for example for an approval.
+    #[serde(rename = "focus_app")]
+    FocusApp,
+    /// Desktop control changed; drives the floating bar.
+    #[cfg(windows)]
+    #[serde(rename = "skydive_state")]
+    Skydive(bar::BarState),
 }
 
 /// Port and token of the running app, for a second launch.
@@ -234,6 +247,8 @@ struct App {
     /// Created with the first drawing.
     #[cfg(windows)]
     overlay: Option<overlay::Overlay>,
+    #[cfg(windows)]
+    bar: Option<bar::Bar>,
 }
 
 impl App {
@@ -291,6 +306,12 @@ impl App {
                 let r = self.browser.open(USER_PROFILE, false, Some(url));
                 self.report(r.map(|_| ()));
             }
+            IpcMsg::FocusApp => {
+                self.focus();
+                return;
+            }
+            // Handled in `skydive`, which needs the event loop.
+            IpcMsg::Skydive(_) => return,
             IpcMsg::Activate { id } => self.browser.activate(id),
             IpcMsg::Close { id } => self.browser.close(id),
         }
@@ -298,7 +319,58 @@ impl App {
     }
 
     #[cfg(not(windows))]
-    fn ipc(&mut self, _msg: IpcMsg) {}
+    fn ipc(&mut self, msg: IpcMsg) {
+        if msg == IpcMsg::FocusApp {
+            self.focus();
+        }
+    }
+
+    /// Show, update or hide the floating bar.
+    #[cfg(windows)]
+    fn skydive(
+        &mut self,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        proxy: &EventLoopProxy<UserEvent>,
+        state: &bar::BarState,
+    ) {
+        if state.state == "off" || state.state == "error" {
+            if let Some(b) = &mut self.bar {
+                b.hide();
+            }
+            if state.state == "error" {
+                self.focus();
+            }
+            return;
+        }
+        if self.bar.is_none() {
+            let dir = sidecar::app_dir().join("bar");
+            let made = bar::Bar::new(target, proxy.clone(), dir, ui_debug_port().is_some());
+            self.bar = made.ok();
+        }
+        if self.bar.as_mut().is_some_and(|b| b.show(state)) {
+            self.window.set_minimized(true);
+        }
+    }
+
+    /// Pass a command on to the UI, which runs the call.
+    #[cfg(windows)]
+    fn skydive_command(&self, command: &serde_json::Value) {
+        let _ = self
+            .webview
+            .evaluate_script(&format!("window.__pcSkydive?.({command})"));
+    }
+
+    #[cfg(windows)]
+    fn bar_action(&self, action: &bar::BarAction) {
+        if let Some(b) = &self.bar {
+            match action {
+                bar::BarAction::Drag => return b.drag(),
+                bar::BarAction::Text { .. } | bar::BarAction::Resume => b.return_focus(),
+                _ => {}
+            }
+        }
+        self.skydive_command(&serde_json::json!(action));
+    }
 
     fn open_link(&mut self, url: &str) {
         if !is_web_url(url) {
@@ -340,7 +412,11 @@ impl App {
                 return Ok(());
             }
             let dir = sidecar::app_dir().join("overlay");
-            self.overlay = Some(overlay::Overlay::new(target, dir)?);
+            self.overlay = Some(overlay::Overlay::new(
+                target,
+                dir,
+                ui_debug_port().is_some(),
+            )?);
         }
         if let Some(o) = &mut self.overlay {
             o.show(drawing);
@@ -412,7 +488,8 @@ fn start_backend(
     slot
 }
 
-/// CDP port for the app's own UI; set only by the end-to-end test.
+/// CDP port for the app's own UI; set only by the end-to-end test,
+/// which also needs the overlay to be visible in screenshots.
 #[cfg(windows)]
 fn ui_debug_port() -> Option<u16> {
     std::env::var("PRIMECORTEX_DESKTOP_UI_DEBUG_PORT")
@@ -468,13 +545,18 @@ fn main() {
             let _ = link_proxy.send_event(UserEvent::OpenLink(url));
             NewWindowResponse::Deny
         })
+        // The page is our own UI; a prompt could hide behind other apps.
+        .with_permission_handler(|kind| match kind {
+            wry::PermissionKind::Microphone => wry::PermissionResponse::Allow,
+            _ => wry::PermissionResponse::Default,
+        })
         .with_html(SPLASH_HTML);
     #[cfg(windows)]
     let builder = match ui_debug_port() {
         Some(port) => {
             use wry::WebViewBuilderExtWindows as _;
             builder.with_additional_browser_args(format!(
-                "--disable-features=msWebOOUI,msPdfOOUI --remote-debugging-port={port}"
+                "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required --remote-debugging-port={port}"
             ))
         }
         None => builder,
@@ -538,8 +620,13 @@ fn main() {
         browser,
         #[cfg(windows)]
         overlay: None,
+        #[cfg(windows)]
+        bar: None,
     };
     let main_window = app.window.id();
+    let _bar_proxy = event_loop.create_proxy();
+    #[cfg(windows)]
+    bar::listen_for_hotkey(event_loop.create_proxy());
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -552,11 +639,12 @@ fn main() {
             Event::UserEvent(UserEvent::UpdateAvailable(info)) => {
                 let _ = app.webview.evaluate_script(&update_banner_js(&info));
             }
-            Event::UserEvent(UserEvent::Ipc(raw)) => {
-                if let Ok(msg) = serde_json::from_str::<IpcMsg>(&raw) {
-                    app.ipc(msg);
-                }
-            }
+            Event::UserEvent(UserEvent::Ipc(raw)) => match serde_json::from_str::<IpcMsg>(&raw) {
+                #[cfg(windows)]
+                Ok(IpcMsg::Skydive(state)) => app.skydive(_target, &_bar_proxy, &state),
+                Ok(msg) => app.ipc(msg),
+                Err(_) => {}
+            },
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Control(ControlRequest {
                 op:
@@ -579,6 +667,12 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Control(req)) => app.control(req),
             Event::UserEvent(UserEvent::OpenLink(url)) => app.open_link(&url),
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Bar(action)) => app.bar_action(&action),
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::Hotkey) => {
+                app.skydive_command(&serde_json::json!({ "action": "toggle" }));
+            }
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Tab(id, event)) => {
                 let adopted = matches!(event, browser::TabEvent::Adopt);

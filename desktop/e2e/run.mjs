@@ -3,7 +3,9 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { FakeGemini } from "./fake-gemini.mjs";
 import { Cdp, shot, sleep, targets, until } from "./lib.mjs";
+import { skydiveChecks } from "./skydive.mjs";
 
 const exe = process.argv[2];
 const UI = 9333;
@@ -22,7 +24,17 @@ async function check(name, fn) {
 }
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 
-const app = spawn(exe, [], { env: { ...process.env, PRIMECORTEX_DESKTOP_UI_DEBUG_PORT: String(UI) }, stdio: "inherit" });
+const gemini = new FakeGemini();
+const geminiPort = await gemini.listen();
+const app = spawn(exe, [], {
+  env: {
+    ...process.env,
+    PRIMECORTEX_DESKTOP_UI_DEBUG_PORT: String(UI),
+    PRIMECORTEX_LIVE_WS_OVERRIDE: `ws://127.0.0.1:${geminiPort}`,
+    GEMINI_API_KEY: "test",
+  },
+  stdio: "inherit",
+});
 let exited = null;
 app.on("exit", (c) => { exited = c; });
 
@@ -91,6 +103,7 @@ await check("second launch focuses the running app", async () => {
   const r = spawnSync(exe, [], { timeout: 15000 });
   assert(r.status === 0, `second instance: status ${r.status} ${r.error || ""}`);
 });
+if (ui) await skydiveChecks(check, ui, gemini);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {
   execFileSync("powershell.exe", ["-NoProfile", "-Command", `(Get-Process -Id ${app.pid}).CloseMainWindow()`]);

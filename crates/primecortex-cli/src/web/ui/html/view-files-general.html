@@ -155,6 +155,22 @@
               <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-barge-in" type="checkbox"> <span data-i18n="echtes_barge_in_agent_verstummt_sofort_beim_dazwischensp">Real barge-in (agent stops the moment you speak over it)</span></label>
               <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-transcript" type="checkbox"> <span data-i18n="live_transkription_im_chat_verlauf_anzeigen">Show the live transcript in the chat</span></label>
             </div>
+            <h4 style="margin:6px 0 0;" data-i18n="sky_settings_head">Skydive: control this computer</h4>
+            <p class="hint" style="margin-top:-6px;" data-i18n="sky_settings_hint">Only in the Windows app. You turn it on for each call; it then clicks and types without asking for each step.</p>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:160px;">
+                <label for="set-sky-pointer" data-i18n="sky_pointer_speed">Mouse speed</label>
+                <select id="set-sky-pointer" class="input">
+                  <option value="40" data-i18n="sky_pointer_fastest">Fastest</option>
+                  <option value="140" data-i18n="sky_pointer_fast">Fast</option>
+                  <option value="450" data-i18n="sky_pointer_slow">Slow (easy to follow)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:3;min-width:260px;">
+                <label for="set-sky-rules" data-i18n="sky_rules">Your own rules</label>
+                <textarea id="set-sky-rules" class="input" rows="2" maxlength="4000" placeholder="For example: always use Firefox, never touch my mail." data-i18n-ph="sky_rules_ph"></textarea>
+              </div>
+            </div>
           </div>
 
           <!-- Tab 3: Agent & Sicherheit -->

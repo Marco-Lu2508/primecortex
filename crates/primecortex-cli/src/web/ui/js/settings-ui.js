@@ -77,6 +77,8 @@ import { applyThemeState } from "./themes.js";
     setVal("set-live-voice", s.live_voice || "Puck");
     setVal("set-live-vad", s.live_vad_profile || "fast");
     setVal("set-live-fps", String(s.live_video_fps || 1));
+    setVal("set-sky-pointer", String(s.skydive_pointer_ms ?? 140));
+    setVal("set-sky-rules", s.skydive_instructions || "");
     setChk("set-live-barge-in", s.live_barge_in !== false);
     setChk("set-live-transcript", s.live_auto_transcript_to_chat !== false);
 
@@ -139,6 +141,8 @@ import { applyThemeState } from "./themes.js";
       live_barge_in: chk("set-live-barge-in", true),
       live_auto_transcript_to_chat: chk("set-live-transcript", true),
       live_video_fps: Number(val("set-live-fps", "1")) || 1,
+      skydive_pointer_ms: parseInt(val("set-sky-pointer", "140"), 10) || 140,
+      skydive_instructions: val("set-sky-rules", "").trim(),
 
       approval_mode: val("set-approval-mode", "ask"),
       default_reasoning_effort: val("set-effort", "high"),

@@ -75,6 +75,7 @@ impl Overlay {
     pub fn new<T>(
         target: &EventLoopWindowTarget<T>,
         data_dir: std::path::PathBuf,
+        in_captures: bool,
     ) -> Result<Self, String> {
         let window = WindowBuilder::new()
             .with_title("PrimeCortex overlay")
@@ -84,7 +85,7 @@ impl Overlay {
             .with_always_on_top(true)
             .with_skip_taskbar(true)
             .with_focusable(false)
-            .with_content_protection(true)
+            .with_content_protection(!in_captures)
             .with_visible(false)
             .build(target)
             .map_err(|e| e.to_string())?;

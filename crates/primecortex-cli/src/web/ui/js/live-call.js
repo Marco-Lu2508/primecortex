@@ -4,6 +4,7 @@ import { askApproval } from "./approvals.js";
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { t } from "./i18n.js";
+import { nativeBrowser, sendNative } from "./native-browser.js";
 import { $, currentId, transcript } from "./state.js";
 
 // ---- Gemini Live API Full-Duplex Audio/Video Call (AudioWorklet PCM16 16k In / 24k Out + Barge-In) ----
@@ -19,6 +20,41 @@ import { $, currentId, transcript } from "./state.js";
   let micMuted = false;
   let activeSources = [];
   let nextPlayTime = 0;
+  // Desktop control ("Skydive"): off, or the state shown in the bar.
+  let control = "off";
+  let spoken = "";
+
+  const setControl = (state, text = "") => {
+    if (state === "off" && control === "off") return;
+    control = state;
+    const active = state !== "off" && state !== "error";
+    $("skydive-btn")?.classList.toggle("active", active);
+    if ($("live-control-row")) $("live-control-row").style.display = active ? "flex" : "none";
+    if ($("live-control-state")) $("live-control-state").textContent = active ? t(`dyn_sky_${state}`) : "";
+    if ($("live-control-toggle")) $("live-control-toggle").textContent = t(state === "stopped" ? "dyn_sky_resume" : "dyn_sky_stop");
+    sendNative({
+      type: "skydive_state", state, text, muted: micMuted,
+      label: active ? t(`dyn_sky_${state}`) : "",
+      titles: {
+        placeholder: t("dyn_sky_placeholder"), mute: t("stumm"), unmute: t("dyn_sky_unmute"),
+        stop: t("dyn_sky_stop"), resume: t("dyn_sky_resume"), end: t("dyn_sky_end"),
+      },
+    });
+    if (!active) control = "off";
+  };
+  const sendLive = (msg) => {
+    if (liveWs && liveWs.readyState === 1) liveWs.send(JSON.stringify(msg));
+  };
+  const toggleMute = () => {
+    micMuted = !micMuted;
+    $("live-mute-btn").textContent = micMuted ? t("dyn_muted_on") : t("stumm");
+    if (control !== "off") setControl(control);
+  };
+  const sendLiveText = (text) => {
+    if (!text) return;
+    appendLiveLine(t("dyn_you"), text);
+    sendLive({ type: "text", text });
+  };
 
   const setStatus = (text, color) => {
     const t = $("live-status-text");
@@ -78,6 +114,7 @@ import { $, currentId, transcript } from "./state.js";
     if ($("live-video-preview-wrap")) $("live-video-preview-wrap").style.display = "none";
   };
   const stopLiveCall = () => {
+    setControl("off");
     stopVideoShare();
     flushPlaybackBargeIn();
     if (liveWs) {
@@ -99,6 +136,7 @@ import { $, currentId, transcript } from "./state.js";
     if ($("live-cam-btn")) $("live-cam-btn").style.display = "none";
     if ($("live-screen-btn")) $("live-screen-btn").style.display = "none";
     if ($("live-hangup-btn")) $("live-hangup-btn").style.display = "none";
+    if ($("live-text-input")) $("live-text-input").style.display = "none";
     setStatus(t("dyn_live_ended"), "var(--text-3)");
   };
 
@@ -163,36 +201,22 @@ import { $, currentId, transcript } from "./state.js";
     return { backend, model, voice, vadStart, vadEnd, sil };
   };
 
-  const launchLiveCallNow = async () => {
+  const launchLiveCallNow = async (skydive = false) => {
     stopLiveCall();
+    spoken = "";
+    if (skydive) setControl("connecting");
     setStatus(t("dyn_live_connecting"), "#eab308");
     try {
       const params = await resolveEffectiveLiveParams();
       // Fresh single-use live ticket per connect (api.js helper,
       // via POST /api/live/ticket).
       const wsUrl = await ticketedWsUrl("live", "/api/live/ws");
-      liveWs = new WebSocket(
+      const socket = new WebSocket(
         currentId ? `${wsUrl}&session_id=${encodeURIComponent(currentId)}` : wsUrl,
       );
 
+      liveWs = socket;
       audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-
-      // AudioWorklet processor (pcm16-downsampler) downsamples mic
-      // Float32 -> 16 kHz PCM16 Mono; served as a same-origin asset so
-      // script-src 'self' suffices (no blob: script source needed).
-      await audioCtx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
-      const srcNode = audioCtx.createMediaStreamSource(micStream);
-      const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
-      workletNode.port.onmessage = (ev) => {
-        if (micMuted || !liveWs || liveWs.readyState !== 1) return;
-        const u8 = new Uint8Array(ev.data);
-        let bin = "";
-        for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
-        liveWs.send(JSON.stringify({ type: "audio", data: btoa(bin) }));
-      };
-      srcNode.connect(workletNode);
-
       liveWs.onopen = () => {
         liveWs.send(JSON.stringify({
           type: "start",
@@ -203,6 +227,7 @@ import { $, currentId, transcript } from "./state.js";
           vad_end: params.vadEnd,
           silence_ms: params.sil,
           session_id: currentId || null,
+          skydive,
         }));
       };
       liveWs.onmessage = (ev) => {
@@ -215,6 +240,8 @@ import { $, currentId, transcript } from "./state.js";
           $("live-cam-btn").style.display = "";
           $("live-screen-btn").style.display = "";
           $("live-hangup-btn").style.display = "";
+          if ($("live-text-input")) $("live-text-input").style.display = "";
+          if (skydive) setControl("watching");
         } else if (msg.type === "audio") {
           playPcm24kB64(msg.data);
         } else if (msg.type === "interrupted") {
@@ -223,21 +250,55 @@ import { $, currentId, transcript } from "./state.js";
           appendLiveLine(t("dyn_you"), msg.text);
         } else if (msg.type === "output_transcript") {
           appendLiveLine("PrimeCortex", msg.text);
+          spoken = (spoken + msg.text).slice(-160);
+          if (control !== "off") setControl(control, spoken);
+        } else if (msg.type === "turn_complete") {
+          spoken = "";
+        } else if (msg.type === "control") {
+          setControl(msg.state, spoken);
         } else if (msg.type === "task_status") {
           appendLiveLine(t("dyn_agent_task", msg.task_id, msg.status), msg.summary || msg.goal);
         } else if (msg.type === "approval") {
+          panel.style.display = "block";
+          sendNative({ type: "focus_app" });
           void askApproval(msg, $("live-transcript-box"), msg.session_id);
         } else if (msg.type === "error") {
+          if (control !== "off") setControl("error");
           setStatus(t("dyn_error", msg.message), "#ef4444");
           appendLiveLine(t("dyn_error_word"), msg.message);
         }
       };
       liveWs.onclose = () => {
+        if (liveWs !== socket) return; // Replaced or ended by the user.
+        setControl("off");
         setStatus(t("dyn_disconnected"), "var(--text-3)");
       };
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+
+        // AudioWorklet processor (pcm16-downsampler) downsamples mic
+        // Float32 -> 16 kHz PCM16 Mono; served as a same-origin asset so
+        // script-src 'self' suffices (no blob: script source needed).
+        await audioCtx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
+        const srcNode = audioCtx.createMediaStreamSource(micStream);
+        const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+        workletNode.port.onmessage = (ev) => {
+          if (micMuted || !liveWs || liveWs.readyState !== 1) return;
+          const u8 = new Uint8Array(ev.data);
+          let bin = "";
+          for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+          liveWs.send(JSON.stringify({ type: "audio", data: btoa(bin) }));
+        };
+        srcNode.connect(workletNode);
+      } catch (e) {
+        // Desktop control also works by typing.
+        if (!skydive) throw e;
+        appendLiveLine("System", t("dyn_sky_no_mic", e.message));
+      }
     } catch (e) {
-      setStatus(t("dyn_error", e.message), "#ef4444");
+      if (control !== "off") setControl("error");
       stopLiveCall();
+      setStatus(t("dyn_error", e.message), "#ef4444");
     }
   };
 
@@ -266,10 +327,33 @@ import { $, currentId, transcript } from "./state.js";
     panel.style.display = "none";
   });
   $("live-hangup-btn")?.addEventListener("click", stopLiveCall);
-  $("live-mute-btn")?.addEventListener("click", () => {
-    micMuted = !micMuted;
-    $("live-mute-btn").textContent = micMuted ? t("dyn_muted_on") : t("stumm");
+  $("live-mute-btn")?.addEventListener("click", toggleMute);
+  $("live-text-input")?.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    sendLiveText(ev.target.value.trim());
+    ev.target.value = "";
   });
+
+  // Desktop control exists only inside the Windows app.
+  const skydiveCommand = (cmd) => {
+    const off = control === "off";
+    if (cmd.action === "toggle") {
+      if (!off) { stopLiveCall(); return; }
+      panel.style.display = "block";
+      void resolveEffectiveLiveParams().then(() => launchLiveCallNow(true));
+    } else if (off) return;
+    else if (cmd.action === "text") sendLiveText(String(cmd.text || "").trim());
+    else if (cmd.action === "stop" || cmd.action === "resume") sendLive({ type: "control", action: cmd.action });
+    else if (cmd.action === "mute") toggleMute();
+    else if (cmd.action === "end") stopLiveCall();
+  };
+  if (nativeBrowser) {
+    window.__pcSkydive = skydiveCommand;
+    if ($("skydive-btn")) $("skydive-btn").style.display = "";
+    $("skydive-btn")?.addEventListener("click", () => skydiveCommand({ action: "toggle" }));
+    $("live-control-toggle")?.addEventListener("click", () => skydiveCommand({ action: control === "stopped" ? "resume" : "stop" }));
+  }
   $("live-cam-btn")?.addEventListener("click", () => void startVideoStream(false));
   $("live-screen-btn")?.addEventListener("click", () => void startVideoStream(true));
 })();
