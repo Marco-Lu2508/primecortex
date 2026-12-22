@@ -558,7 +558,8 @@ impl Provider for AzureFoundryProvider {
         // Query official Azure Foundry / Azure OpenAI live deployment endpoints and
         // preserve exact case-sensitive deployment names (`id` / `name` before `model`).
         let urls = [
-            format!("{root}/openai/deployments?api-version=2024-10-21"),
+            // Later API versions dropped this list from the data plane.
+            format!("{root}/openai/deployments?api-version=2023-03-15-preview"),
             format!("{root}/models?api-version=2024-05-01-preview"),
         ];
         let mut found: Vec<crate::ModelInfo> = Vec::new();
@@ -829,8 +830,8 @@ impl AzureStreamState {
                     if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
                         self.prompt_tokens = u32::try_from(p).ok();
                     }
-                    if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
-                        self.completion_tokens = u32::try_from(c).ok();
+                    if let Some(c) = crate::openai_compatible::output_tokens_of(u) {
+                        self.completion_tokens = Some(c);
                     }
                     if let Some(rt) = u
                         .pointer("/completion_tokens_details/reasoning_tokens")

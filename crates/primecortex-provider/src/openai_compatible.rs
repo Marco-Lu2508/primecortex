@@ -396,12 +396,29 @@ fn usage_tokens(usage: Option<&serde_json::Value>) -> (Option<u32>, Option<u32>)
             .and_then(|x| x.as_u64())
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
     };
-    (token("prompt_tokens"), token("completion_tokens"))
+    (token("prompt_tokens"), usage.and_then(output_tokens_of))
+}
+
+/// Everything the model generated. OpenAI counts reasoning inside
+/// `completion_tokens`; xAI reports it next to them, which only the total
+/// gives away.
+pub(crate) fn output_tokens_of(usage: &serde_json::Value) -> Option<u32> {
+    let get = |path: &str| usage.pointer(path).and_then(|x| x.as_u64());
+    let completion = get("/completion_tokens")?;
+    let reasoning = get("/completion_tokens_details/reasoning_tokens").unwrap_or(0);
+    let separate =
+        get("/prompt_tokens")
+            .zip(get("/total_tokens"))
+            .is_some_and(|(prompt, total)| {
+                total == prompt.saturating_add(completion).saturating_add(reasoning)
+            });
+    let output = completion.saturating_add(if separate { reasoning } else { 0 });
+    Some(u32::try_from(output).unwrap_or(u32::MAX))
 }
 
 /// Reasoning subset of a chunk's usage object
 /// (`completion_tokens_details.reasoning_tokens`, OpenAI/Azure
-/// chat shape), when reported. Never added to completion.
+/// chat shape), when reported.
 fn reasoning_tokens_of(usage: Option<&serde_json::Value>) -> Option<u32> {
     usage
         .and_then(|u| u.pointer("/completion_tokens_details/reasoning_tokens"))
@@ -842,6 +859,20 @@ mod tests {
             Arc::new(NoopSleeper),
             Arc::new(FixedJitter(0.5)),
         )
+    }
+
+    #[test]
+    fn reasoning_reported_next_to_the_answer_is_counted() {
+        let usage = |completion: u32, total: u32| {
+            serde_json::json!({
+                "prompt_tokens": 100, "completion_tokens": completion, "total_tokens": total,
+                "completion_tokens_details": { "reasoning_tokens": 530 },
+            })
+        };
+        assert_eq!(output_tokens_of(&usage(48, 678)), Some(578), "xAI");
+        assert_eq!(output_tokens_of(&usage(578, 678)), Some(578), "OpenAI");
+        let bare = serde_json::json!({ "completion_tokens": 7 });
+        assert_eq!(output_tokens_of(&bare), Some(7));
     }
 
     #[test]

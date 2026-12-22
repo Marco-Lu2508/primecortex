@@ -206,7 +206,7 @@ pub(crate) async fn chat(
     let turn_store = state.store.clone();
     let turn_remote = state.remote.clone();
     tokio::spawn(async move {
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         running.lock().await.insert(id);
         let started = tokio::time::Instant::now();
         // WEB-5: load history (and drain queued steers) INSIDE the
@@ -223,6 +223,7 @@ pub(crate) async fn chat(
                     .await;
                 running.lock().await.remove(&id);
                 drop(tx);
+                drop(guard);
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 let mut map = live_turns_cleanup.lock().await;
                 if map.get(&id).is_some_and(|h| Arc::ptr_eq(h, &live_done)) {
@@ -308,6 +309,8 @@ pub(crate) async fn chat(
             }
         }
         drop(tx);
+        // The next message must not wait for the cleanup below.
+        drop(guard);
         // Keep replay handle briefly for late re-attaches, then prune.
         tokio::time::sleep(Duration::from_secs(15)).await;
         let mut map = live_turns_cleanup.lock().await;

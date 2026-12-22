@@ -57,4 +57,16 @@ function formatRelativeTime(updatedAtSeconds, nowMs = Date.now(), nowLabel = "no
   return `${Math.floor(diff / 2592000)}mo`;
 }
 
-export { contrastRatio, formatRelativeTime, meetsContrast, parseHexColor, relativeLuminance };
+const EFFORT_LADDER = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/** The level a model runs at when it lacks the wanted one: the next lower,
+ * else the lowest. Same rule as `clamp_level` on the server. */
+function nearestEffort(levels, wanted) {
+  if (levels.includes(wanted)) return wanted;
+  if (levels.includes("on")) return "on";
+  const rank = (l) => EFFORT_LADDER.indexOf(l);
+  const known = levels.filter((l) => rank(l) >= 0).sort((a, b) => rank(a) - rank(b));
+  return known.filter((l) => rank(l) <= rank(wanted)).at(-1) || known[0] || levels[0];
+}
+
+export { nearestEffort, contrastRatio, formatRelativeTime, meetsContrast, parseHexColor, relativeLuminance };

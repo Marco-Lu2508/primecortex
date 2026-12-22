@@ -3,7 +3,7 @@
 // helper that pins the palette tables (MASTER.md contrast values).
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { contrastRatio, formatRelativeTime, meetsContrast, parseHexColor, relativeLuminance } from "../js/ui-helpers.js";
+import { contrastRatio, formatRelativeTime, meetsContrast, nearestEffort, parseHexColor, relativeLuminance } from "../js/ui-helpers.js";
 
 const NOW_MS = 1_800_000_000_000; // fixed clock: 2027-01-15T08:00:00Z-ish
 const NOW_S = Math.floor(NOW_MS / 1000);
@@ -71,5 +71,16 @@ describe("contrastRatio + meetsContrast (palette pins)", () => {
   test("a washed-out accent fails AA (the old light copper did)", () => {
     assert.equal(meetsContrast("#ffffff", "#c86d44"), false);
     assert.equal(meetsContrast("#ffffff", "#c25a34"), false);
+  });
+});
+
+describe("nearestEffort", () => {
+  test("takes the next lower level the model has", () => {
+    assert.equal(nearestEffort(["low", "medium", "high"], "max"), "high");
+    assert.equal(nearestEffort(["low", "medium", "high"], "minimal"), "low");
+    assert.equal(nearestEffort(["minimal", "medium", "high"], "low"), "minimal");
+    assert.equal(nearestEffort(["low", "max"], "max"), "max");
+    assert.equal(nearestEffort(["off", "on"], "high"), "on");
+    assert.equal(nearestEffort(["off", "on"], "off"), "off");
   });
 });

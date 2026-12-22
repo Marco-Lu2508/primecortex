@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
 import { t } from "./i18n.js";
+import { nearestEffort } from "./ui-helpers.js";
 import { $, activeReasoningLevels, activeReasoningVisibility, activeReasoningWireMap, currentReasoningLevel, setCurrentReasoningLevel } from "./state.js";
 
 function formatEffortLabel(lvl) {
@@ -59,7 +60,7 @@ function syncEffortUi() {
   if (wrap) wrap.style.display = "inline-flex";
   btn.style.display = "inline-flex";
   if (!activeReasoningLevels.includes(currentReasoningLevel)) {
-    setCurrentReasoningLevel(activeReasoningLevels[Math.min(activeReasoningLevels.length - 1, Math.floor(activeReasoningLevels.length / 2))]);
+    setCurrentReasoningLevel(nearestEffort(activeReasoningLevels, currentReasoningLevel));
     if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);
   }
   // No silent downgrade: when this wire caps the chosen level

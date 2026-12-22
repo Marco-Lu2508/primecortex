@@ -1402,8 +1402,8 @@ impl VertexStreamState {
                     if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
                         self.prompt_tokens = u32::try_from(p).ok();
                     }
-                    if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
-                        self.completion_tokens = u32::try_from(c).ok();
+                    if let Some(c) = crate::openai_compatible::output_tokens_of(u) {
+                        self.completion_tokens = Some(c);
                     }
                     if let Some(cr) = u
                         .pointer("/prompt_tokens_details/cached_tokens")

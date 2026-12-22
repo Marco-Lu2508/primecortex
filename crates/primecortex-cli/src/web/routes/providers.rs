@@ -278,6 +278,7 @@ pub(crate) async fn discover_provider_models_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     use primecortex_provider::Provider as _;
     use primecortex_provider::catalog::{ProvidersConfig, find_provider};
+    use primecortex_provider::env_template::expand_env_templates_lossy;
     use primecortex_provider::models_dev::{ModelsDevCatalog, resolve_model_info};
     use primecortex_provider::routing::WireKind;
 
@@ -293,8 +294,8 @@ pub(crate) async fn discover_provider_models_handler(
         if let Some(custom) = cfg.custom_providers.get(&pid) {
             (
                 custom.wire,
-                custom.api_key.clone(),
-                custom.base_url.clone(),
+                expand_env_templates_lossy(&custom.api_key),
+                expand_env_templates_lossy(&custom.base_url),
                 custom.default_model.clone(),
                 None,
             )

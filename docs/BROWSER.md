@@ -317,3 +317,9 @@ at the same measurement). A URL turn under
 Smart still defers the remaining builtin schemas —
 and saves one `tool_search` round-trip (a full model step) on
 every browser task. Turns without a URL activate nothing.
+
+In the web and desktop chat one browser tool is there from the first
+request, with or without a URL: `browser.open` with full access,
+`browser.open_profile` otherwise. The desktop app adds `desktop.skydive`
+and `computer.use`. "Open my mail" contains no URL, and a model that has to
+search for the tool first may claim success without opening anything.

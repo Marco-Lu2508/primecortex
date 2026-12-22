@@ -242,6 +242,7 @@ export async function skydiveChecks(check, ui, gemini) {
     const text = await until("saved", () => existsSync(saved) && readFileSync(saved, "utf8"), 40000);
     const ms = Date.now() - start;
     assert(text.startsWith("aus dem Chat|"), text);
+    assert(ms < 8000, `took ${ms} ms`);
     assert(model.results.some((r) => r.includes("started") && r.includes("task_handed_over")), model.results.join());
     await idle();
     shot("10-chat-skydive");

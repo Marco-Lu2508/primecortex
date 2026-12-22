@@ -261,3 +261,33 @@ question. Tests run against loopback fixtures only.
   no provider-side sandboxing (`code.exec` isolation is local — see
   `docs/THREAT-MODEL.md`). (Bedrock/Converse is a real wire now — see
   above — with the live-AWS boundary stated there.)
+
+## Reasoning effort per API
+
+| API | Highest level sent | Thinking text |
+| --- | --- | --- |
+| OpenAI and Azure Responses | `max` for GPT-5.6 and GPT-6, else `xhigh` | summary, when the model writes one |
+| Chat Completions | `xhigh` | when the provider sends it |
+| Anthropic (API key, Vertex AI, Azure) | `max` | summary |
+| Gemini (API key, Vertex AI) | `xhigh` for 4 Neon, 4 Hydrogen and Helium, else `high` | summary |
+| Muse on Vertex AI | `max` | none, the token count is shown |
+| Mistral on Vertex AI, Bedrock Converse | no effort field | when the provider sends it |
+
+The chat shows the mapping when a level is sent as another one. A model
+without the chosen level uses its next lower one.
+
+## Model search on Vertex AI
+
+Candidates are the models Google lists for its own and for partner
+publishers, the models.dev entries, and ids found before. Each one gets a
+request on its chat URL that Vertex refuses before it generates anything
+(no messages, or an output limit of -1). A 404 means the project cannot
+call the model from its location, and it is left out; every other answer
+keeps it.
+
+To correct what PrimeCortex assumes about a model, replace its id in
+`discovered-models.json` by an object. A new search keeps it:
+
+```json
+{ "id": "my-model", "reasoning_efforts": ["low", "high"], "reasoning_visibility": "encrypted_only" }
+```

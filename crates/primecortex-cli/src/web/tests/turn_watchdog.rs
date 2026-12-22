@@ -408,3 +408,23 @@ async fn turn_watchdog_scenarios() {
         abort.abort();
     }
 }
+
+/// The replay of a finished turn is kept for a while; the next message
+/// used to wait until it was gone.
+#[tokio::test]
+async fn the_next_message_starts_at_once() {
+    let state = state_with(Arc::new(SilentRunner {
+        dur: Duration::from_millis(10),
+    }));
+    let id = session(&state);
+    let (base, abort) = serve(state).await;
+    let client = reqwest::Client::new();
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let body = chat_and_collect(&client, &base, id).await;
+        assert!(body.contains("event: done"), "{body}");
+    }
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(5), "three turns took {took:?}");
+    abort.abort();
+}

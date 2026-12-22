@@ -117,26 +117,29 @@ impl ReasoningSupport {
                 if let Some(exact) = values.iter().find(|v| v.eq_ignore_ascii_case(&req)) {
                     return Some(exact.clone());
                 }
-                // Nearest sensible fallback if caller asked for `max` on a `high`-max model
-                // or `standard` on a `medium` model.
-                let mapped = match req.as_str() {
-                    "standard" => "medium",
-                    "max" => "xhigh",
-                    "xhigh" => "high",
-                    other => other,
+                // The next level below, or the lowest one above. Never more
+                // than that: a higher level costs more.
+                let rank = |v: &str| {
+                    let v = if v.eq_ignore_ascii_case("standard") {
+                        "medium"
+                    } else {
+                        v
+                    };
+                    EFFORT_LADDER.iter().position(|l| l.eq_ignore_ascii_case(v))
                 };
-                if let Some(m) = values.iter().find(|v| v.eq_ignore_ascii_case(mapped)) {
-                    return Some(m.clone());
-                }
-                values
-                    .iter()
-                    .rev()
-                    .find(|v| !v.eq_ignore_ascii_case("none") && !v.eq_ignore_ascii_case("off"))
-                    .cloned()
+                let wanted = rank(&req).unwrap_or(EFFORT_LADDER.len());
+                let known = || values.iter().filter_map(|v| rank(v).map(|r| (r, v)));
+                known()
+                    .filter(|(r, _)| *r <= wanted)
+                    .max_by_key(|(r, _)| *r)
+                    .or_else(|| known().min_by_key(|(r, _)| *r))
+                    .map(|(_, v)| v.clone())
             }
         }
     }
 }
+
+const EFFORT_LADDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Whether a provider streams readable reasoning text for a
 /// model, or only opaque (encrypted) reasoning. Serialized as
@@ -1086,6 +1089,24 @@ mod tests {
             pretty_model_name("eu.anthropic.claude-sonnet-4-20250514-v1:0"),
             "Claude Sonnet 4"
         );
+    }
+
+    #[test]
+    fn a_missing_level_becomes_the_next_lower_one() {
+        let pick = |values: &[&str], wanted: &str| {
+            ReasoningSupport::Effort {
+                values: values.iter().map(|v| (*v).to_owned()).collect(),
+            }
+            .clamp_level(wanted)
+        };
+        let gemini = ["low", "medium", "high"];
+        assert_eq!(pick(&gemini, "max").as_deref(), Some("high"));
+        assert_eq!(pick(&gemini, "minimal").as_deref(), Some("low"));
+        let gap = ["none", "minimal", "medium", "high"];
+        assert_eq!(pick(&gap, "low").as_deref(), Some("minimal"));
+        assert_eq!(pick(&gap, "standard").as_deref(), Some("medium"));
+        assert_eq!(pick(&gap, "off"), None);
+        assert_eq!(pick(&["none"], "high"), None);
     }
 
     #[test]
