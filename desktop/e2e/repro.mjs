@@ -6,6 +6,12 @@ app.on("exit", (c) => console.log("APP EXIT", c));
 try {
   await until("health", async () => (await fetch("http://127.0.0.1:8765/health")).ok, 40000);
   console.log("health", await (await fetch("http://127.0.0.1:8765/health")).text());
+  console.log("sessions", await (await fetch("http://127.0.0.1:8765/api/browser/sessions")).text());
+  const t0 = Date.now();
+  const r = await fetch("http://127.0.0.1:8765/api/browser/open", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: "shared", url: "https://example.com", width: 960, height: 720 }) });
+  console.log("OPEN", r.status, Date.now() - t0, "ms", await r.text());
+  console.log("sessions after", await (await fetch("http://127.0.0.1:8765/api/browser/sessions")).text());
+  await fetch("http://127.0.0.1:8765/api/browser/shared", { method: "DELETE" });
   const t = await until("main target", async () => (await targets(9333)).find((x) => x.type === "page" && x.url.includes("8765")), 30000);
   const c = await Cdp.connect(t.webSocketDebuggerUrl);
   await sleep(2500);
@@ -13,10 +19,6 @@ try {
   await c.eval(`document.getElementById("open-split-browser-rail").click()`);
   await sleep(3000); shot("02-browser-3s");
   await sleep(15000); shot("03-browser-18s");
-  console.log("sessions", await (await fetch("http://127.0.0.1:8765/api/browser/sessions")).text());
-  const t0 = Date.now();
-  const r = await fetch("http://127.0.0.1:8765/api/browser/open", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: "shared", url: "https://example.com", width: 960, height: 720 }) });
-  console.log("OPEN", r.status, Date.now() - t0, "ms", await r.text());
   await sleep(3000); shot("04-after-direct-open");
   await c.eval(`document.getElementById("split-b-url").value="https://example.com"; document.getElementById("split-browser-form").requestSubmit()`);
   await sleep(6000); shot("05-native-nav");
