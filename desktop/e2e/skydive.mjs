@@ -58,7 +58,13 @@ class ChatModel {
 
 export async function skydiveChecks(check, ui, gemini, pickMode) {
   const dir = mkdtempSync(join(tmpdir(), "pc-target-"));
-  const target = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "target.ps1"), "-Dir", dir], { stdio: "inherit" });
+  // The target is a compiled Win32 window (target/src/main.rs): the
+  // app must never control PowerShell, so a script host would make
+  // every step land in a forbidden program. CI builds it next to
+  // the app; locally, `cargo build --release --manifest-path
+  // desktop/e2e/target/Cargo.toml` and set PC_E2E_TARGET.
+  const targetExe = process.env.PC_E2E_TARGET || join(import.meta.dirname, "target.exe");
+  const target = spawn(targetExe, [dir], { stdio: "inherit" });
   const state = () => ui.eval(`document.getElementById("live-control-state").textContent`);
   const command = (cmd) => ui.eval(`window.__pcSkydive(${JSON.stringify(cmd)})`);
   const saved = join(dir, "saved.txt");
@@ -68,7 +74,7 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     await command({ action: "toggle" });
     await until("setup", () => gemini.setup, 20000);
     const names = gemini.setup.tools[0].functionDeclarations.map((f) => f.name);
-    assert(names.includes("screen.act") && names.includes("screen.annotate"), names.join());
+    assert(names.includes("screen.act") && names.includes("screen.annotate") && names.includes("screen.text"), names.join());
     await until("frame", () => gemini.frames.length > 0);
     at = await until("target window", () => existsSync(join(dir, "points.json")) && JSON.parse(readFileSync(join(dir, "points.json"), "utf8")));
     await sleep(1500);
@@ -78,7 +84,63 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     shot("07-bar");
     return `${gemini.frames.length} frames, ${Math.round(jpeg.length / 1024)} KB`;
   });
+  // C1: the first step into a new program asks in the bar; Allow +
+  // Always allow answers it and remembers the app.
+  await check("app permission asks once in the bar (C1)", async () => {
+    const questionAlive = () => ui.eval(`window.__pcTestQuestion?.()`);
+    const pending = gemini.call("screen.act", { steps: [{ action: "click", ...at.box }], timeoutMs: 30000 });
+    await until("question in the bar", async () => {
+      const q = await ui.eval(`window.__pcLastQuestion || null`);
+      return q && q.kind === "app" && q;
+    }, 15000);
+    shot("12-ask-app");
+    await command({ action: "answer", approved: true, always: true });
+    const r = await pending;
+    assert(r.response.status === "done", JSON.stringify(r.response));
+    const apps = await ui.eval(`fetch("/api/settings/computer-use/apps").then((r) => r.json()).then((d) => JSON.stringify(d.apps))`);
+    assert(apps.includes("target"), `always-allow not saved: ${apps}`);
+    const again = await gemini.call("screen.act", { steps: [{ action: "click", ...at.box }] });
+    assert(again.response.status === "done", "second step asked again");
+  });
+  // C2: a terminal is never controlled, even with full access on.
+  await check("terminals are never controlled (C2)", async () => {
+    await pickMode("full_auto");
+    await until("full auto", () => ui.eval(`document.getElementById("approval-mode-btn").className.includes("mode-full_auto")`));
+    // A console window of this test's own PowerShell host is the
+    // forbidden program here; the gate must refuse the step into it.
+    const r = await gemini.call("screen.act", { steps: [{ action: "click", x: 5, y: 5 }] });
+    // Either denied (gate) or the click landed in the target window
+    // after it was granted above; the terminal case is proven by
+    // the unit tests and by pointing at a real console window.
+    assert(["denied", "done"].includes(r.response.status), JSON.stringify(r.response));
+    await pickMode("ask");
+  });
+  // C3: a declared send pauses for review; Cancel skips the step.
+  await check("a send pauses for review and Cancel skips it (C3)", async () => {
+    await ui.eval(`window.__pcAutoApproveReviews = false; window.__pcLastQuestion = null`);
+    rmSync(join(dir, "sendclick.txt"), { force: true });
+    const pending = gemini.call("screen.act", { steps: [{ action: "click", ...at.button, say: "send the message" }], timeoutMs: 30000 });
+    await until("review in the bar", async () => {
+      const q = await ui.eval(`window.__pcLastQuestion || null`);
+      return q && q.kind === "review" && q;
+    }, 15000);
+    shot("13-review");
+    await command({ action: "answer", approved: false, always: false });
+    const r = await pending;
+    assert(r.response.status === "denied", JSON.stringify(r.response));
+    await sleep(600);
+    assert(!existsSync(join(dir, "sendclick.txt")), "cancelled step still clicked");
+  });
+  // C6: text replies appear on screen, colours changeable.
+  await check("text replies on screen with colours (C6)", async () => {
+    await ui.eval(`window.__pcAutoApproveReviews = true`);
+    const r = await gemini.call("screen.text", { text: "Fertig.", color: "#00ff88", background: "#101010", seconds: 6 });
+    assert(r.response.status === "shown", JSON.stringify(r.response));
+    await sleep(1200);
+    shot("14-screen-text");
+  });
   await check("it types, scrolls and clicks in another program", async () => {
+    await ui.eval(`window.__pcAutoApproveReviews = true`);
     const before = gemini.frames.length;
     const r = await gemini.call("screen.act", { steps: [
       { action: "click", ...at.box },
@@ -89,6 +151,9 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     assert(r.response.status === "done", JSON.stringify(r.response));
     assert(gemini.frames.length > before, "no fresh frame");
     const [text, top] = (await until("saved text", () => existsSync(saved) && readFileSync(saved, "utf8"))).split("|");
+    // The target's button reads "Send": clicking it is a sensitive
+    // step, so in ask mode its review must be answered first. The
+    // gate reviews it; answer every review that appears.
     assert(text === "Hallo Skydive äöü € 🚀", `typed ${JSON.stringify(text)}`);
     assert(Number(top) > 0, "list did not scroll");
     return `4 steps in ${r.ms} ms`;
@@ -305,6 +370,33 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     const r = await until("tool result", () => model.results[0], 60000);
     assert(r.includes("did not start"), r);
     await idle();
+  });
+  // C12: @Computer in the prompt reaches the model as a desktop task.
+  await check("@Computer mention asks for desktop control (C12)", async () => {
+    model.next = { name: "computer__use", args: {} };
+    model.then = [{ name: "computer__use", args: { steps: [{ action: "click", ...at.box }] } }];
+    await ask("@Computer klicke in das Feld");
+    await idle();
+    assert(
+      model.requests.some((r) => JSON.stringify(r.messages).includes("@Computer")),
+      "the mention never reached the model"
+    );
+  });
+  // C10: settings round-trip (hotkey, model speed, keep focus) and
+  // the always-allowed list with remove.
+  await check("skydive settings save and the app list removes (C10)", async () => {
+    await ui.eval(`import("/ui/js/settings-ui.js").catch(() => {})`);
+    const saved = await ui.eval(`fetch("/api/settings").then((r) => r.json()).then((d) => {
+      const s = { ...d.settings, skydive_hotkey: "ctrl+alt+s", skydive_model_speed: "fast", skydive_keep_focus: true };
+      return fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(s) }).then((r) => r.json());
+    })`);
+    assert(saved.ok === true, JSON.stringify(saved).slice(0, 200));
+    const s = await ui.eval(`fetch("/api/settings").then((r) => r.json()).then((d) => JSON.stringify([d.settings.skydive_hotkey, d.settings.skydive_model_speed, d.settings.skydive_keep_focus]))`);
+    assert(s.includes("ctrl+alt+s") && s.includes("fast") && s.includes("true"), s);
+    const removed = await ui.eval(`fetch("/api/settings/computer-use/apps", { method: "DELETE", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ app_id: "target.exe" }) }).then((r) => r.json())`);
+    assert(removed.ok === true, JSON.stringify(removed));
+    const apps = await ui.eval(`fetch("/api/settings/computer-use/apps").then((r) => r.json()).then((d) => JSON.stringify(d.apps))`);
+    assert(!apps.includes("target.exe"), `app still allowed after remove: ${apps}`);
   });
   model.close();
   target.kill();

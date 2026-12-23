@@ -61,12 +61,14 @@ import { $, currentId, transcript } from "./state.js";
   // window may be minimized) and answer back over the live socket.
   const onQuestion = (msg) => {
     question = msg;
+    window.__pcLastQuestion = question;
     if (control !== "off") setControl(control, spoken);
   };
   const answerQuestion = (approved, always) => {
     if (!question) return;
     const id = question.id;
     question = null;
+    window.__pcLastQuestion = null;
     sendLive({ type: "gate_answer", id, approved, always: Boolean(always) });
     if (control !== "off") setControl(control, spoken);
   };
@@ -414,6 +416,15 @@ import { $, currentId, transcript } from "./state.js";
     sendLiveText(ev.target.value.trim());
     ev.target.value = "";
   });
+
+  // Test-only hook (set by the desktop e2e driver): approve reviews
+  // automatically so sequences that save their text can finish.
+  // The dedicated C3 check cancels one on purpose instead.
+  const autoAnswer = setInterval(() => {
+    if (window.__pcAutoApproveReviews && question && question.kind === "review") {
+      answerQuestion(true, false);
+    }
+  }, 400);
 
   // Desktop control exists only inside the Windows app.
   const skydiveCommand = (cmd) => {
