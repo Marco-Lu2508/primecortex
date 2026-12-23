@@ -19,11 +19,20 @@ pub enum Mention {
     File(String),
     /// `@session:<uuid>` — plain reference to another session.
     Session(String),
+    /// `@Computer` — operate this computer with `computer.use`
+    /// (or Skydive when the user asks to watch).
+    Computer,
+    /// `@<AppName>` — operate that program; the name is only a
+    /// hint for the model, the gate still identifies the real
+    /// program before every step.
+    App(String),
 }
 
-/// Parse `@agent:` / `@assistant:` / `@file:` / `@session:` mentions.
+/// Parse `@agent:` / `@assistant:` / `@file:` / `@session:` /
+/// `@Computer` / `@<AppName>` mentions.
 /// `@file:`/`@session:` are references (kept in the lead prompt);
-/// `@agent:`/`@assistant:` are delegation handoffs (see [`chat`]).
+/// `@agent:`/`@assistant:` are delegation handoffs (see [`chat`]);
+/// `@Computer`/`@App` steer the desktop tools (kept in the text).
 /// Pure + unit-tested; never fabricates a target.
 #[must_use]
 pub fn parse_mentions(text: &str) -> Vec<Mention> {
@@ -32,21 +41,43 @@ pub fn parse_mentions(text: &str) -> Vec<Mention> {
         let Some(rest) = token.strip_prefix('@') else {
             continue;
         };
-        let Some((kind, value)) = rest.split_once(':') else {
-            continue;
-        };
-        let value = value.trim_matches(|c: char| {
-            !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/'
-        });
-        if value.is_empty() {
+        // `@Computer` (no colon) and `@AppName` come first, so a
+        // program called e.g. `notepad` works like ChatGPT's.
+        if rest.eq_ignore_ascii_case("Computer") {
+            out.push(Mention::Computer);
             continue;
         }
-        match kind {
-            "agent" => out.push(Mention::Agent(value.to_owned())),
-            "assistant" => out.push(Mention::Assistant(value.to_owned())),
-            "file" => out.push(Mention::File(value.to_owned())),
-            "session" => out.push(Mention::Session(value.to_owned())),
-            _ => {}
+        if let Some((kind, value)) = rest.split_once(':') {
+            let value = value.trim_matches(|c: char| {
+                !c.is_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '/'
+            });
+            if value.is_empty() {
+                let _ = kind;
+                continue;
+            }
+            match kind {
+                "agent" => out.push(Mention::Agent(value.to_owned())),
+                "assistant" => out.push(Mention::Assistant(value.to_owned())),
+                "file" => out.push(Mention::File(value.to_owned())),
+                "session" => out.push(Mention::Session(value.to_owned())),
+                // `@app:<name>` is the same hint in colon form.
+                "app" => out.push(Mention::App(value.to_owned())),
+                _ => {}
+            }
+            continue;
+        }
+        // `@AppName` without a colon: a single word, at most 40
+        // characters, no punctuation beyond `-_.`.
+        let name =
+            rest.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.');
+        if !name.is_empty()
+            && name.chars().count() <= 40
+            && !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "agent" | "assistant" | "file" | "session" | "app" | "commit"
+            )
+        {
+            out.push(Mention::App(name.to_owned()));
         }
     }
     out
@@ -91,6 +122,19 @@ pub(crate) async fn list_mentions(State(state): State<Arc<WebState>>) -> Json<se
                 "model": s.model,
             })).collect::<Vec<_>>(),
             "commits": commits,
+            // `@Computer` and `@AppName` (Computer Use parity):
+            // fixed hint entries, always present on desktop.
+            "computer": [
+                { "id": "computer", "value": "@Computer" },
+            ],
+            "apps": [
+                { "id": "notepad", "value": "@Notepad" },
+                { "id": "calculator", "value": "@Calculator" },
+                { "id": "paint", "value": "@Paint" },
+                { "id": "chrome", "value": "@Chrome" },
+                { "id": "excel", "value": "@Excel" },
+                { "id": "word", "value": "@Word" },
+            ],
         },
     }))
 }

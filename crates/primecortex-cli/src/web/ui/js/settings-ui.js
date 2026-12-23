@@ -1,6 +1,7 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { apiFetch } from "./api.js";
 import { loadApprovalMode } from "./approval-mode.js";
+import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { t } from "./i18n.js";
 import { $, transcript, userPickedTheme } from "./state.js";
@@ -84,6 +85,9 @@ import { applyThemeState } from "./themes.js";
     setVal("set-live-fps", String(s.live_video_fps || 1));
     setVal("set-sky-pointer", String(s.skydive_pointer_ms ?? 140));
     setVal("set-sky-rules", s.skydive_instructions || "");
+    setVal("set-sky-hotkey", s.skydive_hotkey || "ctrl+shift+space");
+    setVal("set-sky-model-speed", s.skydive_model_speed || "default");
+    setChk("set-sky-keep-focus", !!s.skydive_keep_focus);
     setChk("set-live-barge-in", s.live_barge_in !== false);
     setChk("set-live-transcript", s.live_auto_transcript_to_chat !== false);
 
@@ -152,6 +156,10 @@ import { applyThemeState } from "./themes.js";
       live_video_fps: Number(val("set-live-fps", "1")) || 1,
       skydive_pointer_ms: parseInt(val("set-sky-pointer", "140"), 10) || 140,
       skydive_instructions: val("set-sky-rules", "").trim(),
+      skydive_hotkey: val("set-sky-hotkey", "ctrl+shift+space").trim() || "ctrl+shift+space",
+      skydive_model_speed: val("set-sky-model-speed", "default"),
+      skydive_keep_focus: chk("set-sky-keep-focus", false),
+      skydive_memory: (window.pcAppSettings || {}).skydive_memory || "",
 
       approval_mode: val("set-approval-mode", "ask"),
       default_reasoning_effort: val("set-effort", "high"),
@@ -212,8 +220,54 @@ import { applyThemeState } from "./themes.js";
       populateSettingsForm(s);
       applySettingsLive(s);
       void refreshLiveModelPicker();
+      void refreshAllowedApps();
     } catch (_) {}
   }
+
+  // Always-allowed apps (Computer Use): list with remove, and the
+  // reset-memory button.
+  async function refreshAllowedApps() {
+    const box = $("set-sky-apps");
+    if (!box) return;
+    try {
+      const r = await apiFetch("/api/settings/computer-use/apps");
+      if (!r.ok) return;
+      const d = await r.json();
+      const apps = d.apps || [];
+      if (!apps.length) {
+        box.textContent = t("sky_always_allowed_none");
+        return;
+      }
+      box.innerHTML = apps.map((a) =>
+        `<div style="display:flex;align-items:center;gap:8px;margin:4px 0;"><span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a)}</span><button type="button" class="btn secondary" data-sky-remove="${escapeHtml(a)}">${escapeHtml(t("sky_remove"))}</button></div>`
+      ).join("");
+      box.querySelectorAll("[data-sky-remove]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          await apiFetch("/api/settings/computer-use/apps", {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ app_id: b.dataset.skyRemove }),
+          });
+          void refreshAllowedApps();
+        });
+      });
+    } catch (_) {}
+  }
+  window.__pcRefreshAllowedApps = refreshAllowedApps;
+  window.__pcOpenSkydiveSettings = () => {
+    if (typeof activateView === "function") activateView("general-settings");
+    if (typeof window.openSettingsTab === "function") window.openSettingsTab("live");
+    const el = $("set-sky-hotkey");
+    if (el) el.scrollIntoView({ block: "center" });
+  };
+  $("set-sky-reset-memory")?.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/settings/skydive/reset-memory", { method: "POST" });
+      if (window.pcAppSettings) window.pcAppSettings.skydive_memory = "";
+      const status = $("settings-save-status");
+      if (status) status.textContent = "✓ " + t("dyn_saved");
+    } catch (_) {}
+  });
 
   async function saveAllSettings(explicitObj) {
     const status = $("settings-save-status");

@@ -24,6 +24,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:transparent}
 svg{position:fixed;inset:0;width:100%;height:100%}
 .line{fill:none;stroke:#e8834f;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 1px 3px rgba(0,0,0,.6))}
 .label{position:fixed;max-width:360px;padding:6px 12px;border-radius:9px;background:#17181d;color:#f6f4f0;border:1px solid #e8834f;font:600 15px/1.4 "Segoe UI",system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+.screen-text{position:fixed;top:14px;left:50%;transform:translateX(-50%);max-width:min(640px,92vw);padding:12px 20px;border-radius:14px;background:#17181d;color:#f6f4f0;border:1px solid #e8834f;font:600 17px/1.45 "Segoe UI",system-ui,sans-serif;box-shadow:0 10px 30px rgba(0,0,0,.5);text-align:center;white-space:pre-wrap;word-break:break-word}
 .frame{position:fixed;inset:0;border:4px solid #e8834f;box-shadow:inset 0 0 38px rgba(232,131,79,.55);animation:glow 2.2s ease-in-out infinite}
 .pill{position:fixed;top:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:9px 18px;border-radius:999px;background:#17181d;color:#f6f4f0;border:1px solid #e8834f;font:600 14px/1.3 "Segoe UI",system-ui,sans-serif;box-shadow:0 8px 26px rgba(0,0,0,.5);white-space:nowrap}
 .pill i{width:9px;height:9px;border-radius:50%;background:#e8834f;animation:glow 1.1s ease-in-out infinite}
@@ -72,6 +73,15 @@ window.draw = (items) => {
   };
   for (const it of items) {
     if (it.kind === "control") continue;
+    if (it.kind === "screen_text") {
+      const box = document.createElement("div");
+      box.className = "screen-text";
+      box.textContent = it.text;
+      if (it.color) box.style.color = it.color;
+      if (it.background) box.style.background = it.background;
+      document.body.append(box);
+      continue;
+    }
     const x = it.x / 1000 * W, y = it.y / 1000 * H, w = it.w / 1000 * W, h = it.h / 1000 * H;
     let lx = x, ly = y;
     if (it.kind === "box") { add("rect", { x, y, width: w, height: h, rx: 8 }); ly = y + h + 10; }
@@ -89,6 +99,8 @@ window.draw = (items) => {
     const label = document.createElement("div");
     label.className = "label";
     label.textContent = it.text;
+    if (it.color) label.style.color = it.color;
+    if (it.background) label.style.background = it.background;
     document.body.append(label);
     const r = label.getBoundingClientRect();
     label.style.left = Math.max(8, Math.min(lx, W - r.width - 8)) + "px";

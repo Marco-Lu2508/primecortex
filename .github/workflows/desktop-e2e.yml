@@ -39,6 +39,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path app/sidecar | Out-Null
           Copy-Item desktop/target/release/PrimeCortex.exe app/PrimeCortex.exe
           Copy-Item target/release/primecortex.exe app/sidecar/primecortex.exe
+      - name: Build the e2e target window
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path desktop/e2e/target/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item desktop/e2e/target/target/release/pc-e2e-target.exe desktop/e2e/target.exe
       - name: Drive the app
         shell: pwsh
         run: |

@@ -68,6 +68,21 @@ pub struct AppSettings {
     pub skydive_pointer_ms: u32,
     /// The user's own rules for desktop control.
     pub skydive_instructions: String,
+    /// Keyboard shortcut that starts or ends desktop control, e.g.
+    /// `ctrl+shift+space`. Empty means the default.
+    #[serde(default)]
+    pub skydive_hotkey: String,
+    /// How fast the live model may receive screen frames: `default`,
+    /// `fast` or `fastest`. Never above what the provider allows.
+    #[serde(default)]
+    pub skydive_model_speed: String,
+    /// Keep the keyboard focus in the bar while controlling.
+    #[serde(default)]
+    pub skydive_keep_focus: bool,
+    /// Memory the live call may carry between calls (transcripts of
+    /// the last call). Reset from Settings.
+    #[serde(default)]
+    pub skydive_memory: String,
 
     // ---- 3. Agent, Sicherheit & Verhalten ----
     /// `"ask"` | `"auto_edits"` | `"full_auto"`
@@ -148,6 +163,10 @@ impl Default for AppSettings {
             live_video_fps: 1.0,
             skydive_pointer_ms: 140,
             skydive_instructions: String::new(),
+            skydive_hotkey: "ctrl+shift+space".to_owned(),
+            skydive_model_speed: "default".to_owned(),
+            skydive_keep_focus: false,
+            skydive_memory: String::new(),
 
             approval_mode: "ask".to_owned(),
             default_reasoning_effort: "high".to_owned(),
@@ -401,6 +420,15 @@ pub(super) async fn set_settings_handler(
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
     body.skydive_pointer_ms = body.skydive_pointer_ms.clamp(0, 1_000);
     crate::web::normalize_shell_fields(&mut body);
+    if !matches!(
+        body.skydive_model_speed.trim(),
+        "default" | "fast" | "fastest"
+    ) {
+        body.skydive_model_speed = "default".to_owned();
+    }
+    if body.skydive_hotkey.trim().is_empty() {
+        body.skydive_hotkey = "ctrl+shift+space".to_owned();
+    }
     normalize_theme_fields(&mut body);
 
     // 1. Apply approval mode live (step-up-gated for full_auto)
@@ -525,6 +553,64 @@ pub(super) async fn reset_settings_handler(
         "ok": true,
         "settings": def,
     })))
+}
+
+/// `GET /api/settings/computer-use/apps` — the always-allowed apps.
+pub(super) async fn list_allowed_apps_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let ids = state
+        .data_dir
+        .as_deref()
+        .map(super::computer_use_policy::AppPolicy::load)
+        .map(|p| p.ids().to_vec())
+        .unwrap_or_default();
+    Json(serde_json::json!({ "ok": true, "apps": ids }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct RevokeAppBody {
+    pub app_id: String,
+}
+
+/// `DELETE /api/settings/computer-use/apps` — forget one app, so the
+/// next step into it asks again.
+pub(super) async fn revoke_app_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<RevokeAppBody>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = state.data_dir.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut policy = super::computer_use_policy::AppPolicy::load(dir);
+    let removed = policy.revoke(body.app_id.trim());
+    policy
+        .save(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true, "removed": removed, "apps": policy.ids(),
+    })))
+}
+
+/// `POST /api/settings/skydive/reset-memory` — forget what the live
+/// call remembered between calls.
+pub(super) async fn reset_skydive_memory_handler(
+    State(state): State<Arc<WebState>>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = state.data_dir.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut s = AppSettings::load(dir);
+    s.skydive_memory = String::new();
+    s.save(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[cfg(test)]

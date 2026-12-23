@@ -16,8 +16,10 @@ mod appshot_win2;
 mod appshot_win3;
 #[cfg(windows)]
 mod appshot_win4;
+mod app;
 mod geometry;
 mod keys;
+mod sensitive;
 #[cfg(windows)]
 mod win;
 
@@ -25,6 +27,16 @@ pub use appshot::{Appshot, appshot_hook_fired, capture_front_window};
 #[cfg(windows)]
 pub use appshot_win::AltHook;
 
+pub use sensitive::{Sensitive, classify, classify_declared, classify_text};
+
+pub use app::{
+    AppId, Refusal, control_text_at, focused_app, focused_control_text, is_forbidden_exe,
+    on_secure_desktop, own_exe, refuse, window_at,
+};
+#[cfg(windows)]
+mod win_app;
+#[cfg(windows)]
+mod win_uia;
 pub use geometry::{Point, ScreenRect};
 pub use keys::{KeyCombo, parse_combo};
 
