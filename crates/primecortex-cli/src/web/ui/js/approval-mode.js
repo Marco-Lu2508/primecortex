@@ -59,7 +59,10 @@ document.querySelectorAll("[data-approval-mode]").forEach((opt) => {
       renderApprovalMode(d.mode || mode);
       $("approval-popover")?.classList.remove("open");
       // "Without asking" also means the question on the screen.
-      if (currentApprovalMode === "full_auto") approveOpenRequests();
+      if (currentApprovalMode === "full_auto") {
+        approveOpenRequests();
+        document.dispatchEvent(new CustomEvent("pc:full-access"));
+      }
     } catch (e) {
       showModeError(t("dyn_mode_not_changed", e.message));
     }

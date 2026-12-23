@@ -256,9 +256,16 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
   const p = JSON.parse(readFileSync(providers, "utf8"));
   p.custom_providers.test.base_url = `http://127.0.0.1:${model.port}/v1`;
   writeFileSync(providers, JSON.stringify(p));
-  const idle = () => until("turn done", () => ui.eval(`import("/ui/js/state.js").then((m) => !m.busy)`), 60000);
+  const idle = (ms = 60000) => until("turn done", () => ui.eval(`import("/ui/js/state.js").then((m) => !m.busy)`), ms);
   const ask = async (text) => {
-    await idle();
+    // A check that failed halfway must not take the next ones with it.
+    if (await ui.eval(`import("/ui/js/state.js").then((m) => m.busy)`)) {
+      await idle(15000).catch(async () => {
+        await ui.eval(`document.getElementById("stop-turn").click()`);
+        await idle(15000);
+        await pickMode("full_auto");
+      });
+    }
     await ui.eval(`(() => { const p = document.getElementById("prompt"); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event("input", { bubbles: true })); p.closest("form").requestSubmit(); })()`);
   };
   await pickMode("full_auto");
@@ -300,6 +307,20 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await pickMode("full_auto");
     await until("answered", async () => (await asked()) === 0);
     await until("page", async () => (await active()).includes("example.edu"), 40000);
+    await idle();
+    // The question about a site, which comes after the one about the tool.
+    await pickMode("ask");
+    await until("ask mode", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-ask")`));
+    const sites = () => ui.eval(`document.querySelectorAll("[data-pc-perm]").length`);
+    model.next = { name: "browser__open_profile", args: { profile: "user", url: "https://www.iana.org/" } };
+    await ask("und iana.org");
+    await until("tool question", async () => (await asked()) > 0, 40000);
+    await ui.eval(`document.querySelector("#transcript .approval-allow-btn").click()`);
+    await until("site question", async () => (await sites()) > 0, 40000);
+    shot("10-site-question");
+    await pickMode("full_auto");
+    await until("site answered", async () => (await sites()) === 0);
+    await until("third page", async () => (await active()).includes("iana.org"), 40000);
     await idle();
   });
   await check("computer.use shows that the agent is in control, and holds keys", async () => {
@@ -393,7 +414,7 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await byHand(press(0x11, 0x12, 0x4b));
     await until("off", async () => (await state()) === "", 20000);
   });
-  await idle();
+  await idle().catch((e) => console.log(`WARN ${e.message}`));
   model.close();
   target.kill();
 }

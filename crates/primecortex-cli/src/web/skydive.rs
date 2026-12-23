@@ -556,6 +556,11 @@ impl Skydive {
         let Some(screen) = self.screen.lock().ok().and_then(|s| *s) else {
             return serde_json::json!({ "error": "no image of the screen yet" });
         };
+        // Stays "stopped" without a flicker: "Continue" in the bar must not
+        // turn into "Stop" under the user's finger.
+        if self.desktop.check() == Err(ControlError::Stopped) {
+            return stopped_note();
+        }
         self.state("acting").await;
         let total = steps.len();
         let mut done = 0;
@@ -597,10 +602,7 @@ impl Skydive {
                 Err(ControlError::Stopped) => {
                     self.interrupt();
                     self.state("stopped").await;
-                    serde_json::json!({
-                        "status": "stopped",
-                        "reason": "the user stopped control; do not act until they allow it again",
-                    })
+                    stopped_note()
                 }
                 Err(ControlError::UserActive) => {
                     self.state("user").await;
@@ -629,6 +631,14 @@ impl Skydive {
         }
         response
     }
+}
+
+fn stopped_note() -> serde_json::Value {
+    serde_json::json!({
+        "status": "stopped",
+        "reason": "the user stopped control; do not act until they allow it again",
+        "steps_done": 0,
+    })
 }
 
 /// What the model declared in `say`, one entry per step.
