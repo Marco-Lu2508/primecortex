@@ -213,13 +213,14 @@ pub(crate) async fn launch_native_session(
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let allow_private_fetch = allow_private_fetch_flag(false);
-    let conn = CdpConn::spawn(
+    let conn = CdpConn::spawn_with_policy(
         ws,
         frame_tx.clone(),
         meta_tx.clone(),
         Arc::clone(&diagnostics),
         Arc::clone(&allow_private_fetch),
         Arc::clone(&private_allowlist),
+        super::fetch_policy::FetchPolicy::for_session(owner, !persistent),
     );
     let mut sess = BrowserSession {
         proxy: None,
@@ -252,6 +253,10 @@ pub(crate) async fn launch_native_session(
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
         private_allowlist,
+        fetch_policy: Arc::new(super::fetch_policy::FetchPolicy::for_session(
+            owner,
+            !persistent,
+        )),
         cursor_tx,
         frame_tx,
         meta_tx,

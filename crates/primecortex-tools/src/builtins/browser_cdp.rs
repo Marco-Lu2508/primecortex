@@ -181,6 +181,7 @@ fn browser_fetch_definition() -> ToolDefinition {
 /// (production `false`, `#[cfg(test)]` constructors `true`). The
 /// lexical guard runs before any Chromium launch in both cases.
 async fn run_browser_fetch(
+    ctx: &ToolContext,
     arguments: serde_json::Value,
     allow_private: bool,
     private_allowlist: std::sync::Arc<PrivateOriginAllowlist>,
@@ -195,6 +196,8 @@ async fn run_browser_fetch(
 
     let parsed = parse_http_url(&url)?;
     guard_url_with_allowlist(&parsed, allow_private, &private_allowlist)?;
+    // Site permission (row B4) before any Chromium launch.
+    super::browser_session::guard_browse(ctx, &url).await?;
     let target = parsed.to_string();
 
     let binary = configured_chromium()?;
@@ -234,7 +237,7 @@ impl Tool for BrowserFetchTool {
 
     async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
-        run_browser_fetch(arguments, false, private_allowlist).await
+        run_browser_fetch(ctx, arguments, false, private_allowlist).await
     }
 }
 
@@ -245,8 +248,9 @@ impl Tool for BrowserFetchToolTestInner {
         browser_fetch_definition()
     }
 
-    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
         run_browser_fetch(
+            ctx,
             arguments,
             self.allow_private,
             std::sync::Arc::new(PrivateOriginAllowlist::default()),

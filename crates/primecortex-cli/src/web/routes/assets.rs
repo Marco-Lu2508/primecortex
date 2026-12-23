@@ -21,6 +21,11 @@ use super::*;
 /// `include_str!` at compile time.
 pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
     (
+        "css/browser-parity.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/browser-parity.css"),
+    ),
+    (
         "app.css",
         "text/css; charset=utf-8",
         include_str!("../ui/app.css"),
@@ -84,6 +89,16 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         "js/auth-overlay.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/auth-overlay.js"),
+    ),
+    (
+        "js/annotate.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/annotate.js"),
+    ),
+    (
+        "js/browser-parity.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/browser-parity.js"),
     ),
     (
         "js/browser-view.js",

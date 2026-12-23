@@ -17,12 +17,18 @@ use std::sync::mpsc::Sender;
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopProxy;
 use tao::window::Window;
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Environment};
-use webview2_com::{
-    CallDevToolsProtocolMethodCompletedHandler, HistoryChangedEventHandler,
-    SourceChangedEventHandler, take_pwstr,
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_BROWSING_DATA_KINDS, ICoreWebView2Profile2,
 };
-use windows::core::{BOOL, HSTRING, PWSTR};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+};
+use webview2_com::{
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    ClearBrowsingDataCompletedHandler, HistoryChangedEventHandler, SourceChangedEventHandler,
+    take_pwstr,
+};
+use windows::core::{BOOL, HSTRING, Interface as _, PWSTR};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows, WebViewExtWindows,
@@ -49,6 +55,10 @@ pub enum TabEvent {
     Loading(bool),
     /// A popup webview was created and waits in the pending list.
     Adopt,
+    /// B13 shortcut pressed while the page had focus.
+    Shortcut(String),
+    /// B2 cleared-data completion.
+    Cleared(usize),
 }
 
 struct Tab {
@@ -91,6 +101,9 @@ struct Host {
     proxy: EventLoopProxy<UserEvent>,
     next_id: Rc<RefCell<u64>>,
     popups: Rc<RefCell<Vec<Popup>>>,
+    closed: Rc<RefCell<Vec<(String, bool)>>>,
+    download_dir: Rc<RefCell<PathBuf>>,
+    ask_download: Rc<RefCell<bool>>,
 }
 
 pub struct Browser {
@@ -103,6 +116,17 @@ pub struct Browser {
     /// closed.
     bounds: Option<(f64, f64, f64, f64)>,
     waiting: HashMap<u64, Sender<Reply>>,
+}
+
+fn default_downloads() -> PathBuf {
+    for key in ["USERPROFILE", "HOME"] {
+        if let Ok(home) = std::env::var(key)
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join("Downloads");
+        }
+    }
+    PathBuf::from(".").join("Downloads")
 }
 
 fn allowed_url(url: &str) -> bool {
@@ -138,6 +162,26 @@ impl Host {
             .with_focused(false)
             .with_bounds(parked())
             .with_navigation_handler(|url| allowed_url(&url))
+            .with_download_started_handler({
+                let dl = self.clone();
+                move |url: String, path: &mut PathBuf| -> bool {
+                    let dir = dl.download_dir.borrow().clone();
+                    let ask = *dl.ask_download.borrow();
+                    if ask {
+                        dl.emit(id, TabEvent::Shortcut("download_ask".into()));
+                        return false;
+                    }
+                    let _ = std::fs::create_dir_all(&dir);
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "download".into());
+                    *path = unique_in(&dir, &name);
+                    let _ = url;
+                    true
+                }
+            })
             .with_document_title_changed_handler(move |t| title.emit(id, TabEvent::Title(t)))
             .with_on_page_load_handler(move |event, _| {
                 load.emit(
@@ -173,7 +217,7 @@ impl Host {
     }
 
     /// Address/history events and the CDP target id.
-    fn observe(&self, id: u64, core: &ICoreWebView2) {
+    fn observe(&self, id: u64, core: &ICoreWebView2, controller: &ICoreWebView2Controller) {
         let report = {
             let host = self.clone();
             move |view: Option<ICoreWebView2>| {
@@ -200,6 +244,34 @@ impl Host {
                 })),
                 &mut token,
             );
+        }
+        // B13: shortcuts while the page has focus. AcceleratorKeyPressed
+        // fires on the controller; modifiers come from GetAsyncKeyState.
+        {
+            let key_host = self.clone();
+            let accel = AcceleratorKeyPressedEventHandler::create(Box::new(move |_c, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut vk: u32 = 0;
+                let mut kind =
+                    webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_KEY_EVENT_KIND(0);
+                // SAFETY: out-pointers live for the calls.
+                unsafe {
+                    let _ = args.VirtualKey(&mut vk);
+                    let _ = args.KeyEventKind(&mut kind);
+                }
+                if kind.0 != 0 && kind.0 != 2 {
+                    return Ok(()); // key-up kinds
+                }
+                let ctrl = down(0x11) || down(0xA2) || down(0xA3);
+                let shift = down(0x10) || down(0xA0) || down(0xA1);
+                let alt = down(0x12) || down(0xA4) || down(0xA5);
+                if let Some(name) = shortcut_name(vk, ctrl, shift, alt) {
+                    let _ = unsafe { args.SetHandled(true) };
+                    key_host.emit(id, TabEvent::Shortcut(name));
+                }
+                Ok(())
+            }));
+            let _ = unsafe { controller.add_AcceleratorKeyPressed(&accel, &mut token) };
         }
         let (done, failed) = (self.clone(), self.clone());
         let handler =
@@ -266,6 +338,9 @@ impl Browser {
                 proxy,
                 next_id: Rc::new(RefCell::new(0)),
                 popups: Rc::new(RefCell::new(Vec::new())),
+                closed: Rc::new(RefCell::new(Vec::new())),
+                download_dir: Rc::new(RefCell::new(default_downloads())),
+                ask_download: Rc::new(RefCell::new(false)),
             },
             context: WebContext::new(Some(data_dir)),
             // No --remote-allow-origins: web pages cannot reach the port.
@@ -316,7 +391,8 @@ impl Browser {
     }
 
     fn insert(&mut self, id: u64, profile: String, private: bool, webview: WebView) {
-        self.host.observe(id, &webview.webview());
+        let controller = webview.controller();
+        self.host.observe(id, &webview.webview(), &controller);
         self.tabs.push(Tab {
             id,
             profile,
@@ -380,6 +456,7 @@ impl Browser {
             }
             TabEvent::Loading(loading) => tab.loading = loading,
             TabEvent::Adopt => {}
+            TabEvent::Shortcut(_) | TabEvent::Cleared(_) => {}
         }
         true
     }
@@ -395,7 +472,17 @@ impl Browser {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        self.tabs.remove(index);
+        let closed_tab = self.tabs.remove(index);
+        if closed_tab.profile == USER_PROFILE
+            && !closed_tab.url.is_empty()
+            && closed_tab.url != "about:blank"
+        {
+            let mut stack = self.host.closed.borrow_mut();
+            stack.push((closed_tab.url.clone(), closed_tab.private));
+            while stack.len() > 20 {
+                stack.remove(0);
+            }
+        }
         if let Some(tx) = self.waiting.remove(&id) {
             let _ = tx.send(Reply::err("The tab was closed."));
         }
@@ -460,6 +547,7 @@ impl Browser {
                 "back" => core.GoBack(),
                 "forward" => core.GoForward(),
                 "reload" => core.Reload(),
+                "reload_hard" => core.Reload(),
                 _ => Ok(()),
             }
         };
@@ -488,6 +576,118 @@ impl Browser {
             let _ = tab.webview.set_bounds(rect);
             let _ = tab.webview.set_visible(visible);
         }
+    }
+
+    /// Reopen the most recently closed user tab (Ctrl+Shift+T).
+    pub fn reopen_closed(&mut self) -> Result<(), String> {
+        let next = self.host.closed.borrow_mut().pop();
+        match next {
+            Some((url, private)) => self.open(USER_PROFILE, private, Some(&url)).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Hard reload of the active tab (Ctrl+Shift+R).
+    pub fn reload_hard(&self) {
+        if let Some(tab) = self.active_tab() {
+            let _ = tab.webview.load_url(&tab.url.clone());
+        }
+    }
+
+    /// Open DevTools on the active tab (developer mode).
+    pub fn open_devtools(&self) {
+        if let Some(tab) = self.active_tab() {
+            // SAFETY: COM call on the UI thread with a live webview.
+            let _ = unsafe { tab.webview.webview().OpenDevToolsWindow() };
+        }
+    }
+
+    /// Clear browsing data on one profile (row B2) via
+    /// `ClearBrowsingDataInTimeRange`. `kinds` is the WebView2 bitmask;
+    /// `start_ms`/`end_ms` are epoch milliseconds (0/0 = all).
+    pub fn clear_data(
+        &self,
+        profile: &str,
+        kinds: i32,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<usize, String> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.profile == profile)
+            .ok_or_else(|| "no tab on that profile".to_owned())?;
+        let core13 = tab
+            .webview
+            .webview()
+            .cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_13>()
+            .map_err(|e| format!("profile clear unsupported: {e}"))?;
+        let profile_obj = unsafe { core13.Profile() }.map_err(|e| e.to_string())?;
+        let profile2 = profile_obj
+            .cast::<ICoreWebView2Profile2>()
+            .map_err(|e| format!("profile clear unsupported: {e}"))?;
+        let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(kinds);
+        let (start_s, end_s) = if start_ms <= 0 && end_ms <= 0 {
+            (0.0f64, 253402300799.0f64)
+        } else {
+            (
+                start_ms.max(0) as f64 / 1000.0,
+                if end_ms <= 0 {
+                    253402300799.0
+                } else {
+                    end_ms as f64 / 1000.0
+                },
+            )
+        };
+        let host = self.host.clone();
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |_err| {
+            host.emit(0, TabEvent::Cleared(1));
+            Ok(())
+        }));
+        // SAFETY: COM call on the UI thread with a live profile.
+        unsafe {
+            profile2
+                .ClearBrowsingDataInTimeRange(kinds, start_s, end_s, &handler)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(1)
+    }
+
+    /// Downloads folder / ask-where (row B3).
+    pub fn set_downloads(&self, dir: Option<PathBuf>, ask: Option<bool>) {
+        if let Some(d) = dir {
+            *self.host.download_dir.borrow_mut() = d;
+        }
+        if let Some(a) = ask {
+            *self.host.ask_download.borrow_mut() = a;
+        }
+    }
+
+    /// Copy of the active tab's URL (Ctrl+Shift+C).
+    pub fn active_url(&self) -> String {
+        self.active_tab().map(|t| t.url.clone()).unwrap_or_default()
+    }
+
+    /// Id of the front tab.
+    pub fn active_id(&self) -> Option<u64> {
+        self.active
+    }
+
+    /// Whether `id` is a user-profile tab.
+    pub fn is_user_tab(&self, id: u64) -> bool {
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.profile == USER_PROFILE)
+    }
+
+    /// Title of a tab (for history rows).
+    pub fn tab_title(&self, id: u64) -> String {
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.title.clone())
+            .unwrap_or_default()
     }
 
     /// Tabs for the backend.
@@ -522,4 +722,61 @@ impl Browser {
             .collect();
         serde_json::to_string(&tabs).unwrap_or_else(|_| "[]".into())
     }
+}
+
+/// Whether a virtual key is currently down (SAFETY: user32 read-only).
+fn down(vk: i32) -> bool {
+    // SAFETY: GetAsyncKeyState with a plain VK code.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0 }
+}
+
+/// Map (VK, modifiers) to a B13 shortcut name; `None` passes through.
+fn shortcut_name(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<String> {
+    let name = match (ctrl, shift, alt, vk) {
+        (true, false, false, 0x54) => "new_tab",        // Ctrl+T
+        (true, false, false, 0x57) => "close_tab",      // Ctrl+W
+        (true, true, false, 0x54) => "reopen_tab",      // Ctrl+Shift+T
+        (true, false, false, 0x4C) => "focus_url",      // Ctrl+L
+        (false, false, true, 0x25) => "back",           // Alt+Left
+        (false, false, true, 0x27) => "forward",        // Alt+Right
+        (true, false, false, 0x52) => "reload",         // Ctrl+R
+        (true, true, false, 0x52) => "reload_hard",     // Ctrl+Shift+R
+        (true, true, false, 0x43) => "copy_url",        // Ctrl+Shift+C
+        (true, true, false, 0xBE) => "toggle_annotate", // Ctrl+Shift+. (VK_OEM_PERIOD)
+        _ => return None,
+    };
+    Some(name.to_owned())
+}
+
+/// First free path for `name` inside `dir` (suffixes on collision).
+fn unique_in(dir: &std::path::Path, name: &str) -> PathBuf {
+    let safe: String = name
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .take(180)
+        .collect();
+    let safe = if safe.trim().is_empty() {
+        "download".to_owned()
+    } else {
+        safe
+    };
+    let candidate = dir.join(&safe);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = std::path::Path::new(&safe)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".into());
+    let ext = std::path::Path::new(&safe)
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    for i in 1..1000 {
+        let c = dir.join(format!("{stem} ({i}){ext}"));
+        if !c.exists() {
+            return c;
+        }
+    }
+    candidate
 }

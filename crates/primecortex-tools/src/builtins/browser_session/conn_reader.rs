@@ -21,6 +21,7 @@ impl CdpConn {
         diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
         allow_private_fetch: AllowPrivateFetch,
         private_allowlist: Arc<PrivateOriginAllowlist>,
+        policy: super::fetch_policy::FetchPolicy,
     ) -> Arc<Self>
     where
         S: StreamExt<Item = String> + Send + 'static,
@@ -35,6 +36,8 @@ impl CdpConn {
         // way (fixed at launch, re-cloned on every tab re-attach).
         let allow_private_fetch_rd = Arc::clone(&allow_private_fetch);
         let allowlist_rd = Arc::clone(&private_allowlist);
+        let policy_rd = policy.clone();
+        let downloads_rd = policy_rd.downloads_list();
         let next_id = Arc::new(AtomicU64::new(1));
         let net_track = Arc::new(super::netidle::NetTrack::default());
         let net_track_rd = Arc::clone(&net_track);
@@ -121,14 +124,66 @@ impl CdpConn {
                             .pointer("/request/url")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        // Site permission (row B4): main documents of
+                        // private agent sessions follow the Browse
+                        // verdict for every hop — redirects and
+                        // click-away navigations included. On `Ask`
+                        // the request fails and a prompt runs in the
+                        // background; its durable answer lets the
+                        // agent's retry through. Subresources of an
+                        // allowed page are not host-gated (they ride
+                        // the page the person/the agent already
+                        // approved), only the SSRF guard applies.
+                        let resource_type = params
+                            .get("resourceType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let is_document = resource_type == "Document"
+                            || params.pointer("/request/method").and_then(|v| v.as_str())
+                                == Some("GET")
+                                && params.get("frameId").is_some()
+                                && !url.is_empty()
+                                && resource_type.is_empty();
+                        let mut site_block = false;
+                        if is_document {
+                            match policy_rd.document_verdict(url) {
+                                crate::builtins::browser_data::Verdict::Allow => {}
+                                crate::builtins::browser_data::Verdict::Block => site_block = true,
+                                crate::builtins::browser_data::Verdict::Ask => {
+                                    site_block = true;
+                                    if let (Some(store), true) =
+                                        (policy_rd.store(), !policy_rd.session_id().is_empty())
+                                    {
+                                        let host = crate::builtins::browser_data::host_of(url);
+                                        let sid = policy_rd.session_id().to_owned();
+                                        let full = policy_rd.full_access();
+                                        tokio::spawn(async move {
+                                            let _ = crate::builtins::browser_perm::check_slot(
+                                                &store,
+                                                &sid,
+                                                "browse",
+                                                &host,
+                                                &format!("Open {host}"),
+                                                full,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         // Live shared flag (loaded per request): a
                         // flip on the session applies here immediately.
                         let allow_private = allow_private_fetch_rd.load(Ordering::Acquire);
-                        let verdict = crate::builtins::browser_guard::fetch_verdict_for(
-                            url,
-                            allow_private,
-                            &allowlist_rd,
-                        );
+                        let verdict = if site_block {
+                            crate::builtins::browser_guard::FetchVerdict::Block
+                        } else {
+                            crate::builtins::browser_guard::fetch_verdict_for(
+                                url,
+                                allow_private,
+                                &allowlist_rd,
+                            )
+                        };
                         let reply_id = ack_next_id.fetch_add(1, Ordering::Relaxed);
                         let mut reply = match verdict {
                             crate::builtins::browser_guard::FetchVerdict::Allow => {
@@ -155,6 +210,41 @@ impl CdpConn {
                             reply["sessionId"] = sess.clone();
                         }
                         let _ = ack_tx.send(reply.to_string());
+                    }
+                    Some("Page.downloadWillBegin") => {
+                        // Downloads (row B3/B4): record the begin;
+                        // the session enables Browser.setDownloadBehavior
+                        // with the folder from the store, and the
+                        // Download permission is checked when the
+                        // download is initiated through a tool.
+                        if let Some(params) = val.get("params")
+                            && let Ok(mut list) = downloads_rd.lock()
+                        {
+                            list.push(serde_json::json!({
+                                "guid": params.get("guid").and_then(|v| v.as_str()).unwrap_or(""),
+                                "url": params.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                                "suggestedFilename": params.get("suggestedFilename").and_then(|v| v.as_str()).unwrap_or(""),
+                                "state": "inProgress",
+                            }));
+                            while list.len() > 20 {
+                                list.remove(0);
+                            }
+                        }
+                    }
+                    Some("Page.downloadProgress") => {
+                        if let Some(params) = val.get("params")
+                            && let (Some(guid), Some(state)) = (
+                                params.get("guid").and_then(|v| v.as_str()),
+                                params.get("state").and_then(|v| v.as_str()),
+                            )
+                            && let Ok(mut list) = downloads_rd.lock()
+                        {
+                            for rec in list.iter_mut() {
+                                if rec["guid"] == guid {
+                                    rec["state"] = serde_json::json!(state);
+                                }
+                            }
+                        }
                     }
                     Some("Page.frameNavigated") => {
                         if let Some(frame) = val.get("params").and_then(|p| p.get("frame"))

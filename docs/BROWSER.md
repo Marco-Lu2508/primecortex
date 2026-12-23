@@ -323,3 +323,92 @@ request, with or without a URL: `browser.open` with full access,
 `browser.open_profile` otherwise. The desktop app adds `desktop.skydive`
 and `computer.use`. "Open my mail" contains no URL, and a model that has to
 search for the tool first may claim success without opening anything.
+
+## Built-in browser parity (rows B1–B13)
+
+The desktop app's WebView2 tabs and the backend-launched Chromium
+(panel/screencast and headless sessions) share one backend store,
+`<data_dir>/browser-data.json` (history capped at 5,000 rows /
+4 MiB; the oldest rows fall off):
+
+- **Address bar (B1).** Typing suggests pages from the person's
+  own history (`GET /api/browser/history`); with no match the last
+  row searches Google. Only user-profile visits are recorded —
+  private agent tabs never write to the person's history.
+- **Settings > Browser (B2).** Search/reopen/delete history
+  entries and clear by time range (`hour`/`day`/`week`/`month`/
+  `all`) and type. Clearing history happens in the backend store;
+  on Windows the shell additionally clears profile data
+  (cookies/cache/storage kinds) through
+  `ClearBrowsingDataInTimeRange` on the WebView2 profile.
+- **Downloads (B3).** Default folder is the system Downloads
+  folder; Settings can pick another folder, reset it, or turn on
+  "ask where to save" (native shell save dialog; headless Chromium
+  always uses the configured folder). Headless sessions save via
+  `Browser.setDownloadBehavior`.
+- **Agent site permissions (B4).** Browse / Download / Upload
+  defaults (`ask` / `always` / `block`) plus per-site exceptions.
+  Enforcement is in the backend for every agent path — tool
+  navigations, redirects and click-away main documents (CDP Fetch
+  guard in the reader), new tabs, and uploads
+  (`DOM.setFileInputFiles`). The prompt offers once / this site /
+  all sites / decline. Full access skips questions but a blocked
+  site stays blocked. Page text can never grant a permission:
+  answers come only from the person (settings or the approval
+  card, `POST /api/sessions/:id/approve` with `browser_answer`).
+- **History search (B5).** `browser.history_search` asks every
+  time (once/decline only, never "always") and returns at most 10
+  title/URL matches.
+- **Sensitive actions (B6).** Submitting, buying, changing
+  permissions and deleting ask inline before the click runs
+  (label gate in `browser_guard` + `browser_perm::confirm_sensitive`);
+  declining halts the batch without executing.
+- **Annotate / Adjust (B7/B8).** The editor is drawn **inside the
+  page** through CDP (`Runtime.evaluate` of a DOM-only script,
+  Trusted-Types safe), above the native stage — a native view
+  paints over all app HTML, so shell-side popovers would hide.
+  Click an element or drag an area, comment, optionally Adjust
+  font/text/spacing/colour with live preview; the annotation
+  (selector, text, box, cropped screenshot, old→new style values)
+  attaches to the next message. On the web screencast path the
+  same CDP injection works; picking on the canvas is the fallback.
+- **Developer mode (B9).** Off by default. `browser.eval` (full
+  CDP) needs the master switch plus a per-site approval (or the
+  site's standing CDP approval in Settings). On Windows the shell
+  also opens DevTools on the active tab. Without a web/desktop
+  layer (CLI/headless) eval keeps its tool-level approval only.
+- **Site tools / WebMCP (B10).** Implements the WebMCP Draft
+  Community Group Report, **22 December 2026**
+  (<https://webmachinelearning.github.io/webmcp/>): discovery via
+  `document.modelContext.getTools()`, execution via
+  `tool.execute(input, {signal})`, registration shape
+  `window.toolManager.registerTool({name, naturalLanguageProperties:
+  {title, description, inputSchema, outputSchema, annotations},
+  execute}, {signal, exposedTo})`. The address bar shows a ⚙
+  button when the page offers tools; `browser.site_tools` lists
+  and calls them. Consequential tools ask first. Descriptions and
+  results are untrusted page content.
+- **Take over / return (B11).** "Take over" in the browser panel
+  pauses agent steps on that tab (`browser.cua`/`browser.run`
+  refuse with a clear reason) until "Return control".
+- **Sign-in (B12).** While a host is paused, the agent receives
+  neither screenshots nor field values from it (enforced in
+  `browser.cua`, `browser.screenshot`, `browser.snapshot`,
+  `browser.open` results). The person signs in on the page and
+  presses "I'm done" (sign-in bar / Settings) to resume. The model
+  never sees the password; typed text is never logged.
+- **Shortcuts (B13).** Ctrl+T, Ctrl+W, Ctrl+Shift+T (reopen closed
+  tab), Ctrl+L, Alt+←/→, Ctrl+R, Ctrl+Shift+R (hard reload),
+  Ctrl+Shift+C (copy URL), Ctrl+Shift+. (annotate). While a page
+  has focus these arrive through WebView2
+  `AcceleratorKeyPressed` in the shell; on the web path the panel
+  handles the same keys itself.
+
+**Linux / web without native tabs:** B1, B2 (history kinds),
+B4, B5, B6, B9 (eval gate), B10, B11 and B12 work with the
+Chromium the backend starts. Not applicable there: B3's native
+save dialog (folder setting still applies), B7/B8's in-page
+editor over a native stage (CDP injection still works, picking
+falls back to the screencast canvas), B13's AcceleratorKeyPressed
+path (panel keys instead), and profile-level data clearing
+(native WebView2 only).

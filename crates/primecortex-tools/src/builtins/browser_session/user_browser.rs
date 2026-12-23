@@ -57,6 +57,33 @@ pub(crate) fn has_full_access(ctx: &ToolContext) -> bool {
         && held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
 }
 
+/// Full access for permission verdicts: the chat's approval mode,
+/// independent of whether its browser is visible (headless sessions
+/// still skip the prompt, but never a block — row B4).
+/// Tabs the person has taken over from the agent (row B11):
+/// agent tool steps on these tabs pause until returned.
+static TAKEOVER: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+/// Mark a tab taken over (or returned) by the person.
+pub fn set_tab_takeover(id: &str, on: bool) {
+    let mut set = held(TAKEOVER.get_or_init(Mutex::default));
+    if on {
+        set.insert(id.to_owned());
+    } else {
+        set.remove(id);
+    }
+}
+
+/// Whether the person currently holds this tab.
+#[must_use]
+pub fn tab_taken_over(id: &str) -> bool {
+    held(TAKEOVER.get_or_init(Mutex::default)).contains(id)
+}
+
+pub(crate) fn chat_full_access(ctx: &ToolContext) -> bool {
+    held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
+}
+
 /// Pages nobody minds losing.
 fn is_start_page(url: &str) -> bool {
     if url.is_empty() || url.starts_with("about:") || url.starts_with("chrome:") {

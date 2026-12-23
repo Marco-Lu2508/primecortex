@@ -36,6 +36,15 @@ impl Tool for BrowserEvalTool {
         let expr = required_string(&arguments, "expression")?;
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
+        // Developer mode (row B9): raw CDP needs the master switch
+        // plus a per-site approval. Sign-in pause (B12) blocks reads.
+        {
+            let cur = eval_string(&mut sess, "location.href")
+                .await
+                .unwrap_or_default();
+            guard_cdp(ctx, &sess, &cur).await?;
+            guard_sign_in(&sess, &cur)?;
+        }
         let res = sess
             .cdp(
                 "Runtime.evaluate",
@@ -99,6 +108,12 @@ impl Tool for BrowserScreenshotTool {
         let full_page = optional_bool(&arguments, "full_page", false)?;
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
+        {
+            let cur = eval_string(&mut sess, "location.href")
+                .await
+                .unwrap_or_default();
+            guard_sign_in(&sess, &cur)?;
+        }
         let shot = sess
             .cdp(
                 "Page.captureScreenshot",

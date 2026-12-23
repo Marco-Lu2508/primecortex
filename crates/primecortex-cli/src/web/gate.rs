@@ -61,6 +61,15 @@ impl ApprovalMode {
 /// One parked approval ask: `(session_id, tool, arguments, responder)`.
 type PendingApproval = (String, String, serde_json::Value, oneshot::Sender<bool>);
 
+/// One parked browser-permission ask (row B4): the person picks
+/// once / this site / all sites / decline, a four-way string the
+/// bool approval channel cannot carry.
+pub(crate) struct PendingPerm {
+    pub(crate) session_id: String,
+    pub(crate) arguments: serde_json::Value,
+    pub(crate) resp: oneshot::Sender<String>,
+}
+
 /// Approval hub: gated-tool asks park here until the browser (or a
 /// test) answers via `POST /api/sessions/:id/approve`. Each pending
 /// entry remembers its owning session so per-session consumers
@@ -78,6 +87,8 @@ pub struct ApprovalHub {
     /// set a finite bound on their ephemeral hub so a gated tool
     /// call can never park a turn forever (WEB-6).
     pub(crate) wait_timeout_secs: std::sync::atomic::AtomicU64,
+    /// Parked browser-permission asks by id (row B4).
+    pub(crate) pending_perm: std::sync::Mutex<HashMap<String, PendingPerm>>,
 }
 
 impl ApprovalHub {
@@ -160,6 +171,64 @@ impl ApprovalHub {
                 .filter(|(sid, _, _, _)| sid == session_id)
                 .count()
         })
+    }
+
+    /// Register a browser-permission ask; returns its id + receiver.
+    pub(crate) fn register_perm(
+        &self,
+        session_id: &str,
+        arguments: serde_json::Value,
+    ) -> (String, oneshot::Receiver<String>) {
+        let id = format!("browser.permission-{}", uuid::Uuid::new_v4());
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut map) = self.pending_perm.lock() {
+            map.insert(
+                id.clone(),
+                PendingPerm {
+                    session_id: session_id.to_owned(),
+                    arguments,
+                    resp: tx,
+                },
+            );
+        }
+        (id, rx)
+    }
+
+    /// Answer a browser-permission ask with a wire choice
+    /// (`once`/`site`/`all`/`decline`). Unknown values decline.
+    pub fn answer_perm(&self, approval_id: &str, choice: &str) -> bool {
+        let choice = match choice {
+            "once" | "site" | "all" => choice.to_owned(),
+            _ => "decline".to_owned(),
+        };
+        let entry = self
+            .pending_perm
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(approval_id));
+        match entry {
+            Some(p) => p.resp.send(choice).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Snapshot of parked permission asks for the UI poller.
+    #[must_use]
+    pub fn pending_perms(&self) -> Vec<serde_json::Value> {
+        match self.pending_perm.lock() {
+            Ok(map) => map
+                .iter()
+                .map(|(id, p)| {
+                    let mut v = p.arguments.clone();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("approval_id".into(), serde_json::json!(id));
+                        obj.insert("session_id".into(), serde_json::json!(p.session_id));
+                    }
+                    v
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Set the data dir remembered approvals save into

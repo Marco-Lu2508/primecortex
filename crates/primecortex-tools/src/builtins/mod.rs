@@ -25,11 +25,13 @@ pub mod attachments;
 pub(crate) mod attachments_scan;
 pub(crate) mod browser_allowlist;
 pub(crate) mod browser_allowlist_registry;
-pub(crate) mod browser_cdp;
+pub mod browser_cdp;
 pub(crate) mod browser_cua;
+pub mod browser_data;
 pub(crate) mod browser_diag;
 pub(crate) mod browser_guard;
 pub(crate) mod browser_lang;
+pub mod browser_perm;
 pub(crate) mod browser_proxy;
 pub mod browser_session;
 pub mod code_exec;
@@ -783,8 +785,9 @@ pub use shell::{is_secret_key, scrubbed_env};
 pub use browser_cdp::BrowserFetchTool;
 pub use browser_cua::BrowserCuaTool;
 pub use browser_session::{
-    BrowserClipTool, BrowserCloseTool, BrowserEvalTool, BrowserFindTool, BrowserOpenProfileTool,
-    BrowserOpenTool, BrowserRunTool, BrowserScreenshotTool, BrowserSnapshotTool, BrowserWaitTool,
+    BrowserClipTool, BrowserCloseTool, BrowserEvalTool, BrowserFindTool, BrowserHistorySearchTool,
+    BrowserOpenProfileTool, BrowserOpenTool, BrowserRunTool, BrowserScreenshotTool,
+    BrowserSiteToolsTool, BrowserSnapshotTool, BrowserWaitTool,
 };
 pub use code_exec::CodeExecTool;
 pub use codemode::{

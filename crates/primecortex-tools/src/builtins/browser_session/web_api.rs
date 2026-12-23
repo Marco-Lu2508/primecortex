@@ -294,6 +294,9 @@ pub(crate) async fn web_browser_open_with(
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
         private_allowlist,
+        fetch_policy: Arc::new(super::fetch_policy::FetchPolicy::for_session(
+            "shared", false,
+        )),
         cursor_tx,
         frame_tx,
         meta_tx,

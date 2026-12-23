@@ -69,11 +69,11 @@ Grenzen dieser Heuristik, ehrlich benannt:
    operationalisiert. Ein registriertes, aber nie vom Modell
    gewähltes Tool fällt nicht durch diese Regel.
 
-## 2. Tool-Tabelle (51 Builtins; 36 Zeilen pc14-Snapshot + T12-Browser-Zeilen)
+## 2. Tool-Tabelle (57 Builtins; 36 Zeilen pc14-Snapshot + T12-Browser-Zeilen + parity additions)
 
 Definition = `ToolDefinition`-Literale in der genannten Datei.
 Test-Treffer = Methode oben (Stand dieser Revision; der Audit-Test
-pinnt Anzahl 51 und Eindeutigkeit). 13 seither registrierte Builtins
+pinnt Anzahl 57 und Eindeutigkeit). 13 seither registrierte Builtins
 haben keine eigene Tabellenzeile (`repo.map`, `shell.list`, `shell.wait`,
 `todo.list`, `lsp.diagnostics`, `codemode.search`, `codemode.execute`,
 `image.edit`, `music.generate`, `video.generate`, `video.edit`,
@@ -87,6 +87,8 @@ Summen unten (AUDIT-Snapshot 2026-12-15).
 | browser.eval | browser_session.rs:2261 | ja | ja | 2 | ja (Rich) | 423 (≈106) | 🟢 keep |
 | browser.fetch | browser_cdp.rs:122 | nein | nein | 13 | ja (Rich) | 1201 (≈300) | 🟢 keep |
 | browser.find | browser_session/find.rs | nein | nein | 5 | ja (Rich+Smart-Prefetch) | 1683 (≈420) | 🟢 keep |
+| browser.history_search | browser_session/site_tools.rs | ja | nein | 1 | ja (Rich) | ~450 (≈115) | 🟢 keep |
+| browser.site_tools | browser_session/site_tools.rs | ja | ja | 2 | ja (Rich) | ~700 (≈175) | 🟢 keep |
 | browser.open | browser_session.rs:2004 | ja | nein | 5 | ja (Rich) | 1312 (≈328) | 🟢 keep |
 | browser.open_profile | browser_session.rs:2095 | ja | ja | 4 | ja (Rich) | 812 (≈203) | 🟢 keep |
 | browser.run | browser_session/run.rs | ja | ja | 30 | ja (Rich+Smart-Prefetch) | 2069 (≈517) | 🟢 keep |

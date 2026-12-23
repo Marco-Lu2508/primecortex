@@ -1,0 +1,62 @@
+/* Built-in browser parity (rows B1-B13): address suggestions,
+   permission cards, sign-in/takeover bars, site tools, annotations.
+   Colours/radii/fonts only through css/theme.css variables. */
+.pc-browser-suggest {
+  position: absolute; left: 8px; right: 8px; top: 100%; z-index: 40;
+  background: var(--bg-menu); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control); box-shadow: var(--shadow-menu);
+  max-height: 260px; overflow: auto; padding: 4px;
+}
+.pc-browser-suggest-row {
+  display: flex; flex-direction: column; gap: 1px; padding: 6px 8px;
+  border-radius: var(--radius-control); cursor: pointer; text-align: left;
+  background: none; border: 0; width: 100%; color: var(--text);
+}
+.pc-browser-suggest-row:hover, .pc-browser-suggest-row.active { background: var(--bg-active); }
+.pc-browser-suggest-title { font-size: var(--type-small); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-browser-suggest-url { font-size: var(--type-meta); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.pc-perm-card, .pc-signin-bar, .pc-takeover-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; margin: 4px 0;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+  border-radius: var(--radius-panel); color: var(--text);
+  font-size: var(--type-small);
+}
+.pc-signin-bar { border-color: var(--warning); }
+.pc-takeover-bar { border-color: var(--accent); }
+.pc-perm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+
+.pc-annotate-hint {
+  padding: 6px 10px; font-size: var(--type-small); color: var(--text);
+  background: var(--accent-soft); border-bottom: 1px solid var(--border);
+}
+.pc-annotation-chip {
+  display: inline-flex; align-items: center; gap: 6px; margin: 2px 4px 2px 0;
+  padding: 3px 8px; border-radius: var(--radius-pill);
+  background: var(--bg-active); border: 1px solid var(--border-strong);
+  font-size: var(--type-meta); color: var(--text); cursor: pointer;
+}
+.pc-annotation-chip img { width: 28px; height: 18px; object-fit: cover; border-radius: 4px; }
+
+.pc-site-tools { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.pc-site-tool-btn {
+  border: 1px solid var(--border-strong); background: var(--bg-elev);
+  color: var(--text); border-radius: var(--radius-pill);
+  padding: 4px 10px; font-size: var(--type-meta); cursor: pointer;
+}
+.pc-site-tool-btn:hover { background: var(--bg-active); }
+
+.pc-settings-section { display: flex; flex-direction: column; gap: 10px; }
+.pc-settings-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pc-settings-row label { flex: 1; min-width: 180px; font-size: var(--type-control); }
+.pc-history-list { display: flex; flex-direction: column; gap: 2px; max-height: 240px; overflow: auto; }
+.pc-history-row { display: flex; gap: 8px; align-items: center; padding: 4px 6px; border-radius: var(--radius-control); }
+.pc-history-row:hover { background: var(--bg-hover); }
+.pc-history-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--type-small); }
+.pc-history-url { color: var(--muted); font-size: var(--type-meta); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+
+/* Annotation editor drawn inside the page (isolated world styles are
+   inline in annotate.js; these are the shell-side chip styles). */
+.pc-annotate-bar { display: none; }
+.pc-annotate-bar.on { display: flex; }

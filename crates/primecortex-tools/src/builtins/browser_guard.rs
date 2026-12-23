@@ -124,11 +124,25 @@ pub(crate) fn fetch_verdict_for(
 }
 
 /// Label substrings (lowercase) marking a click/submit target as
-/// irreversible: submitting, paying, deleting, sending, publishing or
-/// granting. Matched case-insensitively as substrings of the resolved
-/// element's accessible name/value, so e.g. "Senden" matches "send".
-pub(crate) const IRREVERSIBLE_PATTERNS: &[&str] =
-    &["submit", "pay", "delete", "send", "publish", "grant"];
+/// irreversible (row B6): submitting data, buying, changing
+/// permissions, deleting, sending, publishing or granting. Matched
+/// case-insensitively as substrings of the resolved element's
+/// accessible name/value, so e.g. "Senden" matches "send".
+pub(crate) const IRREVERSIBLE_PATTERNS: &[&str] = &[
+    "submit",
+    "pay",
+    "complete purchase",
+    "place order",
+    "buy now",
+    "checkout",
+    "delete",
+    "remove permanently",
+    "send",
+    "publish",
+    "grant",
+    "allow access",
+    "change permissions",
+];
 
 /// Whether `label` names an irreversible action (see
 /// [`IRREVERSIBLE_PATTERNS`]).

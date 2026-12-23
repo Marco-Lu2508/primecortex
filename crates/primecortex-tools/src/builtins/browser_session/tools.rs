@@ -68,6 +68,10 @@ impl Tool for BrowserOpenTool {
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
+            // Site permission (row B4): prompt/block before launch.
+            // The user's own profile is the person's browser; the
+            // browse verdict still applies (a block refuses).
+            guard_browse(ctx, u).await?;
         }
 
         // With full access the agent works where the user looks, with
@@ -175,6 +179,10 @@ async fn describe_opened(key: &str, initial_url: Option<&str>) -> Result<ToolOut
     let mut outline: Option<String> = None;
     let arc = lookup_web_browser(key)?;
     let mut sess = arc.lock().await;
+    // Sign-in pause (row B12): no page content while paused.
+    if let Some(cur) = eval_string(&mut sess, "location.href").await {
+        guard_sign_in(&sess, &cur)?;
+    }
     if initial_url.is_some() {
         tokio::time::sleep(Duration::from_millis(1400)).await;
         consent = handle_consent_banner(&mut sess).await;
@@ -214,6 +222,11 @@ async fn describe_opened(key: &str, initial_url: Option<&str>) -> Result<ToolOut
     // Read only now: right after the navigation it is still the old page.
     let url = eval_string(&mut sess, "location.href").await;
     let title = eval_string(&mut sess, "document.title").await;
+    record_user_visit(
+        &sess,
+        url.as_deref().unwrap_or(""),
+        title.as_deref().unwrap_or(""),
+    );
     drop(sess);
     let mut payload = serde_json::json!({
         "session": key,
@@ -277,6 +290,10 @@ impl Tool for BrowserOpenProfileTool {
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
+            // Site permission (row B4): prompt/block before launch.
+            // The user's own profile is the person's browser; the
+            // browse verdict still applies (a block refuses).
+            guard_browse(ctx, u).await?;
         }
         if name == USER_PROFILE && user_browser_available() {
             let key = open_user_browser(ctx, initial_url.as_deref(), private_allowlist).await?;
@@ -362,6 +379,12 @@ impl Tool for BrowserSnapshotTool {
 
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
+        {
+            let cur = eval_string(&mut sess, "location.href")
+                .await
+                .unwrap_or_default();
+            guard_sign_in(&sess, &cur)?;
+        }
         // Consent policy runs before ref extraction so a RejectOnly
         // click cannot leave refs pointing at a vanished banner.
         let mut consent = handle_consent_banner(&mut sess).await;

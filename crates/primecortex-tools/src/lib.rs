@@ -31,17 +31,23 @@ pub use builtins::browser_allowlist::{
     PrivateOriginAllowlist, browser_private_allowlist_for, clear_browser_private_allowlist,
     set_browser_private_allowlist,
 };
+pub use builtins::browser_data::{
+    BrowserData, BrowserDataStore, HistoryEntry, Perm, SitePermissions, Verdict, host_of,
+    init_browser_data_dir, shared_browser_store, system_downloads_dir,
+};
 pub use builtins::browser_diag::{ChromiumDoctorReport, chromium_doctor_report};
 pub use builtins::browser_session::{
     BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket, BrowserSessionInfo,
     BrowserTabInfo, allow_user_browser, close_all_browser_sessions,
     close_all_browser_sessions_sync, close_browser_session, current_browser_session,
-    desktop_app_available, desktop_app_request, set_browser_panel_profile, web_browser_action,
-    web_browser_available, web_browser_close, web_browser_close_tab, web_browser_cursor_at,
-    web_browser_frame, web_browser_key, web_browser_key_fast, web_browser_list, web_browser_mouse,
+    desktop_app_available, desktop_app_request, set_browser_panel_profile, set_tab_takeover,
+    tab_taken_over, web_browser_action, web_browser_annotate_toggle, web_browser_available,
+    web_browser_close, web_browser_close_tab, web_browser_cursor_at, web_browser_frame,
+    web_browser_key, web_browser_key_fast, web_browser_list, web_browser_mouse,
     web_browser_mouse_fast, web_browser_navigate, web_browser_new_tab, web_browser_open,
-    web_browser_resize, web_browser_resize_dpr, web_browser_subscribe_cursor,
-    web_browser_subscribe_stream, web_browser_switch_tab, web_browser_tabs,
+    web_browser_resize, web_browser_resize_dpr, web_browser_site_tool_call, web_browser_site_tools,
+    web_browser_subscribe_cursor, web_browser_subscribe_stream, web_browser_switch_tab,
+    web_browser_tabs,
 };
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -68,16 +74,17 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
-    BrowserFindTool, BrowserOpenProfileTool, BrowserOpenTool, BrowserRunTool,
-    BrowserScreenshotTool, BrowserSnapshotTool, BrowserWaitTool, CodeExecTool, CodeModeExecuteTool,
-    CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
-    EditFileTool, FsDeleteTool, FsMoveTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
-    GrepTool, ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
-    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
-    ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
-    ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
-    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
-    register_codemode_tools_with_gate, voice_status,
+    BrowserFindTool, BrowserHistorySearchTool, BrowserOpenProfileTool, BrowserOpenTool,
+    BrowserRunTool, BrowserScreenshotTool, BrowserSiteToolsTool, BrowserSnapshotTool,
+    BrowserWaitTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
+    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, FsDeleteTool, FsMoveTool,
+    GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool,
+    ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
+    RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool,
+    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, register_codemode_tools, register_codemode_tools_with_gate,
+    voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -170,6 +177,8 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserRunTool));
     registry.register(std::sync::Arc::new(BrowserFindTool));
     registry.register(std::sync::Arc::new(BrowserWaitTool));
+    registry.register(std::sync::Arc::new(BrowserHistorySearchTool));
+    registry.register(std::sync::Arc::new(BrowserSiteToolsTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
     // Pure-Rust Media Suite (all zero-leak deferred behind tool_search = 0 Turn-1 tokens).
@@ -531,7 +540,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            55,
+            57,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -567,10 +576,12 @@ mod tests {
                 "browser.eval",
                 "browser.fetch",
                 "browser.find",
+                "browser.history_search",
                 "browser.open",
                 "browser.open_profile",
                 "browser.run",
                 "browser.screenshot",
+                "browser.site_tools",
                 "browser.snapshot",
                 "browser.wait",
             ]

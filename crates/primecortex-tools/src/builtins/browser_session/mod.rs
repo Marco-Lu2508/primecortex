@@ -72,10 +72,12 @@ mod consent_labels;
 mod default_session;
 mod digest;
 mod digest_cache;
+pub(crate) mod fetch_policy;
 mod find;
 pub(crate) mod find_util;
 mod frame_parity;
 mod frames;
+mod guards;
 mod human;
 mod input;
 mod launch;
@@ -95,6 +97,7 @@ pub mod screencast;
 mod session;
 pub(crate) mod shape;
 mod shape_payload;
+mod site_tools;
 mod tabs;
 mod tools;
 mod tools_extra;
@@ -104,6 +107,7 @@ mod view;
 mod wait;
 mod wait_change;
 mod web_api;
+mod web_site_tools;
 
 pub use clip_tool::BrowserClipTool;
 pub use find::BrowserFindTool;
@@ -114,6 +118,7 @@ pub use input::{
 };
 pub use launch::web_browser_available;
 pub use run::BrowserRunTool;
+pub use site_tools::{BrowserHistorySearchTool, BrowserSiteToolsTool};
 pub use tabs::{
     web_browser_close, web_browser_close_tab, web_browser_new_tab, web_browser_switch_tab,
     web_browser_tabs,
@@ -131,6 +136,9 @@ pub use view::{
 pub use wait::BrowserWaitTool;
 pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
+pub use web_site_tools::{
+    web_browser_annotate_toggle, web_browser_site_tool_call, web_browser_site_tools,
+};
 
 pub(crate) use banner::handle_consent_banner;
 #[cfg(test)]
@@ -154,6 +162,9 @@ pub(crate) use digest::{
 pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
 pub(crate) use frame_parity::append_frame_blocks;
 pub(crate) use frames::{collect_child_frames, eval_oopif_target_for, find_iframe_viewport_offset};
+pub(crate) use guards::{
+    guard_browse, guard_cdp, guard_sign_in, record_user_visit, refresh_policy,
+};
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
 };
@@ -196,10 +207,12 @@ pub(crate) use shape_payload::{
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
 pub(crate) use user_browser::{
-    USER_PROFILE, has_full_access, has_panel, is_user_browser, open_on_demand, open_user_browser,
-    user_browser_available,
+    USER_PROFILE, chat_full_access, has_full_access, has_panel, is_user_browser, open_on_demand,
+    open_user_browser, user_browser_available,
 };
-pub use user_browser::{allow_user_browser, set_browser_panel_profile};
+pub use user_browser::{
+    allow_user_browser, set_browser_panel_profile, set_tab_takeover, tab_taken_over,
+};
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 
 #[cfg(test)]

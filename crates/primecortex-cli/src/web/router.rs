@@ -172,6 +172,25 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/terminal/ws/{id}", get(ws_terminal_handler))
         .route("/api/terminal/{id}", delete(kill_terminal_session_handler))
         .route("/api/browser/sessions", get(list_browser_sessions_handler))
+        .route("/api/browser/history", get(history_handler))
+        .route("/api/browser/history/delete", post(history_delete_handler))
+        .route("/api/browser/history/clear", post(history_clear_handler))
+        .route("/api/browser/data", get(browser_data_handler))
+        .route("/api/browser/settings", post(browser_settings_handler))
+        .route(
+            "/api/browser/permissions/site",
+            post(browser_site_perm_handler),
+        )
+        .route("/api/browser/signin", post(browser_signin_handler))
+        .route("/api/browser/takeover", post(browser_takeover_handler))
+        .route("/api/browser/annotate", post(browser_annotate_handler))
+        .route(
+            "/api/browser/permissions/pending",
+            get(browser_perm_pending_handler),
+        )
+        .route("/api/browser/history/record", post(history_record_handler))
+        .route("/api/browser/site-tools", get(site_tools_list_handler))
+        .route("/api/browser/site-tools/call", post(site_tool_call_handler))
         .route("/api/browser/open", post(open_browser_session_handler))
         .route("/api/browser/navigate", post(navigate_browser_handler))
         .route("/api/browser/action", post(action_browser_handler))
