@@ -98,9 +98,9 @@ pub fn permission_asker_installed() -> bool {
     asker_slot().lock().is_ok_and(|g| g.is_some())
 }
 
-/// Hosts a chat may open until its next turn ("allow once"), as
-/// `(chat, host)`.
-static ONCE: Mutex<std::collections::BTreeSet<(String, String)>> =
+/// What a chat may do until its next turn ("allow once"), as
+/// `(chat, slot, host)`.
+static ONCE: Mutex<std::collections::BTreeSet<(String, String, String)>> =
     Mutex::new(std::collections::BTreeSet::new());
 
 /// Questions being asked right now, so that a page and a tool wanting
@@ -114,11 +114,32 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A new turn of `session_id` starts: "allow once" is over.
 pub fn forget_once(session_id: &str) {
-    held(&ONCE).retain(|(chat, _)| chat != session_id);
+    held(&ONCE).retain(|(chat, ..)| chat != session_id);
 }
 
-fn allowed_once(session_id: &str, host: &str) -> bool {
-    held(&ONCE).contains(&(session_id.to_owned(), host.to_owned()))
+fn once_key(session_id: &str, slot: &str, host: &str) -> (String, String, String) {
+    (session_id.to_owned(), slot.to_owned(), host.to_owned())
+}
+
+/// What the settings and the answers so far say, without asking.
+/// Uploads are asked about each time.
+pub(crate) fn verdict_now(
+    store: &super::browser_data::BrowserDataStore,
+    session_id: &str,
+    slot: &str,
+    host: &str,
+    full_access: bool,
+) -> super::browser_data::Verdict {
+    use super::browser_data::Verdict;
+    let verdict = match slot {
+        "download" => store.download_verdict(host, full_access),
+        "upload" => store.upload_verdict(host, full_access),
+        _ => store.browse_verdict(host, full_access),
+    };
+    if verdict == Verdict::Ask && held(&ONCE).contains(&once_key(session_id, slot, host)) {
+        return Verdict::Allow;
+    }
+    verdict
 }
 
 fn question_lock(session_id: &str, slot: &str, host: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -150,14 +171,7 @@ pub async fn check_slot(
     full_access: bool,
 ) -> bool {
     use super::browser_data::Verdict;
-    let verdict = || match slot {
-        "download" => store.download_verdict(host, full_access),
-        "upload" => store.upload_verdict(host, full_access),
-        _ => match store.browse_verdict(host, full_access) {
-            Verdict::Ask if allowed_once(session_id, host) => Verdict::Allow,
-            v => v,
-        },
-    };
+    let verdict = || verdict_now(store, session_id, slot, host, full_access);
     if verdict() != Verdict::Ask {
         return verdict() == Verdict::Allow;
     }
@@ -177,8 +191,8 @@ pub async fn check_slot(
             .await;
             match reply.as_str() {
                 answer::ONCE => {
-                    if slot == "browse" {
-                        held(&ONCE).insert((session_id.to_owned(), host.to_owned()));
+                    if slot != "upload" {
+                        held(&ONCE).insert(once_key(session_id, slot, host));
                     }
                     true
                 }
@@ -251,6 +265,32 @@ pub async fn confirm_sensitive(session_id: &str, label: &str) -> bool {
     matches!(reply.as_str(), answer::ONCE | answer::SITE | answer::ALL)
 }
 
+/// The person signs in on `host` while the agent waits and is shown
+/// nothing of that site. `true` when they say they are done.
+pub async fn sign_in(
+    store: &super::browser_data::BrowserDataStore,
+    session_id: &str,
+    host: &str,
+) -> bool {
+    struct Pause<'a>(&'a super::browser_data::BrowserDataStore, &'a str);
+    impl Drop for Pause<'_> {
+        // Also when the turn is stopped meanwhile.
+        fn drop(&mut self) {
+            self.0.set_signin_paused(self.1, false);
+        }
+    }
+    store.set_signin_paused(host, true);
+    let _pause = Pause(store, host);
+    let reply = ask_permission(PermQuestion {
+        session_id: session_id.to_owned(),
+        slot: "signin".to_owned(),
+        host: host.to_owned(),
+        label: format!("Sign in on {host}"),
+    })
+    .await;
+    reply == answer::ONCE
+}
+
 /// Sign-in gate (row B12): while a host is paused for sign-in, the
 /// agent receives neither screenshots nor field values from it.
 /// Tools call [`sign_in_gate`] before reading page content; the
@@ -266,16 +306,6 @@ pub fn sign_in_blocked_host(
         return Some(host);
     }
     None
-}
-
-/// Whether a page looks like a sign-in form worth pausing on.
-/// Deliberately narrow (password field present) so ordinary pages
-/// are unaffected; the pause itself is only set by the person or by
-/// `mark_handoff` with a sign-in reason — detection alone never
-/// blocks a read, it only offers the pause through the banner.
-#[must_use]
-pub fn page_has_password_field(dom_kinds: &[String]) -> bool {
-    dom_kinds.iter().any(|k| k.eq_ignore_ascii_case("password"))
 }
 
 #[cfg(test)]
@@ -349,6 +379,26 @@ mod tests {
         // No second prompt now (always-allow).
         assert!(check_slot(&store, "s1", "browse", "good.example", "open", false).await);
         set_permission_asker(None);
+    }
+
+    #[tokio::test]
+    async fn sign_in_hides_the_site_until_the_person_is_done() {
+        let store = BrowserDataStore::in_memory();
+        let seen = store.clone();
+        let _turn = test_asker(Arc::new(move |q: PermQuestion| {
+            let hidden = seen.signin_paused("mail.example");
+            Box::pin(async move {
+                match (q.session_id.as_str(), hidden) {
+                    ("signs-in", true) => answer::ONCE.to_owned(),
+                    _ => String::new(),
+                }
+            })
+        }))
+        .await;
+        assert!(sign_in(&store, "signs-in", "mail.example").await);
+        assert!(!store.signin_paused("mail.example"), "over when done");
+        assert!(!sign_in(&store, "stopped", "mail.example").await);
+        assert!(!store.signin_paused("mail.example"), "and when stopped");
     }
 
     #[test]

@@ -384,6 +384,7 @@ pub struct BrowserData {
     pub developer_mode: bool,
     /// Hosts currently paused for sign-in (agent holds no
     /// screenshots/field values there until the person resumes).
+    #[serde(skip)]
     pub signin_paused: Vec<String>,
 }
 
@@ -671,6 +672,12 @@ impl BrowserDataStore {
     #[must_use]
     pub fn signin_paused(&self, host: &str) -> bool {
         self.lock().signin_paused(host)
+    }
+
+    /// Whether the person is signing in anywhere right now.
+    #[must_use]
+    pub fn any_signin_paused(&self) -> bool {
+        !self.lock().signin_paused.is_empty()
     }
 
     /// Pause/resume sign-in for `host`.

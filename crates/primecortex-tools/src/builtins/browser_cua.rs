@@ -23,12 +23,15 @@ use std::time::Duration;
 use super::browser_session::{
     BrowserSession, attach_refs_by_name, build_page_digest, detect_captcha_challenge,
     eval_oopif_target_for, eval_string, find_iframe_viewport_offset, get_owned_session,
-    guard_browse, guard_sign_in, handle_consent_banner, human_click_opts, human_drag,
-    human_move_mouse, human_scroll_at, human_type, list_oopif_targets, lookup_web_browser,
-    normalize_browser_args, normalize_object_keys, open_on_demand,
-    resolve_browser_session_or_shared, web_browser_close_tab, web_browser_new_tab,
-    web_browser_switch_tab, web_browser_tabs,
+    guard_browse, handle_consent_banner, human_click_opts, human_drag, human_move_mouse,
+    human_scroll_at, human_type, list_oopif_targets, lookup_web_browser, normalize_browser_args,
+    normalize_object_keys, open_on_demand, resolve_browser_session_or_shared,
+    web_browser_close_tab, web_browser_new_tab, web_browser_switch_tab, web_browser_tabs,
 };
+
+/// `yes` when the page shows a password field.
+const HAS_PASSWORD_FIELD_JS: &str = "[...document.querySelectorAll('input[type=password]')]\
+    .some((e) => e.offsetWidth > 0) ? 'yes' : 'no'";
 
 /// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1167,6 +1170,7 @@ impl Tool for BrowserCuaTool {
             "pages": {"type": "number", "description": "Viewport pages to scroll (default 0.8)."},
             "pixels": {"type": "number", "description": "Exact scroll distance in pixels."},
             "reason": {"type": "string", "description": "User-facing reason for mark_handoff."},
+            "sign_in": {"type": "boolean", "description": "For mark_handoff: the page wants a login. The person signs in, you see nothing of it, and the call returns when they are done."},
             "ms": {"type": "integer", "description": "Wait cap in ms (max 5000); resolves early when DOM settles unless exact=true."},
             "exact": {"type": "boolean", "description": "For wait: sleep the full ms instead of early DOM-settle return."},
             "full_page": {"type": "boolean", "description": "For screenshot: capture full scrollable page."},
@@ -1220,7 +1224,7 @@ impl Tool for BrowserCuaTool {
                 (click only a reject-labelled button), or off (no detection). \
                 Clicks/submits whose target label matches submit/pay/delete/send/publish/grant return \
                 `needs_confirmation` WITHOUT executing and halt the batch (later actions `not_executed`). \
-                For passwords/2FA/payments/security warnings/CAPTCHAs call `mark_handoff`."
+                For passwords/2FA/logins call `mark_handoff` with `sign_in: true`; for payments/security warnings/CAPTCHAs call `mark_handoff`."
                 .to_owned(),
             parameters: serde_json::json!({
                 "type": "object",
@@ -1396,6 +1400,42 @@ impl Tool for BrowserCuaTool {
                         "kept_marked": kept_count
                     }));
                     return Ok(());
+                }
+                "mark_handoff" => {
+                    // A sign-in is waited for: the person signs in, nothing
+                    // of it is shown here, and the batch goes on after it.
+                    if crate::builtins::browser_perm::permission_asker_installed()
+                        && let Some(store) = crate::builtins::browser_data::shared_browser_store()
+                    {
+                        let (host, wanted) = {
+                            let arc = get_owned_session(ctx, &key).await?;
+                            let mut sess = arc.lock().await;
+                            let page = eval_string(&mut sess, "location.href")
+                                .await
+                                .unwrap_or_default();
+                            let wanted = act["sign_in"] == true
+                                || eval_string(&mut sess, HAS_PASSWORD_FIELD_JS).await.as_deref()
+                                    == Some("yes");
+                            let tab = sess.active_target_id.clone();
+                            if wanted && !tab.is_empty() {
+                                sess.kept_tabs.insert(tab);
+                            }
+                            (crate::builtins::browser_data::host_of(&page), wanted)
+                        };
+                        if wanted && !host.is_empty() {
+                            let done = crate::builtins::browser_perm::sign_in(
+                                &store,
+                                &ctx.session_id,
+                                &host,
+                            )
+                            .await;
+                            action_log.push(serde_json::json!({
+                                "type": "mark_handoff",
+                                "sign_in": if done { "the person is done" } else { "declined" },
+                            }));
+                            return Ok(());
+                        }
+                    }
                 }
                 "switch_tab" => {
                     let tid = act.get("tab_id").and_then(|v| v.as_str()).ok_or_else(|| {
@@ -2327,17 +2367,8 @@ impl Tool for BrowserCuaTool {
             );
         }
 
-        // Sign-in pause (row B12): while paused, no screenshot leaves this page.
-        let signin_paused_now =
-            crate::builtins::browser_data::shared_browser_store().is_some_and(|store| {
-                crate::builtins::browser_perm::sign_in_blocked_host(&store, &snapshot.url).is_some()
-            });
-        if signin_paused_now {
-            let _ = guard_sign_in(&sess, &snapshot.url);
-        }
         let mut page_visually_unchanged = false;
         if include_screenshot
-            && !signin_paused_now
             && vision_data_url.is_none()
             && let Ok(shot) = sess
                 .cdp(

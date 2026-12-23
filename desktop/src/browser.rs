@@ -295,12 +295,12 @@ impl Host {
         }));
         // SAFETY: as above.
         let _ = unsafe { controller.add_AcceleratorKeyPressed(&on_key, &mut token) };
-        if profile == USER_PROFILE
-            && let Ok(core) = core.cast::<ICoreWebView2_4>()
-        {
+        if let Ok(core) = core.cast::<ICoreWebView2_4>() {
             let host = self.clone();
+            // The agent does not wait in a dialog for the user.
+            let may_ask = profile == USER_PROFILE;
             let on_download = DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                args.map_or(Ok(()), |args| host.place_download(id, args))
+                args.map_or(Ok(()), |args| host.place_download(id, args, may_ask))
             }));
             // SAFETY: as above.
             let _ = unsafe { core.add_DownloadStarting(&on_download, &mut token) };
@@ -337,8 +337,10 @@ impl Host {
         &self,
         id: u64,
         args: ICoreWebView2DownloadStartingEventArgs,
+        may_ask: bool,
     ) -> windows::core::Result<()> {
-        let settings = self.downloads.borrow().clone();
+        let mut settings = self.downloads.borrow().clone();
+        settings.ask &= may_ask;
         if !settings.ask && settings.dir.is_empty() {
             return Ok(());
         }

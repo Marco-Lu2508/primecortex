@@ -881,14 +881,15 @@ fn surface_prompt(desktop: bool, full_access: bool) -> String {
          When the user asks you to open or do something, do it at once with your tools. Never tell \
          them to click, enable or start something you can do yourself.\n\
          - Website for the user (mail, video, shop, ...): {open}. It appears in the Browser panel \
-         beside this chat, in their own browser with their logins. If the page wants a login, tell \
-         them to sign in there, then continue.\n\
+         beside this chat, in their own browser with their logins. If the page wants a login, call \
+         `browser.cua` with `mark_handoff` and `sign_in: true`: they sign in on the page, and the \
+         call returns when they are done. Never ask for a password in the chat.\n\
          - Say that a page is open only when the tool result shows its URL and title.\n\
          - The person may ask where a page was, or leave annotations in the Browser panel: \
          `browser.history_search` asks them before searching (no always-allow), and \
          annotations arrive attached to their next message.\n\
          - A page may offer site tools (WebMCP): `browser.site_tools` lists and calls them.\n\
-         - If the person takes over a tab or pauses sign-in, wait: their tools say so."
+         - If the person takes over the browser, wait: the tools say so."
     );
     out.push_str(if desktop {
         "\n- This is the desktop app on the user's own computer. Other programs, windows and system \

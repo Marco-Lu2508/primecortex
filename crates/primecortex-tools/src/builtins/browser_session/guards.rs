@@ -56,9 +56,47 @@ pub(crate) fn guard_sign_in(sess: &BrowserSession, url: &str) -> Result<()> {
     if let Some(host) = crate::builtins::browser_perm::sign_in_blocked_host(&store, url) {
         return Err(perm_err(format!(
             "sign-in is paused on {host}: the person is signing in on the page. \
-             Nothing from this page is shown to you until they say \"I'm done\" \
-             (Settings > Browser, or the sign-in bar in the browser panel)."
+             Nothing from this page is shown to you until they say \"I'm done\"."
         )));
+    }
+    Ok(())
+}
+
+/// Whether a tool may read the page a tab shows now: not while the person
+/// signs in there, and in their own browser not their private network.
+pub(crate) async fn guard_page(sess: &mut BrowserSession) -> Result<()> {
+    let own = sess.fetch_policy.is_own_browser();
+    let signing_in = sess
+        .fetch_policy
+        .store()
+        .is_some_and(|s| s.any_signin_paused());
+    if !own && !signing_in {
+        return Ok(());
+    }
+    let Some(url) = eval_string(sess, "location.href").await else {
+        return if signing_in {
+            Err(perm_err(
+                "the person is signing in and this page could not be checked; try again".into(),
+            ))
+        } else {
+            Ok(())
+        };
+    };
+    guard_sign_in(sess, &url)?;
+    let web = url.starts_with("http");
+    if own
+        && web
+        && crate::builtins::browser_guard::fetch_verdict_for(
+            &url,
+            sess.allow_private_fetch.load(Ordering::Acquire),
+            &sess.private_allowlist,
+        ) == crate::builtins::browser_guard::FetchVerdict::Block
+    {
+        return Err(perm_err(
+            "this tab shows a page of the user's private network; its content is not shared. \
+             Open another page, or ask the user what you need to know."
+                .into(),
+        ));
     }
     Ok(())
 }

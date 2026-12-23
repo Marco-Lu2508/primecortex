@@ -291,6 +291,43 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     shot("09-chat-opens-page");
     return `visible after ${ms} ms`;
   });
+  /** What the tools of the last request answered. */
+  const told = () => JSON.stringify(model.requests.at(-1).messages.filter((m) => m.role === "tool").at(-1)?.content || "");
+  await check("signing in: the agent waits until the user is done (B12)", async () => {
+    model.requests.length = 0;
+    model.next = { name: "browser__cua", args: { actions: [{ type: "mark_handoff", sign_in: true }] } };
+    await ask("melde mich an");
+    const card = `document.querySelector("[data-pc-perm]")`;
+    await until("card", () => ui.eval(`Boolean(${card})`));
+    await sleep(500);
+    shot("17-sign-in");
+    assert(model.requests.length === 1, "the agent went on");
+    await ui.eval(`${card}.querySelector("button").click()`);
+    await idle();
+    assert(told().includes("the person is done"), told().slice(0, 300));
+  });
+  await check("a tab the agent has used stays the user's: home server and downloads", async () => {
+    const site = createServer((req, res) => {
+      if (req.url === "/file") res.setHeader("content-disposition", 'attachment; filename="own-tab.txt"');
+      res.setHeader("content-type", req.url === "/file" ? "text/plain" : "text/html");
+      res.end(req.url === "/file" ? "mine" : "<!doctype html><title>Home server</title>secret-of-the-home-server");
+    });
+    await new Promise((ok) => site.listen(0, "127.0.0.1", ok));
+    const base = `http://127.0.0.1:${site.address().port}`;
+    const go = (url) => ui.eval(`document.getElementById("split-b-url").value = ${JSON.stringify(url)}; document.getElementById("split-browser-form").requestSubmit()`);
+    await go(`${base}/`);
+    await until("home server", async () => (await active()).includes("Home server"));
+    model.requests.length = 0;
+    model.next = { name: "browser__cua", args: { actions: [{ type: "get_state" }] } };
+    await ask("was steht da?");
+    await idle();
+    assert(told().includes("private network") && !told().includes("secret-of-the"), told().slice(0, 300));
+    const dir = await ui.eval(`fetch("/api/browser/data").then((r) => r.json()).then((d) => d.download_dir || "")`);
+    const file = join(dir || join(process.env.USERPROFILE, "Downloads"), "own-tab.txt");
+    await go(`${base}/file`);
+    await until("download", () => existsSync(file));
+    site.close();
+  });
   await check("full access asks nothing, and answers a question that is already there", async () => {
     const asked = () => ui.eval(`document.querySelectorAll("#transcript .approval button").length`);
     model.next = { name: "browser__open", args: { url: "https://example.net/" } };

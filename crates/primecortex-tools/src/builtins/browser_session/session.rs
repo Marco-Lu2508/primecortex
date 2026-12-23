@@ -136,7 +136,11 @@ impl BrowserSession {
         let _ = self
             .cdp(
                 "Fetch.enable",
-                serde_json::json!({ "patterns": [{ "urlPattern": "*" }] }),
+                serde_json::json!({ "patterns": [
+                    { "urlPattern": "*" },
+                    // The answer tells whether a page is a download.
+                    { "urlPattern": "*", "resourceType": "Document", "requestStage": "Response" },
+                ] }),
             )
             .await;
         self.enable_downloads().await;
@@ -144,10 +148,12 @@ impl BrowserSession {
 
     /// Downloads (row B3): save into the store's folder (system
     /// Downloads by default) and report begins/progress through the
-    /// policy's download list. `allowAndName` keeps Chromium's own
-    /// suggested filename; `ask_download_dir` is honoured by the
-    /// native shell's download handler, not by headless Chromium.
+    /// policy's download list. The desktop app places the files of its
+    /// own tabs, the user's included, so nothing is set there.
     pub(crate) async fn enable_downloads(&mut self) {
+        if self.native.is_some() {
+            return;
+        }
         let folder = self
             .fetch_policy
             .store()
@@ -158,7 +164,7 @@ impl BrowserSession {
             .cdp(
                 "Browser.setDownloadBehavior",
                 serde_json::json!({
-                    "behavior": if self.native.is_some() { "deny" } else { "allowAndName" },
+                    "behavior": "allow",
                     "downloadPath": folder.to_string_lossy(),
                     "eventsEnabled": true,
                 }),
@@ -471,6 +477,7 @@ pub(crate) async fn get_owned_session(
         // last-used browser session (the T36 default-session rule).
         remember_last_browser_session(ctx, key);
         sync_native_viewport(&mut sess).await;
+        guard_page(&mut sess).await?;
     }
     Ok(arc)
 }

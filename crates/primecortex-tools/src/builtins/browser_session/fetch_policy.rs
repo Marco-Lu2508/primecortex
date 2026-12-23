@@ -18,6 +18,10 @@ struct PolicyInner {
     store: Mutex<Option<crate::builtins::browser_data::BrowserDataStore>>,
     full_access: AtomicBool,
     agent_private: bool,
+    /// The user's own tab on their own computer: they may open their
+    /// router or home server there; the agent is refused such pages when
+    /// it wants to read them ([`super::guard_page`]).
+    own_browser: AtomicBool,
     session_id: String,
     downloads: Arc<Mutex<Vec<serde_json::Value>>>,
 }
@@ -35,6 +39,7 @@ impl Default for FetchPolicy {
                 store: Mutex::new(None),
                 full_access: AtomicBool::new(false),
                 agent_private: true,
+                own_browser: AtomicBool::new(false),
                 session_id: String::new(),
                 downloads: Arc::new(Mutex::new(Vec::new())),
             }),
@@ -50,6 +55,7 @@ impl FetchPolicy {
                 store: Mutex::new(crate::builtins::browser_data::shared_browser_store()),
                 full_access: AtomicBool::new(false),
                 agent_private,
+                own_browser: AtomicBool::new(false),
                 session_id: owner.to_owned(),
                 downloads: Arc::new(Mutex::new(Vec::new())),
             }),
@@ -75,6 +81,15 @@ impl FetchPolicy {
     /// Whether this is a private agent session (full verdicts).
     pub(crate) fn agent_private(&self) -> bool {
         self.inner.agent_private
+    }
+
+    /// See [`PolicyInner::own_browser`].
+    pub(crate) fn mark_own_browser(&self) {
+        self.inner.own_browser.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_own_browser(&self) -> bool {
+        self.inner.own_browser.load(Ordering::Acquire)
     }
 
     /// Owning chat session id for prompts.
@@ -105,6 +120,34 @@ impl FetchPolicy {
     /// Downloads begun on this connection (reader + tools share it).
     pub(crate) fn downloads_list(&self) -> Arc<Mutex<Vec<serde_json::Value>>> {
         Arc::clone(&self.inner.downloads)
+    }
+
+    /// The site a download comes from, and whether it may start. Files
+    /// a page makes itself (`blob:`) count for that page.
+    pub(crate) fn download_verdict(
+        &self,
+        url: &str,
+        page: &str,
+    ) -> (String, crate::builtins::browser_data::Verdict) {
+        use crate::builtins::browser_data::{Verdict, host_of};
+        let host = Some(host_of(url))
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| host_of(page));
+        let Some(store) = self.store() else {
+            return (host, Verdict::Allow);
+        };
+        let verdict = crate::builtins::browser_perm::verdict_now(
+            &store,
+            self.session_id(),
+            "download",
+            &host,
+            self.full_access(),
+        );
+        // In the person's own browser nobody asks them about their clicks.
+        if verdict == Verdict::Ask && !self.agent_private() {
+            return (host, Verdict::Allow);
+        }
+        (host, verdict)
     }
 
     /// Verdict for one main-document URL.

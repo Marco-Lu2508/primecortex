@@ -27,6 +27,9 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 const LIVE_TICKET_TTL: Duration = Duration::from_secs(60);
+/// Shortest time between two camera pictures (a little under a second,
+/// because the timer of the sender is not exact).
+const VIDEO_INTERVAL: Duration = Duration::from_millis(950);
 
 /// `POST /api/live/ticket` — issue a short-lived (60s), single-use WebSocket
 /// ticket behind `token_gate` (stored in the shared scoped ticket
@@ -552,6 +555,7 @@ async fn handle_live_ws(
     });
 
     // Forward browser commands into the session until hangup.
+    let mut last_video: Option<tokio::time::Instant> = None;
     while let Some(msg) = ws_rx.next().await {
         match msg {
             Ok(AxumWsMsg::Text(txt)) => {
@@ -563,6 +567,12 @@ async fn handle_live_ws(
                             }
                         }
                         BrowserLiveCommand::Video { data } => {
+                            // Google documents one picture per second at most;
+                            // the other models only look at the latest one.
+                            if last_video.is_some_and(|t| t.elapsed() < VIDEO_INTERVAL) {
+                                continue;
+                            }
+                            last_video = Some(tokio::time::Instant::now());
                             if live_sender.send(LiveCommand::Frame(data)).await.is_err() {
                                 break;
                             }

@@ -350,8 +350,9 @@ The desktop app's WebView2 tabs and the backend-launched Chromium
   defaults (`ask` / `always` / `block`) plus per-site exceptions.
   Enforcement is in the backend for every agent path — tool
   navigations, redirects and click-away main documents (CDP Fetch
-  guard in the reader), new tabs, and uploads
-  (`DOM.setFileInputFiles`). The prompt offers once / this site /
+  guard in the reader, the page waits for the answer), new tabs,
+  downloads, and uploads (`DOM.setFileInputFiles`). "Once" lasts
+  until the user's next message. The prompt offers once / this site /
   all sites / decline. Full access skips questions but a blocked
   site stays blocked. Page text can never grant a permission:
   answers come only from the person (settings or the approval
@@ -391,12 +392,12 @@ The desktop app's WebView2 tabs and the backend-launched Chromium
 - **Take over / return (B11).** "Take over" in the browser panel
   pauses agent steps on that tab (`browser.cua`/`browser.run`
   refuse with a clear reason) until "Return control".
-- **Sign-in (B12).** While a host is paused, the agent receives
-  neither screenshots nor field values from it (enforced in
-  `browser.cua`, `browser.screenshot`, `browser.snapshot`,
-  `browser.open` results). The person signs in on the page and
-  presses "I'm done" (sign-in bar / Settings) to resume. The model
-  never sees the password; typed text is never logged.
+- **Sign-in (B12).** When a page wants a login, the agent hands over
+  with `mark_handoff` and `sign_in: true` (a visible password field is
+  enough). A card asks the person to sign in on the page. Until they
+  press "I'm done", no browser tool reads that site: no screenshot, no
+  text, no field values. Then the same call goes on. Stopping the turn
+  ends the pause. The model never sees the password.
 - **Shortcuts (B13).** Ctrl+T, Ctrl+W, Ctrl+Shift+T (reopen closed
   tab), Ctrl+L, Alt+←/→, Ctrl+R, Ctrl+Shift+R (hard reload),
   Ctrl+Shift+C (copy URL), Ctrl+Shift+. (annotate). While a page

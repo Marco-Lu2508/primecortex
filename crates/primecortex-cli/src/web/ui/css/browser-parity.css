@@ -16,14 +16,13 @@
 .pc-browser-suggest-title { font-size: var(--type-small); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pc-browser-suggest-url { font-size: var(--type-meta); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.pc-perm-card, .pc-signin-bar, .pc-takeover-bar {
+.pc-perm-card, .pc-takeover-bar {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 8px 10px; margin: 4px 0;
   background: var(--bg-elev); border: 1px solid var(--border-strong);
   border-radius: var(--radius-panel); color: var(--text);
   font-size: var(--type-small);
 }
-.pc-signin-bar { border-color: var(--warning); }
 .pc-takeover-bar { border-color: var(--accent); }
 .pc-perm-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
 
