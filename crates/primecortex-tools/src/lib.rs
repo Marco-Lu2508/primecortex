@@ -31,6 +31,10 @@ pub use builtins::browser_allowlist::{
     PrivateOriginAllowlist, browser_private_allowlist_for, clear_browser_private_allowlist,
     set_browser_private_allowlist,
 };
+pub use builtins::browser_data::{
+    BrowserData, BrowserDataStore, HistoryEntry, Perm, SitePermissions, Verdict, host_of,
+    init_browser_data_dir, shared_browser_store, system_downloads_dir,
+};
 pub use builtins::browser_diag::{ChromiumDoctorReport, chromium_doctor_report};
 pub use builtins::browser_session::{
     BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket, BrowserSessionInfo,
