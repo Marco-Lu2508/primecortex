@@ -4,7 +4,7 @@
 import { apiFetch } from "./api.js";
 import { t } from "./i18n.js";
 import { escapeHtml } from "./markdown.js";
-import { $, currentId, splitBrowserId } from "./state.js";
+import { $, currentApprovalMode, currentId, splitBrowserId } from "./state.js";
 import { nativeBrowser, sendNative } from "./native-browser.js";
 
 const shownPerms = new Map();
@@ -78,9 +78,12 @@ function permLabel(slot, host, label) {
   return t("dyn_browser_perm_slot", slot, host);
 }
 
-async function answerPerm(id, choice) {
+function removePermCard(id) {
   shownPerms.delete(id);
   document.querySelectorAll(`[data-pc-perm="${CSS.escape(id)}"]`).forEach((el) => el.remove());
+}
+async function answerPerm(id, choice) {
+  removePermCard(id);
   await apiFetch("/api/sessions/" + encodeURIComponent(currentId || "browser") + "/approve", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ approval_id: id, approved: choice !== "decline", browser_answer: choice }),
@@ -88,10 +91,18 @@ async function answerPerm(id, choice) {
 }
 
 function renderPermCards(pending) {
-  for (const item of pending || []) {
+  // Answered elsewhere, or the turn is over.
+  const open = new Set(pending.map((item) => item.approval_id));
+  for (const id of [...shownPerms.keys()]) if (!open.has(id)) removePermCard(id);
+  for (const item of pending) {
     const bp = item.browser_permission || {};
     const id = item.approval_id || "";
     if (!id || shownPerms.has(id)) continue;
+    // Full access switched on while the question was open.
+    if (currentApprovalMode === "full_auto" && ["browse", "download", "upload"].includes(bp.slot)) {
+      void answerPerm(id, "once");
+      continue;
+    }
     // Strip the poll-only fields before storing for the card.
     shownPerms.set(id, bp);
     const card = document.createElement("div");
@@ -118,17 +129,17 @@ function renderPermCards(pending) {
     }
     mk("decline", t("dyn_browser_perm_decline"), "btn ghost");
     card.appendChild(actions);
-    const host = $("split-browser-stage") || $("transcript");
-    if (host && host.id === "split-browser-stage") host.before(card);
-    else if ($("transcript")) $("transcript").appendChild(card);
-    else document.body.appendChild(card);
+    // Beside the page when the browser is open, else in the chat.
+    const stage = $("split-browser-stage");
+    if (stage?.offsetParent) stage.before(card);
+    else { $("transcript").appendChild(card); card.scrollIntoView({ block: "nearest" }); }
   }
 }
 
 async function pollPerms() {
   const url = "/api/browser/permissions/pending" + (currentId ? "?session=" + encodeURIComponent(currentId) : "");
   const data = await fetchJson(url);
-  renderPermCards(data?.pending || []);
+  if (data) renderPermCards(data.pending || []);
 }
 
 // ---- B12: sign-in bar + B11: takeover bar (in-page, above stage) ----
@@ -302,7 +313,11 @@ function initBrowserParity() {
   checkSigninOffer();
   setInterval(checkSigninOffer, 8000);
   pollPerms();
-  setInterval(pollPerms, 2500);
+  // The agent waits for the answer, so ask soon.
+  setInterval(pollPerms, 1000);
+  document.addEventListener("pc:full-access", () => {
+    for (const [id, bp] of [...shownPerms]) if (["browse", "download", "upload"].includes(bp.slot)) void answerPerm(id, "once");
+  });
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initBrowserParity);

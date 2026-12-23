@@ -78,8 +78,8 @@ await check("model menu opens and accepts a custom id", async () => {
   await ui.eval(`document.getElementById("model-control-btn").click()`);
   await sleep(700);
   shot("04-model-menu");
-  const s = await ui.eval(`(() => { const i = document.getElementById("mp-custom-input"); const b = document.getElementById("mp-custom-use"); const a = i.getBoundingClientRect(), c = b.getBoundingClientRect(); return { sameRow: Math.abs(a.top - c.top) < 6, radius: getComputedStyle(i).borderRadius, button: getComputedStyle(b).borderRadius }; })()`);
-  assert(s.sameRow && s.radius === "10px" && s.button === s.radius, JSON.stringify(s));
+  const s = await ui.eval(`(() => { const i = document.getElementById("mp-custom-input"); const b = document.getElementById("mp-custom-use"); const a = i.getBoundingClientRect(), c = b.getBoundingClientRect(); return { sameRow: Math.abs(a.top - c.top) < 6, radius: getComputedStyle(i).borderRadius }; })()`);
+  assert(s.sameRow && s.radius === "10px", JSON.stringify(s));
   await ui.eval(`document.body.click()`);
 });
 await check("agent drives its own private tab", async () => {

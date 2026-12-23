@@ -53,6 +53,9 @@ impl Desktop for FakeDesktop {
             self.busy_checks.store(left - 1, Ordering::SeqCst);
             return Err(ControlError::UserActive);
         }
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(ControlError::Stopped);
+        }
         Ok(())
     }
     fn perform(&self, action: &Action, screen: ScreenRect, _: u32) -> Result<(), ControlError> {
@@ -324,6 +327,24 @@ async fn an_emergency_stop_is_reported_and_clears_the_queue() {
     engine.submit(call("b", serde_json::json!([step]))).await;
     assert_eq!(until_response(&mut rx, "a").await.1["status"], "stopped");
     assert_eq!(until_response(&mut rx, "b").await.1["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_stopped_session_stays_stopped_until_it_is_resumed() {
+    let (desktop, engine, mut rx) = engine(FakeDesktop::default()).await;
+    let step = serde_json::json!([{ "action": "keys", "keys": "a" }]);
+    engine.stop();
+    engine.submit(call("a", step.clone())).await;
+    let (seen, response) = until_response(&mut rx, "a").await;
+    assert_eq!(response["status"], "stopped");
+    assert!(
+        !seen.iter().any(|o| matches!(o, Output::Ui(_))),
+        "the bar must not flicker"
+    );
+    assert!(desktop.performed.lock().expect("performed").is_empty());
+    engine.resume();
+    engine.submit(call("b", step)).await;
+    assert_eq!(until_response(&mut rx, "b").await.1["status"], "done");
 }
 
 #[tokio::test]
