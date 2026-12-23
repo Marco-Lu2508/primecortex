@@ -65,7 +65,7 @@ pub fn is_forbidden_exe(exe: &str) -> bool {
 }
 
 /// The own-process names, compared against our own executable.
-fn is_own(exe: &str, own_exe: &str) -> bool {
+pub(crate) fn is_own(exe: &str, own_exe: &str) -> bool {
     !own_exe.is_empty() && base_name(exe) == base_name(own_exe)
 }
 

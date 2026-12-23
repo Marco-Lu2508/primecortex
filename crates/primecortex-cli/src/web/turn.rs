@@ -413,22 +413,9 @@ impl TurnRunner for AgentTurnRunner {
                 let app_cfg = settings_api::AppSettings::load(dir);
                 let desktop = primecortex_tools::desktop_app_available();
                 if desktop {
-                    // The gate for this turn: questions go to the
-                    // desktop app's control channel, which shows
-                    // them in the floating bar. Full access comes
-                    // from the approval hub, like everywhere else.
                     let gate = self.app_gate.clone().unwrap_or_else(|| {
                         std::sync::Arc::new(super::app_gate::Gate::new(Some(dir.clone())))
                     });
-                    gate.set_sink(std::sync::Arc::new(|ask| {
-                        Box::pin(async move {
-                            let _ = primecortex_tools::desktop_app_request(
-                                super::app_gate::ask_json(&ask),
-                            )
-                            .await;
-                        })
-                    }))
-                    .await;
                     let full_access = approvals.mode() == ApprovalMode::FullAuto;
                     super::computer_use::register(
                         &mut turn_tools,

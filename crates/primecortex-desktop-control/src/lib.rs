@@ -7,38 +7,26 @@
 //! never matters. Only Windows has a backend; elsewhere every call
 //! returns [`ControlError::Unsupported`].
 
-mod appshot;
-#[cfg(windows)]
-pub(crate) mod appshot_win;
-#[cfg(windows)]
-mod appshot_win2;
-#[cfg(windows)]
-mod appshot_win3;
-#[cfg(windows)]
-mod appshot_win4;
 mod app;
+mod appshot;
 mod geometry;
 mod keys;
 mod sensitive;
 #[cfg(windows)]
 mod win;
-
-pub use appshot::{Appshot, appshot_hook_fired, capture_front_window};
 #[cfg(windows)]
-pub use appshot_win::AltHook;
-
-pub use sensitive::{Sensitive, classify, classify_declared, classify_text};
+mod win_app;
+#[cfg(windows)]
+mod win_uia;
 
 pub use app::{
     AppId, Refusal, control_text_at, focused_app, focused_control_text, is_forbidden_exe,
     on_secure_desktop, own_exe, refuse, window_at,
 };
-#[cfg(windows)]
-mod win_app;
-#[cfg(windows)]
-mod win_uia;
+pub use appshot::{Appshot, capture_front_window};
 pub use geometry::{Point, ScreenRect};
 pub use keys::{KeyCombo, parse_combo};
+pub use sensitive::{Sensitive, classify, classify_declared, classify_text};
 
 use serde::Deserialize;
 

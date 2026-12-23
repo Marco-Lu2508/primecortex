@@ -81,10 +81,6 @@ pub struct AppSettings {
     /// `ctrl+shift+space`. Empty means the default.
     #[serde(default)]
     pub skydive_hotkey: String,
-    /// How fast the live model may receive screen frames: `default`,
-    /// `fast` or `fastest`. Never above what the provider allows.
-    #[serde(default)]
-    pub skydive_model_speed: String,
     /// Keep the keyboard focus in the bar while controlling.
     #[serde(default)]
     pub skydive_keep_focus: bool,
@@ -176,7 +172,6 @@ impl Default for AppSettings {
             skydive_pointer_ms: 140,
             skydive_instructions: String::new(),
             skydive_hotkey: "ctrl+shift+space".to_owned(),
-            skydive_model_speed: "default".to_owned(),
             skydive_keep_focus: false,
             skydive_memory: String::new(),
 
@@ -432,12 +427,6 @@ pub(super) async fn set_settings_handler(
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
     body.skydive_pointer_ms = body.skydive_pointer_ms.clamp(0, 1_000);
     crate::web::normalize_shell_fields(&mut body);
-    if !matches!(
-        body.skydive_model_speed.trim(),
-        "default" | "fast" | "fastest"
-    ) {
-        body.skydive_model_speed = "default".to_owned();
-    }
     if body.skydive_hotkey.trim().is_empty() {
         body.skydive_hotkey = "ctrl+shift+space".to_owned();
     }
@@ -614,6 +603,7 @@ pub(super) async fn revoke_app_handler(
     };
     let mut policy = super::computer_use_policy::AppPolicy::load(dir);
     let removed = policy.revoke(body.app_id.trim());
+    state.app_gate.forget(body.app_id.trim());
     policy
         .save(dir)
         .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;

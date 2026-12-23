@@ -1,4 +1,5 @@
 use super::*;
+use crate::web::app_gate::{Answer, Question};
 use std::collections::VecDeque;
 
 const SCREEN: ScreenRect = ScreenRect {
@@ -116,36 +117,71 @@ impl FakeDesktop {
 }
 
 async fn engine(desktop: FakeDesktop) -> (Arc<FakeDesktop>, Arc<Skydive>, mpsc::Receiver<Output>) {
-    engine_gated(desktop, true).await
+    engine_gated(desktop, true, gate_answering(YES).0).await
+}
+
+type Asked = Arc<Mutex<Vec<Question>>>;
+
+/// A gate whose questions all get `answer`, and what it asked.
+fn gate_answering(answer: Answer) -> (Arc<Gate>, Asked) {
+    let asked = Asked::default();
+    let log = Arc::clone(&asked);
+    let gate = Gate::with_ask(
+        None,
+        Arc::new(move |q| {
+            log.lock().expect("asked").push(q);
+            Box::pin(async move { answer })
+        }),
+    );
+    (Arc::new(gate), asked)
 }
 
 async fn engine_gated(
     desktop: FakeDesktop,
     full_access: bool,
+    gate: Arc<Gate>,
 ) -> (Arc<FakeDesktop>, Arc<Skydive>, mpsc::Receiver<Output>) {
     let desktop = Arc::new(desktop);
     let (tx, mut rx) = mpsc::channel(64);
-    let gate = Arc::new(crate::web::app_gate::Gate::new(None));
-    // Approving sink: every question gets a yes at once.
-    let answering = Arc::clone(&gate);
-    gate.set_sink(std::sync::Arc::new(move |ask| {
-        let gate = Arc::clone(&answering);
-        Box::pin(async move {
-            let _ = gate.answer(&ask.id, true).await;
-        })
-    }))
-    .await;
     let engine = Skydive::with_desktop(
         Arc::clone(&desktop) as Arc<dyn Desktop>,
         0,
         gate,
         full_access,
-        Duration::from_millis(200),
         tx,
     );
     // The first frame defines what the model's points refer to.
     assert!(matches!(rx.recv().await, Some(Output::Frame(_))));
     (desktop, engine, rx)
+}
+
+const YES: Answer = Answer {
+    approved: true,
+    always: false,
+};
+const NO: Answer = Answer {
+    approved: false,
+    always: false,
+};
+
+/// One click in `app` on a control named `control`: how often it was
+/// performed, the reply, and what was asked.
+async fn click_in(
+    app: &str,
+    control: Option<&str>,
+    say: &str,
+    full_access: bool,
+    answer: Answer,
+) -> (usize, serde_json::Value, Vec<Question>) {
+    let (gate, asked) = gate_answering(answer);
+    let (desktop, engine, mut rx) =
+        engine_gated(FakeDesktop::gated(app, control), full_access, gate).await;
+    let steps = serde_json::json!([{ "action": "click", "x": 500, "y": 500, "say": say }]);
+    engine.submit(call("a", steps)).await;
+    let (_, response) = until_response(&mut rx, "a").await;
+    let clicks = desktop.performed.lock().expect("performed").len();
+    let asked = asked.lock().expect("asked").clone();
+    (clicks, response, asked)
 }
 
 fn call(id: &str, steps: serde_json::Value) -> ToolCallRequest {
@@ -358,22 +394,56 @@ fn a_missing_point_means_where_the_pointer_is() {
 
 #[tokio::test]
 async fn a_forbidden_program_is_never_touched_even_in_full_access() {
-    let (desktop, engine, mut rx) =
-        engine_gated(FakeDesktop::gated("WindowsTerminal.exe", None), true).await;
-    engine
-        .submit(call(
-            "a",
-            serde_json::json!([
-                { "action": "click", "x": 500, "y": 500 }
-            ]),
-        ))
-        .await;
-    let (_, response) = until_response(&mut rx, "a").await;
+    let (clicks, response, asked) = click_in("WindowsTerminal.exe", None, "", true, YES).await;
+    assert_eq!((clicks, asked.len()), (0, 0));
     assert_eq!(response["status"], "denied");
-    assert!(
-        desktop.performed.lock().expect("performed").is_empty(),
-        "nothing may run in a terminal"
-    );
+}
+
+#[tokio::test]
+async fn an_app_needs_a_yes_once_and_full_access_asks_nothing() {
+    let app = || Question::App("mail.exe".to_owned());
+    let (clicks, response, asked) = click_in("mail.exe", None, "", false, NO).await;
+    assert_eq!((clicks, asked), (0, vec![app()]));
+    assert_eq!(response["status"], "denied");
+    let (clicks, _, asked) = click_in("mail.exe", None, "", false, YES).await;
+    assert_eq!((clicks, asked), (1, vec![app()]));
+    let (clicks, _, asked) = click_in("mail.exe", Some("Send"), "send", true, NO).await;
+    assert_eq!((clicks, asked.len()), (1, 0));
+}
+
+#[tokio::test]
+async fn an_answer_counts_for_the_next_step_and_can_be_taken_back() {
+    let (gate, asked) = gate_answering(YES);
+    let (_, engine, mut rx) = engine_gated(
+        FakeDesktop::gated("mail.exe", None),
+        false,
+        Arc::clone(&gate),
+    )
+    .await;
+    let click = || serde_json::json!([{ "action": "click", "x": 5, "y": 5 }]);
+    for id in ["a", "b"] {
+        engine.submit(call(id, click())).await;
+        until_response(&mut rx, id).await;
+    }
+    assert_eq!(asked.lock().expect("asked").len(), 1);
+    gate.forget("mail.exe");
+    engine.submit(call("c", click())).await;
+    until_response(&mut rx, "c").await;
+    assert_eq!(asked.lock().expect("asked").len(), 2);
+}
+
+#[tokio::test]
+async fn waiting_and_moving_need_no_permission() {
+    let (gate, asked) = gate_answering(NO);
+    let (_, engine, mut rx) =
+        engine_gated(FakeDesktop::gated("PrimeCortex.exe", None), false, gate).await;
+    let steps = serde_json::json!([
+        { "action": "wait", "ms": 1 }, { "action": "move", "x": 1, "y": 1 }
+    ]);
+    engine.submit(call("a", steps)).await;
+    let (_, response) = until_response(&mut rx, "a").await;
+    assert_eq!(response["status"], "done");
+    assert!(asked.lock().expect("asked").is_empty());
 }
 
 #[tokio::test]
@@ -393,38 +463,11 @@ async fn an_unknown_program_is_refused() {
 }
 
 #[tokio::test]
-async fn a_declared_send_pauses_and_a_cancel_skips_the_step() {
-    // The test sink answers reviews with yes; the step declares a
-    // send, so a review must happen (the gate records it) and the
-    // step still runs.
-    let (desktop, engine, mut rx) = engine_gated(FakeDesktop::gated("mail.exe", None), false).await;
-    engine
-        .submit(call(
-            "a",
-            serde_json::json!([
-                { "action": "click", "x": 500, "y": 500, "say": "send the mail" }
-            ]),
-        ))
-        .await;
-    let (_, response) = until_response(&mut rx, "a").await;
-    assert_eq!(response["status"], "done", "{response}");
-    assert_eq!(desktop.performed.lock().expect("performed").len(), 1);
-    assert!(
-        engine.gate().saw_review(),
-        "the declared send never raised a review question"
-    );
-}
-
-#[test]
-fn frames_never_exceed_the_provider_cap() {
-    for kind in ["gemini", "vertex", "openai", "standard"] {
-        let fastest = frame_interval(kind, "fastest");
-        assert!(
-            fastest >= Duration::from_secs(1),
-            "{kind} fastest allowed {fastest:?}, cap is 1 fps"
-        );
-        assert_eq!(frame_interval(kind, "default"), Duration::from_secs(1));
-        assert_eq!(frame_interval(kind, "fast"), Duration::from_secs(2));
+async fn a_send_pauses_whether_the_model_or_the_button_says_so() {
+    for (control, say) in [(None, "send the mail"), (Some("Senden"), "")] {
+        let (clicks, _, asked) = click_in("mail.exe", control, say, false, YES).await;
+        assert_eq!(clicks, 1);
+        assert_eq!(asked.last(), Some(&Question::Review("send")));
     }
 }
 
@@ -434,12 +477,13 @@ fn screen_text_and_colours_are_checked() {
         "text": "Hallo", "color": "#ff0000", "background": "#101010"
     }))
     .expect("good");
-    assert_eq!(good["color"], "#ff0000");
-    assert_eq!(good["kind"], "screen_text");
+    assert_eq!(good["items"][0]["color"], "#ff0000");
+    assert_eq!(good["items"][0]["kind"], "screen_text");
+    assert_eq!(good["seconds"], 8);
     assert!(parse_screen_text(&serde_json::json!({ "text": "  " })).is_err());
     let injected = parse_screen_text(&serde_json::json!({
         "text": "x", "color": "red; background:url(evil)"
     }))
     .expect("injected colour is dropped, not passed through");
-    assert_eq!(injected["color"], serde_json::Value::Null);
+    assert_eq!(injected["items"][0]["color"], serde_json::Value::Null);
 }

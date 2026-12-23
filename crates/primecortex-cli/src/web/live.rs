@@ -2,7 +2,6 @@
 //! one-time ticket auth, strict Same-Origin validation, and a non-blocking
 //! asynchronous Agent Lane (`live.run_task`, `live.task_status`, `live.task_update`).
 
-use super::app_gate as gate_mod;
 use super::live_backend::{CallRequest, Kind, live_models, open_call, standard_model};
 use super::skydive::{self, Skydive};
 use super::{TurnUiEvent, WebState, validate_ws_origin};
@@ -120,9 +119,6 @@ struct BrowserLiveStart {
     /// Let the model see this computer's screen and control it.
     #[serde(default)]
     skydive: bool,
-    /// Text in the floating bar while the pointer rests there.
-    #[serde(default)]
-    skydive_bar_text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,15 +137,6 @@ enum BrowserLiveCommand {
     /// `stop` or `resume` desktop control; the call goes on.
     Control {
         action: String,
-    },
-    /// Answer a gate question shown in the floating bar.
-    GateAnswer {
-        /// Question id from the `control_question` frame.
-        id: String,
-        /// Whether the user approved (or did not cancel the review).
-        approved: bool,
-        /// With `approved: true` on an app question: remember it.
-        always: bool,
     },
     Stop,
 }
@@ -265,7 +252,6 @@ async fn handle_live_ws(
         session_id,
         ws_url_override,
         skydive: want_control,
-        skydive_bar_text: _bar_text,
     } = *start_box;
 
     let active_session_id = session_id.or(initial_session_id);
@@ -290,32 +276,10 @@ async fn handle_live_ws(
         .map(super::settings_api::AppSettings::load)
         .unwrap_or_default();
     if want_control {
-        // One gate per server: the live loop and `computer.use`
-        // share it, so an answer in the bar reaches both. Its
-        // questions go to the browser, which shows them in the
-        // floating bar even while the main window is minimized.
         let gate = Arc::clone(&state.app_gate);
-        let ui_for_gate = ui_tx.clone();
-        gate.set_sink(std::sync::Arc::new(move |ask| {
-            let ui = ui_for_gate.clone();
-            Box::pin(async move {
-                let _ = ui.send(gate_mod::ask_json(&ask)).await;
-            })
-        }))
-        .await;
         let full_access = state.approvals.mode() == super::gate::ApprovalMode::FullAuto;
         let started = if primecortex_tools::desktop_app_available() {
-            // The frame rate depends on the chosen backend, which
-            // `open_call` resolves; start at the configured rate and
-            // never above the provider cap (see `frame_interval`).
-            let interval = skydive::frame_interval("gemini", &settings.skydive_model_speed);
-            Skydive::start(
-                settings.skydive_pointer_ms,
-                control_tx,
-                gate,
-                full_access,
-                interval,
-            )
+            Skydive::start(settings.skydive_pointer_ms, control_tx, gate, full_access)
         } else {
             Err("desktop control needs the PrimeCortex desktop app".to_owned())
         };
@@ -620,25 +584,6 @@ async fn handle_live_ws(
                             let _ = ui_tx
                                 .send(serde_json::json!({ "type": "control", "state": state }))
                                 .await;
-                        }
-                        BrowserLiveCommand::GateAnswer {
-                            id,
-                            approved,
-                            always,
-                        } => {
-                            if let Some(c) = &control {
-                                let gate = c.gate();
-                                if approved && always {
-                                    // The app id rides in the pending
-                                    // question; the bar sends it back
-                                    // as part of the answer frame, and
-                                    // the gate remembers it here.
-                                    if let Some(app_id) = gate.pending_app(&id).await {
-                                        gate.allow_always(&app_id);
-                                    }
-                                }
-                                let _ = gate.answer(&id, approved).await;
-                            }
                         }
                         BrowserLiveCommand::Stop => break,
                         BrowserLiveCommand::Start(_) => {}

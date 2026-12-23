@@ -88,10 +88,21 @@ pub fn desktop_app_available() -> bool {
     native_browser().is_some()
 }
 
+/// How long the app may take for a request without a question.
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+
 /// Send one request to the desktop app's control channel.
 pub async fn desktop_app_request(body: serde_json::Value) -> Result<serde_json::Value> {
+    desktop_app_request_within(body, REQUEST_LIMIT).await
+}
+
+/// The same for questions the user has to answer first.
+pub async fn desktop_app_request_within(
+    body: serde_json::Value,
+    limit: Duration,
+) -> Result<serde_json::Value> {
     match native_browser() {
-        Some(shell) => shell.request(body).await,
+        Some(shell) => shell.request_within(body, limit).await,
         None => Err(PrimeCortexError::Unsupported(
             "only available in the desktop app".into(),
         )),
@@ -109,7 +120,15 @@ pub(crate) fn isolated_profile(key: &str) -> String {
 
 impl NativeBrowser {
     /// One control request; `Err` carries the shell's message.
-    pub(crate) async fn request(&self, mut body: serde_json::Value) -> Result<serde_json::Value> {
+    pub(crate) async fn request(&self, body: serde_json::Value) -> Result<serde_json::Value> {
+        self.request_within(body, REQUEST_LIMIT).await
+    }
+
+    async fn request_within(
+        &self,
+        mut body: serde_json::Value,
+        limit: Duration,
+    ) -> Result<serde_json::Value> {
         body["token"] = serde_json::json!(self.token);
         let port = self.control_port;
         let exchange = async move {
@@ -121,9 +140,9 @@ impl NativeBrowser {
                 .await?;
             Ok::<String, std::io::Error>(line)
         };
-        let line = tokio::time::timeout(Duration::from_secs(30), exchange)
+        let line = tokio::time::timeout(limit, exchange)
             .await
-            .map_err(|_| PrimeCortexError::Tool("desktop browser did not answer in 30s".into()))?
+            .map_err(|_| PrimeCortexError::Tool("the desktop app did not answer in time".into()))?
             .map_err(|e| PrimeCortexError::Tool(format!("desktop browser unreachable: {e}")))?;
         let reply: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| PrimeCortexError::Tool(format!("desktop browser reply: {e}")))?;

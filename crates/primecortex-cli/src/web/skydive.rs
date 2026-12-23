@@ -10,10 +10,8 @@
 //! flowing meanwhile. Talking over the model drops queued steps; Esc
 //! twice stops control until the user allows it again.
 
-use super::app_gate::{Gate, Verdict, landing_pixel};
-use primecortex_desktop_control::{
-    Action, AppId, ControlError, Frame, Guard, ScreenRect, classify,
-};
+use super::app_gate::Gate;
+use primecortex_desktop_control::{Action, AppId, ControlError, Frame, Guard, ScreenRect};
 use primecortex_provider::ToolCallRequest;
 use primecortex_provider::gemini_live::LiveToolResponseItem;
 use primecortex_types::ToolDefinition;
@@ -25,20 +23,10 @@ use tokio::sync::mpsc;
 pub(super) const ACT_TOOL: &str = "screen.act";
 pub(super) const ANNOTATE_TOOL: &str = "screen.annotate";
 pub(super) const TEXT_TOOL: &str = "screen.text";
-/// Gemini Live reads video at one frame per second; faster frames
-/// are dropped or refuse the session, so this is the hard ceiling
-/// for both Gemini backends. Source:
-/// https://firebase.google.com/docs/ai-logic/live-api/limits-and-specs
-/// ("supports video frames input at 1 frame per second (FPS)").
-const GEMINI_MAX_FPS: f32 = 1.0;
-/// OpenAI Realtime accepts pictures as conversation items, not a
-/// video stream; the newest one is shown when the model answers,
-/// so no fixed rate applies and extra frames only cost tokens.
-const OPENAI_MAX_FPS: f32 = 1.0;
-/// An ordinary chat model gets the newest picture with every
-/// request; one frame per second keeps a long call affordable.
-/// The model still gets a fresh picture after every step batch.
-const STANDARD_MAX_FPS: f32 = 1.0;
+/// Gemini Live takes at most one image per second
+/// (https://firebase.google.com/docs/ai-logic/live-api/limits-and-specs), and the
+/// other calls pay for every image. A fresh one also follows every step.
+const FRAME_INTERVAL: Duration = Duration::from_secs(1);
 /// An unchanged screen is still sent this often.
 const KEEPALIVE_FRAMES: u32 = 10;
 /// Time for the app to react before the follow-up frame.
@@ -358,10 +346,12 @@ fn parse_screen_text(args: &serde_json::Value) -> Result<serde_json::Value, Stri
     };
     let seconds = args["seconds"].as_u64().unwrap_or(8).clamp(1, 60);
     Ok(serde_json::json!({
-        "kind": "screen_text",
-        "text": text,
-        "color": colour("color"),
-        "background": colour("background"),
+        "items": [{
+            "kind": "screen_text",
+            "text": text,
+            "color": colour("color"),
+            "background": colour("background"),
+        }],
         "seconds": seconds,
     }))
 }
@@ -373,9 +363,7 @@ pub(super) struct Skydive {
     /// Raised to drop everything queued before.
     generation: AtomicU64,
     glide_ms: u32,
-    /// The per-step app gate (permission, refusal, review pause).
     gate: Arc<Gate>,
-    /// Whether full access skips the app question (never the refusal).
     full_access: bool,
     jobs: mpsc::Sender<(u64, ToolCallRequest)>,
     out: mpsc::Sender<Output>,
@@ -388,14 +376,12 @@ impl Skydive {
         out: mpsc::Sender<Output>,
         gate: Arc<Gate>,
         full_access: bool,
-        frame_interval: Duration,
     ) -> Result<Arc<Self>, String> {
         Ok(Self::with_desktop(
             LocalDesktop::start()?,
             glide_ms,
             gate,
             full_access,
-            frame_interval,
             out,
         ))
     }
@@ -405,7 +391,6 @@ impl Skydive {
         glide_ms: u32,
         gate: Arc<Gate>,
         full_access: bool,
-        frame_interval: Duration,
         out: mpsc::Sender<Output>,
     ) -> Arc<Self> {
         let (jobs, mut queue) = mpsc::channel::<(u64, ToolCallRequest)>(32);
@@ -431,7 +416,7 @@ impl Skydive {
         });
         let eyes = Arc::downgrade(&engine);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(frame_interval);
+            let mut tick = tokio::time::interval(FRAME_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let (mut last, mut skipped) = (Vec::new(), 0);
             loop {
@@ -453,11 +438,6 @@ impl Skydive {
 
     pub(super) fn handles(name: &str) -> bool {
         name == ACT_TOOL || name == ANNOTATE_TOOL || name == TEXT_TOOL
-    }
-
-    /// The shared gate (the live loop answers its questions here).
-    pub(super) fn gate(&self) -> Arc<Gate> {
-        Arc::clone(&self.gate)
     }
 
     pub(super) async fn submit(&self, call: ToolCallRequest) {
@@ -567,55 +547,6 @@ impl Skydive {
         self.respond(call, response).await;
     }
 
-    /// The per-step check: which program the step lands in, whether
-    /// it may be controlled at all, and whether it needs a review.
-    async fn gate_step(
-        &self,
-        action: &Action,
-        declared: Option<&str>,
-        screen: ScreenRect,
-    ) -> Verdict {
-        let pixel = landing_pixel(action, screen);
-        let app = match pixel {
-            Some(at) => self.desktop.app_at(at),
-            None => self.desktop.focused_app(),
-        };
-        let Some(app) = app else {
-            return Verdict::Deny(
-                "the program this step would use could not be identified; nothing was done"
-                    .to_owned(),
-            );
-        };
-        if primecortex_desktop_control::on_secure_desktop() {
-            return Verdict::Deny(
-                "a Windows security prompt is on screen; nothing was done".to_owned(),
-            );
-        }
-        if let Some(refusal) =
-            primecortex_desktop_control::refuse(&app, &primecortex_desktop_control::own_exe())
-        {
-            return Verdict::Deny(format!("nothing was done: {}", refusal.reason()));
-        }
-        if !self.full_access && !self.gate.is_allowed(&app.id) && !self.gate.ask_app(&app).await {
-            return Verdict::Deny(format!(
-                "the user did not allow PrimeCortex to use {}; nothing was done",
-                app.display
-            ));
-        }
-        let control_text = match pixel {
-            Some(at) => self.desktop.control_text_at(at),
-            None => self.desktop.focused_control_text(),
-        };
-        if let Some(kind) = classify(action, declared, control_text.as_deref())
-            && !self.gate.review(kind.name(), kind.description()).await
-        {
-            return Verdict::Deny(
-                "the user cancelled this step during the review pause; nothing was done".to_owned(),
-            );
-        }
-        Verdict::Allow
-    }
-
     async fn act(
         &self,
         generation: u64,
@@ -634,15 +565,14 @@ impl Skydive {
             if generation != self.generation.load(Ordering::SeqCst) {
                 break;
             }
-            match self
-                .gate_step(&action, declared[index].as_deref(), screen)
+            let declared = declared.get(index).and_then(Option::as_deref);
+            if let Err(reason) = self
+                .gate
+                .check(&self.desktop, &action, declared, screen, self.full_access)
                 .await
             {
-                Verdict::Allow => {}
-                Verdict::Deny(reason) => {
-                    denied = Some(reason);
-                    break;
-                }
+                denied = Some(reason);
+                break;
             }
             if generation != self.generation.load(Ordering::SeqCst) {
                 break;
@@ -701,15 +631,8 @@ impl Skydive {
     }
 }
 
-/// What the model declared in `say`, per step. `parse_steps` has
-/// already removed nulls from the step maps; this reads the same
-/// arguments before parsing so the declarations line up by index.
-fn declared_says(args: &serde_json::Value) -> Vec<Option<String>> {
-    declared_says_for(args)
-}
-
-/// Public-to-the-crate alias used by `computer.use`.
-pub(super) fn declared_says_for(args: &serde_json::Value) -> Vec<Option<String>> {
+/// What the model declared in `say`, one entry per step.
+pub(super) fn declared_says(args: &serde_json::Value) -> Vec<Option<String>> {
     args["steps"]
         .as_array()
         .map(|steps| {
@@ -725,24 +648,6 @@ pub(super) fn declared_says_for(args: &serde_json::Value) -> Vec<Option<String>>
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// The frame interval for a backend kind and the user's model-speed
-/// choice. Never faster than the provider allows (see the constants
-/// at the top of this file); `fastest` still respects the cap.
-pub(super) fn frame_interval(kind: &str, speed: &str) -> Duration {
-    let cap = match kind {
-        "openai" => OPENAI_MAX_FPS,
-        "standard" => STANDARD_MAX_FPS,
-        _ => GEMINI_MAX_FPS,
-    };
-    let wanted = match speed.trim() {
-        "fast" => 0.5_f32,
-        "fastest" => 2.0_f32,
-        _ => 1.0_f32,
-    };
-    let fps = wanted.min(cap).max(0.2);
-    Duration::from_secs_f32(1.0 / fps)
 }
 
 #[cfg(test)]

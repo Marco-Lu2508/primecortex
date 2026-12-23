@@ -620,8 +620,8 @@ impl WebState {
             self.versions = Arc::new(vs);
         }
         // The app gate reads its saved always-allowed apps from the
-        // same dir; give it the dir now (its sink is wired later).
-        if self.app_gate.data_dir().is_none() {
+        // same dir.
+        if !self.app_gate.has_data_dir() {
             self.app_gate = Arc::new(super::app_gate::Gate::new(Some(data_dir.clone())));
         }
         self.data_dir = Some(data_dir);

@@ -46,6 +46,8 @@ impl Sensitive {
 const SEND_WORDS: &[&str] = &[
     "send",
     "senden",
+    "envoyer",
+    "publier",
     "absenden",
     "post",
     "veröffentlichen",
@@ -53,6 +55,7 @@ const SEND_WORDS: &[&str] = &[
 ];
 const DELETE_WORDS: &[&str] = &[
     "delete",
+    "supprimer",
     "löschen",
     "loeschen",
     "remove",
@@ -61,6 +64,9 @@ const DELETE_WORDS: &[&str] = &[
 ];
 const BUY_WORDS: &[&str] = &[
     "buy",
+    "acheter",
+    "payer",
+    "commander",
     "kaufen",
     "bestellen",
     "order",
@@ -71,13 +77,17 @@ const BUY_WORDS: &[&str] = &[
 ];
 const SECURITY_WORDS: &[&str] = &[
     "permission",
+    "permissions",
     "berechtigung",
+    "berechtigungen",
+    "autorisation",
     "security",
     "sicherheit",
-    "password",
-    "passwort",
+    "sécurité",
     "allow",
     "erlauben",
+    "zulassen",
+    "autoriser",
     "firewall",
     "antivirus",
     "2fa",
@@ -85,15 +95,22 @@ const SECURITY_WORDS: &[&str] = &[
     "authenticator",
 ];
 
+/// Longer texts are content, not the label of a control.
+const MAX_NAME_CHARS: usize = 80;
+
+/// Whole words only: "display" is not "pay", "border" is not "order".
 fn contains_word(text: &str, words: &[&str]) -> bool {
     let lower = text.to_lowercase();
-    words.iter().any(|w| lower.contains(w))
+    lower
+        .split(|c: char| !c.is_alphanumeric() && c != '-')
+        .any(|part| words.contains(&part))
 }
 
 /// Classify a piece of text (a control name, or the model's note).
 #[must_use]
 pub fn classify_text(text: &str) -> Option<Sensitive> {
-    if text.trim().is_empty() {
+    // The name of a document or a long paragraph is not a button.
+    if text.trim().is_empty() || text.chars().count() > MAX_NAME_CHARS {
         return None;
     }
     if contains_word(text, SECURITY_WORDS) {
@@ -212,6 +229,22 @@ mod tests {
             classify(&typed, Some("delete it"), None),
             Some(Sensitive::Delete)
         );
+    }
+
+    #[test]
+    fn words_inside_other_words_do_not_count() {
+        for harmless in [
+            "Display",
+            "Border",
+            "Posteingang",
+            "Recorder",
+            "Swallow",
+            "Password",
+        ] {
+            assert_eq!(classify_text(harmless), None, "{harmless}");
+        }
+        assert_eq!(classify_text(&"send ".repeat(40)), None);
+        assert_eq!(classify_text("Envoyer"), Some(Sensitive::Send));
     }
 
     #[test]

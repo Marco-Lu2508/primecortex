@@ -3,19 +3,22 @@
 //! window title), elevation, and the secure-desktop check.
 
 use crate::app::AppId;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, POINT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, POINT};
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TokenElevation};
 use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+    CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+    EnumChildWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId,
+    WindowFromPoint,
 };
+use windows_sys::core::BOOL;
 
 // `QueryFullProcessImageNameW` flags: 0 = the plain path.
 const PROCESS_NAME_PLAIN: u32 = 0;
@@ -32,15 +35,48 @@ fn base_of(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_owned()
 }
 
-/// The program behind one window.
-fn describe(window: windows_sys::Win32::Foundation::HWND, focused: bool) -> Option<AppId> {
+fn process_of(window: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: `pid` outlives the call; the system fills it.
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    pid
+}
+
+/// Store apps live in a frame of another process; their own window is a
+/// child of it.
+unsafe extern "system" fn other_process(window: HWND, out: LPARAM) -> BOOL {
+    // SAFETY: `out` points to the caller's pair during the enumeration.
+    let found = unsafe { &mut *(out as *mut (u32, u32)) };
+    let pid = process_of(window);
+    if pid != 0 && pid != found.0 {
+        found.1 = pid;
+        return 0;
+    }
+    1
+}
+
+/// The program behind one window. The top-level window decides: the
+/// content of a web view belongs to a helper process, which would hide
+/// that the window is our own.
+fn describe(window: HWND, focused: bool) -> Option<AppId> {
     if window.is_null() {
         return None;
     }
-    let mut pid = 0u32;
-    // SAFETY: `pid` outlives the call; the system fills it.
-    let thread = unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    if pid == 0 || thread == 0 {
+    // SAFETY: plain query on a window handle.
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    let root = if root.is_null() { window } else { root };
+    let app = describe_process(process_of(root), focused)?;
+    if !app.display.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+        return Some(app);
+    }
+    let mut found = (process_of(root), 0u32);
+    // SAFETY: the callback only runs during the call.
+    unsafe { EnumChildWindows(root, Some(other_process), (&raw mut found) as LPARAM) };
+    describe_process(found.1, focused).or(Some(app))
+}
+
+fn describe_process(pid: u32, focused: bool) -> Option<AppId> {
+    if pid == 0 {
         return None;
     }
     // SAFETY: the handle is used for queries only and closed before
@@ -53,7 +89,10 @@ fn describe(window: windows_sys::Win32::Foundation::HWND, focused: bool) -> Opti
         id: String::new(),
         exe_path: None,
         display: String::new(),
-        elevated: is_elevated(process),
+        // An administrator's window is off limits, unless this app runs
+        // as administrator too (then nothing is above it).
+        // SAFETY: the pseudo handle needs no closing.
+        elevated: is_elevated(process) && !is_elevated(unsafe { GetCurrentProcess() }),
         focused,
     };
     let mut buf = [0u16; 1024];
@@ -76,7 +115,7 @@ fn describe(window: windows_sys::Win32::Foundation::HWND, focused: bool) -> Opti
     // its id, a classic program with an error.
     let err = unsafe { GetApplicationUserModelId(process, &mut alen, abuf.as_mut_ptr()) };
     if err == 0 {
-        let id = wide(&abuf, alen as usize);
+        let id = wide(&abuf, alen as usize).trim_end_matches('\0').to_owned();
         if !id.is_empty() {
             app.id = id;
             if app.display.is_empty() {
@@ -94,7 +133,8 @@ fn is_elevated(process: HANDLE) -> bool {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: `token` receives the handle only on success.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-        return false;
+        // Refused: that process stands above ours.
+        return true;
     }
     let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
     let mut needed = 0u32;
@@ -147,7 +187,7 @@ pub(crate) fn own_exe() -> String {
 pub(crate) fn on_secure_desktop() -> bool {
     // SAFETY: the handle is only compared and closed again below.
     unsafe {
-        let desktop = OpenInputDesktop(0, 0, 0);
+        let desktop = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
         if desktop.is_null() {
             // No input desktop at all: fail closed.
             return true;
@@ -165,7 +205,8 @@ pub(crate) fn on_secure_desktop() -> bool {
         if ok == 0 {
             return true;
         }
+        // The reported length includes the terminating zero.
         let name = wide(&buf, (needed / 2) as usize);
-        !name.eq_ignore_ascii_case("Default")
+        !name.trim_end_matches('\0').eq_ignore_ascii_case("Default")
     }
 }
