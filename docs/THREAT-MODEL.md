@@ -69,7 +69,12 @@ where isolation is policy-only, it says so.
   connection is forced onto a checked address via reqwest
   `resolve_to_addrs` (Host/SNI intact). There is no
   check-vs-connect rebinding race.
-- Ports 80/443 only unless `allow_private_localhost` (tests only).
+- Ports 80/443 only, unless the chat has full access.
+- Full access lifts the private-network guard for `web.fetch` and the
+  browser tools of that chat: a page the agent reads could then steer
+  it at internal services. Without it, the person agrees per host, and
+  a public name that resolves to a private address stays refused where
+  the filtering proxy is used.
   Redirects (default 5, max 20), body size (default 1 MiB, max
   16 MiB) and timeout (default 20 s, max 120 s) are capped.
 - Residual risk (documented, unchanged in kind): `browser.*` guards

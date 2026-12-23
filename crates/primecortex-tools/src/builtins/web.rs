@@ -104,9 +104,8 @@ fn web_fetch_definition() -> ToolDefinition {
     }
 }
 
-/// Shared `web.fetch` run; `allow_private` is an internal seam
-/// (production passes `false`; only `#[cfg(test)]` constructors pass
-/// `true`). Tool arguments are never consulted for it — a model
+/// Shared `web.fetch` run; `allow_private` comes from the chat's access
+/// mode (or a test constructor). Tool arguments are never consulted for it — a model
 /// supplied `allow_private_localhost` argument is simply ignored.
 async fn run_web_fetch(arguments: serde_json::Value, allow_private: bool) -> Result<ToolOutput> {
     let url = required_string(&arguments, "url")?;
@@ -148,8 +147,10 @@ impl Tool for WebFetchTool {
         web_fetch_definition()
     }
 
-    async fn run(&self, _ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
-        run_web_fetch(arguments, false).await
+    async fn run(&self, ctx: &ToolContext, arguments: serde_json::Value) -> Result<ToolOutput> {
+        // Full access includes the user's own network.
+        let allow_private = super::browser_session::is_full_access(&ctx.session_id);
+        run_web_fetch(arguments, allow_private).await
     }
 }
 

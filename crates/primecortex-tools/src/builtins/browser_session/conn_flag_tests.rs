@@ -278,6 +278,16 @@ async fn a_page_waits_for_the_persons_answer() {
     let reply = fake.reply_rx.recv().await.expect("reply");
     assert_continued(&serde_json::from_str(&reply).expect("json"));
 
+    // A page of the private network is a question too, not a dead end;
+    // what other pages load from there stays blocked.
+    send(page("r2b", "main", "192.168.1.1"));
+    let reply_to = asked.recv().await.expect("asked about the router");
+    let _ = reply_to.send(answer::ONCE.to_owned());
+    let reply = fake.reply_rx.recv().await.expect("reply");
+    assert_continued(&serde_json::from_str(&reply).expect("json"));
+    assert_blocked(&request_paused(&mut fake, "r2c", "http://192.168.1.2/x.js").await);
+    let send = |text: String| fake.send_tx.send(text).expect("send");
+
     // A frame inside the page is not asked about.
     send(r#"{"method":"Page.frameAttached","params":{"frameId":"ad"}}"#.to_owned());
     send(page("r3", "ad", "93.184.216.35"));

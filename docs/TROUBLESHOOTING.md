@@ -68,12 +68,16 @@ with duplicates removed — for `en-US` that is `en-US,en;q=0.9`.
 
 Symptom: `browser.open`, `browser.cua`, or `browser.fetch` refuses
 `http://localhost:3000` (or a loopback/LAN address) with an SSRF
-guard error. That refusal is the default policy: the browser
-tools may not reach private or loopback targets, because a
-prompt-injected page could otherwise steer the browser at
-internal services.
+guard error.
 
-When the target is *your own* dev server or fixture server, opt
+In the web and desktop app the agent asks for such an address like
+for any other site, and with full access it just opens it. The
+refusal there means that the site is blocked in Settings > Browser
+or that the question was declined.
+
+Without the app (CLI, headless) the refusal is the default policy,
+because a prompt-injected page could otherwise steer the browser at
+internal services. When the target is *your own* dev server or fixture server, opt
 in to the exact origin explicitly:
 
 ```sh

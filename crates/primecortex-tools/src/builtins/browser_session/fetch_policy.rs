@@ -19,8 +19,8 @@ struct PolicyInner {
     full_access: AtomicBool,
     agent_private: bool,
     /// The user's own tab on their own computer: they may open their
-    /// router or home server there; the agent is refused such pages when
-    /// it wants to read them ([`super::guard_page`]).
+    /// router or home server there; the agent needs a yes (or full access)
+    /// to read them ([`super::guard_page`]).
     own_browser: AtomicBool,
     session_id: String,
     downloads: Arc<Mutex<Vec<serde_json::Value>>>,

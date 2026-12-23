@@ -155,9 +155,10 @@ impl Tool for BrowserRunTool {
                     .flatten()
             });
             if let Some(u) = first_url {
+                parse_http_url(u)?;
+                guard_browse(ctx, u).await?;
                 guard_navigation_url(u, &private_allowlist)
                     .map_err(PrimeCortexError::PermissionDenied)?;
-                guard_browse(ctx, u).await?;
             }
             open_on_demand(ctx, key, first_url, &private_allowlist)
                 .await?

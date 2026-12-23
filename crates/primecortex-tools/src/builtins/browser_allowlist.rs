@@ -31,11 +31,12 @@
 //!   request, so a redirect from an allowlisted origin to a
 //!   different private origin stays blocked.
 
-use crate::builtins::web_http::is_global_ip;
+use crate::builtins::browser_perm;
+use crate::builtins::web_http::{is_blocked_host, is_global_ip};
 use primecortex_types::{PrimeCortexError, Result};
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 /// Shared live SSRF policy for the browser Fetch interceptor and
 /// the filtering proxy: one flag owned by the session and cloned
@@ -86,9 +87,32 @@ impl PrivateOrigin {
 
 /// Set of exact private origins the browser SSRF guards let
 /// through for one session. Empty (the default) changes nothing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Next to the fixed origins it knows the chat it works for, and lets
+/// through what the person allowed that chat (full access, or a yes to
+/// the host). Looked up per request, so an answer applies at once.
+#[derive(Debug, Clone, Default)]
 pub struct PrivateOriginAllowlist {
     origins: Vec<PrivateOrigin>,
+    chat: Arc<Mutex<Option<String>>>,
+}
+
+impl PartialEq for PrivateOriginAllowlist {
+    fn eq(&self, other: &Self) -> bool {
+        self.origins == other.origins
+    }
+}
+
+impl Eq for PrivateOriginAllowlist {}
+
+/// Names that only exist inside a private network.
+fn is_private_name(host: &str) -> bool {
+    let host = normalize_host(host);
+    is_blocked_host(&host)
+        || !host.contains('.')
+        || [".lan", ".home", ".home.arpa", ".intranet"]
+            .iter()
+            .any(|end| host.ends_with(end))
 }
 
 impl PrivateOriginAllowlist {
@@ -103,6 +127,7 @@ impl PrivateOriginAllowlist {
     pub fn from_origin(origin: &str) -> Result<Self> {
         Ok(Self {
             origins: vec![parse_single_origin(origin)?],
+            ..Self::default()
         })
     }
 
@@ -121,7 +146,10 @@ impl PrivateOriginAllowlist {
                 origins.push(origin);
             }
         }
-        Ok(Self { origins })
+        Ok(Self {
+            origins,
+            ..Self::default()
+        })
     }
 
     /// Allowlist from [`BROWSER_ALLOW_ORIGINS_ENV`]. Unset or blank
@@ -159,6 +187,58 @@ impl PrivateOriginAllowlist {
             .collect()
     }
 
+    /// The same origins, for a session of `chat`.
+    pub(crate) fn for_chat(&self, chat: Option<&str>) -> Self {
+        Self {
+            origins: self.origins.clone(),
+            chat: Arc::new(Mutex::new(chat.map(str::to_owned))),
+        }
+    }
+
+    /// `chat` uses the session now (several can share the panel's).
+    pub(crate) fn act_for(&self, chat: &str) {
+        *self
+            .chat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chat.to_owned());
+    }
+
+    fn chat(&self) -> Option<String> {
+        self.chat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn allowed_by_person(&self, host: &str) -> bool {
+        self.chat()
+            .is_some_and(|chat| browser_perm::may_open_private(&chat, host))
+    }
+
+    /// Whether the name may lead to a private address. A public-looking
+    /// name does only with full access: a yes to a website must not
+    /// become a way into the network when its owner changes the address.
+    pub(crate) fn may_resolve_private(&self, host: &str) -> bool {
+        self.allowed_by_person(host)
+            && (is_private_name(host)
+                || self
+                    .chat()
+                    .is_some_and(|chat| super::browser_session::is_full_access(&chat)))
+    }
+
+    /// Ask the person whether the chat may use the private page at `url`.
+    pub(crate) async fn ask_private(&self, url: &str) -> bool {
+        let host = super::browser_data::host_of(url);
+        let (Some(chat), Some(store)) = (self.chat(), super::browser_data::shared_browser_store())
+        else {
+            return false;
+        };
+        let full_access = super::browser_session::is_full_access(&chat);
+        let label = format!("Open {host}");
+        !host.is_empty()
+            && browser_perm::check_slot(&store, &chat, "browse", &host, &label, full_access).await
+    }
+
     /// Whether `url`'s origin matches an entry exactly (scheme,
     /// normalised host, effective port). `localhost` never matches
     /// a literal-IP entry and vice versa.
@@ -169,12 +249,17 @@ impl PrivateOriginAllowlist {
         let Some(port) = url.port_or_known_default() else {
             return false;
         };
-        self.allows_host_port(url.scheme(), host, port)
+        matches!(url.scheme(), "http" | "https") && self.allows_host_port(url.scheme(), host, port)
     }
 
-    /// Exact-origin match on parts (proxy resolve step, where only
-    /// `host:port` plus the already-decided scheme are at hand).
+    /// On parts: the proxy's resolve step only has `host:port` plus the
+    /// already-decided scheme.
     pub(crate) fn allows_host_port(&self, scheme: &str, host: &str, port: u16) -> bool {
+        self.lists(scheme, host, port) || self.allowed_by_person(host)
+    }
+
+    /// Exact match with one of the fixed origins.
+    pub(crate) fn lists(&self, scheme: &str, host: &str, port: u16) -> bool {
         let normalized = normalize_host(host);
         self.origins.iter().any(|origin| {
             origin.scheme == scheme

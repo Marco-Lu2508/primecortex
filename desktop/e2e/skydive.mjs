@@ -314,26 +314,57 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await idle();
     assert(told().includes("the person is done"), told().slice(0, 300));
   });
-  await check("a tab the agent has used stays the user's: home server and downloads", async () => {
+  await check("the user's home server: with full access the agent reads, sends and downloads there unasked", async () => {
     const site = createServer((req, res) => {
-      if (req.url === "/file") res.setHeader("content-disposition", 'attachment; filename="own-tab.txt"');
-      res.setHeader("content-type", req.url === "/file" ? "text/plain" : "text/html");
-      res.end(req.url === "/file" ? "mine" : "<!doctype html><title>Home server</title>secret-of-the-home-server");
+      const file = req.url.startsWith("/file");
+      if (file) res.setHeader("content-disposition", `attachment; filename="${req.url.includes("agent") ? "agent" : "own-tab"}.txt"`);
+      res.setHeader("content-type", file ? "text/plain" : "text/html");
+      res.end(file ? "mine" : `<!doctype html><title>Home server</title>secret-of-the-home-server
+        <button onclick="document.title='Really sent'">Send now</button> <a href="/file?agent" download="agent.txt">Get the file</a>`);
     });
     await new Promise((ok) => site.listen(0, "127.0.0.1", ok));
     const base = `http://127.0.0.1:${site.address().port}`;
     const go = (url) => ui.eval(`document.getElementById("split-b-url").value = ${JSON.stringify(url)}; document.getElementById("split-browser-form").requestSubmit()`);
     await go(`${base}/`);
     await until("home server", async () => (await active()).includes("Home server"));
+    const dir = await ui.eval(`fetch("/api/browser/data").then((r) => r.json()).then((d) => d.download_dir || "")`);
+    const saved = (name) => existsSync(join(dir || join(process.env.USERPROFILE, "Downloads"), name));
+    const cards = () => ui.eval(`document.querySelectorAll("[data-pc-perm], #transcript .approval button").length`);
+    let asked = 0;
+    const watch = setInterval(() => void cards().then((n) => { asked = Math.max(asked, n); }, () => {}), 200);
+    try {
+      model.requests.length = 0;
+      model.next = { name: "browser__open", args: { url: `${base}/` } };
+      model.then = [{ name: "browser__cua", args: { actions: [{ type: "get_state" }] } }];
+      await ask("was steht da?");
+      await idle();
+      assert(told().includes("secret-of-the"), told().slice(0, 300));
+      model.next = { name: "browser__run", args: { actions: [{ type: "click", text: "Send now" }, { type: "click", text: "Get the file" }] } };
+      await ask("abschicken und die Datei holen");
+      await idle();
+      await until("sent", async () => (await active()).includes("Really sent"));
+      await until("download of the agent", () => saved("agent.txt"));
+    } finally { clearInterval(watch); }
+    assert(asked === 0, "asked although full access is on");
+    shot("18-home-server");
+    await go(`${base}/file`);
+    await until("own download", () => saved("own-tab.txt"));
+    // Without full access it asks for such a page, and a yes is enough.
+    await go(`${base}/`);
+    await pickMode("ask");
+    await until("ask mode", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-ask")`));
     model.requests.length = 0;
     model.next = { name: "browser__cua", args: { actions: [{ type: "get_state" }] } };
-    await ask("was steht da?");
+    await ask("und jetzt?");
+    await until("tool question", () => ui.eval(`Boolean(document.querySelector("#transcript .approval-allow-btn"))`), 40000);
+    await ui.eval(`document.querySelector("#transcript .approval-allow-btn").click()`);
+    await until("page question", () => ui.eval(`Boolean(document.querySelector("[data-pc-perm]"))`));
+    shot("19-home-question");
+    await ui.eval(`document.querySelector("[data-pc-perm] button").click()`);
     await idle();
-    assert(told().includes("private network") && !told().includes("secret-of-the"), told().slice(0, 300));
-    const dir = await ui.eval(`fetch("/api/browser/data").then((r) => r.json()).then((d) => d.download_dir || "")`);
-    const file = join(dir || join(process.env.USERPROFILE, "Downloads"), "own-tab.txt");
-    await go(`${base}/file`);
-    await until("download", () => existsSync(file));
+    assert(told().includes("secret-of-the"), told().slice(0, 300));
+    await pickMode("full_auto");
+    await until("full access", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-full_auto")`));
     site.close();
   });
   await check("full access asks nothing, and answers a question that is already there", async () => {

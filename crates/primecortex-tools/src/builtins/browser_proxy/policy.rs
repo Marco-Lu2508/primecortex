@@ -162,7 +162,7 @@ pub(super) async fn resolve_and_validate(
     if allow_private {
         return Ok(addrs);
     }
-    if allowlist.allows_host_port(scheme, bare, port) {
+    if allowlist.lists(scheme, bare, port) {
         // `localhost` entry: the name may only ever dial loopback
         // addresses, whatever the resolver answers.
         for addr in &addrs {
@@ -183,6 +183,8 @@ pub(super) async fn resolve_and_validate(
         }
         return Ok(addrs);
     }
-    validate_resolved(bare, &addrs)?;
+    if !allowlist.may_resolve_private(bare) {
+        validate_resolved(bare, &addrs)?;
+    }
     Ok(addrs)
 }

@@ -67,11 +67,11 @@ impl Tool for BrowserOpenTool {
         let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
-            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
             // Site permission (row B4): prompt/block before launch.
             // The user's own profile is the person's browser; the
             // browse verdict still applies (a block refuses).
             guard_browse(ctx, u).await?;
+            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
 
         // With full access the agent works where the user looks, with
@@ -289,11 +289,11 @@ impl Tool for BrowserOpenProfileTool {
         let private_allowlist = resolve_browser_allowlist(&[ctx.session_id.as_str()])?;
         if let Some(ref u) = initial_url {
             let parsed = parse_http_url(u)?;
-            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
             // Site permission (row B4): prompt/block before launch.
             // The user's own profile is the person's browser; the
             // browse verdict still applies (a block refuses).
             guard_browse(ctx, u).await?;
+            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
         if name == USER_PROFILE && user_browser_available() {
             let key = open_user_browser(ctx, initial_url.as_deref(), private_allowlist).await?;

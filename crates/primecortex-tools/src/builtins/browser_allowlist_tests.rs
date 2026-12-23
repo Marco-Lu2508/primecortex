@@ -153,3 +153,44 @@ fn registry_roundtrips_per_session_id() {
     clear_browser_private_allowlist(&key);
     assert!(super::browser_private_allowlist_for(&key).is_none());
 }
+
+/// Full access opens the private network for that chat only, at once and
+/// only as long as it lasts.
+#[test]
+fn full_access_opens_the_private_network_for_its_chat() {
+    use crate::builtins::browser_session::allow_user_browser;
+    let list = super::resolve_browser_allowlist(&["home-full"]).expect("list");
+    let shared = Arc::clone(&list);
+    let home = [
+        "http://192.168.1.1/",
+        "https://nas.local:8006/",
+        "http://localhost:3000/",
+        "https://apps.example.com:8443/",
+    ];
+    assert!(home.iter().all(|url| !allows(&shared, url)));
+    allow_user_browser("home-full", true);
+    for url in home {
+        assert!(allows(&shared, url), "{url}");
+        assert_eq!(fetch_verdict_for(url, false, &shared), FetchVerdict::Allow);
+    }
+    assert!(shared.may_resolve_private("apps.example.com"));
+    assert_eq!(
+        fetch_verdict_for("file:///etc/passwd", false, &shared),
+        FetchVerdict::Block
+    );
+    list.act_for("home-other");
+    assert!(home.iter().all(|url| !allows(&shared, url)));
+    list.act_for("home-full");
+    allow_user_browser("home-full", false);
+    assert!(home.iter().all(|url| !allows(&shared, url)));
+}
+
+#[test]
+fn names_of_the_private_network() {
+    for name in ["nas", "nas.lan", "box.home.arpa", "pve.local", "localhost"] {
+        assert!(super::is_private_name(name), "{name}");
+    }
+    for name in ["example.com", "plan.example", "homelan.example.org"] {
+        assert!(!super::is_private_name(name), "{name}");
+    }
+}

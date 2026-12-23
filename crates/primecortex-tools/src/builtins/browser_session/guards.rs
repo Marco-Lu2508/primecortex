@@ -16,6 +16,7 @@ fn perm_err(msg: String) -> PrimeCortexError {
 /// full-access) so the CDP reader sees current answers.
 pub(crate) fn refresh_policy(sess: &BrowserSession, ctx: &ToolContext) {
     sess.fetch_policy.refresh(chat_full_access(ctx));
+    sess.private_allowlist.act_for(&ctx.session_id);
 }
 
 /// Browse gate for one URL about to be navigated to by the agent.
@@ -63,15 +64,17 @@ pub(crate) fn guard_sign_in(sess: &BrowserSession, url: &str) -> Result<()> {
 }
 
 /// Whether a tool may read the page a tab shows now: not while the person
-/// signs in there, and in their own browser not their private network.
-pub(crate) async fn guard_page(sess: &mut BrowserSession) -> Result<()> {
+/// signs in there. Returns the address when the user's own browser shows
+/// a page of their private network, which the chat may read only after
+/// [`PrivateOriginAllowlist::ask_private`].
+pub(crate) async fn guard_page(sess: &mut BrowserSession) -> Result<Option<String>> {
     let own = sess.fetch_policy.is_own_browser();
     let signing_in = sess
         .fetch_policy
         .store()
         .is_some_and(|s| s.any_signin_paused());
     if !own && !signing_in {
-        return Ok(());
+        return Ok(None);
     }
     let Some(url) = eval_string(sess, "location.href").await else {
         return if signing_in {
@@ -79,32 +82,25 @@ pub(crate) async fn guard_page(sess: &mut BrowserSession) -> Result<()> {
                 "the person is signing in and this page could not be checked; try again".into(),
             ))
         } else {
-            Ok(())
+            Ok(None)
         };
     };
     guard_sign_in(sess, &url)?;
     let web = url.starts_with("http");
-    if own
+    let private = own
         && web
         && crate::builtins::browser_guard::fetch_verdict_for(
             &url,
             sess.allow_private_fetch.load(Ordering::Acquire),
             &sess.private_allowlist,
-        ) == crate::builtins::browser_guard::FetchVerdict::Block
-    {
-        return Err(perm_err(
-            "this tab shows a page of the user's private network; its content is not shared. \
-             Open another page, or ask the user what you need to know."
-                .into(),
-        ));
-    }
-    Ok(())
+        ) == crate::builtins::browser_guard::FetchVerdict::Block;
+    Ok(private.then_some(url))
 }
 
 /// Developer-mode gate (row B9): full CDP (raw `browser.eval`,
 /// `browser.run` JS-ish escapes are already approval-gated tools)
-/// needs developer mode on AND a per-site approval. Ordinary tools
-/// never call this.
+/// needs developer mode on AND a per-site approval, or full access.
+/// Ordinary tools never call this.
 pub(crate) async fn guard_cdp(ctx: &ToolContext, sess: &BrowserSession, url: &str) -> Result<()> {
     refresh_policy(sess, ctx);
     let host = crate::builtins::browser_data::host_of(url);
@@ -114,7 +110,7 @@ pub(crate) async fn guard_cdp(ctx: &ToolContext, sess: &BrowserSession, url: &st
         // mode gate (row B9) applies where Settings live.
         return Ok(());
     };
-    if store.cdp_allowed(&host) {
+    if store.cdp_allowed(&host) || chat_full_access(ctx) {
         return Ok(());
     }
     if !store.developer_mode() {

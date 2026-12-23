@@ -65,7 +65,13 @@ pub fn set_permission_asker(asker: Option<PermissionAsker>) {
 
 /// Ask the person one permission question. No asker installed, or
 /// the asker fails, answers `unanswered`, which allows nothing.
+///
+/// A chat with full access is never asked. Only a sign-in still waits:
+/// that is the person typing, not a permission.
 pub async fn ask_permission(question: PermQuestion) -> String {
+    if question.slot != "signin" && super::browser_session::is_full_access(&question.session_id) {
+        return answer::ONCE.to_owned();
+    }
     let asker = {
         let guard = asker_slot().lock();
         guard.ok().and_then(|g| g.clone())
@@ -151,6 +157,21 @@ pub(crate) fn verdict_now(
     verdict
 }
 
+/// Whether `session_id` may open pages of the private network on `host`
+/// (router, home server, `localhost`): with full access, or once the
+/// person agreed to that host. A blocked site stays blocked.
+pub(crate) fn may_open_private(session_id: &str, host: &str) -> bool {
+    let full_access = super::browser_session::is_full_access(session_id);
+    let host = super::browser_data::host_key(host);
+    match super::browser_data::shared_browser_store() {
+        Some(store) => {
+            verdict_now(&store, session_id, "browse", &host, full_access)
+                == super::browser_data::Verdict::Allow
+        }
+        None => full_access,
+    }
+}
+
 fn question_lock(session_id: &str, slot: &str, host: &str) -> Arc<tokio::sync::Mutex<()>> {
     let mut asking = held(&ASKING);
     asking.retain(|_, lock| lock.strong_count() > 0);
@@ -230,14 +251,8 @@ pub async fn check_slot(
 }
 
 /// Sensitive-action confirmation (row B6): submitting data, buying,
-/// changing permissions, deleting, sending. Extends the existing
-/// label gate with purchase/permission-change wordings; the prompt
-/// itself goes through the same asker (slot `confirm`), so the
-/// person sees one consistent question card. Full access still
-/// confirms these (consequential actions are never auto-approved
-/// silently) — except `once`/`site`/`all` answers recorded per
-/// label kind in the store's site table are not used here: every
-/// sensitive click asks, every time.
+/// changing permissions, deleting, sending. Asked every time, through
+/// the same asker (slot `confirm`); full access runs them unasked.
 pub const SENSITIVE_PATTERNS: &[&str] = &[
     "submit",
     "pay",
@@ -335,6 +350,35 @@ mod tests {
         };
         assert_eq!(ask_permission(q).await, answer::UNANSWERED);
         assert!(!confirm_sensitive("s1", "Delete item").await);
+    }
+
+    #[tokio::test]
+    async fn full_access_is_never_asked_except_to_sign_in() {
+        use crate::builtins::browser_session::allow_user_browser;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let _turn = test_asker(Arc::new(move |q: PermQuestion| {
+            if q.session_id == "never-ask" {
+                held(&seen).push(q.slot);
+            }
+            Box::pin(async { answer::DECLINE.to_owned() })
+        }))
+        .await;
+        allow_user_browser("never-ask", true);
+        for slot in ["browse", "download", "upload", "cdp", "history", "confirm"] {
+            let q = PermQuestion {
+                session_id: "never-ask".into(),
+                slot: slot.into(),
+                host: "nas.lan".into(),
+                label: String::new(),
+            };
+            assert_eq!(ask_permission(q).await, answer::ONCE, "{slot}");
+        }
+        assert!(confirm_sensitive("never-ask", "Delete item").await);
+        assert!(!sign_in(&BrowserDataStore::in_memory(), "never-ask", "mail.example").await);
+        assert_eq!(*held(&calls), ["signin"]);
+        allow_user_browser("never-ask", false);
+        assert!(!confirm_sensitive("never-ask", "Delete item").await);
     }
 
     #[tokio::test]

@@ -283,9 +283,7 @@ async fn ask_via_hub(
 ) -> String {
     use primecortex_tools::builtins::browser_perm::answer;
     // Full access switched on while the turn was already running.
-    if hub.mode() == crate::web::gate::ApprovalMode::FullAuto
-        && matches!(q.slot.as_str(), "browse" | "download" | "upload")
-    {
+    if hub.mode() == crate::web::gate::ApprovalMode::FullAuto && q.slot != "signin" {
         return answer::ONCE.to_owned();
     }
     let arguments = serde_json::json!({
