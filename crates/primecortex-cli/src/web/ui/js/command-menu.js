@@ -317,17 +317,8 @@ $("model-control-btn")?.addEventListener("click", (ev) => {
     $("provider-pill")?.setAttribute("aria-expanded", "false");
     return;
   }
-  // Open paints now; the legacy pill handler (modelpicker.js) fills the
-  // list. It computes willOpen from the class, so toggle it closed
-  // first and let its own add("open") run, then re-open instantly.
   $("provider-pill")?.click();
-  pop.classList.add("open");
   $("model-control-btn")?.setAttribute("aria-expanded", "true");
-  setTimeout(() => {
-    if (pop.classList.contains("open")) return;
-    pop.classList.add("open");
-    $("model-control-btn")?.setAttribute("aria-expanded", pop.classList.contains("open") ? "true" : "false");
-  }, 60);
 });
 syncModelControlLabel();
 

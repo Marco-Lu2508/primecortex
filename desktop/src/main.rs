@@ -73,6 +73,10 @@ pub enum UserEvent {
     Appshot(Result<primecortex_desktop_control::Appshot, String>),
 }
 
+const fn one() -> f64 {
+    1.0
+}
+
 /// The app ends after the current event.
 #[derive(Default)]
 pub struct ExitFlag(pub bool);
@@ -122,6 +126,9 @@ pub enum IpcMsg {
         w: f64,
         #[serde(default)]
         h: f64,
+        /// Screen pixels per CSS pixel, with the zoom of the UI.
+        #[serde(default = "one")]
+        scale: f64,
     },
     /// The panel was opened: show a tab and report the state.
     #[serde(rename = "browser_show")]
@@ -278,6 +285,8 @@ fn main() {
     if instance::focus_running() {
         return;
     }
+    #[cfg(windows)]
+    primecortex_desktop_control::restore_pointer();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -531,6 +540,11 @@ mod tests {
             Some(IpcMsg::NewTab { url: None })
         );
         assert!(parse(r#"{"type":"browser_bounds","visible":false}"#).is_some());
+        let zoomed = r#"{"type":"browser_bounds","visible":true,"w":400,"scale":1.5}"#;
+        assert!(matches!(
+            parse(zoomed),
+            Some(IpcMsg::Bounds { scale: 1.5, .. })
+        ));
         assert!(parse(r#"{"type":"shell_settings","ask_download":true}"#).is_some());
         assert!(parse(r#"{"type":"skydive_state","state":"acting"}"#).is_some());
         assert!(parse(r#"{"type":"run_shell"}"#).is_none());

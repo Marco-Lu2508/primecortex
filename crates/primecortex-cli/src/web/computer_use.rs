@@ -86,7 +86,11 @@ const SIGN_SECONDS: u64 = 60;
 
 /// Request for the app's overlay: a frame around the screen, what the
 /// agent is doing, and where. It never contains typed text.
-fn sign(state: &str, action: Option<&Action>, screen: Option<ScreenRect>) -> serde_json::Value {
+pub(super) fn sign(
+    state: &str,
+    action: Option<&Action>,
+    screen: Option<ScreenRect>,
+) -> serde_json::Value {
     let Some(s) = screen.filter(|_| state != "off") else {
         return serde_json::json!({ "op": "overlay", "items": [], "seconds": 1 });
     };
@@ -117,7 +121,7 @@ fn sign(state: &str, action: Option<&Action>, screen: Option<ScreenRect>) -> ser
     })
 }
 
-const fn verb(action: &Action) -> &'static str {
+pub(super) const fn verb(action: &Action) -> &'static str {
     match action {
         Action::Move { .. } => "move",
         Action::Click { .. } => "click",

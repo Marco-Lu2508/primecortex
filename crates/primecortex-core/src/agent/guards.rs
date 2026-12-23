@@ -11,6 +11,16 @@ pub const LOOP_GUARD_NUDGE_AT: usize = 3;
 /// Loop-guard abort threshold: at the Nth identical call the turn
 /// aborts (`loop_guard_stopped`, `stop_reason() == "loop_guard"`).
 pub const LOOP_GUARD_ABORT_AT: usize = 5;
+/// The same for interactive tools (browser, terminal, desktop), whose
+/// state changes on its own: watching a page while an opponent thinks or
+/// a build runs is work. Only calls that brought the SAME result count;
+/// a changed result starts over ([`StallTracker::saw_change`]).
+pub const LOOP_GUARD_LIVE_NUDGE_AT: usize = 20;
+/// Abort threshold for interactive tools.
+pub const LOOP_GUARD_LIVE_ABORT_AT: usize = 40;
+/// Steps without progress before a stall when the step looked at live
+/// state (others: [`STALL_NO_PROGRESS_STEPS`]).
+pub const STALL_LIVE_STEPS: usize = 20;
 /// Per-turn `tool_search` budget (T28 F2): this many CONSECUTIVE
 /// `tool_search` calls (no non-search call in between) may execute;
 /// further consecutive searches are refused with
@@ -99,9 +109,8 @@ pub fn loop_guard_nudge_text(tool: &str, count: usize) -> String {
 pub fn loop_guard_abort_text(tool: &str, count: usize) -> String {
     format!(
         "[loop-guard] aborting turn: {tool} was called {count} times in this \
-         turn with identical arguments (limit {LOOP_GUARD_ABORT_AT}); \
-         repeated identical calls were already nudged from call \
-         {LOOP_GUARD_NUDGE_AT}. No further tool calls in this turn."
+         turn with identical arguments and nothing new came back. No \
+         further tool calls in this turn."
     )
 }
 
@@ -435,6 +444,9 @@ pub struct StallTracker {
     nudged: bool,
     step_progress: bool,
     step_long_tool: bool,
+    step_live: bool,
+    last_results: std::collections::HashMap<(String, u64), u64>,
+    changed: std::collections::HashSet<(String, u64)>,
 }
 
 impl StallTracker {
@@ -448,6 +460,18 @@ impl StallTracker {
     pub fn begin_step(&mut self) {
         self.step_progress = false;
         self.step_long_tool = false;
+        self.step_live = false;
+    }
+
+    /// The current step uses an interactive tool.
+    pub fn note_live(&mut self) {
+        self.step_live = true;
+    }
+
+    /// Whether the last run of this call returned something else than
+    /// the run before. Asking resets it.
+    pub fn saw_change(&mut self, signature: &(String, u64)) -> bool {
+        self.changed.remove(signature)
     }
 
     /// Record one finished tool result of the current step.
@@ -513,6 +537,12 @@ impl StallTracker {
         }
         if !executed {
             return;
+        }
+        let signature = tool_call_signature(&call.name, &call.arguments);
+        let result = stall_hash(&stall_content_signature(content));
+        let before = self.last_results.insert(signature.clone(), result);
+        if before.is_some_and(|b| b != result) {
+            self.changed.insert(signature);
         }
         if mutates {
             if result_reports_empty_effect(content) {
@@ -584,7 +614,12 @@ impl StallTracker {
             .filter(|(_, count)| **count >= STALL_IDENTICAL_ERRORS)
             .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
             .map(|(error, _)| error.clone());
-        let no_progress_trigger = self.steps_since_progress >= STALL_NO_PROGRESS_STEPS;
+        let limit = if self.step_live {
+            STALL_LIVE_STEPS
+        } else {
+            STALL_NO_PROGRESS_STEPS
+        };
+        let no_progress_trigger = self.steps_since_progress >= limit;
         if !no_progress_trigger && repeated_error.is_none() {
             return StallVerdict::Continue;
         }

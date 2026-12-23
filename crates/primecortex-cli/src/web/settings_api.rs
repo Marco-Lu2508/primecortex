@@ -181,7 +181,7 @@ impl Default for AppSettings {
 
             approval_mode: "ask".to_owned(),
             default_reasoning_effort: "high".to_owned(),
-            max_steps_per_turn: 25,
+            max_steps_per_turn: DEFAULT_MAX_STEPS,
             system_prompt_append: String::new(),
             share_web_terminal_with_agent: true,
 
@@ -301,6 +301,10 @@ fn normalize_theme_fields(s: &mut AppSettings) {
     }
 }
 
+/// Steps per task. Only a backstop: a task ends when it is done, when the
+/// person stops it, or when nothing new happens any more.
+const DEFAULT_MAX_STEPS: usize = 1_000;
+
 impl AppSettings {
     #[must_use]
     pub fn load(data_dir: &Path) -> Self {
@@ -309,6 +313,11 @@ impl AppSettings {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         normalize_theme_fields(&mut s);
+        // 25 was the default up to 1.9.0 and got saved with every other
+        // setting. It ended long tasks in the middle.
+        if s.max_steps_per_turn == 25 {
+            s.max_steps_per_turn = DEFAULT_MAX_STEPS;
+        }
         s
     }
 

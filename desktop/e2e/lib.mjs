@@ -142,3 +142,37 @@ export async function startTarget(dir) {
   const at = await until("target window", () => existsSync(file) && JSON.parse(readFileSync(file, "utf8")));
   return { child, at };
 }
+
+const POINTER = `Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition '
+using System; using System.Drawing; using System.Runtime.InteropServices;
+public static class PcPointer {
+  [DllImport("user32.dll")] static extern IntPtr LoadCursor(IntPtr h, IntPtr id);
+  [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr dc, int x, int y, IntPtr icon, int w, int h, uint step, IntPtr brush, uint flags);
+  [DllImport("user32.dll")] static extern IntPtr CreateCursor(IntPtr m, int x, int y, int w, int h, byte[] and, byte[] xor);
+  [DllImport("user32.dll")] static extern bool SetSystemCursor(IntPtr c, uint id);
+  public static bool Visible() {
+    using (var b = new Bitmap(64, 64)) {
+      using (var g = Graphics.FromImage(b)) {
+        g.Clear(Color.Magenta);
+        var dc = g.GetHdc();
+        DrawIconEx(dc, 0, 0, LoadCursor(IntPtr.Zero, (IntPtr)32512), 0, 0, 0, IntPtr.Zero, 3);
+        g.ReleaseHdc(dc);
+      }
+      for (var x = 0; x < 64; x++) for (var y = 0; y < 64; y++) if (b.GetPixel(x, y).ToArgb() != Color.Magenta.ToArgb()) return true;
+      return false;
+    }
+  }
+  public static void Blank() {
+    var keep = new byte[128]; for (var i = 0; i < 128; i++) keep[i] = 255;
+    SetSystemCursor(CreateCursor(IntPtr.Zero, 0, 0, 32, 32, keep, new byte[128]), 32512);
+  }
+}';`;
+
+/** Whether the arrow of the system still has a picture. */
+export const pointerVisible = () => ps(`${POINTER} [PcPointer]::Visible()`) === "True";
+/** Replace the arrow by nothing, as a crashed program would leave it. */
+export const blankPointer = () => ps(`${POINTER} [PcPointer]::Blank()`);
+/** Move the mouse and turn its wheel by hand. */
+export const wheelAt = (x, y, notches) =>
+  `[void][Pc.U]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}); Start-Sleep -Milliseconds 100; 1..${Math.abs(notches)} | ForEach-Object { [Pc.U]::mouse_event(0x800, 0, 0, ${notches < 0 ? "[uint32]4294967176" : 120}, [UIntPtr]::Zero); Start-Sleep -Milliseconds 30 }`;
+export const moveMouse = (dx, dy) => `[Pc.U]::mouse_event(1, ${dx}, ${dy}, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Pc.U]::mouse_event(1, ${dx}, ${dy}, 0, [UIntPtr]::Zero)`;

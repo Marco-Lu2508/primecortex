@@ -2,6 +2,7 @@
 
 use crate::geometry::{fit, to_absolute};
 use crate::keys::is_extended;
+use crate::win_pointer;
 use crate::{
     Action, Button, ControlError, DOUBLE_ESC_MS, Frame, Point, Result, ScreenRect,
     TAKEOVER_IDLE_MS, encode_jpeg, parse_combo,
@@ -17,6 +18,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SelectObject, SetStretchBltMode, StretchBlt,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -31,7 +33,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MOUSEMOVE, WM_QUIT,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_MOUSEMOVE, WM_QUIT,
     WM_SYSKEYDOWN,
 };
 
@@ -196,8 +198,16 @@ pub(crate) fn capture(max_side: u32, quality: u8) -> Result<Frame> {
     })
 }
 
+/// To the hook thread itself: the user needs their pointer.
+const WM_POINTER_BACK: u32 = WM_APP + 1;
+
+/// Runs inside a hook, which has to return quickly.
 fn note_user_input() {
     LAST_USER_MS.store(now_ms(), Ordering::Relaxed);
+    if win_pointer::is_hidden() {
+        // SAFETY: hooks run on the thread that set them, which has a queue.
+        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_POINTER_BACK, 0, 0) };
+    }
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -314,6 +324,7 @@ impl Drop for HookThread {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        win_pointer::show();
         ACTIVE.store(false, Ordering::SeqCst);
     }
 }
@@ -333,10 +344,12 @@ fn hook_loop(ready: &mpsc::Sender<Result<u32>>) {
         } else {
             // Creates the queue, so an early quit message is not lost.
             PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-            let _ = ready.send(Ok(
-                windows_sys::Win32::System::Threading::GetCurrentThreadId(),
-            ));
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
+            let _ = ready.send(Ok(GetCurrentThreadId()));
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_POINTER_BACK {
+                    win_pointer::show();
+                }
+            }
         }
         if !keyboard.is_null() {
             UnhookWindowsHookEx(keyboard);
@@ -485,6 +498,12 @@ pub(crate) fn perform(
 ) -> Result<()> {
     use_physical_pixels();
     guard.check()?;
+    win_pointer::hide();
+    // They may have moved the mouse just before it was hidden.
+    if let Err(e) = guard.check() {
+        win_pointer::show();
+        return Err(e);
+    }
     let go = |x: f64, y: f64| glide(guard, Point { x, y }.to_pixel(screen), glide_ms);
     match action {
         Action::Move { x, y } => go(*x, *y),

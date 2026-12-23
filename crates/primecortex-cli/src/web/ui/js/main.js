@@ -57,6 +57,7 @@ import "./settings-ui.js";
 import "./auth-overlay.js";
 import "./shell-bridge.js";
 import "./command-menu.js";
+import "./popover.js";
 import { loadProviders } from "./providers-a.js";
 
 // The model control in the message box shows the active model from the start.

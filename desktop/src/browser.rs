@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::EventLoopProxy;
 use tao::platform::windows::WindowExtWindows as _;
 use tao::window::Window;
@@ -138,10 +138,22 @@ pub struct Browser {
     args: String,
     tabs: Vec<Tab>,
     active: Option<u64>,
-    /// Panel rectangle in CSS pixels; `None` while it is covered or
-    /// closed.
-    bounds: Option<(f64, f64, f64, f64)>,
+    /// Panel rectangle (left, top, width, height) in screen pixels;
+    /// `None` while it is covered or closed.
+    bounds: Option<[f64; 4]>,
     waiting: HashMap<u64, Sender<Reply>>,
+}
+
+/// `panel` cut to a window of `width` x `height`: a page never reaches
+/// out of the visible area.
+fn inside([x, y, w, h]: [f64; 4], width: f64, height: f64) -> [f64; 4] {
+    let (x, y) = (x.max(0.0).round(), y.max(0.0).round());
+    [
+        x,
+        y,
+        w.round().min(width - x).max(1.0),
+        h.round().min(height - y).max(1.0),
+    ]
 }
 
 fn allowed_url(url: &str) -> bool {
@@ -655,7 +667,7 @@ impl Browser {
         };
     }
 
-    pub fn set_bounds(&mut self, bounds: Option<(f64, f64, f64, f64)>) {
+    pub fn set_bounds(&mut self, bounds: Option<[f64; 4]>) {
         self.bounds = bounds;
         self.layout();
     }
@@ -663,16 +675,18 @@ impl Browser {
     /// Show the active tab in the panel. Hidden agent tabs are parked
     /// off-screen, hidden user tabs are suspended.
     fn layout(&self) {
+        let window = self.host.window.inner_size();
         for tab in &self.tabs {
             let shown = self.bounds.filter(|_| Some(tab.id) == self.active);
             let (rect, visible) = match shown {
-                Some((x, y, w, h)) => (
-                    Rect {
-                        position: LogicalPosition::new(x, y).into(),
-                        size: LogicalSize::new(w, h).into(),
-                    },
-                    true,
-                ),
+                Some(panel) => {
+                    let [x, y, w, h] = inside(panel, window.width.into(), window.height.into());
+                    let rect = Rect {
+                        position: PhysicalPosition::new(x, y).into(),
+                        size: PhysicalSize::new(w, h).into(),
+                    };
+                    (rect, true)
+                }
                 None => (parked(), tab.profile != USER_PROFILE),
             };
             let _ = tab.webview.set_bounds(rect);
@@ -906,5 +920,20 @@ mod tests {
         // AltGr is Ctrl+Alt.
         assert_eq!(shortcut_name(0x4C, true, false, true), None);
         assert_eq!(shortcut_name(0x43, true, false, false), None, "copy");
+    }
+
+    #[test]
+    fn a_page_never_reaches_out_of_the_window() {
+        let window = (1920.0, 1080.0);
+        let cut = |panel| inside(panel, window.0, window.1);
+        assert_eq!(
+            cut([1036.0, 128.0, 884.0, 952.0]),
+            [1036.0, 128.0, 884.0, 952.0]
+        );
+        assert_eq!(
+            cut([1036.0, 128.0, 1400.0, 2000.0]),
+            [1036.0, 128.0, 884.0, 952.0]
+        );
+        assert_eq!(cut([2000.0, 0.0, 400.0, 400.0])[2], 1.0);
     }
 }

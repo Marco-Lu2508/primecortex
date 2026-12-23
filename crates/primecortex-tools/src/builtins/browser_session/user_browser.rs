@@ -49,6 +49,38 @@ pub fn allow_user_browser(session_id: &str, allowed: bool) {
     }
 }
 
+type ResizedTab = (String, std::sync::Arc<super::CdpConn>);
+
+/// Visible tabs that show a page in a test size, by chat.
+static RESIZED: Mutex<Vec<ResizedTab>> = Mutex::new(Vec::new());
+
+/// A turn is over: pages have the size of the panel again.
+pub async fn browser_turn_over(session_id: &str) {
+    let tabs: Vec<ResizedTab> = held(&RESIZED)
+        .extract_if(.., |(chat, _)| chat == session_id)
+        .collect();
+    for (_, conn) in tabs {
+        let _ = conn
+            .call(
+                "Emulation.clearDeviceMetricsOverride",
+                serde_json::json!({}),
+            )
+            .await;
+    }
+}
+
+impl BrowserSession {
+    /// A test size for a visible tab, at most the size of its panel, until
+    /// the turn of `chat` ends.
+    pub(crate) async fn limit_viewport(&mut self, chat: &str, w: u32, h: u32) -> (u32, u32) {
+        let clear = "Emulation.clearDeviceMetricsOverride";
+        let _ = self.cdp(clear, serde_json::json!({})).await;
+        super::sync_native_viewport(self).await;
+        held(&RESIZED).push((chat.to_owned(), std::sync::Arc::clone(&self.conn)));
+        (w.min(self.width), h.min(self.height))
+    }
+}
+
 pub(crate) fn user_browser_available() -> bool {
     native_browser().is_some() || has_panel()
 }

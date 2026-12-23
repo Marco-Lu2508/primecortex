@@ -47,16 +47,16 @@ impl LiveTurnStream {
 /// Web turn budgets (transport backstops; the agent's own
 /// step/token budget is the primary bound):
 /// - absolute cap `PRIMECORTEX_WEB_TURN_TIMEOUT_SECS` (default
-///   3600 s — long coding turns run to completion),
+///   24 h: only a backstop, long tasks run to completion),
 /// - idle watchdog `PRIMECORTEX_WEB_TURN_IDLE_SECS` (default
 ///   600 s): a turn that emits no event (stream delta, tool
 ///   start/end, approval request) for this long is stopped; time
 ///   spent waiting on a pending user approval does not count.
-pub(crate) const TURN_TIMEOUT_SECS: u64 = 3600;
+pub(crate) const TURN_TIMEOUT_SECS: u64 = 24 * 3600;
 /// Default idle window for the web turn watchdog (seconds).
 pub(crate) const TURN_IDLE_SECS: u64 = 600;
 
-/// Absolute web turn cap in seconds (`PRIMECORTEX_WEB_TURN_TIMEOUT_SECS`, default 3600).
+/// Absolute web turn cap in seconds (`PRIMECORTEX_WEB_TURN_TIMEOUT_SECS`, default 24 h).
 #[must_use]
 pub fn web_turn_timeout_secs() -> u64 {
     std::env::var("PRIMECORTEX_WEB_TURN_TIMEOUT_SECS")

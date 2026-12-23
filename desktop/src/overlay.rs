@@ -30,7 +30,7 @@ svg{position:fixed;inset:0;width:100%;height:100%}
 .pill i{width:9px;height:9px;border-radius:50%;background:#e8834f;animation:glow 1.1s ease-in-out infinite}
 .pill small{font-size:12px;font-weight:500;color:#b9b6b0}
 .hand{position:fixed;left:0;top:0;transition:transform .18s ease-out;filter:drop-shadow(0 2px 4px rgba(0,0,0,.6))}
-.user .frame{border-color:#fbbf24;box-shadow:none;animation:none}.user .pill{border-color:#fbbf24}.user .pill i{background:#fbbf24}.user .hand{display:none}
+.user .frame{border-color:#fbbf24;box-shadow:none;animation:none}.user .pill{border-color:#fbbf24}.user .pill i{background:#fbbf24}.user .hand{display:none!important}.bar .pill,.bar.user .frame{display:none}
 @keyframes glow{50%{opacity:.55}}
 </style></head><body><script>
 const TEXT = {
@@ -48,7 +48,7 @@ const control = (it) => {
     sign.querySelector("small").textContent = T.stop;
     document.body.append(sign);
   }
-  sign.className = it.state === "user" ? "user" : "";
+  sign.className = (it.state === "user" ? "user" : "") + (it.bar ? " bar" : "");
   const doing = (T[it.state] || "") + (it.keys ? " " + it.keys : "");
   sign.querySelector("span").textContent = it.state === "user" ? T.user : T.who + ": " + doing;
   if (it.x === undefined) return;
@@ -57,13 +57,23 @@ const control = (it) => {
   hand.style.transform = `translate(${it.x / 1000 * innerWidth - 5}px,${it.y / 1000 * innerHeight - 4}px)`;
 };
 const NS = "http://www.w3.org/2000/svg";
-window.draw = (items) => {
+let layer = null, layerEnds = 0;
+// The sign that the agent is in control and its drawings come and go on
+// their own: a click does not wipe an explanation off the screen.
+window.draw = (items, seconds) => {
   const own = items.find((it) => it.kind === "control");
-  if (!own) sign = null;
-  document.body.replaceChildren(...(sign ? [sign] : []));
   if (own) control(own);
+  if (!items.length) { sign?.remove(); sign = null; }
+  if (own && items.length === 1) return;
+  clearTimeout(layerEnds);
+  layer?.remove();
+  layer = null;
+  if (!items.length) return;
+  layer = document.createElement("div");
+  document.body.append(layer);
+  layerEnds = setTimeout(() => layer?.remove(), seconds * 1000);
   const svg = document.createElementNS(NS, "svg");
-  document.body.append(svg);
+  layer.append(svg);
   const W = innerWidth, H = innerHeight;
   const add = (tag, attrs) => {
     const el = document.createElementNS(NS, tag);
@@ -79,7 +89,7 @@ window.draw = (items) => {
       box.textContent = it.text;
       if (it.color) box.style.color = it.color;
       if (it.background) box.style.background = it.background;
-      document.body.append(box);
+      layer.append(box);
       continue;
     }
     const x = it.x / 1000 * W, y = it.y / 1000 * H, w = it.w / 1000 * W, h = it.h / 1000 * H;
@@ -101,7 +111,7 @@ window.draw = (items) => {
     label.textContent = it.text;
     if (it.color) label.style.color = it.color;
     if (it.background) label.style.background = it.background;
-    document.body.append(label);
+    layer.append(label);
     const r = label.getBoundingClientRect();
     label.style.left = Math.max(8, Math.min(lx, W - r.width - 8)) + "px";
     label.style.top = Math.max(8, Math.min(ly, H - r.height - 8)) + "px";
@@ -164,16 +174,19 @@ impl Overlay {
             .set_inner_size(PhysicalSize::new(w.max(1) as u32, h.max(1) as u32));
         self.window.set_visible(true);
         let items = serde_json::to_string(&drawing.items).unwrap_or_else(|_| "[]".into());
+        let seconds = drawing.seconds.clamp(1, 60);
         // Two frames later the page knows its new size. The first call
         // may also arrive before the page has loaded.
         let _ = self.webview.evaluate_script(&format!(
-            "(() => {{ const go = () => window.draw ? requestAnimationFrame(() => requestAnimationFrame(() => draw({items}))) : setTimeout(go, 30); go(); }})()"
+            "(() => {{ const go = () => window.draw ? requestAnimationFrame(() => requestAnimationFrame(() => draw({items}, {seconds}))) : setTimeout(go, 30); go(); }})()"
         ));
-        self.until = Some(Instant::now() + Duration::from_secs(drawing.seconds.clamp(1, 60)));
+        // Not earlier than what is on the screen already.
+        let until = Instant::now() + Duration::from_secs(seconds);
+        self.until = Some(self.until.map_or(until, |shown| shown.max(until)));
     }
 
     fn hide(&mut self) {
-        let _ = self.webview.evaluate_script("window.draw?.([])");
+        let _ = self.webview.evaluate_script("window.draw?.([], 0)");
         self.window.set_visible(false);
         self.until = None;
     }

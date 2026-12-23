@@ -39,8 +39,8 @@ pub use builtins::browser_diag::{ChromiumDoctorReport, chromium_doctor_report};
 pub use builtins::browser_session::{
     ANNOTATE_IN_PAGE_JS, BrowserCursorEvent, BrowserFrame, BrowserPageMeta,
     BrowserScreencastPacket, BrowserSessionInfo, BrowserTabInfo, allow_user_browser,
-    close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
-    current_browser_session, desktop_app_available, desktop_app_request,
+    browser_turn_over, close_all_browser_sessions, close_all_browser_sessions_sync,
+    close_browser_session, current_browser_session, desktop_app_available, desktop_app_request,
     desktop_app_request_within, set_browser_panel_profile, set_browser_takeover,
     web_browser_action, web_browser_annotate_result, web_browser_annotate_toggle,
     web_browser_available, web_browser_close, web_browser_close_tab, web_browser_cursor_at,

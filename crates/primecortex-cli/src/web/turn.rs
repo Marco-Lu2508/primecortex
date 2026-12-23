@@ -101,7 +101,7 @@ pub enum TurnUiEvent {
         steps: usize,
         /// Whether the model stopped cleanly.
         finished_cleanly: bool,
-        /// Machine-readable stop reason (`completed`, `max_steps`, `stall_aborted`, `cancelled`, `quiet_stop`).
+        /// Machine-readable stop reason (see `TurnOutcome::stop_reason`).
         stop_reason: String,
         /// Whether the turn was cancelled.
         cancelled: bool,
@@ -681,6 +681,7 @@ impl TurnRunner for AgentTurnRunner {
                 .run_turn_cancellable_with_media(history, text, extra_parts, &ctx, cancel_token)
                 .await
                 .map_err(|e| e.to_string());
+            primecortex_tools::browser_turn_over(&ctx.session_id).await;
             if let Some(hub) = &self.remote {
                 hub.unregister_live_queue(session_id).await;
             }
@@ -892,7 +893,10 @@ fn surface_prompt(desktop: bool, full_access: bool) -> String {
          - A page may offer site tools (WebMCP): `browser.site_tools` lists and calls them.\n\
          - Pages on their own network (router, home server, `localhost`) open and work like any \
          other page. A certificate warning there is normal; tell them if it stops you.\n\
-         - If the person takes over the browser, wait: the tools say so."
+         - If the person takes over the browser, wait: the tools say so.\n\
+         - Finish the whole task in this turn, however many steps it takes. Play a game until it is \
+         over: when it is the other side's turn, wait and look again. Do not end with an \
+         announcement of what you will do next, and do not ask whether to go on."
     );
     if full_access {
         out.push_str(

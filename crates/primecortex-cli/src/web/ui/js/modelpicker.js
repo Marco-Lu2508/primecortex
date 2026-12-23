@@ -3,6 +3,7 @@ import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { filterModelsForTier, loadProviders } from "./providers-a.js";
 import { openProviderConfigModal } from "./providers-b.js";
+import { notice } from "./notice.js";
 import { t } from "./i18n.js";
 import { $, activeModelId, activeProviderId, editingAllowedModels, mpSelectedIdx, picker, promptEl, providersCache, setEditingAllowedModels, setMpSelectedIdx } from "./state.js";
 
@@ -113,12 +114,15 @@ async function switchModelQuick(provider, model) {
       body: JSON.stringify({ provider: provider || activeProviderId || undefined, model }),
     });
     if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
       if (pillTxt) pillTxt.textContent = prevTxt;
+      notice(t("dyn_model_not_changed", d.error || `HTTP ${res.status}`));
       return;
     }
     await loadProviders();
-  } catch (_) {
+  } catch (e) {
     if (pillTxt) pillTxt.textContent = prevTxt;
+    notice(t("dyn_model_not_changed", e.message));
   }
 }
 
@@ -242,12 +246,15 @@ $("provider-pill")?.addEventListener("click", async (ev) => {
   const willOpen = !pop.classList.contains("open");
   $("effort-popover")?.classList.remove("open");
   if (willOpen) {
-    if (!providersCache || !providersCache.length) {
-      await loadProviders();
-    }
     if ($("mp-search-input")) $("mp-search-input").value = "";
-    renderModelPickerList();
     pop.classList.add("open");
+    if (!providersCache || !providersCache.length) {
+      if ($("mp-list")) $("mp-list").innerHTML = `<div class="mp-loading">${t("dyn_mp_loading")}</div>`;
+      await loadProviders();
+      // Closed again meanwhile.
+      if (!pop.classList.contains("open")) return;
+    }
+    renderModelPickerList();
     $("provider-pill")?.setAttribute("aria-expanded", "true");
     setTimeout(() => $("mp-search-input")?.focus(), 20);
   } else {

@@ -2,6 +2,16 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
+## 1.9.1 — 2026-12-23
+
+- **Long tasks run to their end.** The app stopped after 25 steps without a word, because the server and the window used different names for that limit. The limit is 1000 now (Settings, "Max. tool steps per turn"; the old value in a settings file is lifted), and a task may take 24 hours instead of one. If a task does end early, the chat says why and has a "Continue" button.
+- **Waiting is not a loop.** Looking at the same page again while an opponent thinks or a build runs was refused from the 6th time on and ended the task at the 10th, counted over the whole task. Now only looks that bring nothing new count, and more of them are allowed.
+- The agent is told to finish the whole task, such as a game, instead of announcing its next step.
+- **One pointer while the agent controls the PC.** The system's pointer is hidden and the agent's own one is drawn, also in Skydive. Touch the mouse and yours is back at once. It also comes back when the app crashes.
+- **A page in the browser panel has exactly the size of the panel**, also when the app is zoomed. The agent can no longer make it wider than the panel, and a test size ends with the task.
+- The model menu, the approval menu and the `+` menu stay inside the chat area. On the start page and beside the browser panel the top of the model menu was cut off. A failed model change says why.
+- The app window itself no longer scrolls or bounces, only the lists in it.
+
 ## 1.9.0 — 2026-12-23
 
 - **Desktop shell (Windows app): Appshots, pop-out chats, notifications, window keys.** Press both Alt keys (changeable, or off) to send the front window as a picture plus its readable text into the chat used within the last 60 seconds, else a new chat — you see and can remove it before sending; PrimeCortex itself is never captured and password fields stay out. Any chat can open in its own window (button in the chat bar) with "always on top", remembered size and position; closing it never ends the app. Finished turns and waiting approvals show a Windows notification you can click to open that chat (setting: always / only in background / never; approvals carry no tool arguments). Ctrl+[ / Ctrl+] navigate, Ctrl +/−/0 zoom, F11 full screen, Ctrl+Q quit.

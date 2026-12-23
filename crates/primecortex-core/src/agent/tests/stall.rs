@@ -732,3 +732,45 @@ fn stall_tracker_range_inclusive_signature_and_long_tool_exemption() {
         );
     }
 }
+
+/// Watching a page is work: the same look at live state may come again
+/// and again, as long as something changes there now and then.
+#[test]
+fn live_state_that_changes_starts_the_count_over() {
+    let look = ToolCall {
+        id: "c".into(),
+        name: "browser.cua".into(),
+        arguments: serde_json::json!({ "actions": [{ "type": "get_state" }] }),
+    };
+    let sig = tool_call_signature(&look.name, &look.arguments);
+    let mut tracker = StallTracker::new();
+    let see = |tracker: &mut StallTracker, page: &str| {
+        tracker.begin_step();
+        tracker.note_live();
+        let page = serde_json::json!({ "state": page });
+        tracker.note_call(&look, &page, false, true, false, "/w");
+        tracker.finish_step()
+    };
+    see(&mut tracker, "their move");
+    assert!(!tracker.saw_change(&sig), "nothing to compare with yet");
+    // The opponent thinks for longer than other tools may stand still.
+    for _ in 0..STALL_LIVE_STEPS - 1 {
+        assert!(matches!(
+            see(&mut tracker, "their move"),
+            StallVerdict::Continue
+        ));
+        assert!(!tracker.saw_change(&sig));
+    }
+    assert!(matches!(
+        see(&mut tracker, "my move"),
+        StallVerdict::Progress
+    ));
+    assert!(tracker.saw_change(&sig));
+    assert!(!tracker.saw_change(&sig), "one change counts once");
+    // Nothing moves any more: it still ends.
+    let mut verdict = StallVerdict::Continue;
+    for _ in 0..2 * STALL_LIVE_STEPS {
+        verdict = see(&mut tracker, "my move");
+    }
+    assert!(matches!(verdict, StallVerdict::Abort { .. }));
+}

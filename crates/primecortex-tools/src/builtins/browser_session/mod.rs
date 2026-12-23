@@ -211,7 +211,9 @@ pub(crate) use user_browser::{
     USER_PROFILE, chat_full_access, check_takeover, has_full_access, has_panel, is_full_access,
     is_user_browser, open_on_demand, open_user_browser, user_browser_available,
 };
-pub use user_browser::{allow_user_browser, set_browser_panel_profile, set_browser_takeover};
+pub use user_browser::{
+    allow_user_browser, browser_turn_over, set_browser_panel_profile, set_browser_takeover,
+};
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 
 #[cfg(test)]
