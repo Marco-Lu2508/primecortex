@@ -1,0 +1,23 @@
+/* Desktop app: chat windows, messages of the app, and settings that only
+   exist there (js/shell-bridge.js, js/native-browser.js). */
+html:not(.pc-desktop) [data-desktop-only],
+html:not(.pc-native-browser) [data-native-browser] { display: none !important; }
+
+.pc-toast {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 9999;
+  max-width: min(560px, calc(100vw - 32px)); padding: 11px 18px;
+  border-radius: var(--pc-r-panel); background: var(--pc-menu-bg); color: var(--pc-fg);
+  border: 1px solid var(--pc-line); box-shadow: var(--pc-shadow-menu); font-size: var(--pc-type-body);
+}
+.pc-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--pc-type-small); cursor: pointer; }
+#pc-popout-ontop[aria-pressed="true"] { background: var(--pc-active); }
+
+/* One chat in its own window: no lists, no panels. */
+body.pc-popout .drawer,
+body.pc-popout .subnav,
+body.pc-popout #drawer-toggle,
+body.pc-popout #inspector-toggle,
+body.pc-popout #codeg-inspector,
+body.pc-popout #inbox-toggle { display: none !important; }
+body.pc-popout .shell,
+body.pc-popout #app-shell { grid-template-columns: minmax(0, 1fr) !important; }

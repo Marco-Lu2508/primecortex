@@ -11,24 +11,31 @@ function approveOpenRequests() {
 async function askApproval(payload, target = transcript, sessionId = currentId) {
   const box = document.createElement("div"); box.className = "approval";
   const label = document.createElement("div");
+  label.className = "approval-q";
   label.textContent = t("dyn_approval_needed", payload.tool, JSON.stringify(payload.arguments || {}));
-  const yes = document.createElement("button"); yes.type = "button"; yes.className = "btn accent"; yes.textContent = t("dyn_approve_btn");
-  const no = document.createElement("button"); no.type = "button"; no.className = "btn secondary"; no.textContent = t("dyn_deny_btn");
-  const answer = async (approved) => {
+  const actions = document.createElement("div"); actions.className = "approval-actions";
+  const always = document.createElement("button"); always.type = "button"; always.className = "btn secondary approval-always"; always.textContent = t("dyn_always_allow_btn");
+  const yes = document.createElement("button"); yes.type = "button"; yes.className = "btn accent approval-allow-btn"; yes.textContent = t("dyn_allow_btn");
+  const no = document.createElement("button"); no.type = "button"; no.className = "btn secondary approval-cancel-btn"; no.textContent = t("dyn_cancel_word");
+  const answer = async (approved, remember = false) => {
+    if (!approved) remember = false;
     openRequests.delete(answer);
-    yes.remove(); no.remove();
+    actions.remove();
     box.style.opacity = "0.75";
     label.textContent = (approved ? t("dyn_approved_prefix", payload.tool) : t("dyn_denied_prefix", payload.tool));
     await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/approve", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ approval_id: payload.approval_id, approved }),
+      body: JSON.stringify({ approval_id: payload.approval_id, approved, remember }),
     });
     // The tool card below shows what ran; only a refusal needs its own line.
     if (approved) box.remove();
   };
   openRequests.add(answer);
   yes.onclick = () => answer(true); no.onclick = () => answer(false);
-  box.append(label, yes, no); target.appendChild(box); target.scrollTop = target.scrollHeight;
+  always.onclick = () => answer(true, true);
+  actions.append(always, no, yes);
+  box.append(label, actions); target.appendChild(box); target.scrollTop = target.scrollHeight;
+  yes.focus();
 }
 
 const taskCards = new Map();

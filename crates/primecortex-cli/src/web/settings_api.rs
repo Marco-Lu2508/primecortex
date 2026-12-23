@@ -42,6 +42,18 @@ pub struct AppSettings {
     pub accent_color: String,
     /// `"compact"` | `"normal"` | `"comfortable"`
     pub font_scale: String,
+    /// UI font choice (`""` = theme default, `"system"`, `"inter"`).
+    #[serde(default)]
+    pub ui_font: String,
+    /// Code/mono font choice (`""` = theme default, `"system"`, `"jetbrains"`).
+    #[serde(default)]
+    pub code_font: String,
+    /// Own background colour, `#rrggbb` (`""` = the theme's).
+    #[serde(default)]
+    pub theme_background: String,
+    /// Own text colour, `#rrggbb` (`""` = the theme's).
+    #[serde(default)]
+    pub theme_foreground: String,
     pub show_thinking_collapsed: bool,
     pub compact_tool_groups: bool,
     pub auto_scroll_chat: bool,
@@ -68,6 +80,17 @@ pub struct AppSettings {
     pub skydive_pointer_ms: u32,
     /// The user's own rules for desktop control.
     pub skydive_instructions: String,
+    /// Keyboard shortcut that starts or ends desktop control, e.g.
+    /// `ctrl+shift+space`. Empty means the default.
+    #[serde(default)]
+    pub skydive_hotkey: String,
+    /// Keep the keyboard focus in the bar while controlling.
+    #[serde(default)]
+    pub skydive_keep_focus: bool,
+    /// Memory the live call may carry between calls (transcripts of
+    /// the last call). Reset from Settings.
+    #[serde(default)]
+    pub skydive_memory: String,
 
     // ---- 3. Agent, Sicherheit & Verhalten ----
     /// `"ask"` | `"auto_edits"` | `"full_auto"`
@@ -111,6 +134,16 @@ pub struct AppSettings {
 
     // ---- 8. Katalog & Sync ----
     pub auto_sync_models_dev: bool,
+
+    // ---- 9. Desktop shell (Appshots, pop-out, notifications) ----
+    /// Appshot destination: `automatic` | `current` | `new`.
+    pub appshot_destination: String,
+    /// Appshot hotkey: `alt_alt` | `ctrl_alt_space` | `off`.
+    pub appshot_hotkey: String,
+    /// Notification mode: `always` | `background` | `never`.
+    pub notification_mode: String,
+    /// Whether the pop-out chat window stays on top.
+    pub popout_always_on_top: bool,
 }
 
 impl Default for AppSettings {
@@ -121,6 +154,10 @@ impl Default for AppSettings {
             theme_preset: "copper-graphite".to_owned(),
             accent_color: String::new(),
             font_scale: "normal".to_owned(),
+            ui_font: String::new(),
+            code_font: String::new(),
+            theme_background: String::new(),
+            theme_foreground: String::new(),
             show_thinking_collapsed: true,
             compact_tool_groups: true,
             auto_scroll_chat: true,
@@ -138,6 +175,9 @@ impl Default for AppSettings {
             live_video_fps: 1.0,
             skydive_pointer_ms: 140,
             skydive_instructions: String::new(),
+            skydive_hotkey: "ctrl+shift+space".to_owned(),
+            skydive_keep_focus: false,
+            skydive_memory: String::new(),
 
             approval_mode: "ask".to_owned(),
             default_reasoning_effort: "high".to_owned(),
@@ -171,6 +211,10 @@ impl Default for AppSettings {
             proactive_daily_token_budget: 50_000,
 
             auto_sync_models_dev: true,
+            appshot_destination: "automatic".to_owned(),
+            appshot_hotkey: "alt_alt".to_owned(),
+            notification_mode: "background".to_owned(),
+            popout_always_on_top: true,
         }
     }
 }
@@ -247,6 +291,14 @@ fn normalize_theme_fields(s: &mut AppSettings) {
     s.theme = mode.clone();
     s.theme_mode = mode;
     s.theme_preset = preset;
+    for colour in [&mut s.theme_background, &mut s.theme_foreground] {
+        let hex = colour
+            .strip_prefix('#')
+            .is_some_and(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !hex {
+            colour.clear();
+        }
+    }
 }
 
 impl AppSettings {
@@ -386,6 +438,10 @@ pub(super) async fn set_settings_handler(
     body.terminal_scrollback_kb = body.terminal_scrollback_kb.clamp(16, 1024);
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
     body.skydive_pointer_ms = body.skydive_pointer_ms.clamp(0, 1_000);
+    crate::web::normalize_shell_fields(&mut body);
+    if body.skydive_hotkey.trim().is_empty() {
+        body.skydive_hotkey = "ctrl+shift+space".to_owned();
+    }
     normalize_theme_fields(&mut body);
 
     // 1. Apply approval mode live (step-up-gated for full_auto)
@@ -444,6 +500,14 @@ pub struct ThemeUpdateReq {
     pub theme_preset: Option<String>,
     #[serde(default)]
     pub accent_color: Option<String>,
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    #[serde(default)]
+    pub code_font: Option<String>,
+    #[serde(default)]
+    pub theme_background: Option<String>,
+    #[serde(default)]
+    pub theme_foreground: Option<String>,
 }
 
 /// `POST /api/settings/theme` — update mode/preset/accent only.
@@ -458,6 +522,7 @@ pub(super) async fn set_theme_handler(
         ));
     };
     let mut s = AppSettings::load(dir);
+    crate::web::normalize_shell_fields(&mut s);
     if let Some(m) = body.theme_mode.or(body.theme) {
         s.theme_mode = m;
         s.theme = s.theme_mode.clone();
@@ -467,6 +532,18 @@ pub(super) async fn set_theme_handler(
     }
     if let Some(a) = body.accent_color {
         s.accent_color = a;
+    }
+    if let Some(v) = body.ui_font {
+        s.ui_font = v;
+    }
+    if let Some(v) = body.code_font {
+        s.code_font = v;
+    }
+    if let Some(v) = body.theme_background {
+        s.theme_background = v;
+    }
+    if let Some(v) = body.theme_foreground {
+        s.theme_foreground = v;
     }
     normalize_theme_fields(&mut s);
     s.save(dir)
@@ -509,6 +586,65 @@ pub(super) async fn reset_settings_handler(
         "ok": true,
         "settings": def,
     })))
+}
+
+/// `GET /api/settings/computer-use/apps` — the always-allowed apps.
+pub(super) async fn list_allowed_apps_handler(
+    State(state): State<Arc<WebState>>,
+) -> Json<serde_json::Value> {
+    let ids = state
+        .data_dir
+        .as_deref()
+        .map(super::computer_use_policy::AppPolicy::load)
+        .map(|p| p.ids().to_vec())
+        .unwrap_or_default();
+    Json(serde_json::json!({ "ok": true, "apps": ids }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct RevokeAppBody {
+    pub app_id: String,
+}
+
+/// `DELETE /api/settings/computer-use/apps` — forget one app, so the
+/// next step into it asks again.
+pub(super) async fn revoke_app_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<RevokeAppBody>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = state.data_dir.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut policy = super::computer_use_policy::AppPolicy::load(dir);
+    let removed = policy.revoke(body.app_id.trim());
+    state.app_gate.forget(body.app_id.trim());
+    policy
+        .save(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({
+        "ok": true, "removed": removed, "apps": policy.ids(),
+    })))
+}
+
+/// `POST /api/settings/skydive/reset-memory` — forget what the live
+/// call remembered between calls.
+pub(super) async fn reset_skydive_memory_handler(
+    State(state): State<Arc<WebState>>,
+) -> std::result::Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(dir) = state.data_dir.as_deref() else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "data_dir not attached",
+        ));
+    };
+    let mut s = AppSettings::load(dir);
+    s.skydive_memory = String::new();
+    s.save(dir)
+        .map_err(|e| err_json(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[cfg(test)]
@@ -578,9 +714,13 @@ mod tests {
             theme_mode: String::new(),
             theme_preset: "nope".into(),
             accent_color: "amber".into(),
+            theme_background: "#12ab9F".into(),
+            theme_foreground: "red;}".into(),
             ..AppSettings::default()
         };
         normalize_theme_fields(&mut bad);
+        assert_eq!(bad.theme_background, "#12ab9F");
+        assert_eq!(bad.theme_foreground, "");
         assert_eq!(bad.theme_mode, "dark");
         assert_eq!(bad.theme_preset, "copper-graphite");
         assert_eq!(bad.accent_color, "");

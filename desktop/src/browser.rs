@@ -8,6 +8,7 @@
 
 use crate::UserEvent;
 use crate::control::{Reply, TabInfo};
+use crate::downloads;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,13 +17,21 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopProxy;
+use tao::platform::windows::WindowExtWindows as _;
 use tao::window::Window;
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2Environment};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
+    COREWEBVIEW2_PHYSICAL_KEY_STATUS, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_13,
+    ICoreWebView2Controller, ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs,
+    ICoreWebView2Environment, ICoreWebView2Profile2,
+};
 use webview2_com::{
-    CallDevToolsProtocolMethodCompletedHandler, HistoryChangedEventHandler,
+    AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
+    ClearBrowsingDataCompletedHandler, DownloadStartingEventHandler, HistoryChangedEventHandler,
     SourceChangedEventHandler, take_pwstr,
 };
-use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::core::{BOOL, HSTRING, Interface as _, PWSTR};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
     WebViewBuilderExtWindows, WebViewExtWindows,
@@ -30,7 +39,7 @@ use wry::{
 
 /// Profile of the user's own tabs.
 pub const USER_PROFILE: &str = "user";
-const HOME_URL: &str = "https://www.google.com";
+pub const HOME_URL: &str = "https://www.google.com";
 /// Off-screen place for agent tabs that are not shown: they keep
 /// rendering, so the agent can work while another tab is in front.
 const PARKED_X: f64 = -20_000.0;
@@ -49,6 +58,16 @@ pub enum TabEvent {
     Loading(bool),
     /// A popup webview was created and waits in the pending list.
     Adopt,
+    /// A browser shortcut was pressed while the page had the focus.
+    Shortcut(&'static str),
+    /// Answer of the save dialog for a waiting download.
+    SaveTo(u64, Option<PathBuf>),
+    /// The annotation editor in the page has a result.
+    Annotated(String),
+    /// The same with the picture of the page (base64 JPEG).
+    AnnotationShot(String, String),
+    /// Browsing data was cleared; the tab was only opened for that.
+    Cleared,
 }
 
 struct Tab {
@@ -61,6 +80,8 @@ struct Tab {
     can_back: bool,
     can_forward: bool,
     loading: bool,
+    /// Address last written to the history.
+    visited: String,
     webview: WebView,
 }
 
@@ -91,6 +112,24 @@ struct Host {
     proxy: EventLoopProxy<UserEvent>,
     next_id: Rc<RefCell<u64>>,
     popups: Rc<RefCell<Vec<Popup>>>,
+    closed: Rc<RefCell<Vec<(String, bool)>>>,
+    downloads: Rc<RefCell<Downloads>>,
+    waiting_downloads: Rc<RefCell<HashMap<u64, WaitingDownload>>>,
+    /// Secret of the annotation editor that is open; pages without it
+    /// are not listened to.
+    annotating: Rc<RefCell<Option<String>>>,
+}
+
+type WaitingDownload = (
+    ICoreWebView2DownloadStartingEventArgs,
+    ICoreWebView2Deferral,
+);
+
+#[derive(Debug, Clone, Default)]
+pub struct Downloads {
+    /// Empty: the system's download folder.
+    pub dir: String,
+    pub ask: bool,
 }
 
 pub struct Browser {
@@ -138,6 +177,19 @@ impl Host {
             .with_focused(false)
             .with_bounds(parked())
             .with_navigation_handler(|url| allowed_url(&url))
+            .with_ipc_handler({
+                let host = self.clone();
+                move |req| {
+                    let secret = host.annotating.borrow().clone();
+                    if let Some(secret) = secret
+                        && serde_json::from_str::<serde_json::Value>(req.body())
+                            .is_ok_and(|v| v["nonce"] == secret.as_str())
+                    {
+                        *host.annotating.borrow_mut() = None;
+                        host.emit(id, TabEvent::Annotated(req.body().to_owned()));
+                    }
+                }
+            })
             .with_document_title_changed_handler(move |t| title.emit(id, TabEvent::Title(t)))
             .with_on_page_load_handler(move |event, _| {
                 load.emit(
@@ -173,7 +225,13 @@ impl Host {
     }
 
     /// Address/history events and the CDP target id.
-    fn observe(&self, id: u64, core: &ICoreWebView2) {
+    fn observe(
+        &self,
+        id: u64,
+        profile: &str,
+        core: &ICoreWebView2,
+        controller: &ICoreWebView2Controller,
+    ) {
         let report = {
             let host = self.clone();
             move |view: Option<ICoreWebView2>| {
@@ -201,6 +259,42 @@ impl Host {
                 &mut token,
             );
         }
+        // Shortcuts while the page has the focus.
+        let host = self.clone();
+        let on_key = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let (mut key, mut kind) = (0u32, COREWEBVIEW2_KEY_EVENT_KIND(0));
+            let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+            // SAFETY: out-pointers live for the calls.
+            unsafe {
+                args.VirtualKey(&mut key)?;
+                args.KeyEventKind(&mut kind)?;
+                args.PhysicalKeyStatus(&mut status)?;
+            }
+            let pressed = kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                || kind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN;
+            if pressed && let Some(name) = shortcut_name(key, down(0x11), down(0x10), down(0x12)) {
+                // SAFETY: live event arguments.
+                unsafe { args.SetHandled(true)? };
+                // Holding the keys must not open one tab after another.
+                if !status.WasKeyDown.as_bool() {
+                    host.emit(id, TabEvent::Shortcut(name));
+                }
+            }
+            Ok(())
+        }));
+        // SAFETY: as above.
+        let _ = unsafe { controller.add_AcceleratorKeyPressed(&on_key, &mut token) };
+        if profile == USER_PROFILE
+            && let Ok(core) = core.cast::<ICoreWebView2_4>()
+        {
+            let host = self.clone();
+            let on_download = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                args.map_or(Ok(()), |args| host.place_download(id, args))
+            }));
+            // SAFETY: as above.
+            let _ = unsafe { core.add_DownloadStarting(&on_download, &mut token) };
+        }
         let (done, failed) = (self.clone(), self.clone());
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |code, json| {
@@ -224,6 +318,50 @@ impl Host {
         if let Err(e) = sent {
             failed.emit(id, TabEvent::TargetId(Err(e.to_string())));
         }
+    }
+}
+
+impl Host {
+    /// Apply the settings to a file that is about to be saved.
+    fn place_download(
+        &self,
+        id: u64,
+        args: ICoreWebView2DownloadStartingEventArgs,
+    ) -> windows::core::Result<()> {
+        let settings = self.downloads.borrow().clone();
+        if !settings.ask && settings.dir.is_empty() {
+            return Ok(());
+        }
+        let mut path = PWSTR::null();
+        // SAFETY: live event arguments; `take_pwstr` frees the string.
+        let suggested = PathBuf::from(unsafe {
+            args.ResultFilePath(&mut path)?;
+            take_pwstr(path)
+        });
+        let name = suggested.file_name().unwrap_or_default().to_string_lossy();
+        let place = if settings.dir.is_empty() {
+            suggested.clone()
+        } else {
+            let dir = PathBuf::from(&settings.dir);
+            // Unusable folder: keep WebView2's choice, never lose the file.
+            if std::fs::create_dir_all(&dir).is_err() {
+                return Ok(());
+            }
+            downloads::free_path(&dir, &name)
+        };
+        if settings.ask {
+            // SAFETY: live event arguments.
+            let deferral = unsafe { args.GetDeferral()? };
+            let download = self.new_id();
+            self.waiting_downloads
+                .borrow_mut()
+                .insert(download, (args, deferral));
+            downloads::ask_for_place(self.window.hwnd(), place, self.proxy.clone(), id, download);
+        } else {
+            // SAFETY: as above.
+            unsafe { args.SetResultFilePath(&HSTRING::from(place.as_path()))? };
+        }
+        Ok(())
     }
 }
 
@@ -266,6 +404,10 @@ impl Browser {
                 proxy,
                 next_id: Rc::new(RefCell::new(0)),
                 popups: Rc::new(RefCell::new(Vec::new())),
+                closed: Rc::default(),
+                downloads: Rc::default(),
+                waiting_downloads: Rc::default(),
+                annotating: Rc::default(),
             },
             context: WebContext::new(Some(data_dir)),
             // No --remote-allow-origins: web pages cannot reach the port.
@@ -316,7 +458,9 @@ impl Browser {
     }
 
     fn insert(&mut self, id: u64, profile: String, private: bool, webview: WebView) {
-        self.host.observe(id, &webview.webview());
+        let controller = webview.controller();
+        self.host
+            .observe(id, &profile, &webview.webview(), &controller);
         self.tabs.push(Tab {
             id,
             profile,
@@ -327,6 +471,7 @@ impl Browser {
             can_back: false,
             can_forward: false,
             loading: false,
+            visited: String::new(),
             webview,
         });
         self.active = Some(id);
@@ -347,6 +492,10 @@ impl Browser {
                 self.insert(p.id, p.profile, p.private, p.webview);
             }
             return true;
+        }
+        if let TabEvent::SaveTo(download, place) = event {
+            self.finish_download(download, place);
+            return false;
         }
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return false;
@@ -379,7 +528,16 @@ impl Browser {
                 tab.can_forward = can_forward;
             }
             TabEvent::Loading(loading) => tab.loading = loading,
-            TabEvent::Adopt => {}
+            TabEvent::Cleared => {
+                self.close(id);
+                return true;
+            }
+            // Handled by the app or before this match.
+            TabEvent::Adopt
+            | TabEvent::Shortcut(_)
+            | TabEvent::SaveTo(..)
+            | TabEvent::Annotated(_)
+            | TabEvent::AnnotationShot(..) => return false,
         }
         true
     }
@@ -395,7 +553,17 @@ impl Browser {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
-        self.tabs.remove(index);
+        let closed_tab = self.tabs.remove(index);
+        if closed_tab.profile == USER_PROFILE
+            && !closed_tab.url.is_empty()
+            && closed_tab.url != "about:blank"
+        {
+            let mut stack = self.host.closed.borrow_mut();
+            stack.push((closed_tab.url.clone(), closed_tab.private));
+            while stack.len() > 20 {
+                stack.remove(0);
+            }
+        }
         if let Some(tx) = self.waiting.remove(&id) {
             let _ = tx.send(Reply::err("The tab was closed."));
         }
@@ -460,6 +628,16 @@ impl Browser {
                 "back" => core.GoBack(),
                 "forward" => core.GoForward(),
                 "reload" => core.Reload(),
+                "reload_hard" => {
+                    let ignored =
+                        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from("Page.reload"),
+                        &HSTRING::from(r#"{"ignoreCache":true}"#),
+                        &ignored,
+                    )
+                }
+                "devtools" => core.OpenDevToolsWindow(),
                 _ => Ok(()),
             }
         };
@@ -490,6 +668,147 @@ impl Browser {
         }
     }
 
+    /// Reopen the most recently closed user tab (Ctrl+Shift+T).
+    pub fn reopen_closed(&mut self) -> Result<(), String> {
+        let next = self.host.closed.borrow_mut().pop();
+        match next {
+            Some((url, private)) => self.open(USER_PROFILE, private, Some(&url)).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// Clear the user's cookies, cache and so on since `since_ms` (Unix
+    /// time, 0: everything). `kinds` are the names of the settings page.
+    pub fn clear_data(&mut self, kinds: &[String], since_ms: u64) -> Result<(), String> {
+        let kinds = kinds.iter().fold(0, |all, kind| all | data_kind(kind));
+        if kinds == 0 {
+            return Ok(());
+        }
+        // The data belongs to the profile, which only a tab can reach.
+        let open = self.tabs.iter().find(|t| t.profile == USER_PROFILE);
+        let (id, temporary) = match open {
+            Some(t) => (t.id, false),
+            None => (self.open(USER_PROFILE, false, None)?, true),
+        };
+        let host = self.host.clone();
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |_| {
+            if temporary {
+                host.emit(id, TabEvent::Cleared);
+            }
+            Ok(())
+        }));
+        let tab = self.tabs.iter().find(|t| t.id == id).ok_or("no tab")?;
+        // SAFETY: COM calls on the UI thread with a live webview.
+        unsafe {
+            tab.webview
+                .webview()
+                .cast::<ICoreWebView2_13>()
+                .and_then(|core| core.Profile())
+                .and_then(|p| p.cast::<ICoreWebView2Profile2>())
+                .and_then(|p| {
+                    p.ClearBrowsingDataInTimeRange(
+                        COREWEBVIEW2_BROWSING_DATA_KINDS(kinds),
+                        since_ms as f64 / 1000.0,
+                        // Year 9999.
+                        253_402_300_799.0,
+                        &done,
+                    )
+                })
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn set_downloads(&self, downloads: Downloads) {
+        *self.host.downloads.borrow_mut() = downloads;
+    }
+
+    fn finish_download(&self, download: u64, place: Option<PathBuf>) {
+        let waiting = self.host.waiting_downloads.borrow_mut().remove(&download);
+        let Some((args, deferral)) = waiting else {
+            return;
+        };
+        // SAFETY: the deferral kept the arguments alive.
+        unsafe {
+            let _ = match place {
+                Some(path) => args.SetResultFilePath(&HSTRING::from(path.as_path())),
+                None => args.SetCancel(true),
+            };
+            let _ = deferral.Complete();
+        }
+    }
+
+    /// Run the annotation editor in the page in front. It answers with
+    /// `secret`; running it again closes it.
+    pub fn annotate(&self, script: &str, secret: &str) {
+        if let Some(tab) = self.active_tab() {
+            *self.host.annotating.borrow_mut() = Some(secret.to_owned());
+            let _ = tab.webview.evaluate_script(script);
+        }
+    }
+
+    /// Add the picture of the page to an annotation, marks included.
+    pub fn picture_annotation(&self, id: u64, record: String) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        let host = self.host.clone();
+        let sent = record.clone();
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |_, json| {
+            let shot = serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|v| v["data"].as_str().map(str::to_owned));
+            let event = TabEvent::AnnotationShot(sent.clone(), shot.unwrap_or_default());
+            host.emit(id, event);
+            Ok(())
+        }));
+        // SAFETY: COM call on the UI thread with a live webview.
+        let started = unsafe {
+            tab.webview.webview().CallDevToolsProtocolMethod(
+                &HSTRING::from("Page.captureScreenshot"),
+                &HSTRING::from(r#"{"format":"jpeg","quality":85}"#),
+                &done,
+            )
+        };
+        if started.is_err() {
+            self.host
+                .emit(id, TabEvent::AnnotationShot(record, String::new()));
+        }
+    }
+
+    /// Take the marks away once the picture is there.
+    pub fn end_annotation(&self, id: u64) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            let _ = tab
+                .webview
+                .evaluate_script("window[Symbol.for(\"pc.annotate\")]?.close()");
+        }
+    }
+
+    /// Address and title of a page the user has just reached; each page
+    /// is reported once, with its own title.
+    pub fn new_visit(&mut self, id: u64) -> Option<(String, String)> {
+        let tab = self.tabs.iter_mut().find(|t| t.id == id)?;
+        let new = tab.profile == USER_PROFILE
+            && !tab.private
+            && !tab.loading
+            && tab.url.starts_with("http")
+            && tab.url != tab.visited;
+        new.then(|| {
+            tab.visited.clone_from(&tab.url);
+            (tab.url.clone(), tab.title.clone())
+        })
+    }
+
+    /// Copy of the active tab's URL (Ctrl+Shift+C).
+    pub fn active_url(&self) -> String {
+        self.active_tab().map(|t| t.url.clone()).unwrap_or_default()
+    }
+
+    /// Id of the front tab.
+    pub fn active_id(&self) -> Option<u64> {
+        self.active
+    }
+
     /// Tabs for the backend.
     pub fn list(&self) -> Vec<TabInfo> {
         self.tabs
@@ -500,6 +819,7 @@ impl Browser {
                 profile: t.profile.clone(),
                 title: t.title.clone(),
                 url: t.url.clone(),
+                active: Some(t.id) == self.active,
             })
             .collect()
     }
@@ -521,5 +841,58 @@ impl Browser {
             })
             .collect();
         serde_json::to_string(&tabs).unwrap_or_else(|_| "[]".into())
+    }
+}
+
+/// Whether a virtual key is currently down (SAFETY: user32 read-only).
+fn down(vk: i32) -> bool {
+    // SAFETY: GetAsyncKeyState with a plain VK code.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0 }
+}
+
+/// Names of the kinds of browsing data on the settings page.
+fn data_kind(name: &str) -> i32 {
+    use webview2_com::Microsoft::Web::WebView2::Win32 as w;
+    match name {
+        "cookies" => w::COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0,
+        "cache" => w::COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0,
+        "history" => {
+            w::COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY.0
+                | w::COREWEBVIEW2_BROWSING_DATA_KINDS_DOWNLOAD_HISTORY.0
+        }
+        _ => 0,
+    }
+}
+
+/// Browser shortcuts; everything else stays with the page.
+fn shortcut_name(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<&'static str> {
+    Some(match (ctrl, shift, alt, key) {
+        (true, false, false, 0x54) => "new_tab",            // T
+        (true, false, false, 0x57) => "close_tab",          // W
+        (true, true, false, 0x54) => "reopen_tab",          // T
+        (true, false, false, 0x4C) => "focus_url",          // L
+        (true, false, false, 0x4B) => "command_menu",       // K
+        (false, false, true, 0x25) => "back",               // Left
+        (false, false, true, 0x27) => "forward",            // Right
+        (true, false, false, 0x52) => "reload",             // R
+        (true, true, false, 0x52) => "reload_hard",         // R
+        (true, true, false, 0x43) => "copy_url",            // C
+        (true, true, false, 0xBE) => "toggle_annotate",     // Period
+        (false, false, false, 0x7A) => "toggle_fullscreen", // F11
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_keep_their_own_shortcuts() {
+        assert_eq!(shortcut_name(0x54, true, false, false), Some("new_tab"));
+        assert_eq!(shortcut_name(0x54, false, false, false), None);
+        // AltGr is Ctrl+Alt.
+        assert_eq!(shortcut_name(0x4C, true, false, true), None);
+        assert_eq!(shortcut_name(0x43, true, false, false), None, "copy");
     }
 }

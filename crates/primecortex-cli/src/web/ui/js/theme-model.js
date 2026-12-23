@@ -7,6 +7,8 @@
 // scheme so JS only flips `data-theme`/`data-preset`/`data-accent`.
 // See design-system/primecortex/MASTER.md ("Theme model").
 
+import { contrastRatio } from "./ui-helpers.js";
+
 const THEME_SLUGS = ["copper-graphite", "paper-light", "tokyo-night", "catppuccin-mocha", "gruvbox-dark", "monochrome"];
 const SCHEME_OF = {
   "copper-graphite": "dark",
@@ -87,7 +89,39 @@ function effectiveAccent(state, presetAccent) {
   return presetAccent || null;
 }
 
+const HEX = /^#[0-9a-f]{6}$/i;
+
+/**
+ * Palette for the user's own background and text colour, or null without
+ * any. The background decides between light and dark. A text colour that
+ * cannot be read on it (below 3:1) is not used, otherwise nobody could
+ * find the way back to these settings.
+ */
+function customPalette(colours, scheme, themeBackground) {
+  const bg = HEX.test(colours.background) ? colours.background : "";
+  let fg = HEX.test(colours.foreground) ? colours.foreground : "";
+  if (!bg && !fg) return null;
+  const base = bg || themeBackground;
+  if (bg) scheme = contrastRatio(bg, "#ffffff") >= contrastRatio(bg, "#0d0d0d") ? "dark" : "light";
+  const unreadable = Boolean(fg) && contrastRatio(fg, base) < 3;
+  if (unreadable) fg = "";
+  const vars = {};
+  const text = fg || (scheme === "dark" ? "#f0f0f0" : "#0d0d0d");
+  const mix = (share) => `color-mix(in srgb, ${text} ${share}%, ${base})`;
+  if (fg) Object.assign(vars, { "--pc-fg": fg, "--pc-fg-2": mix(78), "--pc-fg-3": mix(66) });
+  if (bg) {
+    Object.assign(vars, {
+      "--pc-bg": bg, "--pc-sidebar": mix(5), "--pc-surface": mix(scheme === "dark" ? 11 : 2), "--pc-menu-bg": mix(scheme === "dark" ? 9 : 1),
+      "--pc-fg": text, "--pc-fg-2": mix(78), "--pc-fg-3": mix(66),
+      "--bg": bg, "--bg-rail": mix(5), "--bg-drawer": mix(5), "--bg-panel": bg, "--bg-elev": mix(11), "--bg-menu": mix(9), "--bg-2": mix(11),
+    });
+  }
+  if (vars["--pc-fg"]) Object.assign(vars, { "--text": vars["--pc-fg"], "--text-dim": mix(78), "--text-2": mix(78), "--muted": mix(66), "--text-3": mix(66) });
+  return { scheme, vars, unreadable };
+}
+
 export {
+  customPalette,
   ACCENT_PRESETS,
   ACCENT_SLUGS,
   DEFAULT_PRESET_FOR_MODE,

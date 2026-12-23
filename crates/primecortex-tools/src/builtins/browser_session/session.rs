@@ -56,6 +56,10 @@ pub(crate) struct BrowserSession {
     /// shared into every CDP reader attach and the filtering
     /// proxy, so all decision points consult the same origins.
     pub(crate) private_allowlist: Arc<PrivateOriginAllowlist>,
+    /// Site-permission + download policy shared with the CDP reader
+    /// (row B4/B3): every tab attach clones it into the new
+    /// connection, so verdicts apply per connection, not per tool.
+    pub(crate) fetch_policy: Arc<super::fetch_policy::FetchPolicy>,
     pub(crate) cursor_tx: tokio::sync::broadcast::Sender<BrowserCursorEvent>,
     pub(crate) frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
     pub(crate) meta_tx: watch::Sender<BrowserPageMeta>,
@@ -135,6 +139,32 @@ impl BrowserSession {
                 serde_json::json!({ "patterns": [{ "urlPattern": "*" }] }),
             )
             .await;
+        self.enable_downloads().await;
+    }
+
+    /// Downloads (row B3): save into the store's folder (system
+    /// Downloads by default) and report begins/progress through the
+    /// policy's download list. `allowAndName` keeps Chromium's own
+    /// suggested filename; `ask_download_dir` is honoured by the
+    /// native shell's download handler, not by headless Chromium.
+    pub(crate) async fn enable_downloads(&mut self) {
+        let folder = self
+            .fetch_policy
+            .store()
+            .map(|s| s.download_folder())
+            .unwrap_or_else(crate::builtins::browser_data::system_downloads_dir);
+        let _ = std::fs::create_dir_all(&folder);
+        let _ = self
+            .cdp(
+                "Browser.setDownloadBehavior",
+                serde_json::json!({
+                    "behavior": if self.native.is_some() { "deny" } else { "allowAndName" },
+                    "downloadPath": folder.to_string_lossy(),
+                    "eventsEnabled": true,
+                }),
+            )
+            .await;
+        let _ = self.cdp("Page.enable", serde_json::json!({})).await;
     }
 
     pub(crate) async fn start_screencast(&self) {
@@ -605,6 +635,7 @@ pub(crate) async fn plant_fake_session(
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
         private_allowlist,
+        fetch_policy: Arc::new(super::fetch_policy::FetchPolicy::for_session(key, true)),
         cursor_tx,
         frame_tx,
         meta_tx,

@@ -1,37 +1,18 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { apiFetch } from "./api.js";
 import { $, safeLocalGet, safeLocalSet, setThemeState, setUserPickedTheme, themeState, userPickedTheme } from "./state.js";
-import { SCHEME_OF, resolveThemeState } from "./theme-model.js";
+import { SCHEME_OF, customPalette, resolveThemeState } from "./theme-model.js";
+import { t as tr } from "./i18n.js";
 
 // --- Themes, Providers, Workspace Files & Knowledge Graph ---
 const WEB_THEMES = {
+  // Same values as :root in css/cgpt.css, which paints these two; the
+  // table only feeds the contrast tests and the control labels.
   "copper-graphite": {
-    scheme: "dark", bg: "#0f0f11", rail: "#131316", drawer: "#131316", panel: "#121215", elev: "#18181c", menu: "#1e1e23",
-    segActive: "#25252b", segShadow: "0 1px 2px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.06)",
-    track: "rgba(255,255,255,0.05)", hover: "rgba(255,255,255,0.055)", active: "rgba(255,255,255,0.09)",
-    border: "rgba(255,255,255,0.075)", borderStrong: "rgba(255,255,255,0.14)",
-    text: "#f2f2f5", textDim: "#aeaeb8", muted: "#8b8b98", accent: "#d97a4a", accentHover: "#e58c5c", onAccent: "#200f06",
-    btnBg: "#1c1c21", inputBg: "#141418",
-    btnShadow: "inset 0 0 0 1px rgba(255,255,255,0.08)",
-    btnHover: "linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.02) 100%)",
-    inputShadow: "inset 0 0 0 1px rgba(255,255,255,0.09)",
-    shadow: "inset 0 0 0 1px rgba(255,255,255,0.09), 0 14px 40px -16px rgba(0,0,0,0.72)",
-    menuShadow: "0 0 0 1px rgba(255,255,255,0.10), 0 18px 48px -12px rgba(0,0,0,0.80)",
-    label: "Obsidian",
+    neutral: true, scheme: "dark", bg: "#171717", text: "#f0f0f0", accent: "#ffffff", accentHover: "#e8e8e8", onAccent: "#0d0d0d", label: "Dark",
   },
   "paper-light": {
-    scheme: "light", bg: "#faf9f5", rail: "#f0eee6", drawer: "#f0eee6", panel: "#f4f2eb", elev: "#ffffff", menu: "#ffffff",
-    segActive: "#ffffff", segShadow: "0 1px 3px rgba(42,37,29,0.10), inset 0 0 0 1px rgba(42,37,29,0.08)",
-    track: "rgba(42,37,29,0.06)", hover: "rgba(42,37,29,0.055)", active: "rgba(42,37,29,0.095)",
-    border: "rgba(42,37,29,0.10)", borderStrong: "rgba(42,37,29,0.18)",
-    text: "#22201c", textDim: "#524f48", muted: "#6b675e", accent: "#a94f28", accentHover: "#9a4a24", onAccent: "#ffffff",
-    btnBg: "#ffffff", inputBg: "#ffffff",
-    btnShadow: "0 1px 2px rgba(42,37,29,0.07), inset 0 0 0 1px rgba(42,37,29,0.14)",
-    btnHover: "linear-gradient(180deg, rgba(42,37,29,0.01) 0%, rgba(42,37,29,0.04) 100%)",
-    inputShadow: "inset 0 1px 2px rgba(42,37,29,0.04), inset 0 0 0 1px rgba(42,37,29,0.14)",
-    shadow: "inset 0 0 0 1px rgba(42,37,29,0.11), 0 8px 24px -10px rgba(42,37,29,0.11), 0 1px 3px rgba(42,37,29,0.04)",
-    menuShadow: "0 0 0 1px rgba(42,37,29,0.10), 0 14px 36px -10px rgba(42,37,29,0.16), 0 2px 6px rgba(42,37,29,0.05)",
-    label: "Light",
+    neutral: true, scheme: "light", bg: "#ffffff", text: "#0d0d0d", accent: "#0d0d0d", accentHover: "#2b2b2b", onAccent: "#ffffff", label: "Light",
   },
   "tokyo-night": {
     scheme: "dark", bg: "#161722", rail: "#10111a", drawer: "#10111a", panel: "#191b28", elev: "#1e2030", menu: "#23263a",
@@ -79,13 +60,20 @@ const WEB_THEMES = {
   },
 };
 const THEME_CACHE_KEY = "pc-theme-state-v1";
-const ACCENT_PROPS = ["--accent", "--accent-hover", "--primary", "--primary-hover", "--accent-soft", "--primary-soft", "--on-accent", "--on-primary"];
+
+/** Own colours on top of the theme; empty means the theme's. */
+let colours = { background: "", foreground: "" };
+
+/** The own colours as the settings store them. */
+function ownColours() {
+  return { theme_background: colours.background, theme_foreground: colours.foreground };
+}
 
 function systemPrefersLight() {
   try { return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches); } catch (_) { return false; }
 }
 function cacheThemeState(state) {
-  safeLocalSet(THEME_CACHE_KEY, JSON.stringify({ mode: state.mode, preset: state.preset, accent: state.accent }));
+  safeLocalSet(THEME_CACHE_KEY, JSON.stringify({ mode: state.mode, preset: state.preset, accent: state.accent, ...colours }));
 }
 function readCachedThemeState() {
   try { const raw = safeLocalGet(THEME_CACHE_KEY); return raw ? JSON.parse(raw) : null; } catch (_) { return null; }
@@ -97,44 +85,38 @@ function readCachedThemeState() {
 // so a preset switch or mode switch recolors the accent live (F1).
 function applyPresetSurfaces(t, accentOverride) {
   const r = document.documentElement.style;
-  r.setProperty("--bg", t.bg);
-  r.setProperty("--bg-rail", t.rail);
-  r.setProperty("--bg-drawer", t.drawer);
-  r.setProperty("--bg-panel", t.panel || t.drawer);
-  r.setProperty("--bg-elev", t.elev);
-  r.setProperty("--bg-menu", t.menu || t.elev);
-  r.setProperty("--bg-seg-active", t.segActive || t.elev);
-  r.setProperty("--seg-active-shadow", t.segShadow || "0 1px 2px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,250,240,0.08)");
-  r.setProperty("--bg-track", t.track || "rgba(255,255,255,0.055)");
-  r.setProperty("--bg-hover", t.hover);
-  r.setProperty("--bg-active", t.active);
-  r.setProperty("--border", t.border);
-  r.setProperty("--border-strong", t.borderStrong);
-  r.setProperty("--text", t.text);
-  r.setProperty("--text-dim", t.textDim);
-  r.setProperty("--muted", t.muted);
-  if (accentOverride) {
-    for (const prop of ACCENT_PROPS) r.removeProperty(prop);
-  } else {
-    r.setProperty("--accent", t.accent);
-    r.setProperty("--accent-hover", t.accentHover || t.accent);
-    r.setProperty("--primary", t.accent);
-    r.setProperty("--primary-hover", t.accentHover || t.accent);
-    r.setProperty("--accent-soft", `color-mix(in oklab, ${t.accent} 16%, transparent)`);
-    r.setProperty("--primary-soft", `color-mix(in oklab, ${t.accent} 16%, transparent)`);
-    r.setProperty("--on-accent", t.onAccent || "#0f0f11");
-    r.setProperty("--on-primary", t.onAccent || "#0f0f11");
-  }
-  r.setProperty("--text-2", t.textDim);
-  r.setProperty("--text-3", t.muted);
-  r.setProperty("--bg-2", t.elev);
-  r.setProperty("--btn-neutral-bg", t.btnBg || t.elev);
-  r.setProperty("--input-bg", t.inputBg || t.elev);
-  r.setProperty("--btn-neutral-shadow", t.btnShadow || "inset 0 0 0 1px var(--border)");
-  r.setProperty("--btn-neutral-hover", t.btnHover || "none");
-  r.setProperty("--input-shadow", t.inputShadow || "inset 0 0 0 1px var(--border)");
-  r.setProperty("--shadow-composer", t.shadow);
-  r.setProperty("--shadow-menu", t.menuShadow || t.shadow);
+  const tint = (color) => `color-mix(in oklab, ${color} 16%, transparent)`;
+  const surfaces = {
+    "--bg": t.bg, "--bg-rail": t.rail, "--bg-drawer": t.drawer, "--bg-panel": t.panel || t.drawer,
+    "--bg-elev": t.elev, "--bg-menu": t.menu || t.elev, "--bg-seg-active": t.segActive || t.elev,
+    "--seg-active-shadow": t.segShadow || "none",
+    "--bg-track": t.track, "--bg-hover": t.hover, "--bg-active": t.active,
+    "--border": t.border, "--border-strong": t.borderStrong,
+    "--text": t.text, "--text-dim": t.textDim, "--muted": t.muted,
+    "--text-2": t.textDim, "--text-3": t.muted, "--bg-2": t.elev,
+    "--btn-neutral-bg": t.btnBg || t.elev, "--input-bg": t.inputBg || t.elev,
+    "--btn-neutral-shadow": t.btnShadow, "--btn-neutral-hover": t.btnHover,
+    "--input-shadow": t.inputShadow, "--shadow-composer": t.shadow, "--shadow-menu": t.menuShadow,
+    // The design layer (css/cgpt.css) reads these; without them an extra
+    // theme would mix its own surfaces with the neutral ones.
+    "--pc-bg": t.bg, "--pc-sidebar": t.drawer, "--pc-surface": t.elev, "--pc-menu-bg": t.menu || t.elev,
+    "--pc-fg": t.text, "--pc-fg-2": t.textDim, "--pc-fg-3": t.muted,
+    "--pc-line": t.border, "--pc-line-strong": t.borderStrong, "--pc-hover": t.hover, "--pc-active": t.active,
+  };
+  const accents = {
+    "--accent": t.accent, "--accent-hover": t.accentHover, "--primary": t.accent, "--primary-hover": t.accentHover,
+    "--accent-soft": tint(t.accent), "--primary-soft": tint(t.accent),
+    "--on-accent": t.onAccent, "--on-primary": t.onAccent,
+    "--pc-primary": t.accent, "--pc-primary-hover": t.accentHover, "--pc-on-primary": t.onAccent,
+  };
+  // The two standard themes live in css/cgpt.css alone.
+  const put = (props, keep) => {
+    for (const [name, value] of Object.entries(props)) {
+      if (keep && value) r.setProperty(name, value); else r.removeProperty(name);
+    }
+  };
+  put(surfaces, !t.neutral);
+  put(accents, !t.neutral && !accentOverride);
 }
 
 function syncThemeControls(state, t) {
@@ -148,6 +130,10 @@ function syncThemeControls(state, t) {
   if ($("set-theme")) $("set-theme").value = state.mode;
   if ($("set-theme-preset")) $("set-theme-preset").value = state.preset;
   if ($("set-accent")) $("set-accent").value = state.accent || "";
+  for (const [id, own, fallback] of [["set-theme-bg", colours.background, t.bg], ["set-theme-fg", colours.foreground, t.text]]) {
+    if ($(id)) $(id).value = own || fallback;
+    if ($(id + "-reset")) $(id + "-reset").style.visibility = own ? "" : "hidden";
+  }
   document.querySelectorAll(".theme-opt").forEach((el) => el.classList.toggle("active", el.dataset.theme === state.preset));
 }
 
@@ -156,7 +142,7 @@ async function persistThemeState(state) {
     await apiFetch("/api/settings/theme", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ theme_mode: state.mode, theme_preset: state.preset, accent_color: state.accent }),
+      body: JSON.stringify({ theme_mode: state.mode, theme_preset: state.preset, accent_color: state.accent, ...ownColours() }),
     });
   } catch (_) {}
 }
@@ -170,14 +156,18 @@ function applyThemeState(partial, opts = {}) {
   const modePicked = partial && ("mode" in partial || "theme_mode" in partial || "theme" in partial);
   if (presetPicked && !modePicked) merged.mode = SCHEME_OF[merged.preset || merged.theme_preset] || merged.mode;
   const state = resolveThemeState(merged, systemPrefersLight());
+  for (const key of ["background", "foreground"]) if (partial && key in partial) colours[key] = partial[key] || "";
   const t = WEB_THEMES[state.preset] || WEB_THEMES["copper-graphite"];
   const docEl = document.documentElement;
   docEl.classList.add("theme-switching");
-  docEl.dataset.theme = state.scheme;
+  const own = customPalette(colours, state.scheme, t.bg);
+  const scheme = own ? own.scheme : state.scheme;
+  docEl.dataset.theme = scheme;
   docEl.dataset.preset = state.preset;
   if (state.accent) docEl.dataset.accent = state.accent; else delete docEl.dataset.accent;
-  docEl.style.colorScheme = state.scheme;
+  docEl.style.colorScheme = scheme;
   applyPresetSurfaces(t, !!state.accent);
+  if (own) for (const [name, value] of Object.entries(own.vars)) docEl.style.setProperty(name, value);
   setThemeState(state);
   syncThemeControls(state, t);
   void docEl.offsetHeight;
@@ -209,7 +199,7 @@ async function loadThemeStateFromServer() {
     const d = await r.json();
     const s = d.settings || {};
     if (userPickedTheme) return;
-    applyThemeState({ mode: s.theme_mode || s.theme, preset: s.theme_preset, accent: s.accent_color }, { persist: false });
+    applyThemeState({ mode: s.theme_mode || s.theme, preset: s.theme_preset, accent: s.accent_color, background: s.theme_background, foreground: s.theme_foreground }, { persist: false });
   } catch (_) {}
 }
 
@@ -236,23 +226,34 @@ for (const opt of document.querySelectorAll(".theme-opt")) {
   opt.addEventListener("click", () => {
     const theme = opt.dataset.theme;
     setUserPickedTheme(theme);
-    applyThemeState({ preset: theme }, { persist: true });
+    applyThemeState({ preset: theme, ...NO_COLOURS }, { persist: true });
     $("theme-popover")?.classList.remove("open");
   });
 }
 $("theme-select")?.addEventListener("change", () => {
   const theme = $("theme-select").value;
   setUserPickedTheme(theme);
-  applyThemeState({ preset: theme }, { persist: true });
+  applyThemeState({ preset: theme, ...NO_COLOURS }, { persist: true });
 });
 $("set-theme")?.addEventListener("change", () => {
   setUserPickedTheme($("set-theme").value);
-  applyThemeState({ mode: $("set-theme").value, preset: "" }, { persist: true });
+  applyThemeState({ mode: $("set-theme").value, preset: "", ...NO_COLOURS }, { persist: true });
 });
 $("set-theme-preset")?.addEventListener("change", () => {
   setUserPickedTheme($("set-theme-preset").value);
-  applyThemeState({ preset: $("set-theme-preset").value }, { persist: true });
+  applyThemeState({ preset: $("set-theme-preset").value, ...NO_COLOURS }, { persist: true });
 });
+// Own colours. A theme picked afterwards starts with its own again.
+const NO_COLOURS = { background: "", foreground: "" };
+for (const [id, key] of [["set-theme-bg", "background"], ["set-theme-fg", "foreground"]]) {
+  $(id)?.addEventListener("input", () => applyThemeState({ [key]: $(id).value }));
+  $(id)?.addEventListener("change", () => {
+    const state = applyThemeState({ [key]: $(id).value }, { persist: true });
+    const own = customPalette(colours, state.scheme, WEB_THEMES[state.preset].bg);
+    if (own?.unreadable && $("settings-save-status")) $("settings-save-status").textContent = tr("dyn_theme_unreadable");
+  });
+  $(id + "-reset")?.addEventListener("click", () => applyThemeState({ [key]: "" }, { persist: true }));
+}
 $("set-accent")?.addEventListener("change", () => {
   applyThemeState({ accent: $("set-accent").value }, { persist: true });
 });
@@ -265,4 +266,4 @@ $("set-accent")?.addEventListener("change", () => {
   if (cached) applyThemeState(cached, { persist: false });
   void loadThemeStateFromServer();
 }
-export { WEB_THEMES, applyThemeState, applyWebTheme, persistThemeState };
+export { NO_COLOURS, WEB_THEMES, applyThemeState, applyWebTheme, ownColours, persistThemeState };

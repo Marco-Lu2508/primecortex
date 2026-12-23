@@ -276,8 +276,10 @@ async fn handle_live_ws(
         .map(super::settings_api::AppSettings::load)
         .unwrap_or_default();
     if want_control {
+        let gate = Arc::clone(&state.app_gate);
+        let full_access = state.approvals.mode() == super::gate::ApprovalMode::FullAuto;
         let started = if primecortex_tools::desktop_app_available() {
-            Skydive::start(settings.skydive_pointer_ms, control_tx)
+            Skydive::start(settings.skydive_pointer_ms, control_tx, gate, full_access)
         } else {
             Err("desktop control needs the PrimeCortex desktop app".to_owned())
         };
@@ -302,6 +304,10 @@ async fn handle_live_ws(
         let own = settings.skydive_instructions.trim();
         if !own.is_empty() {
             sys = format!("{sys}\n\nThe user's own rules:\n{own}");
+        }
+        let memory = settings.skydive_memory.trim();
+        if !memory.is_empty() {
+            sys = format!("{sys}\n\nWhat you remember from the last call:\n{memory}");
         }
     }
 
@@ -398,6 +404,10 @@ async fn handle_live_ws(
         }
     });
 
+    // Tail of the transcript, kept as memory for the next call
+    // (only when control runs; typeless text never leaves here).
+    let memory_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let memory_ev = Arc::clone(&memory_lines);
     let control_ev = control.clone();
     let ev_task = tokio::spawn(async move {
         while let Some(item) = live_events.recv().await {
@@ -435,11 +445,27 @@ async fn handle_live_ws(
                         .await;
                 }
                 LiveServerEvent::InputTranscript(text) => {
+                    {
+                        let mut lines = memory_ev.lock().await;
+                        lines.push(format!("User: {text}"));
+                        let excess = lines.len().saturating_sub(48);
+                        if excess > 0 {
+                            lines.drain(..excess);
+                        }
+                    }
                     let _ = ui_tx_ev
                         .send(serde_json::json!({ "type": "input_transcript", "text": text }))
                         .await;
                 }
                 LiveServerEvent::OutputTranscript(text) => {
+                    {
+                        let mut lines = memory_ev.lock().await;
+                        lines.push(format!("Assistant: {text}"));
+                        let excess = lines.len().saturating_sub(48);
+                        if excess > 0 {
+                            lines.drain(..excess);
+                        }
+                    }
                     let _ = ui_tx_ev
                         .send(serde_json::json!({ "type": "output_transcript", "text": text }))
                         .await;
@@ -574,6 +600,26 @@ async fn handle_live_ws(
         let guard = task_cancels.lock().await;
         for tok in guard.values() {
             tok.cancel();
+        }
+    }
+    if control.is_some()
+        && let Some(dir) = state.data_dir.as_deref()
+    {
+        // Remember the tail of this call for the next one; the user
+        // can wipe it in Settings (reset memory).
+        let mut kept = super::settings_api::AppSettings::load(dir);
+        let tail: Vec<String> = memory_lines
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .take(24)
+            .rev()
+            .cloned()
+            .collect();
+        if !tail.is_empty() {
+            kept.skydive_memory = tail.join("\n");
+            let _ = kept.save(dir);
         }
     }
     if let Some(c) = &control {

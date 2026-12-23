@@ -92,3 +92,63 @@ The split was produced by exact line-range extraction from the
 pristine monolith plus the mechanical rewrites documented in each
 module header and this file. Treat `js/*.js` as source: edit here,
 not in any remaining monolith copy.
+
+## ChatGPT-parity design layer (feat/cgpt-design, rows A1-A10)
+
+`css/cgpt.css` (loaded last, after `css/theme.css`) carries the
+neutral-token redesign. Colours, radii and fonts only through the
+`css/theme.css` variables plus the `--pc-*` tokens defined there in
+`css/cgpt.css` (light: text `#0d0d0d` on white, secondary `#5d5d5d`,
+primary `#0d0d0d`, switch/focus blue `#0a78d1`; dark: text `#f0f0f0`
+on `#171717`, secondary `#b4b4b4`, primary `#ffffff`). Start screen
+budget: type sizes 24px (headline), 14px (body/controls/messages),
+12px (secondary) — plus the composer textarea at 14px/20px; radii
+9999px (pills/buttons), 10px (inputs/small buttons), 16px (panels/
+menus/cards), 26px (composer). Extra themes (tokyo-night,
+catppuccin-mocha, gruvbox-dark, monochrome) and accent overrides
+keep working through the existing `data-theme`/`data-accent` model.
+
+Reusable classes for the browser/skydive/shell branches (documented
+contract, please use these instead of inventing new atoms):
+
+- `.pc-row` + `.pc-row-copy` (`.pc-row-title`, `.pc-row-desc`) +
+  `.pc-row-control` — settings row: title, one grey line, control right.
+- `.pc-switch` (`button[role="switch"][aria-checked]`) — blue only
+  here and on `:focus-visible`; syncs a hidden checkbox via
+  `data-pc-switch-for="<checkbox id>"`.
+- `.pc-seg` / `.pc-seg-btn(.active)` — pill segmented control.
+- `.pc-select` — native select at small-button radius.
+- `.pc-menu` / `.pc-menu-item(.active)` — popover menu rows.
+- `.pc-dialog` (`#pc-cmdk-backdrop`, `#pc-shortcuts-backdrop`) —
+  centred dialog card (`max-height: calc(100vh - 40px)`).
+- Buttons: `.btn.accent` (near-black/white primary, pill),
+  `.btn.secondary`, `.btn.ghost`, `.btn.icon-only`.
+- `.pc-kbd` — shortcut chip; `.pc-kbd-btn.listening` while rebinding.
+- Panel views: `#split-split-view`, `#split-full-view`,
+  `#split-fullscreen` toggle split/full/fullscreen on
+  `#codeg-inspector` (`fullscreen` class = full view).
+
+Where removed first-view controls went (nothing lost):
+
+- Sidebar gear/routines/subagents rows → Workspace subnav, Plugins
+  page, routines view, command menu (Ctrl+K).
+- Sidebar filter box → revealed by the Search rail button.
+- Theme/language footer controls → profile row expands
+  hidden; language and theme are in Settings > Interface & Chat.
+- Topbar Chat/Workspace/Settings segment → removed; Settings is its
+  own page (profile row / Ctrl+,), Workspace via its subnav.
+- Emblem, quick rows, cwd/branch anchor, Enter hints on the empty
+  chat → removed (reachable via Files view / settings / Ctrl+/).
+- Attach-file paperclip → the `+` menu (`#pc-plus-popover`);
+  `#attach-file-btn` kept (hidden) for existing JS.
+- Separate effort chip → inside the one model control
+  (`#model-control-btn`); `#effort-cycle` kept hidden for existing JS.
+- Live-call (phone) button stays in the composer bar.
+- Skydive button → beside the profile row (`#pc-skydive-sidebar-btn`,
+  shown when the native control exists); `#skydive-btn` kept.
+- Approval card → question + Always allow (remembers exact args) +
+  Cancel (Esc) + Allow (Enter).
+
+Command menu: `js/command-menu.js` (Ctrl+K / Ctrl+Shift+P defaults,
+searchable list, arrow keys), shortcut list Ctrl+/ with click-to-
+rebind bindings persisted in localStorage (`pc-keybindings-v1`).

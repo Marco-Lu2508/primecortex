@@ -1,0 +1,17 @@
+{
+  "history": [],
+  "permissions": {
+    "browse": "ask",
+    "download": "ask",
+    "upload": "ask",
+    "sites": {
+      "good.example": {
+        "browse": "always"
+      }
+    }
+  },
+  "download_dir": "",
+  "ask_download_dir": false,
+  "developer_mode": false,
+  "signin_paused": []
+}

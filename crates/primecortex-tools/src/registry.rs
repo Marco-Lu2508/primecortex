@@ -580,6 +580,7 @@ impl ToolRegistry {
                 call.name
             )));
         };
+        crate::builtins::browser_session::check_takeover(ctx, &call.name)?;
         tool.run(ctx, call.arguments.clone()).await
     }
 }

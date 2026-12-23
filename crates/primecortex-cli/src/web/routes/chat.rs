@@ -28,6 +28,12 @@ pub(crate) struct ApproveBody {
     /// call"). Additive; old clients omit it (default false).
     #[serde(default)]
     pub(crate) remember: bool,
+    /// Row B4: four-way browser-permission answer
+    /// (`once`/`site`/`all`/`decline`) for ids from
+    /// `browser.permission-*`. When present it answers the
+    /// permission channel instead of the bool approval channel.
+    #[serde(default)]
+    pub(crate) browser_answer: Option<String>,
 }
 
 pub(crate) async fn approve(
@@ -35,6 +41,15 @@ pub(crate) async fn approve(
     AxPath(_id): AxPath<String>,
     Json(body): Json<ApproveBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if let Some(choice) = &body.browser_answer {
+        if state.approvals.answer_perm(&body.approval_id, choice) {
+            return Ok(Json(serde_json::json!({ "answered": true })));
+        }
+        return Err(err_json(
+            StatusCode::NOT_FOUND,
+            "unknown or already-answered browser permission",
+        ));
+    }
     let answered =
         state
             .approvals
@@ -92,7 +107,9 @@ pub(crate) async fn chat(
                 Some(a) => (a.agent_id.clone(), Some(a)),
                 None => (name.clone(), None),
             },
-            Mention::File(_) | Mention::Session(_) => continue,
+            Mention::File(_) | Mention::Session(_) | Mention::Computer | Mention::App(_) => {
+                continue;
+            }
         };
         let task_text = text.clone();
         match delegation_context(&state, assistant).await {

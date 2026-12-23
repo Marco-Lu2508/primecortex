@@ -69,6 +69,24 @@ describe("resolveThemeState", () => {
   });
 });
 
+describe("own colours", () => {
+  test("the background decides light or dark and brings a readable text colour", () => {
+    assert.equal(tm.customPalette({ background: "", foreground: "" }, "dark", "#171717"), null);
+    const light = tm.customPalette({ background: "#fff4d6", foreground: "" }, "dark", "#171717");
+    assert.equal(light.scheme, "light");
+    assert.ok(meetsContrast(light.vars["--pc-fg"], "#fff4d6"));
+    const dark = tm.customPalette({ background: "#10243a", foreground: "" }, "light", "#ffffff");
+    assert.equal(dark.scheme, "dark");
+    assert.ok(meetsContrast(dark.vars["--pc-fg"], "#10243a"));
+  });
+  test("an unreadable text colour and anything but a colour are ignored", () => {
+    const p = tm.customPalette({ background: "#ffffff", foreground: "#fefefe" }, "dark", "#171717");
+    assert.ok(p.unreadable);
+    assert.equal(p.vars["--pc-fg"], "#0d0d0d");
+    assert.equal(tm.customPalette({ background: "url(x)", foreground: "red" }, "dark", "#171717"), null);
+  });
+});
+
 describe("preset accents pass AA on their own canvas", () => {
   for (const slug of tm.THEME_SLUGS) {
     test(`${slug}: accent/hover vs onAccent and vs bg`, () => {

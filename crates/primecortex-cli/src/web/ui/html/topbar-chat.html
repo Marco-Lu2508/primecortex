@@ -1,7 +1,7 @@
 
   <div id="theme-popover" class="theme-popover">
-    <button class="theme-opt active" data-theme="copper-graphite" type="button"><span class="theme-swatch" style="background:#0f0f11;box-shadow:inset 0 0 0 2px #f2f2f5;"></span><span data-i18n="obsidian">Obsidian</span></button>
-    <button class="theme-opt" data-theme="paper-light" type="button"><span class="theme-swatch" style="background:#faf9f5;"></span><span data-i18n="paper_light">Paper Light</span></button>
+    <button class="theme-opt active" data-theme="copper-graphite" type="button"><span class="theme-swatch" style="background:#171717;box-shadow:inset 0 0 0 1px #9a9a9a;"></span><span data-i18n="obsidian">Obsidian</span></button>
+    <button class="theme-opt" data-theme="paper-light" type="button"><span class="theme-swatch" style="background:#ffffff;box-shadow:inset 0 0 0 1px #9a9a9a;"></span><span data-i18n="paper_light">Paper Light</span></button>
     <button class="theme-opt" data-theme="tokyo-night" type="button"><span class="theme-swatch" style="background:#7aa2f7;"></span><span data-i18n="tokyo_night">Tokyo Night</span></button>
     <button class="theme-opt" data-theme="catppuccin-mocha" type="button"><span class="theme-swatch" style="background:#cba6f7;"></span><span data-i18n="catppuccin_mocha">Catppuccin Mocha</span></button>
     <button class="theme-opt" data-theme="gruvbox-dark" type="button"><span class="theme-swatch" style="background:#d65d0e;"></span><span data-i18n="gruvbox_dark">Gruvbox Dark</span></button>
@@ -28,13 +28,6 @@
         <span class="meta-pill" id="session-pill" style="display:none;" data-i18n="draft">draft</span>
       </div>
 
-      <div class="topbar-center">
-        <div class="mode-segment" role="tablist" aria-label="Workspace mode" data-i18n-aria="workspace_mode">
-          <button class="mode-tab active" data-mode="chat" type="button" role="tab" data-i18n="mode_chat">Chat</button>
-          <button class="mode-tab" data-mode="workspace" type="button" role="tab" data-i18n="mode_workspace">Workspace</button>
-          <button class="mode-tab" data-mode="settings" type="button" role="tab" data-i18n="mode_settings">Settings</button>
-        </div>
-      </div>
 
       <div class="topbar-right">
         <div id="chat-topbar-actions" class="chat-only-actions" style="display:none;">
@@ -76,7 +69,12 @@
       <aside id="subnav-settings" class="subnav" aria-label="Settings sections" data-i18n-aria="settings_sections">
         <button class="subnav-back" data-view="chat" type="button"><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg><span data-i18n="back_chat">Back to Chat</span></button>
         <div class="subnav-head" data-i18n="mode_settings">Settings</div>
-        <button class="subnav-btn active" data-view="general-settings" type="button" data-i18n="mode_settings_2">Settings</button>
+        <button class="subnav-btn settings-tab-btn" data-view="general-settings" data-stab="ui" type="button" data-i18n="oberflache_amp_chat">Interface &amp; Chat</button>
+        <button class="subnav-btn settings-tab-btn" data-view="general-settings" data-stab="agent" type="button" data-i18n="agent_amp_sicherheit">Agent &amp; Security</button>
+        <button class="subnav-btn settings-tab-btn" data-view="general-settings" data-stab="browser-term" type="button" data-i18n="browser_amp_terminal">Browser &amp; Terminal</button>
+        <button class="subnav-btn settings-tab-btn" data-view="general-settings" data-stab="live" type="button" data-i18n="live_anruf_1_klick">Live call (1-click)</button>
+        <button class="subnav-btn settings-tab-btn" data-view="general-settings" data-stab="media" type="button" data-i18n="medien_amp_sprache">Media &amp; Voice</button>
+        <button class="subnav-btn settings-tab-btn" data-view="general-settings" data-stab="proactive-backup" type="button" data-i18n="proaktiv_amp_backup">Proactive &amp; Backup</button>
         <button class="subnav-btn" data-view="providers" type="button" data-i18n="models_amp_providers">Models &amp; Providers</button>
         <button class="subnav-btn" data-view="plugins" type="button" data-i18n="set_plugins">Native Plugins</button>
         <button class="subnav-btn" data-view="mcp" type="button" data-i18n="set_mcp">MCP Servers (Optional)</button>
@@ -88,12 +86,6 @@
     <section id="view-chat" class="view active is-empty">
       <div id="transcript">
         <div class="hero" id="empty-hero">
-          <div class="hero-emblem" aria-hidden="true">
-            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M18 4L30 11v14l-12 7L6 25V11l12-7z"/>
-              <path d="M13 15l4 3-4 3M19 21h4"/>
-            </svg>
-          </div>
           <h2 data-i18n="woran_arbeiten_wir">What would you like to work on?</h2>
           <div class="hero-meta" id="hero-meta"></div>
         </div>
@@ -107,10 +99,10 @@
         <form id="chat-form" class="composer-box" style="position:relative;">
           <div id="attach-preview-bar" aria-label="Attached files" data-i18n-aria="angehangte_dateien"></div>
           <input id="file-upload-input" type="file" multiple hidden accept="image/*,application/pdf,audio/*,video/*,.docx,.xlsx,.pptx,.txt,.md,.csv,.json,.xml,.yaml,.yml,.rs,.py,.js,.ts,.html,.css" />
-          <textarea id="prompt" rows="1" placeholder="Describe a task, drop/paste images or PDF/Office files, @ for mentions, or / for commands..." data-i18n-ph="describe_a_task_drop_paste_images_or_pdf"></textarea>
+          <textarea id="prompt" rows="1" placeholder="Ask PrimeCortex anything" data-i18n-ph="describe_a_task_drop_paste_images_or_pdf"></textarea>
           <div id="approval-popover" class="approval-popover" role="menu" aria-label="Approval mode" data-i18n-aria="approval_mode">
             <button class="approval-opt" data-approval-mode="ask" type="button">
-              <span class="approval-opt-title" data-i18n="ask">Genehmigung fragen</span>
+              <span class="approval-opt-title" data-i18n="ask">Ask approval</span>
               <span class="approval-opt-desc" data-i18n="fragt_vor_datei_anderungen_shell_browser_amp_externen">Asks before file edits, shell, browser &amp; external actions.</span>
             </button>
             <button class="approval-opt" data-approval-mode="workspace" type="button">
@@ -125,52 +117,62 @@
           </div>
           <div class="composer-bar">
             <div class="composer-bar-left" style="gap:4px;">
-              <button id="attach-mention" class="btn ghost icon-only" type="button" title="Mention @file, @skill or @session" data-i18n-title="mention_file_skill_or_session">
-                <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-              </button>
-              <button id="attach-file-btn" class="btn ghost icon-only" type="button" title="Attach file (image, PDF, DOCX, XLSX, PPTX, audio/video — drag &amp; drop and Ctrl+V too)" data-i18n-title="datei_anhangen_bild_pdf_docx_xlsx_pptx_audio">
+              <div id="plus-menu">
+                <button id="attach-mention" class="btn ghost icon-only" type="button" title="Mention @file, @skill or @session" data-i18n-title="mention_file_skill_or_session" aria-haspopup="menu" aria-expanded="false">
+                  <svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                </button>
+                <div id="pc-plus-popover" class="pc-plus-popover pc-menu" role="menu">
+                  <button class="pc-plus-item" id="plus-attach-item" type="button"><span data-i18n="dyn_attach_file_word">Attach file</span></button>
+                  <button class="pc-plus-item" id="plus-mention-item" type="button"><span data-i18n="dyn_mention_word">Mention</span></button>
+                </div>
+              </div>
+              <button id="attach-file-btn" class="btn ghost icon-only" type="button" style="display:none;" title="Attach file (image, PDF, DOCX, XLSX, PPTX, audio/video — drag &amp; drop and Ctrl+V too)" data-i18n-title="datei_anhangen_bild_pdf_docx_xlsx_pptx_audio">
                 <svg viewBox="0 0 24 24"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
               </button>
-              <button id="approval-mode-btn" class="approval-chip mode-ask" type="button" title="Switch approval mode" data-i18n-title="genehmigungsmodus_umschalten">
+              <button id="approval-mode-btn" class="approval-chip mode-ask" type="button" title="Switch approval mode" data-i18n-title="genehmigungsmodus_umschalten" aria-haspopup="menu" aria-expanded="false">
                 <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                <span id="approval-mode-label" data-i18n="ask">Genehmigung fragen</span>
+                <span id="approval-mode-label" data-i18n="ask">Ask approval</span>
               </button>
             </div>
             <div class="composer-bar-right" style="gap:4px;">
               <div id="model-picker-wrap" style="position:relative;display:inline-flex;">
-                <button id="provider-pill" class="composer-chip" type="button" title="Switch model" data-i18n-title="modell_wechseln" aria-haspopup="listbox" aria-expanded="false">
-                  <span id="provider-pill-text" class="mtxt">fake-model</span>
+                <button id="model-control-btn" class="composer-chip" type="button" title="Switch model and reasoning level" data-i18n-title="modell_wechseln" aria-haspopup="listbox" aria-expanded="false">
+                  <span id="provider-pill-text" class="mtxt"></span>
+                  <span id="model-control-effort" class="pc-effort-part"></span>
                   <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
+                <button id="provider-pill" class="composer-chip" type="button" style="display:none;" title="Switch model" aria-hidden="true" tabindex="-1"></button>
                 <div id="model-picker-popover" class="model-picker-popover" role="listbox" aria-label="Choose model" data-i18n-aria="modell_wahlen">
                   <input id="mp-search-input" class="mp-search" type="search" placeholder="Search models or providers…" data-i18n-ph="modell_oder_provider_suchen" autocomplete="off">
                   <div id="mp-list" class="mp-list"></div>
                   <div class="mp-footer">
+                    <div id="effort-section" style="padding:6px 2px 2px;">
+                      <div class="pc-row-desc" style="padding:0 6px 4px;" data-i18n="reasoning_level">Reasoning level</div>
+                      <div id="effort-popover-inline" role="listbox" aria-label="Reasoning level" data-i18n-aria="reasoning_stufe"></div>
+                      <span id="effort-hint" style="display:none;"></span>
+                    </div>
                     <div id="mp-custom-form" class="mp-custom-row">
                       <input id="mp-custom-input" class="mono" placeholder="Enter a custom model ID…" data-i18n-ph="custom_modell_id_eingeben">
-                      <button class="btn secondary" id="mp-custom-use" type="button" style="height:29px;padding:0 9px;font-size:11.5px;" data-i18n="mp_use">Nutzen</button>
+                      <button class="btn secondary" id="mp-custom-use" type="button" data-i18n="mp_use">Nutzen</button>
                     </div>
-                    <button id="mp-manage-providers-btn" class="btn ghost" type="button" style="width:100%;justify-content:space-between;height:28px;font-size:11.5px;padding:0 8px;">
+                    <button id="mp-manage-providers-btn" class="btn ghost" type="button" style="width:100%;justify-content:space-between;">
                       <span data-i18n="provider_amp_api_keys_verwalten">Manage providers &amp; API keys</span>
                       <span>→</span>
                     </button>
                   </div>
                 </div>
               </div>
-              <div id="effort-wrap" style="position:relative;display:inline-flex;">
-                <button id="effort-cycle" class="composer-chip" type="button" title="Choose reasoning level" data-i18n-title="reasoning_stufe_wahlen" aria-haspopup="listbox" aria-expanded="false">
-                  <svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                  <span id="effort-label" data-i18n="high">High</span>
-                  <svg viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+              <div id="effort-wrap" style="position:relative;display:none;">
+                <button id="effort-cycle" class="composer-chip" type="button" style="display:none;" title="Choose reasoning level" aria-hidden="true" tabindex="-1">
+                  <span id="effort-label">High</span>
                 </button>
                 <div id="effort-popover" class="effort-popover" role="listbox" aria-label="Reasoning level" data-i18n-aria="reasoning_stufe"></div>
               </div>
-              <span id="effort-hint" style="display:none;font-size:11px;color:var(--muted);"></span>
               <button id="mic" class="btn ghost icon-only" type="button" title="Push-to-talk / dictation" data-i18n-title="push_to_talk_diktieren">
                 <svg viewBox="0 0 24 24"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>
               </button>
               <button id="live-call-btn" class="btn ghost icon-only" type="button" title="Real-time voice &amp; video call" data-i18n-title="gemini_live_echtzeit_sprach_amp_video_anruf_voll">
-                <svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.362 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.338 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+                <svg viewBox="0 0 24 24"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.362 1.903.7 2.81a2 2 0 0 1 2 1.72c.127.96.422 1.903.7 2.81a2 2 0 0 1 2.11-.45L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.338 1.85.573 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
               </button>
               <button id="skydive-btn" class="btn ghost icon-only" type="button" style="display:none;" title="Skydive: control this computer by voice or text (Ctrl+Shift+Space)" data-i18n-title="sky_button_title">
                 <svg viewBox="0 0 24 24"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>

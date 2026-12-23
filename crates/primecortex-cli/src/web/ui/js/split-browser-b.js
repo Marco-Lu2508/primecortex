@@ -388,3 +388,12 @@ function cdpMods(e) {
 const splitBrowserSessions = () => splitSessions;
 
 export { applySplitBrowserFrame, applySplitBrowserMeta, cdpButtonName, cdpMods, connectSplitBrowserWs, followAgentBrowser, launchSplitBrowser, navigateSplitBrowser, renderSplitBinaryFrame, showSplitBrowserSession, splitBrowserCoords, splitBrowserSessions, syncSplitBrowserSessions };
+
+// Settings history "Open" buttons land here.
+window.addEventListener("pc:open-browser-url", (e) => {
+  const url = String(e.detail || "");
+  if (!url) return;
+  if (nativeBrowser) sendNative({ type: "browser_navigate", url });
+  else void navigateSplitBrowser(url);
+});
+

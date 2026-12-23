@@ -57,6 +57,40 @@ pub(crate) fn has_full_access(ctx: &ToolContext) -> bool {
         && held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
 }
 
+/// Chats whose agent has to wait because the person drives the browser.
+static TAKEOVER: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+/// The person takes the browser over from a chat's agent, or returns it.
+pub fn set_browser_takeover(chat: &str, on: bool) {
+    let mut set = held(TAKEOVER.get_or_init(Mutex::default));
+    if on {
+        set.insert(chat.to_owned());
+    } else {
+        set.remove(chat);
+    }
+}
+
+/// Refuses browser tools while the person drives. Checked where every
+/// tool call passes, so no tool can forget it.
+pub(crate) fn check_takeover(ctx: &ToolContext, tool: &str) -> Result<()> {
+    if tool.starts_with("browser.")
+        && held(TAKEOVER.get_or_init(Mutex::default)).contains(&ctx.session_id)
+    {
+        return Err(PrimeCortexError::PermissionDenied(
+            "the user has taken over the browser and is working in it. Stop here, say what is \
+             left to do, and continue when they return control."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Full access for permission verdicts: the chat's approval mode, whether
+/// or not its browser is visible.
+pub(crate) fn chat_full_access(ctx: &ToolContext) -> bool {
+    held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
+}
+
 /// Pages nobody minds losing.
 fn is_start_page(url: &str) -> bool {
     if url.is_empty() || url.starts_with("about:") || url.starts_with("chrome:") {
@@ -227,5 +261,21 @@ mod tests {
         allow_user_browser("ub-a", false);
         assert!(!has_full_access(&ctx("ub-a")));
         set_browser_panel_profile(None);
+    }
+
+    #[test]
+    fn a_takeover_stops_every_browser_tool_of_that_chat_only() {
+        let ctx = |id: &str| ToolContext {
+            cwd: ".".into(),
+            session_id: id.into(),
+        };
+        set_browser_takeover("take-a", true);
+        for tool in ["browser.cua", "browser.run", "browser.open"] {
+            assert!(check_takeover(&ctx("take-a"), tool).is_err(), "{tool}");
+        }
+        assert!(check_takeover(&ctx("take-a"), "fs.read").is_ok());
+        assert!(check_takeover(&ctx("take-b"), "browser.cua").is_ok());
+        set_browser_takeover("take-a", false);
+        assert!(check_takeover(&ctx("take-a"), "browser.cua").is_ok());
     }
 }

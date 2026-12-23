@@ -1,3 +1,4 @@
+
   <aside class="drawer" id="drawer" aria-label="Workspace navigation" data-i18n-aria="workspace_navigation">
     <div class="drawer-head">
       <div class="brand-row">
@@ -16,6 +17,10 @@
         <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
         <span data-i18n="new_chat">New chat</span>
       </button>
+      <button id="focus-search" class="rail-btn" type="button">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <span data-i18n="search">Search</span>
+      </button>
       <button id="open-split-browser-rail" class="rail-btn" type="button">
         <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
         <span data-i18n="live_browser">Browser</span>
@@ -23,27 +28,15 @@
       <button class="rail-btn" data-view="plugins" type="button">
         <svg viewBox="0 0 24 24"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
         <span data-i18n="plugins">Plugins</span>
-        <span id="sidebar-plugins-badge" class="meta-pill" style="margin-left:auto;font-size:10px;padding:1px 6px;">14</span>
-      </button>
-      <button id="focus-search" class="rail-btn" type="button">
-        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <span data-i18n="search">Search</span>
-      </button>
-      <button class="rail-btn" data-view="routines" type="button">
-        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-        <span data-i18n="routines">Routines</span>
-      </button>
-      <button class="rail-btn" data-view="teams" type="button">
-        <svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
-        <span data-i18n="subagents">Subagents</span>
+        <span id="sidebar-plugins-badge" class="meta-pill" style="margin-left:auto;">14</span>
       </button>
     </nav>
 
     <div class="nav-section-label">
       <span data-i18n="threads_label">Threads</span>
-      <span id="background" style="font-family:var(--mono);font-size:10.5px;display:none;">bg: 0</span>
+      <span id="background" style="font-family:var(--mono);font-size:var(--pc-type-small);display:none;">bg: 0</span>
     </div>
-    <div class="drawer-search">
+    <div class="drawer-search" id="drawer-search-wrap" style="display:none;">
       <div class="search-wrap">
         <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
         <input id="session-filter" class="input" type="search" placeholder="Filter threads..." data-i18n-ph="filter_ph">
@@ -53,21 +46,19 @@
       <li class="sessions-empty" data-i18n="no_threads_yet">No threads yet.</li>
     </ul>
 
-    <div class="drawer-foot">
-      <span class="status-dot" id="health-pill" data-i18n="ready">Ready</span>
-      <div style="display:inline-flex;align-items:center;gap:4px;">
-        <select id="lang-select" class="btn ghost" title="Language" data-i18n-title="language" aria-label="Language" data-i18n-aria="language" style="height:26px;font-size:11.5px;padding:0 6px;border-radius:6px;background:transparent;color:var(--text-dim);border:1px solid var(--border);cursor:pointer;">
-          <option value="en">EN</option>
-          <option value="de">DE</option>
-          <option value="fr">FR</option>
-          <option value="es">ES</option>
-          <option value="ja">JA</option>
-          <option value="zh">ZH</option>
-        </select>
-        <button id="theme-trigger" class="btn ghost" type="button" style="height:26px;font-size:12px;">
-          <span id="theme-icon" style="display:inline-flex;align-items:center;"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
-          <span id="theme-label" data-i18n="dark">Dark</span>
-        </button>
-      </div>
+    <div id="profile-row">
+      <button id="profile-settings-btn" type="button" data-view="general-settings">
+        <span class="pc-avatar" aria-hidden="true">P</span>
+        <span class="pc-profile-text"><span id="health-pill" data-i18n="ready">Ready</span></span>
+      </button>
+      <button id="pc-skydive-sidebar-btn" class="btn ghost icon-only" type="button" style="display:none;" title="Skydive: control this computer by voice or text (Ctrl+Shift+Space)" data-i18n-title="sky_button_title" aria-label="Skydive" data-i18n-aria="sky_button_title">
+        <svg viewBox="0 0 24 24"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z"/></svg>
+      </button>
+    </div>
+    <div id="sidebar-extra-controls" style="display:none;padding:0 12px 10px;gap:8px;align-items:center;">
+      <button id="theme-trigger" class="btn secondary" type="button">
+        <span id="theme-icon" style="display:inline-flex;align-items:center;"><svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg></span>
+        <span id="theme-label" data-i18n="dark">Dark</span>
+      </button>
     </div>
   </aside>

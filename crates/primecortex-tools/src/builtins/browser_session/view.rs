@@ -131,13 +131,14 @@ pub(crate) async fn attach_session_to_target(
     let (ws, _) = tokio_tungstenite::connect_async(ws_url)
         .await
         .map_err(|e| PrimeCortexError::Tool(format!("browser tab ws connect: {e}")))?;
-    s.conn = CdpConn::spawn(
+    s.conn = CdpConn::spawn_with_policy(
         ws,
         s.frame_tx.clone(),
         s.meta_tx.clone(),
         Arc::clone(&s.diagnostics),
         Arc::clone(&s.allow_private_fetch),
         Arc::clone(&s.private_allowlist),
+        (*s.fetch_policy).clone(),
     );
     enable_current_target(s, target_id).await;
     Ok(())

@@ -7,6 +7,8 @@ import { escapeHtml } from "./markdown.js";
 import { $ } from "./state.js";
 
 const nativeBrowser = Boolean(window.__pcNativeBrowser && window.ipc);
+if (window.__pcDesktop) document.documentElement.classList.add("pc-desktop");
+if (nativeBrowser) document.documentElement.classList.add("pc-native-browser");
 let lastBounds = "";
 let syncQueued = false;
 

@@ -1,21 +1,12 @@
 // Desktop control through the real app: a fake model clicks and types in
 // another program's window, then the user stops it and takes over.
-import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OUT, pixel, shot, sleep, until } from "./lib.mjs";
+import { Cdp, OUT, byHand, pixel, press, ps, shot, sleep, startTarget, targets, until, userInput } from "./lib.mjs";
 
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
-
-/** Input without the app's marker, so it counts as the user's own. */
-function userInput(script) {
-  const api = `Add-Type -Namespace Pc -Name In -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, System.UIntPtr e); [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.UIntPtr e);';`;
-  const ps = spawn("powershell.exe", ["-NoProfile", "-Command", `${api} 'ready'; [Console]::Out.Flush(); [void][Console]::In.ReadLine(); ${script}`]);
-  const ready = new Promise((ok) => ps.stdout.once("data", ok));
-  return { ready, fire: () => new Promise((ok) => { ps.on("exit", ok); ps.stdin.write("\n"); }) };
-}
 
 /** Chat model that calls one tool per request of the user and then
  * answers; in a live call it performs `act` once. */
@@ -56,27 +47,60 @@ class ChatModel {
   close() { this.server.close(); }
 }
 
-export async function skydiveChecks(check, ui, gemini, pickMode) {
+/** The floating bar, driven by its own buttons. */
+class Bar {
+  constructor(port) { this.port = port; }
+  async page() {
+    if (!this.cdp) {
+      const t = await until("bar", async () => (await targets(this.port)).find((x) => x.type === "page"));
+      this.cdp = await Cdp.connect(t.webSocketDebuggerUrl);
+    }
+    return this.cdp;
+  }
+  async eval(js) { return (await this.page()).eval(js); }
+  question() { return this.eval(`document.getElementById("ask").className === "on" ? document.getElementById("q").textContent : ""`); }
+  press(id) { return this.eval(`document.getElementById("${id}").click()`); }
+}
+
+export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
   const dir = mkdtempSync(join(tmpdir(), "pc-target-"));
-  const target = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "target.ps1"), "-Dir", dir], { stdio: "inherit" });
+  const bar = new Bar(barPort);
   const state = () => ui.eval(`document.getElementById("live-control-state").textContent`);
   const command = (cmd) => ui.eval(`window.__pcSkydive(${JSON.stringify(cmd)})`);
   const saved = join(dir, "saved.txt");
-  let at;
+  const sent = join(dir, "sent.txt");
+  const { child: target, at } = await startTarget(dir);
 
+  await pickMode("ask");
   await check("skydive starts and sends the screen", async () => {
     await command({ action: "toggle" });
     await until("setup", () => gemini.setup, 20000);
     const names = gemini.setup.tools[0].functionDeclarations.map((f) => f.name);
-    assert(names.includes("screen.act") && names.includes("screen.annotate"), names.join());
+    assert(["screen.act", "screen.annotate", "screen.text"].every((n) => names.includes(n)), names.join());
     await until("frame", () => gemini.frames.length > 0);
-    at = await until("target window", () => existsSync(join(dir, "points.json")) && JSON.parse(readFileSync(join(dir, "points.json"), "utf8")));
     await sleep(1500);
     const jpeg = gemini.frames.at(-1).jpeg;
     assert(jpeg[0] === 0xff && jpeg[1] === 0xd8, "not a JPEG");
     writeFileSync(join(OUT, "06-model-view.jpg"), jpeg);
     shot("07-bar");
     return `${gemini.frames.length} frames, ${Math.round(jpeg.length / 1024)} KB`;
+  });
+  await check("a new app is asked for once, in the bar (C1)", async () => {
+    const step = { steps: [{ action: "click", ...at.box }] };
+    const refused = gemini.call("screen.act", step, 40000);
+    const q = await until("question", () => bar.question());
+    assert(q.includes("target"), q);
+    await sleep(400);
+    shot("12-ask-app");
+    await bar.press("no");
+    assert((await refused).response.status === "denied", "a refusal must stop the step");
+    const allowed = gemini.call("screen.act", step, 40000);
+    await until("second question", () => bar.question());
+    await bar.press("always");
+    const { response } = await allowed;
+    assert(response.status === "done", JSON.stringify(response));
+    const again = await gemini.call("screen.act", step);
+    assert(again.response.status === "done", "asked again");
   });
   await check("it types, scrolls and clicks in another program", async () => {
     const before = gemini.frames.length;
@@ -92,6 +116,27 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     assert(text === "Hallo Skydive äöü € 🚀", `typed ${JSON.stringify(text)}`);
     assert(Number(top) > 0, "list did not scroll");
     return `4 steps in ${r.ms} ms`;
+  });
+  await check("sending pauses: Cancel skips it, waiting runs it (C3)", async () => {
+    const step = { steps: [{ action: "click", ...at.send }] };
+    const cancelled = gemini.call("screen.act", step, 30000);
+    await until("review", () => bar.question());
+    shot("13-review");
+    await bar.press("no");
+    assert((await cancelled).response.status === "denied", "not cancelled");
+    await sleep(500);
+    assert(!existsSync(sent), "the cancelled step clicked");
+    const r = await gemini.call("screen.act", step, 30000);
+    assert(r.response.status === "done", JSON.stringify(r.response));
+    assert(existsSync(sent), "nothing was sent");
+    assert(r.ms >= 2800, `only ${r.ms} ms to look at it`);
+    return `ran after ${r.ms} ms`;
+  });
+  await check("the answer is written on the screen in the asked colours (C6)", async () => {
+    const r = await gemini.call("screen.text", { text: "Fertig.", color: "#00ff88", background: "#101010", seconds: 6 });
+    assert(r.response.status === "shown", JSON.stringify(r.response));
+    await sleep(2500);
+    shot("14-screen-text");
   });
   await check("single actions are fast", async () => {
     const times = [];
@@ -123,11 +168,11 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     await until("click through the overlay", () => existsSync(saved));
   });
   await check("typed requests reach the model", async () => {
-    await command({ action: "text", text: "öffne den Editor" });
+    await bar.eval(`(() => { const i = document.getElementById("input"); i.value = "öffne den Editor"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
     await until("text", () => gemini.texts.includes("öffne den Editor"));
   });
   await check("the user's mouse takes over", async () => {
-    const user = userInput(`1..12 | % { [Pc.In]::mouse_event(1, 9, 5, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40 }`);
+    const user = userInput(`1..12 | % { [Pc.U]::mouse_event(1, 9, 5, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40 }`);
     await user.ready;
     const long = gemini.call("screen.act", { steps: [{ action: "click", ...at.box }, { action: "type", text: "x".repeat(900) }] });
     await sleep(400);
@@ -138,7 +183,7 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     assert(again.response.status === "done", "did not continue afterwards");
   });
   await check("Esc twice stops until it is allowed again", async () => {
-    const user = userInput(`1..2 | % { [Pc.In]::keybd_event(27, 1, 0, [UIntPtr]::Zero); [Pc.In]::keybd_event(27, 1, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120 }`);
+    const user = userInput(`1..2 | % { [Pc.U]::keybd_event(27, 1, 0, [UIntPtr]::Zero); [Pc.U]::keybd_event(27, 1, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120 }`);
     await user.ready;
     const long = gemini.call("screen.act", { steps: [{ action: "type", text: "y".repeat(900) }] });
     await sleep(300);
@@ -148,13 +193,13 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     await sleep(1500);
     const blocked = await gemini.call("screen.act", { steps: [{ action: "click", ...at.box }] });
     assert(blocked.response.status === "stopped", `still acting: ${JSON.stringify(blocked.response)}`);
-    await command({ action: "resume" });
-    await sleep(300);
+    await bar.press("toggle");
+    await sleep(500);
     const again = await gemini.call("screen.act", { steps: [{ action: "click", ...at.box }] });
     assert(again.response.status === "done", JSON.stringify(again.response));
   });
   await check("ending the call ends control", async () => {
-    await command({ action: "end" });
+    await bar.press("end");
     await until("off", async () => (await state()) === "");
     const n = gemini.frames.length;
     await sleep(2500);
@@ -216,6 +261,7 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     await idle();
     await ui.eval(`(() => { const p = document.getElementById("prompt"); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event("input", { bubbles: true })); p.closest("form").requestSubmit(); })()`);
   };
+  await pickMode("full_auto");
   const active = () => ui.eval(`(() => { const e = document.querySelector("[data-native-tab].active"); return e ? e.title + "|" + e.innerText : ""; })()`);
   await check("asked in the chat, the agent opens a page in the user's browser", async () => {
     const before = await ui.eval(`document.querySelectorAll("[data-native-tab]").length`);
@@ -306,6 +352,48 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
     assert(r.includes("did not start"), r);
     await idle();
   });
+  await check("terminals are refused even with full access (C2)", async () => {
+    ps("Start-Process conhost.exe -ArgumentList 'cmd.exe','/k','title PcTerm'");
+    await sleep(1500);
+    const [x, y] = [1100, 560];
+    await byHand(`foreach ($t in 'PcTerm','Administrator:  PcTerm','Administrator: PcTerm') { $h = [Pc.U]::FindWindow([NullString]::Value, $t); if ($h -ne 0) { [void][Pc.U]::SetWindowPos($h, [IntPtr](-1), ${x - 250}, ${y - 150}, 500, 300, 64) } }`);
+    await sleep(500);
+    shot("15-terminal");
+    model.results.length = 0;
+    model.next = { name: "computer__use", args: {} };
+    model.then = [{ name: "computer__use", args: { steps: [{ action: "click", x: (x * 1000) / at.screen.w, y: (y * 1000) / at.screen.h }] } }];
+    await ask("klick in das Terminal");
+    const r = await until("refusal", () => model.results.find((t) => t.includes("denied")), 40000);
+    assert(r.includes("nothing was done"), r.slice(0, 300));
+    await idle();
+    ps("Get-Process cmd,conhost -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*PcTerm*' } | Stop-Process -Force");
+  });
+  await check("@Computer in the prompt controls the desktop (C12)", async () => {
+    rmSync(saved, { force: true });
+    model.requests.length = 0;
+    model.next = { name: "computer__use", args: {} };
+    model.then = [{ name: "computer__use", args: { steps: [{ action: "click", ...at.button }] } }];
+    await ask("@Computer klicke auf Save");
+    await until("saved", () => existsSync(saved), 40000);
+    await idle();
+    assert(JSON.stringify(model.requests[0].messages).includes("@Computer"), "the mention never reached the model");
+  });
+  await check("a new shortcut works at once, and an allowed app can be removed (C10)", async () => {
+    await ui.eval(`window.pcAppSettings = { ...window.pcAppSettings, live_backend: "standard" }; document.getElementById("profile-settings-btn").click(); window.openSettingsTab("live")`);
+    await ui.eval(`(() => { const e = document.getElementById("set-live-backend"); e.value = "standard"; const k = document.getElementById("set-sky-hotkey"); k.value = "ctrl+alt+k"; k.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await until("saved", () => ui.eval(`fetch("/api/settings").then((r) => r.json()).then((d) => d.settings.skydive_hotkey === "ctrl+alt+k")`));
+    await sleep(500);
+    await ui.eval(`window.__pcRefreshAllowedApps()`);
+    await until("app in the list", () => ui.eval(`Boolean(document.querySelector('[data-sky-remove="target.exe"]'))`));
+    shot("16-skydive-settings");
+    await ui.eval(`document.querySelector('[data-sky-remove="target.exe"]').click()`);
+    await until("removed", () => ui.eval(`fetch("/api/settings/computer-use/apps").then((r) => r.json()).then((d) => !d.apps.includes("target.exe"))`));
+    await byHand(press(0x11, 0x12, 0x4b));
+    await until("control by shortcut", async () => (await state()) !== "", 20000);
+    await byHand(press(0x11, 0x12, 0x4b));
+    await until("off", async () => (await state()) === "", 20000);
+  });
+  await idle();
   model.close();
   target.kill();
 }

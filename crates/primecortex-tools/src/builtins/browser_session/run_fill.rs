@@ -68,6 +68,22 @@ const FILL_SET_JS_TEMPLATE: &str = r#"(() => {
 /// (`fill_form`/`set_value` gate the same way), then set the value
 /// with the native setter so framework inputs fire input/change.
 pub(crate) async fn exec_fill(sess: &mut BrowserSession, act: &serde_json::Value) -> StepOutcome {
+    exec_fill_inner(sess, act, false).await
+}
+
+/// Confirmed fill (row B6): the person already confirmed.
+pub(crate) async fn exec_fill_confirmed(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+) -> Option<StepOutcome> {
+    Some(exec_fill_inner(sess, act, true).await)
+}
+
+async fn exec_fill_inner(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+    confirmed: bool,
+) -> StepOutcome {
     let value = match act.get("value") {
         Some(v) => v
             .as_str()
@@ -113,7 +129,7 @@ pub(crate) async fn exec_fill(sess: &mut BrowserSession, act: &serde_json::Value
             .and_then(|v| v.as_str())
             .unwrap_or_default(),
     );
-    if gate_click(&label) == ActionGate::NeedsConfirmation {
+    if !confirmed && gate_click(&label) == ActionGate::NeedsConfirmation {
         return StepOutcome::halted(
             serde_json::json!({"type": "fill", "status": "needs_confirmation", "label": label.clone()}),
             Halt::NeedsConfirmation(label),

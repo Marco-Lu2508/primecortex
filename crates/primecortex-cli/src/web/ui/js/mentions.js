@@ -7,7 +7,7 @@ import { t } from "./i18n.js";
 import { $, picker, promptEl, transcript } from "./state.js";
 
 // --- @-mention picker ---
-const MENTION_TABS = ["agents", "assistants", "files", "skills", "sessions", "commits"];
+const MENTION_TABS = ["agents", "assistants", "files", "skills", "sessions", "commits", "computer", "apps"];
 let mentionData = null; let mentionTab = "agents";
 
 async function loadMentions() {
@@ -31,6 +31,8 @@ function mentionValue(item) {
   if (mentionTab === "files") return "@file:" + item;
   if (mentionTab === "skills") return "@skill:" + item;
   if (mentionTab === "sessions") return "@session:" + item.id;
+  if (mentionTab === "computer") return item.value || "@Computer";
+  if (mentionTab === "apps") return item.value || ("@" + item.id);
   return "@commit:" + (item.sha || "");
 }
 
@@ -39,6 +41,7 @@ function mentionLabel(item) {
   if (mentionTab === "assistants") return item.name + " -> " + item.agent_id;
   if (mentionTab === "files" || mentionTab === "skills") return String(item);
   if (mentionTab === "sessions") return (item.title || t("dyn_untitled")) + " (" + item.id + ")";
+  if (mentionTab === "computer" || mentionTab === "apps") return item.value || item.id;
   return (item.sha || "") + " " + (item.subject || "");
 }
 

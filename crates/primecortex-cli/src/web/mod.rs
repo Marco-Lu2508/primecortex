@@ -38,8 +38,10 @@
 //! `approval_requested` and are answered via
 //! `POST /api/sessions/:id/approve` (the browser buttons).
 
+mod app_gate;
 pub mod auth;
 mod computer_use;
+mod computer_use_policy;
 mod contacts_api;
 mod control_plane;
 mod control_plane_ui;
@@ -57,6 +59,7 @@ pub mod router;
 pub mod routes;
 pub mod security;
 pub mod settings_api;
+pub mod shell_settings;
 mod skydive;
 mod skydive_tool;
 pub mod state;
@@ -115,11 +118,14 @@ pub(crate) const INDEX_HTML: &str = concat!(
 /// Crisp SVG browser favicon served at `/favicon.svg` and `/favicon.ico`.
 pub(crate) const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="#0f0f11"/><rect x="3" y="3" width="58" height="58" rx="13" fill="none" stroke="#2a2a32" stroke-width="2"/><path d="M32 13L49 23v18L32 51 15 41V23l17-10z" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linejoin="round"/><path d="M25 27l6 5-6 5M34 37h7" fill="none" stroke="#f2f2f5" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
+/// The desktop-control app gate (one per server).
+pub use app_gate::Gate;
 pub use gate::{ApprovalHub, ApprovalMode, web_token_from_env};
 pub use router::{router, serve};
 pub use routes::delegations::{Mention, parse_mentions};
 pub use security::{ARTIFACT_CSP, global_csp, web_default_bind, web_validate_bind};
 pub use settings_api::AppSettings;
+pub(crate) use shell_settings::*;
 pub use state::{
     LiveTurnStream, PendingPairingCode, RemoteDevice, RemoteHub, SteerMessage,
     WEB_DELEGATION_DEPTH_ENV, WebAttachmentInput, WebState, delegation_depth_from_env,

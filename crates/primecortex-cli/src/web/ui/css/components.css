@@ -163,7 +163,7 @@
 
   /* Quiet empty state — hide noisy quick-rows and anchor footer for pure desktop focus */
   .quick-rows, .composer-anchor { display: none !important; }
-  .composer-box { border-radius: 18px !important; padding: 13px 14px 10px !important; }
+  .composer-box { border-radius: 26px !important; padding: 13px 14px 10px !important; }
   .quick-row {
     width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 14px;
     padding: 11px 0; border: 0; border-bottom: 1px solid var(--border); background: transparent;

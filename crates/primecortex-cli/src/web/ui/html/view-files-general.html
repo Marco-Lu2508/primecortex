@@ -24,89 +24,92 @@
 
     <section id="view-general-settings" class="view">
       <div class="panel-scroll">
-        <div class="panel-inner" style="max-width:920px;">
+        <div class="panel-inner" >
           <div class="page-head" style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
             <div>
-              <h1 data-i18n="mode_settings_2">Settings</h1>
-              <p data-i18n="alles_an_einem_ort_konfigurieren_greift_sofort_live">Configure everything in one place — applies live and is stored securely (<code>0600</code><span data-i18n="gespeichert">).</span></p>
+              <h1 id="settings-title" data-i18n="oberflache_amp_chat">Interface &amp; Chat</h1>
             </div>
             <div style="display:flex;gap:8px;align-items:center;">
               <span id="settings-save-status" class="hint" style="font-size:12px;"></span>
-              <button id="settings-save-btn" class="btn accent" type="button" data-i18n="speichern">Save</button>
+              <button id="settings-save-btn" class="btn accent" type="button" style="display:none;" data-i18n="speichern">Save</button>
             </div>
           </div>
 
-          <div id="settings-tabs-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
-            <button class="btn accent settings-tab-btn" data-stab="ui" type="button" style="height:30px;font-size:12px;" data-i18n="oberflache_amp_chat">Interface &amp; Chat</button>
-            <button class="btn secondary settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;" data-i18n="live_anruf_1_klick">Live call (1-click)</button>
-            <button class="btn secondary settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;" data-i18n="agent_amp_sicherheit">Agent &amp; Security</button>
-            <button class="btn secondary settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;" data-i18n="medien_amp_sprache">Media &amp; Voice</button>
-            <button class="btn secondary settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;" data-i18n="browser_amp_terminal">Browser &amp; Terminal</button>
-            <button class="btn secondary settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;" data-i18n="proaktiv_amp_backup">Proactive &amp; Backup</button>
-          </div>
-
           <!-- Tab 1: Interface & Chat -->
-          <div class="card settings-pane" data-spane="ui" style="display:flex;flex-direction:column;gap:14px;">
-            <h3 data-i18n="oberflache_design_amp_chat_verhalten">Interface, design &amp; chat behaviour</h3>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-theme" data-i18n="mode">Mode</label>
-                <select id="set-theme" class="input">
+          <div class="card settings-pane" data-spane="ui">
+            <h4 data-i18n="appearance">Appearance</h4>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="language">Language</span></div><div class="pc-row-control"><select id="lang-select" class="input pc-select" aria-label="Language" data-i18n-aria="language">
+                  <option value="en">English</option>
+                  <option value="de">Deutsch</option>
+                  <option value="fr">Français</option>
+                  <option value="es">Español</option>
+                  <option value="ja">日本語</option>
+                  <option value="zh">中文</option>
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="theme">Theme</span><span class="pc-row-desc" data-i18n="theme_desc">Use light, dark, or match your system</span></div><div class="pc-row-control"><div class="pc-seg" role="group" aria-label="Theme">
+              <button class="pc-seg-btn" data-theme-mode="light" type="button" data-i18n="light">Light</button>
+              <button class="pc-seg-btn" data-theme-mode="dark" type="button" data-i18n="dark">Dark</button>
+              <button class="pc-seg-btn" data-theme-mode="system" type="button" data-i18n="system">System</button>
+            </div><select id="set-theme" class="input pc-select" aria-label="Mode" data-i18n-aria="mode" style="display:none;">
                   <option value="dark" data-i18n="dark">Dark</option>
                   <option value="light" data-i18n="light">Light</option>
                   <option value="system" data-i18n="system">System</option>
-                </select>
-              </div>
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-theme-preset" data-i18n="theme_preset">Theme preset</label>
-                <select id="set-theme-preset" class="input">
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="theme_preset">Theme preset</span><span class="pc-row-desc" data-i18n="theme_preset_desc">Extra themes stay available</span></div><div class="pc-row-control"><select id="set-theme-preset" class="input pc-select">
                   <option value="copper-graphite" data-i18n="obsidian_dark">Obsidian (dark)</option>
                   <option value="paper-light" data-i18n="paper_light_light">Paper Light (light)</option>
                   <option value="tokyo-night" data-i18n="tokyo_night_dark">Tokyo Night (dark)</option>
                   <option value="catppuccin-mocha" data-i18n="catppuccin_mocha_dark">Catppuccin Mocha (dark)</option>
                   <option value="gruvbox-dark" data-i18n="gruvbox_dark_dark">Gruvbox Dark (dark)</option>
                   <option value="monochrome" data-i18n="monochrome_dark">Monochrome (dark)</option>
-                </select>
-              </div>
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-accent" data-i18n="accent_colour">Accent colour</label>
-                <select id="set-accent" class="input">
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="accent_colour">Accent colour</span><span class="pc-row-desc" data-i18n="accent_desc">Used for switches and focus only</span></div><div class="pc-row-control"><select id="set-accent" class="input pc-select">
                   <option value="" data-i18n="theme_default">Theme default</option>
                   <option value="emerald" data-i18n="emerald">Emerald</option>
                   <option value="cobalt" data-i18n="cobalt">Cobalt</option>
                   <option value="violet" data-i18n="violet">Violet</option>
                   <option value="rose" data-i18n="rose">Rose</option>
-                </select>
-              </div>
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-font-scale" data-i18n="schriftgro_e">Font size</label>
-                <select id="set-font-scale" class="input">
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="theme_bg">Background</span></div><div class="pc-row-control"><button id="set-theme-bg-reset" class="btn ghost" type="button" data-i18n="dyn_browser_download_reset">Reset</button><input id="set-theme-bg" class="pc-colour" type="color" aria-label="Background" data-i18n-aria="theme_bg"></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="theme_fg">Text colour</span></div><div class="pc-row-control"><button id="set-theme-fg-reset" class="btn ghost" type="button" data-i18n="dyn_browser_download_reset">Reset</button><input id="set-theme-fg" class="pc-colour" type="color" aria-label="Text colour" data-i18n-aria="theme_fg"></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="schriftgro_e">Font size</span><span class="pc-row-desc" data-i18n="font_scale_desc">Interface text size</span></div><div class="pc-row-control"><select id="set-font-scale" class="input pc-select" aria-label="Font size" data-i18n-aria="schriftgro_e">
                   <option value="compact" data-i18n="kompakt_92">Compact (92%)</option>
                   <option value="normal" data-i18n="normal_100">Normal (100%)</option>
                   <option value="comfortable" data-i18n="gro_amp_entspannt_110">Large &amp; relaxed (110%)</option>
-                </select>
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-show-thinking-collapsed" type="checkbox"> <span data-i18n="thinking_standardma_ig_zugeklappt_aufklappbar">Thinking collapsed by default (expandable)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-compact-tools" type="checkbox"> <span data-i18n="tool_calls_kompakt_arbeite_aufklappbar">Compact tool calls (“Working…” / expandable)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-scroll" type="checkbox"> <span data-i18n="chat_beim_streamen_automatisch_mitscrollen">Auto-scroll chat while streaming</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span data-i18n="enter_sendet_nachricht_shift_enter_zeilenumbruch">Enter sends the message (Shift+Enter = new line)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span data-i18n="antworten_automatisch_vorlesen_cloud_tts">Read replies aloud automatically (cloud TTS)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span data-i18n="dezente_sound_signale_bei_inbox_abschluss">Subtle sounds for inbox / completion</span></label>
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="ui_font">UI font</span><span class="pc-row-desc" data-i18n="ui_font_desc">Local fonts only</span></div><div class="pc-row-control"><select id="set-ui-font" class="input pc-select">
+                  <option value="" data-i18n="font_default">Default</option>
+                  <option value="system">System</option>
+                  <option value="inter">Inter</option>
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="code_font">Code font</span><span class="pc-row-desc" data-i18n="code_font_desc">Mono font for code and terminals</span></div><div class="pc-row-control"><select id="set-code-font" class="input pc-select">
+                  <option value="" data-i18n="font_default">Default</option>
+                  <option value="system">System mono</option>
+                  <option value="jetbrains">JetBrains Mono</option>
+                </select></div></div>
+            <div class="settings-rows">
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="thinking_standardma_ig_zugeklappt_aufklappbar">Thinking collapsed by default (expandable)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-show-thinking-collapsed" role="switch" aria-checked="false" aria-label="Thinking collapsed by default (expandable)"></button><input id="set-show-thinking-collapsed" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="tool_calls_kompakt_arbeite_aufklappbar">Compact tool calls (“Working…” / expandable)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-compact-tools" role="switch" aria-checked="false" aria-label="Compact tool calls (“Working…” / expandable)"></button><input id="set-compact-tools" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="chat_beim_streamen_automatisch_mitscrollen">Auto-scroll chat while streaming</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-auto-scroll" role="switch" aria-checked="false" aria-label="Auto-scroll chat while streaming"></button><input id="set-auto-scroll" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="enter_sendet_nachricht_shift_enter_zeilenumbruch">Enter sends the message (Shift+Enter = new line)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-send-enter" role="switch" aria-checked="false" aria-label="Enter sends the message (Shift+Enter = new line)"></button><input id="set-send-enter" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="antworten_automatisch_vorlesen_cloud_tts">Read replies aloud automatically (cloud TTS)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-auto-tts" role="switch" aria-checked="false" aria-label="Read replies aloud automatically (cloud TTS)"></button><input id="set-auto-tts" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="dezente_sound_signale_bei_inbox_abschluss">Subtle sounds for inbox / completion</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-sound-notif" role="switch" aria-checked="false" aria-label="Subtle sounds for inbox / completion"></button><input id="set-sound-notif" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="dyn_notify_mode_label">Notifications</span></div><div class="pc-row-control"><select id="set-notify-mode" class="pc-select"><option value="background" data-i18n="dyn_notify_background">Only in background</option><option value="always" data-i18n="dyn_notify_always">Always</option><option value="never" data-i18n="dyn_notify_never">Never</option></select></div></div>
+              <div class="pc-row" data-desktop-only><div class="pc-row-copy"><span class="pc-row-title" data-i18n="dyn_appshot_hotkey_label">Appshot shortcut</span></div><div class="pc-row-control"><select id="set-appshot-hotkey" class="pc-select"><option value="alt_alt" data-i18n="dyn_appshot_alt_alt">Both Alt keys</option><option value="ctrl_alt_space" data-i18n="dyn_appshot_ctrl_alt_space">Ctrl+Alt+Space</option><option value="off" data-i18n="dyn_appshot_off">Off</option></select></div></div>
+              <div class="pc-row" data-desktop-only><div class="pc-row-copy"><span class="pc-row-title" data-i18n="dyn_appshot_dest_label">Appshot destination</span></div><div class="pc-row-control"><select id="set-appshot-dest" class="pc-select"><option value="automatic" data-i18n="dyn_appshot_dest_automatic">Automatic (last chat within 60 s, else new)</option><option value="current" data-i18n="dyn_appshot_dest_current">Current chat</option><option value="new" data-i18n="dyn_appshot_dest_new">New chat</option></select></div></div>
+              <div class="pc-row" data-desktop-only><div class="pc-row-copy"><span class="pc-row-title" data-i18n="dyn_popout_ontop_label">Pop-out window always on top</span></div><div class="pc-row-control"><button type="button" class="pc-switch" role="switch" data-pc-switch-for="set-popout-ontop" aria-label="Pop-out window always on top"></button><input id="set-popout-ontop" type="checkbox" hidden></div></div>
             </div>
           </div>
 
           <!-- Tab 2: Live-Anruf (1-Klick) -->
-          <div class="card settings-pane" data-spane="live" style="display:none;flex-direction:column;gap:14px;">
-            <h3 data-i18n="gemini_live_anruf_einmal_einstellen_1_klick_anruf">Gemini Live call (set up once → 1-click call!)</h3>
-            <p class="hint" style="margin-top:-6px;" data-i18n="wenn_sofort_starten_aktiv_ist_startet_ein_klick">When “Start immediately” is on, clicking the phone icon in chat starts the call with these settings right away — no need to choose every time.</p>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+          <div class="card settings-pane" data-spane="live" style="display:none;">
+            <p class="hint" data-i18n="wenn_sofort_starten_aktiv_ist_startet_ein_klick">When “Start immediately” is on, clicking the phone icon in chat starts the call with these settings right away — no need to choose every time.</p>
+            <label class="settings-check">
               <input id="set-live-one-click" type="checkbox">
               <span data-i18n="1_klick_anruf_telefon_button_startet_sofort_ohne">1-click call: the phone button starts immediately, no picker menu</span>
             </label>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:190px;">
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-live-backend" data-i18n="standard_backend">Default backend</label>
                 <select id="set-live-backend" class="input">
                   <option value="auto" data-i18n="automatisch_vertex_bevorzugt">Automatic (live, else chat)</option>
@@ -116,7 +119,7 @@
                   <option value="standard" data-i18n="live_backend_standard">Active chat model (any provider)</option>
                 </select>
               </div>
-              <div class="field" style="flex:1;min-width:190px;">
+              <div class="field">
                 <label for="set-live-voice" data-i18n="stimme">Voice</label>
                 <select id="set-live-voice" class="input">
                   <option value="Puck" data-i18n="puck_lebendig">Puck (Lively)</option>
@@ -141,7 +144,7 @@
                   </optgroup>
                 </select>
               </div>
-              <div class="field" style="flex:1;min-width:190px;">
+              <div class="field">
                 <label for="set-live-vad" data-i18n="spracherkennung_vad">Speech activity (VAD)</label>
                 <select id="set-live-vad" class="input">
                   <option value="fast" data-i18n="schnell_450_ms_pause">Fast (450 ms pause)</option>
@@ -150,13 +153,13 @@
                 </select>
               </div>
             </div>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:2;min-width:240px;">
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-live-model" data-i18n="live_modell_leer_automatisch_aus_models_dev_live">Live model (empty = automatic from models.dev / live discovery)</label>
-                <select id="set-live-model-picker" class="input" style="margin-bottom:4px;"></select>
+                <select id="set-live-model-picker" class="input"></select>
                 <input id="set-live-model" class="input mono" placeholder="Leave empty for auto, or enter any model ID" data-i18n-ph="leer_lassen_fur_auto_oder_beliebige_modell_id">
               </div>
-              <div class="field" style="flex:1;min-width:160px;">
+              <div class="field">
                 <label for="set-live-fps" data-i18n="kamera_screen_share_fps">Camera / screen-share FPS</label>
                 <select id="set-live-fps" class="input">
                   <option value="0.5" data-i18n="0_5_fps_sparsam">0.5 FPS (Economical)</option>
@@ -165,14 +168,14 @@
                 </select>
               </div>
             </div>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-barge-in" type="checkbox"> <span data-i18n="echtes_barge_in_agent_verstummt_sofort_beim_dazwischensp">Real barge-in (agent stops the moment you speak over it)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-live-transcript" type="checkbox"> <span data-i18n="live_transkription_im_chat_verlauf_anzeigen">Show the live transcript in the chat</span></label>
+            <div class="settings-rows">
+              <label class="settings-check"><input id="set-live-barge-in" type="checkbox"> <span data-i18n="echtes_barge_in_agent_verstummt_sofort_beim_dazwischensp">Real barge-in (agent stops the moment you speak over it)</span></label>
+              <label class="settings-check"><input id="set-live-transcript" type="checkbox"> <span data-i18n="live_transkription_im_chat_verlauf_anzeigen">Show the live transcript in the chat</span></label>
             </div>
-            <h4 style="margin:6px 0 0;" data-i18n="sky_settings_head">Skydive: control this computer</h4>
-            <p class="hint" style="margin-top:-6px;" data-i18n="sky_settings_hint">Only in the Windows app. You turn it on for each call; it then clicks and types without asking for each step.</p>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:160px;">
+            <h4 data-i18n="sky_settings_head">Skydive: control this computer</h4>
+            <p class="hint" data-i18n="sky_settings_hint">Only in the Windows app. You turn it on for each call; it then clicks and types without asking for each step.</p>
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-sky-pointer" data-i18n="sky_pointer_speed">Mouse speed</label>
                 <select id="set-sky-pointer" class="input">
                   <option value="40" data-i18n="sky_pointer_fastest">Fastest</option>
@@ -180,26 +183,44 @@
                   <option value="450" data-i18n="sky_pointer_slow">Slow (easy to follow)</option>
                 </select>
               </div>
-              <div class="field" style="flex:3;min-width:260px;">
+              <div class="field">
                 <label for="set-sky-rules" data-i18n="sky_rules">Your own rules</label>
                 <textarea id="set-sky-rules" class="input" rows="2" maxlength="4000" placeholder="For example: always use Firefox, never touch my mail." data-i18n-ph="sky_rules_ph"></textarea>
+              </div>
+            </div>
+            <div class="settings-rows">
+              <div class="field">
+                <label for="set-sky-hotkey" data-i18n="sky_hotkey">Open Skydive shortcut</label>
+                <input id="set-sky-hotkey" class="input mono" placeholder="ctrl+shift+space" data-i18n-ph="sky_hotkey_ph">
+              </div>
+              <div class="field">
+                <label class="settings-check"><input id="set-sky-keep-focus" type="checkbox"> <span data-i18n="sky_keep_focus">Keep focus in the bar</span></label>
+              </div>
+            </div>
+            <div class="settings-rows">
+              <div class="field">
+                <label data-i18n="sky_always_allowed">Always allowed apps</label>
+                <div id="set-sky-apps" class="hint"></div>
+              </div>
+              <div class="field">
+                <label data-i18n="sky_reset_memory">Reset Skydive's memory</label>
+                <button id="set-sky-reset-memory" type="button" class="btn secondary" data-i18n="dyn_browser_download_reset">Reset</button>
               </div>
             </div>
           </div>
 
           <!-- Tab 3: Agent & Sicherheit -->
-          <div class="card settings-pane" data-spane="agent" style="display:none;flex-direction:column;gap:14px;">
-            <h3 data-i18n="agent_verhalten_sicherheit_amp_system_regeln">Agent behaviour, security &amp; system rules</h3>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:200px;">
+          <div class="card settings-pane" data-spane="agent" style="display:none;">
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-approval-mode" data-i18n="genehmigungsmodus">Approval mode</label>
                 <select id="set-approval-mode" class="input">
                   <option value="ask" data-i18n="genehmigung_fragen_sicher">Ask for approval (safe)</option>
-                  <option value="auto_edits" data-i18n="datei_edits_automatisch">File edits automatically</option>
+                  <option value="workspace" data-i18n="datei_edits_automatisch">File edits automatically</option>
                   <option value="full_auto" data-i18n="full_auto_alles_automatisch_freigeben">Full auto (approve everything automatically)</option>
                 </select>
               </div>
-              <div class="field" style="flex:1;min-width:180px;">
+              <div class="field">
                 <label for="set-effort" data-i18n="standard_reasoning_stufe">Default reasoning level</label>
                 <select id="set-effort" class="input">
                   <option value="minimal" data-i18n="minimal">Minimal</option>
@@ -209,12 +230,12 @@
                   <option value="max" data-i18n="max">Max</option>
                 </select>
               </div>
-              <div class="field" style="flex:1;min-width:160px;">
+              <div class="field">
                 <label for="set-max-steps" data-i18n="max_tool_schritte_pro_turn">Max. tool steps per turn</label>
                 <input id="set-max-steps" class="input mono" type="number" min="10" max="5000" value="1000">
               </div>
             </div>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <label class="settings-check">
               <input id="set-share-web-term" type="checkbox">
               <span data-i18n="offene_live_pty_terminals_automatisch_mit_dem_agenten">Share open live PTY terminals with the agent automatically (agent sees session ID &amp; output)</span>
             </label>
@@ -225,10 +246,9 @@
           </div>
 
           <!-- Tab 4: Medien & Sprache -->
-          <div class="card settings-pane" data-spane="media" style="display:none;flex-direction:column;gap:14px;">
-            <h3 data-i18n="medien_video_bild_musik_amp_sprach_modelle_dynamische">Media, video, image, music &amp; voice models (dynamic overrides)</h3>
-            <p class="hint" style="margin-top:-6px;" data-i18n="leer_lassen_automatischer_dynamischer_default_env_variab">Leave empty = automatic dynamic default / env var. Enter any current, new, or future model ID here — no recompiling.</p>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+          <div class="card settings-pane" data-spane="media" style="display:none;">
+            <p class="hint" data-i18n="leer_lassen_automatischer_dynamischer_default_env_variab">Leave empty = automatic dynamic default / env var. Enter any current, new, or future model ID here — no recompiling.</p>
+            <div class="settings-rows">
               <div class="field"><label for="set-m-video" data-i18n="video_omni_modell_google">Video / omni model (Google)</label><input id="set-m-video" class="input mono" placeholder="Auto (e.g. gemini-omni-1.2-flash)" data-i18n-ph="auto_z_b_gemini_omni_1_2_flash"></div>
               <div class="field"><label for="set-m-veo" data-i18n="veo_modell_google">Veo model (Google)</label><input id="set-m-veo" class="input mono" placeholder="Auto (e.g. veo-3.1-fast-generate-001)" data-i18n-ph="auto_z_b_veo_3_1_fast_generate"></div>
               <div class="field"><label for="set-m-image" data-i18n="bild_modell_google">Image model (Google)</label><input id="set-m-image" class="input mono" placeholder="Auto (e.g. gemini-nano-banana-3)" data-i18n-ph="auto_z_b_gemini_nano_banana_3"></div>
@@ -245,33 +265,93 @@
           </div>
 
           <!-- Tab 5: Browser & Terminal -->
-          <div class="card settings-pane" data-spane="browser-term" style="display:none;flex-direction:column;gap:14px;">
-            <h3 data-i18n="browser_agent_amp_live_terminal_pty">Browser agent &amp; live terminal (PTY)</h3>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:200px;">
+          <div class="card settings-pane" data-spane="browser-term" style="display:none;">
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-br-jpeg" data-i18n="browser_screenshot_jpeg_qualitat">Browser screenshot JPEG quality (<span id="set-br-jpeg-val">65</span>)</label>
                 <input id="set-br-jpeg" type="range" min="35" max="95" value="65">
               </div>
-              <div class="field" style="flex:1;min-width:200px;">
+              <div class="field">
                 <label for="set-br-settle" data-i18n="smart_wait_dom_settle_ms">Smart-wait DOM settle (ms)</label>
                 <input id="set-br-settle" class="input mono" type="number" min="50" max="2000" value="220">
               </div>
             </div>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <label class="settings-check">
               <input id="set-br-diff" type="checkbox">
               <span data-i18n="visuelle_change_detection_pixel_identische_screenshots_u">Visual change detection (skip pixel-identical screenshots — saves vision tokens)</span>
             </label>
-            <hr style="border:none;border-top:1px solid var(--border);margin:4px 0;">
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:180px;">
+            <div id="pc-browser-settings" class="pc-settings-section">
+              <h4 data-i18n="dyn_browser_settings_title">Built-in browser</h4>
+              <div class="pc-settings-row">
+                <label for="set-br-perm-browse" data-i18n="dyn_browser_perm_browse_label">Agent may browse new sites</label>
+                <select id="set-br-perm-browse" class="input">
+                  <option value="ask" data-i18n="dyn_browser_perm_opt_ask">Requires approval</option>
+                  <option value="always" data-i18n="dyn_browser_perm_opt_always">Always allow</option>
+                  <option value="block" data-i18n="dyn_browser_perm_opt_block">Block</option>
+                </select>
+              </div>
+              <div class="pc-settings-row">
+                <label for="set-br-perm-download" data-i18n="dyn_browser_perm_download_label">Agent may download files</label>
+                <select id="set-br-perm-download" class="input">
+                  <option value="ask" data-i18n="dyn_browser_perm_opt_ask">Requires approval</option>
+                  <option value="always" data-i18n="dyn_browser_perm_opt_always">Always allow</option>
+                  <option value="block" data-i18n="dyn_browser_perm_opt_block">Block</option>
+                </select>
+              </div>
+              <div class="pc-settings-row">
+                <label for="set-br-perm-upload" data-i18n="dyn_browser_perm_upload_label">Agent may upload files</label>
+                <select id="set-br-perm-upload" class="input">
+                  <option value="ask" data-i18n="dyn_browser_perm_opt_ask">Requires approval</option>
+                  <option value="always" data-i18n="dyn_browser_perm_opt_always">Always allow</option>
+                  <option value="block" data-i18n="dyn_browser_perm_opt_block">Block</option>
+                </select>
+              </div>
+              <div id="pc-br-sites"></div>
+              <div class="pc-settings-row">
+                <label for="set-br-download-dir" data-i18n="dyn_browser_download_dir_label">Downloads folder (empty = system Downloads)</label>
+                <input id="set-br-download-dir" class="input mono" placeholder="">
+                <button id="set-br-download-reset" class="btn secondary" type="button" data-i18n="dyn_browser_download_reset">Reset</button>
+              </div>
+              <label class="settings-check">
+                <input id="set-br-ask-download" type="checkbox">
+                <span data-i18n="dyn_browser_ask_download_label">Ask where to save downloads</span>
+              </label>
+              <label class="settings-check">
+                <input id="set-br-devmode" type="checkbox">
+                <span data-i18n="dyn_browser_devmode_label">Enable full CDP access (developer mode, per-site approval)</span>
+              </label>
+              <div class="pc-settings-row">
+                <label for="set-br-history-q" data-i18n="dyn_browser_history_label">Browsing history</label>
+                <input id="set-br-history-q" class="input" placeholder="">
+                <button id="set-br-history-search" class="btn secondary" type="button" data-i18n="dyn_browser_history_search">Search</button>
+              </div>
+              <div id="pc-br-history" class="pc-history-list"></div>
+              <div class="pc-settings-row">
+                <label for="set-br-clear-range" data-i18n="dyn_browser_clear_label">Clear browsing data</label>
+                <select id="set-br-clear-range" class="input">
+                  <option value="hour" data-i18n="dyn_browser_clear_hour">Last hour</option>
+                  <option value="day" data-i18n="dyn_browser_clear_day">Last day</option>
+                  <option value="week" data-i18n="dyn_browser_clear_week">Last week</option>
+                  <option value="month" data-i18n="dyn_browser_clear_month">Last month</option>
+                  <option value="all" data-i18n="dyn_browser_clear_all">All time</option>
+                </select>
+                <label class="pc-check"><input id="set-br-clear-history" type="checkbox" checked> <span data-i18n="dyn_browser_clear_history">History</span></label>
+                <label class="pc-check" data-native-browser><input id="set-br-clear-cookies" type="checkbox"> <span data-i18n="dyn_browser_clear_cookies">Cookies and site data</span></label>
+                <label class="pc-check" data-native-browser><input id="set-br-clear-cache" type="checkbox"> <span data-i18n="dyn_browser_clear_cache">Cache</span></label>
+                <button id="set-br-clear" class="btn secondary" type="button" data-i18n="dyn_browser_clear_btn">Clear</button>
+              </div>
+            </div>
+            <h4 data-i18n="tab_terminal">Terminal</h4>
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-term-font" data-i18n="terminal_schriftgro_e">Terminal font size (<span id="set-term-font-val">12.5</span> <span data-i18n="px">px)</span></label>
                 <input id="set-term-font" type="range" min="10" max="20" step="0.5" value="12.5">
               </div>
-              <div class="field" style="flex:1;min-width:180px;">
+              <div class="field">
                 <label for="set-term-sb" data-i18n="scrollback_puffer_kb">Scrollback buffer (KB)</label>
                 <input id="set-term-sb" class="input mono" type="number" min="16" max="1024" value="64">
               </div>
-              <div class="field" style="flex:1;min-width:200px;">
+              <div class="field">
                 <label for="set-term-shell" data-i18n="bevorzugte_shell_leer_auto_shell_bash">Preferred shell (empty = auto $SHELL / bash)</label>
                 <input id="set-term-shell" class="input mono" placeholder="/bin/bash">
               </div>
@@ -279,27 +359,26 @@
           </div>
 
           <!-- Tab 6: Proaktiv & Backup -->
-          <div class="card settings-pane" data-spane="proactive-backup" style="display:none;flex-direction:column;gap:14px;">
-            <h3 data-i18n="proaktiver_always_on_agent_opt_in_amp_katalog">Proactive always-on agent (opt-in) &amp; catalog / backup</h3>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+          <div class="card settings-pane" data-spane="proactive-backup" style="display:none;">
+            <label class="settings-check">
               <input id="set-proactive-enabled" type="checkbox">
               <span data-i18n="proaktiven_read_only_research_loop_aktivieren_standard_a">Enable the proactive read-only research loop (default OFF = no solo-agent cost)</span>
             </label>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:200px;">
+            <div class="settings-rows">
+              <div class="field">
                 <label for="set-proactive-iv" data-i18n="pruf_intervall_sekunden">Check interval (seconds)</label>
                 <input id="set-proactive-iv" class="input mono" type="number" min="60" max="86400" value="900">
               </div>
-              <div class="field" style="flex:1;min-width:200px;">
+              <div class="field">
                 <label for="set-proactive-budget" data-i18n="tages_token_budget_hard_cap">Daily token budget (hard cap)</label>
                 <input id="set-proactive-budget" class="input mono" type="number" min="1000" max="5000000" value="50000">
               </div>
             </div>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <label class="settings-check">
               <input id="set-auto-sync-mdev" type="checkbox">
               <span data-i18n="models_dev_katalog_alle_24_h_automatisch_aktualisieren">Update the models.dev catalog automatically every 24 h</span>
             </label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+            <div class="settings-actions">
               <button id="set-sync-mdev-now" class="btn secondary" type="button" data-i18n="models_dev_jetzt_synchronisieren">Sync models.dev now</button>
               <button id="set-export-btn" class="btn secondary" type="button" data-i18n="einstellungen_als_json_exportieren">Export settings as JSON</button>
               <button id="set-import-btn" class="btn secondary" type="button" data-i18n="json_importieren">Import JSON</button>

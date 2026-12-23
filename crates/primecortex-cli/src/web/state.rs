@@ -383,6 +383,9 @@ pub struct WebState {
     pub cwd: String,
     /// In-flight approval responders, per approval id.
     pub approvals: Arc<ApprovalHub>,
+    /// The desktop-control app gate (one per server: the live
+    /// engine, `computer.use` and the bar's questions share it).
+    pub app_gate: Arc<super::app_gate::Gate>,
     /// Per-session turn locks (one turn per session at a time).
     pub(crate) locks: Mutex<HashMap<SessionId, Arc<Mutex<()>>>>,
     /// Delegation registry (task cards + background counter).
@@ -489,6 +492,7 @@ impl WebState {
             token,
             cwd: cwd.into(),
             approvals: Arc::new(ApprovalHub::default()),
+            app_gate: Arc::new(super::app_gate::Gate::new(None)),
             locks: Mutex::new(HashMap::new()),
             delegations: Arc::new(DelegationHub::new()),
             assistants: Arc::new(AssistantStore::in_memory()),
@@ -561,6 +565,14 @@ impl WebState {
         self
     }
 
+    /// Share the desktop-control app gate with the turn runner
+    /// (one gate per server; the bar's answers reach both engines).
+    #[must_use]
+    pub fn with_app_gate(mut self, gate: Arc<super::app_gate::Gate>) -> Self {
+        self.app_gate = gate;
+        self
+    }
+
     /// Attach a persistent bot-team store.
     #[must_use]
     pub fn with_teams(mut self, teams: Arc<TeamStore>) -> Self {
@@ -585,6 +597,10 @@ impl WebState {
         // T17A: remembered ("always allow this exact call")
         // approval answers save exact-args rules into this dir.
         self.approvals.set_remember_dir(data_dir.clone());
+        // Browser history/permissions store (rows B1-B12) + the
+        // permission asker bridge onto this hub.
+        primecortex_tools::init_browser_data_dir(&data_dir);
+        super::routes::browser_data::install_permission_asker(Arc::clone(&self.approvals));
         if let Ok(pstore) = primecortex_orchestrate::ProactiveStore::open(&data_dir) {
             self.proactive = Arc::new(pstore);
         }
@@ -602,6 +618,11 @@ impl WebState {
         }
         if let Ok(vs) = primecortex_orchestrate::VersionStore::open(&data_dir) {
             self.versions = Arc::new(vs);
+        }
+        // The app gate reads its saved always-allowed apps from the
+        // same dir.
+        if !self.app_gate.has_data_dir() {
+            self.app_gate = Arc::new(super::app_gate::Gate::new(Some(data_dir.clone())));
         }
         self.data_dir = Some(data_dir);
         self

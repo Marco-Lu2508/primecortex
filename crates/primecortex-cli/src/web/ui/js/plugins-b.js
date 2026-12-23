@@ -1,7 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { escapeHtml } from "./markdown.js";
 import { startPluginOAuth } from "./plugins-a.js";
-import { openSplitPane } from "./split-pane.js";
 import { t } from "./i18n.js";
 import { $, nativePluginFilterCat, nativePluginsCache, oauthFamiliesCache, setNativePluginFilterCat, setNativePluginsCache, setOauthFamiliesCache } from "./state.js";
 
@@ -347,12 +346,9 @@ function renderNativePluginsGrid() {
 
 $("native-plugins-refresh")?.addEventListener("click", loadNativePlugins);
 
-// Hook into Plugins view activation + open split-pane by default on wide desktop!
+// Load the list when the Plugins view opens.
 document.querySelectorAll('[data-view="plugins"]').forEach((el) => {
   el.addEventListener("click", () => loadNativePlugins());
 });
-if (window.innerWidth >= 1100) {
-  openSplitPane("newtab");
-}
 
 export { PLUGIN_BRAND_STYLE, activeModalPluginId, closePluginConnectModal, loadNativePlugins, openPluginConnectModal, pluginBrandFor, renderNativePluginsGrid, renderOAuthQuickGrid, renderPluginRowHtml };

@@ -1,5 +1,5 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
-import { APPROVAL_LABELS, renderApprovalMode } from "./approval-mode.js";
+import { renderApprovalMode } from "./approval-mode.js";
 import { syncEffortUi } from "./effort.js";
 import { STRINGS_SETTINGS } from "./i18n-strings-settings.js";
 import { STRINGS_DYN_A } from "./i18n-strings-dyn-a.js";
@@ -209,9 +209,6 @@ function applyLanguage(lang) {
   setText('[data-approval-mode="workspace"] .approval-opt-desc', t.workspace_desc);
   setText('[data-approval-mode="full_auto"] .approval-opt-title', t.full_auto);
   setText('[data-approval-mode="full_auto"] .approval-opt-desc', t.full_auto_desc);
-  APPROVAL_LABELS.ask = t.ask;
-  APPROVAL_LABELS.workspace = t.workspace;
-  APPROVAL_LABELS.full_auto = t.full_auto;
   renderApprovalMode(currentApprovalMode);
   if (!splitBrowserId) setText("#split-browser-tab-title", t.tab_browser);
   setText('[data-split-tab="terminal"] span', t.tab_terminal);
@@ -281,6 +278,7 @@ function applyLanguage(lang) {
   // re-rendered; refresh them now so a switch leaves nothing behind.
   renderSessionsList();
   syncEffortUi();
+  document.dispatchEvent(new CustomEvent("pc:language"));
 }
 
 async function syncHarnessConfig(initial = false) {

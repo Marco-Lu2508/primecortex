@@ -23,10 +23,11 @@ use std::time::Duration;
 use super::browser_session::{
     BrowserSession, attach_refs_by_name, build_page_digest, detect_captcha_challenge,
     eval_oopif_target_for, eval_string, find_iframe_viewport_offset, get_owned_session,
-    handle_consent_banner, human_click_opts, human_drag, human_move_mouse, human_scroll_at,
-    human_type, list_oopif_targets, lookup_web_browser, normalize_browser_args,
-    normalize_object_keys, open_on_demand, resolve_browser_session_or_shared,
-    web_browser_close_tab, web_browser_new_tab, web_browser_switch_tab, web_browser_tabs,
+    guard_browse, guard_sign_in, handle_consent_banner, human_click_opts, human_drag,
+    human_move_mouse, human_scroll_at, human_type, list_oopif_targets, lookup_web_browser,
+    normalize_browser_args, normalize_object_keys, open_on_demand,
+    resolve_browser_session_or_shared, web_browser_close_tab, web_browser_new_tab,
+    web_browser_switch_tab, web_browser_tabs,
 };
 
 /// Fast 64-bit FNV-1a hash used for visual screenshot change detection (<0.1ms per frame).
@@ -841,6 +842,24 @@ async fn label_at_point(sess: &mut BrowserSession, x: f64, y: f64) -> String {
     eval_string(sess, &expr).await.unwrap_or_default()
 }
 
+/// Sensitive-click decision (row B6): gated labels ask the person
+/// inline; a confirm proceeds this once, a decline halts like the
+/// old gate. `confirmed` carries labels already confirmed in this
+/// batch call so repeats do not re-prompt.
+async fn sensitive_ok(
+    confirmed: &std::collections::HashSet<String>,
+    session_id: &str,
+    label: &str,
+) -> bool {
+    if gate_click(label) != ActionGate::NeedsConfirmation {
+        return true;
+    }
+    if confirmed.contains(label) {
+        return true;
+    }
+    crate::builtins::browser_perm::confirm_sensitive(session_id, label).await
+}
+
 /// Click a resolved target to focus it, honouring the
 /// irreversible-action gate (TOOLS-5): every click the executor
 /// performs goes through [`gate_click`], not only `type: "click"`.
@@ -852,8 +871,10 @@ async fn gated_focus_click(
     y: f64,
     lbl: &str,
     dur_ms: u64,
+    session_id: &str,
+    confirmed: &std::collections::HashSet<String>,
 ) -> Result<bool> {
-    if gate_click(lbl) == ActionGate::NeedsConfirmation {
+    if !sensitive_ok(confirmed, session_id, lbl).await {
         return Ok(false);
     }
     human_click_opts(sess, x, y, lbl, "left", 1, dur_ms, 0).await?;
@@ -1282,6 +1303,7 @@ impl Tool for BrowserCuaTool {
         if let Some(u) = first_url {
             let parsed = parse_http_url(u)?;
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
+            guard_browse(ctx, u).await?;
         }
         let (key, just_opened) = open_on_demand(ctx, key, first_url, &private_allowlist).await?;
 
@@ -1295,6 +1317,7 @@ impl Tool for BrowserCuaTool {
         let mut table_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
         let mut needs_confirmation_label: Option<String> = None;
+        let confirmed_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut hard_error: Option<String> = None;
         let mut gate_halt = false;
 
@@ -1324,6 +1347,7 @@ impl Tool for BrowserCuaTool {
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
                         guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
+                        guard_browse(ctx, u).await?;
                     }
                     let tabs = web_browser_new_tab(&key, url).await?;
                     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1404,6 +1428,7 @@ impl Tool for BrowserCuaTool {
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
                         guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
+                        guard_browse(ctx, u).await?;
                         // Avoid losing in-progress form/quiz state if the tab is already on this exact URL.
                         let cur_url = eval_string(&mut sess, "location.href")
                             .await
@@ -1459,7 +1484,7 @@ impl Tool for BrowserCuaTool {
                         )
                     })?;
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                    if gate_click(&lbl) == ActionGate::NeedsConfirmation {
+                    if !sensitive_ok(&confirmed_labels, &ctx.session_id, &lbl).await {
                         action_log.push(serde_json::json!({
                             "type": "click",
                             "status": "needs_confirmation",
@@ -1506,7 +1531,7 @@ impl Tool for BrowserCuaTool {
                     })?;
                     let (fx, fy, from_lbl) = resolve_cua_target(&mut sess, from_val).await?;
                     let (tx, ty, to_lbl) = resolve_cua_target(&mut sess, to_val).await?;
-                    if gate_click(&from_lbl) == ActionGate::NeedsConfirmation {
+                    if !sensitive_ok(&confirmed_labels, &ctx.session_id, &from_lbl).await {
                         action_log.push(serde_json::json!({
                             "type": "drag",
                             "status": "needs_confirmation",
@@ -1536,7 +1561,7 @@ impl Tool for BrowserCuaTool {
                     if let Some(tgt) = action_field(act, "target").filter(|v| !v.is_null()) {
                         let (x, y, l) = resolve_cua_target(&mut sess, tgt).await?;
                         lbl = l;
-                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70, &ctx.session_id, &confirmed_labels).await? {
                             action_log.push(serde_json::json!({
                                 "type": "type_text",
                                 "status": "needs_confirmation",
@@ -1559,7 +1584,7 @@ impl Tool for BrowserCuaTool {
                     })?;
                     if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
                         let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70, &ctx.session_id, &confirmed_labels).await? {
                             action_log.push(serde_json::json!({
                                 "type": "paste",
                                 "status": "needs_confirmation",
@@ -1584,7 +1609,7 @@ impl Tool for BrowserCuaTool {
                     })?;
                     if let Some(tgt) = act.get("target").filter(|v| !v.is_null()) {
                         let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70, &ctx.session_id, &confirmed_labels).await? {
                             action_log.push(serde_json::json!({
                                 "type": "press_key",
                                 "status": "needs_confirmation",
@@ -1637,7 +1662,7 @@ impl Tool for BrowserCuaTool {
                     })?;
                     let needle = act.get("text").and_then(|v| v.as_str()).unwrap_or_default();
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                    if !gated_focus_click(&mut sess, x, y, &lbl, 65).await? {
+                    if !gated_focus_click(&mut sess, x, y, &lbl, 65, &ctx.session_id, &confirmed_labels).await? {
                         action_log.push(serde_json::json!({
                             "type": "select_text",
                             "status": "needs_confirmation",
@@ -1670,7 +1695,7 @@ impl Tool for BrowserCuaTool {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
                     let (x, y, lbl) = resolve_cua_target(&mut sess, tgt).await?;
-                    if !gated_focus_click(&mut sess, x, y, &lbl, 65).await? {
+                    if !gated_focus_click(&mut sess, x, y, &lbl, 65, &ctx.session_id, &confirmed_labels).await? {
                         action_log.push(serde_json::json!({
                             "type": "set_value",
                             "status": "needs_confirmation",
@@ -1729,7 +1754,7 @@ impl Tool for BrowserCuaTool {
                     let currently =
                         eval_string(&mut sess, &check_expr).await.as_deref() == Some("true");
                     if currently != desired {
-                        if !gated_focus_click(&mut sess, x, y, &lbl, 70).await? {
+                        if !gated_focus_click(&mut sess, x, y, &lbl, 70, &ctx.session_id, &confirmed_labels).await? {
                             action_log.push(serde_json::json!({
                                 "type": "set_checked",
                                 "status": "needs_confirmation",
@@ -1767,7 +1792,7 @@ impl Tool for BrowserCuaTool {
                             let cur = eval_string(&mut sess, &check_expr).await.as_deref()
                                 == Some("true");
                             if cur != b
-                                && !gated_focus_click(&mut sess, x, y, &lbl, 65).await?
+                                && !gated_focus_click(&mut sess, x, y, &lbl, 65, &ctx.session_id, &confirmed_labels).await?
                             {
                                 action_log.push(serde_json::json!({
                                     "type": "fill_form",
@@ -1797,7 +1822,7 @@ impl Tool for BrowserCuaTool {
                                 );
                                 let _ = eval_string(&mut sess, &sel_js).await;
                             } else {
-                                if !gated_focus_click(&mut sess, x, y, &lbl, 65).await? {
+                                if !gated_focus_click(&mut sess, x, y, &lbl, 65, &ctx.session_id, &confirmed_labels).await? {
                                     action_log.push(serde_json::json!({
                                         "type": "fill_form",
                                         "status": "needs_confirmation",
@@ -1818,7 +1843,7 @@ impl Tool for BrowserCuaTool {
                     }
                     if let Some(sub) = action_field(act, "submit").filter(|v| !v.is_null()) {
                         let (sx, sy, slbl) = resolve_cua_target(&mut sess, sub).await?;
-                        if gate_click(&slbl) == ActionGate::NeedsConfirmation {
+                        if !sensitive_ok(&confirmed_labels, &ctx.session_id, &slbl).await {
                             action_log.push(serde_json::json!({
                                 "type": "fill_form",
                                 "status": "needs_confirmation",
@@ -1931,6 +1956,25 @@ impl Tool for BrowserCuaTool {
                                 "upload_file: could not resolve file input node".into(),
                             )
                         })?;
+                    {
+                        let cur = eval_string(&mut sess, "location.href").await.unwrap_or_default();
+                        let host = crate::builtins::browser_data::host_of(&cur);
+                        if let Some(store) = crate::builtins::browser_data::shared_browser_store()
+                            && !crate::builtins::browser_perm::check_slot(
+                                &store,
+                                &ctx.session_id,
+                                "upload",
+                                &host,
+                                &format!("Upload {host}"),
+                                false,
+                            )
+                            .await
+                        {
+                            return Err(PrimeCortexError::PermissionDenied(format!(
+                                "upload to {host} was declined (Settings > Browser > Agent permissions)"
+                            )));
+                        }
+                    }
                     sess.cdp(
                         "DOM.setFileInputFiles",
                         serde_json::json!({ "backendNodeId": backend_id, "files": abs_files }),
@@ -2283,8 +2327,17 @@ impl Tool for BrowserCuaTool {
             );
         }
 
+        // Sign-in pause (row B12): while paused, no screenshot leaves this page.
+        let signin_paused_now =
+            crate::builtins::browser_data::shared_browser_store().is_some_and(|store| {
+                crate::builtins::browser_perm::sign_in_blocked_host(&store, &snapshot.url).is_some()
+            });
+        if signin_paused_now {
+            let _ = guard_sign_in(&sess, &snapshot.url);
+        }
         let mut page_visually_unchanged = false;
         if include_screenshot
+            && !signin_paused_now
             && vision_data_url.is_none()
             && let Ok(shot) = sess
                 .cdp(

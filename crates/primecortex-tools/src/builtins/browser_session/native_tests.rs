@@ -47,7 +47,11 @@ async fn fake_shell() -> FakeShell {
                     "list" => {
                         reply["tabs"] = tabs
                             .iter()
-                            .map(|(id, p)| serde_json::json!({ "target_id": id, "profile": p }))
+                            .enumerate()
+                            .map(|(i, (id, p))| {
+                                let active = i + 1 == tabs.len();
+                                serde_json::json!({ "target_id": id, "profile": p, "active": active })
+                            })
                             .collect();
                     }
                     "close" => tabs.retain(|(id, _)| req["target_id"] != id.as_str()),
@@ -247,6 +251,15 @@ async fn tab_operations_stay_inside_the_session_profile() {
     );
     let user_left = fake.shell.tabs(USER_PROFILE).await.expect("tabs");
     assert_eq!(user_left.len(), 1, "user tab survives");
+}
+
+#[tokio::test]
+async fn page_tools_of_the_panel_ask_only_the_tab_in_front() {
+    let fake = fake_shell().await;
+    fake.shell.open_tab("user", false).await.expect("tab");
+    fake.shell.eval_in_front("1").await.expect("eval");
+    let seen = fake.methods.lock().expect("methods").clone();
+    assert_eq!(seen, [("T1".to_owned(), "Runtime.evaluate".to_owned())]);
 }
 
 #[tokio::test]

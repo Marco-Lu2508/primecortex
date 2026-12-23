@@ -19,15 +19,21 @@ serde_json = "1"
 # The operating system's TLS stack: honours the system certificate store.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+primecortex-desktop-control = { path = "../crates/primecortex-desktop-control" }
 uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
-# Same versions as wry: the COM types must match.
+# Keep the COM types in step with wry's.
 webview2-com = "0.39"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_System_WinRT",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -1,8 +1,8 @@
 // Shared helpers for the Windows desktop end-to-end run: a tiny CDP client
 // (Node's built-in WebSocket) plus full-desktop screenshots.
-import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export const OUT = resolve(process.env.E2E_OUT || "e2e-out");
 mkdirSync(OUT, { recursive: true });
@@ -84,4 +84,54 @@ export function pixel(x, y) {
   const ps = `Add-Type -AssemblyName System.Drawing;$i=New-Object System.Drawing.Bitmap(1,1);` +
     `[System.Drawing.Graphics]::FromImage($i).CopyFromScreen(${x},${y},0,0,$i.Size);$c=$i.GetPixel(0,0);"$($c.R) $($c.G) $($c.B)"`;
   return execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { encoding: "utf8" }).trim().split(" ").map(Number);
+}
+
+/** Run a script in Windows PowerShell and return what it prints. */
+export function ps(script) {
+  return execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8" }).trim();
+}
+
+const USER32 = `Add-Type -Namespace Pc -Name U -MemberDefinition '
+[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, System.UIntPtr e);
+[DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, System.UIntPtr e);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(System.IntPtr h, System.IntPtr a, int x, int y, int w, int hh, uint f);
+[DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);
+';[void][Pc.U]::SetProcessDPIAware();`;
+
+/** Input without the app's marker, so it counts as the user's own.
+ * Loading takes seconds: await `ready`, then `fire()` at the moment. */
+export function userInput(script) {
+  const p = spawn("powershell.exe", ["-NoProfile", "-Command", `${USER32} 'ready'; [Console]::Out.Flush(); [void][Console]::In.ReadLine(); ${script}`]);
+  const ready = new Promise((ok) => p.stdout.once("data", ok));
+  return { ready, fire: () => new Promise((ok) => { p.on("exit", ok); p.stdin.write("\n"); }) };
+}
+
+/** PowerShell lines that press `codes` together, like a hand would. */
+export const press = (...codes) => [
+  ...codes.map((c) => `[Pc.U]::keybd_event(${c}, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40`),
+  ...codes.toReversed().map((c) => `[Pc.U]::keybd_event(${c}, 0, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 20`),
+].join("; ");
+export const clickAt = (x, y) =>
+  `[void][Pc.U]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}); Start-Sleep -Milliseconds 120; [Pc.U]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40; [Pc.U]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200`;
+
+export async function byHand(script) {
+  const user = userInput(script);
+  await user.ready;
+  await user.fire();
+}
+
+/** Ask a window by title to close, as its X does; false without one. */
+export const closeWindow = (title) =>
+  ps(`${USER32} $h = [Pc.U]::FindWindow([NullString]::Value, '${title}'); if ($h -eq 0) { 'none' } else { [Pc.U]::PostMessage($h, 16, 0, 0) }`) === "True";
+
+/** Start the foreign program; resolves with the points of its controls. */
+export async function startTarget(dir) {
+  const exe = join(import.meta.dirname, "target.exe");
+  const child = spawn(exe, [dir], { stdio: "inherit" });
+  const file = join(dir, "points.json");
+  const at = await until("target window", () => existsSync(file) && JSON.parse(readFileSync(file, "utf8")));
+  return { child, at };
 }

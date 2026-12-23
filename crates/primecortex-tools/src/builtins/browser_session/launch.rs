@@ -407,6 +407,10 @@ pub(crate) async fn launch_isolated_session(
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
         private_allowlist,
+        fetch_policy: Arc::new(super::fetch_policy::FetchPolicy::for_session(
+            &ctx.session_id,
+            true,
+        )),
         cursor_tx,
         frame_tx,
         meta_tx,

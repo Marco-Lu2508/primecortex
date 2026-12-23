@@ -4,16 +4,18 @@ import { t } from "./i18n.js";
 import { $, currentApprovalMode, setCurrentApprovalMode } from "./state.js";
 
 // ---- Approval Mode Selector (Composer Footer) ----
-const APPROVAL_LABELS = {
-  ask: "Ask approval",
-  workspace: "Workspace Auto",
-  full_auto: "Unrestricted access",
-};
+const APPROVAL_MODES = ["ask", "workspace", "full_auto"];
 function renderApprovalMode(mode) {
-  setCurrentApprovalMode(APPROVAL_LABELS[mode] ? mode : "ask");
+  setCurrentApprovalMode(APPROVAL_MODES.includes(mode) ? mode : "ask");
   const btn = $("approval-mode-btn");
   const lbl = $("approval-mode-label");
-  if (lbl) lbl.textContent = APPROVAL_LABELS[currentApprovalMode];
+  if (lbl) {
+    // The key goes along, so a language switch keeps the right label.
+    lbl.dataset.i18n = currentApprovalMode;
+    lbl.textContent = t(currentApprovalMode);
+  }
+  // The settings save the whole form: a stale value would undo the choice.
+  if ($("set-approval-mode")) $("set-approval-mode").value = currentApprovalMode;
   if (btn) {
     btn.classList.remove("mode-ask", "mode-workspace", "mode-full_auto");
     btn.classList.add("mode-" + currentApprovalMode);
@@ -69,4 +71,4 @@ document.addEventListener("click", (e) => {
   }
 });
 
-export { APPROVAL_LABELS, loadApprovalMode, renderApprovalMode };
+export { loadApprovalMode, renderApprovalMode };

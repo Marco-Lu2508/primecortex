@@ -21,6 +21,11 @@ use super::*;
 /// `include_str!` at compile time.
 pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
     (
+        "css/browser-parity.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/browser-parity.css"),
+    ),
+    (
         "app.css",
         "text/css; charset=utf-8",
         include_str!("../ui/app.css"),
@@ -41,9 +46,19 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/css/overrides.css"),
     ),
     (
+        "css/shell.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/shell.css"),
+    ),
+    (
         "css/theme.css",
         "text/css; charset=utf-8",
         include_str!("../ui/css/theme.css"),
+    ),
+    (
+        "css/cgpt.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/cgpt.css"),
     ),
     (
         "css/views.css",
@@ -81,6 +96,16 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/auth-overlay.js"),
     ),
     (
+        "js/annotate.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/annotate.js"),
+    ),
+    (
+        "js/browser-parity.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/browser-parity.js"),
+    ),
+    (
         "js/browser-view.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/browser-view.js"),
@@ -89,6 +114,16 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         "js/canvas.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/canvas.js"),
+    ),
+    (
+        "js/navigation.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/navigation.js"),
+    ),
+    (
+        "js/command-menu.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/command-menu.js"),
     ),
     (
         "js/composer.js",
@@ -279,6 +314,16 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         "js/settings-ui.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/settings-ui.js"),
+    ),
+    (
+        "js/shell-notify.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/shell-notify.js"),
+    ),
+    (
+        "js/shell-bridge.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/shell-bridge.js"),
     ),
     (
         "js/skills.js",

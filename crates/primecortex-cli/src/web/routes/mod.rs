@@ -170,10 +170,12 @@ pub(crate) use providers::*;
 pub(crate) use vault::*;
 
 pub mod browser;
+pub mod browser_data;
 pub mod plugins;
 pub mod terminal;
 
 pub(crate) use browser::*;
+pub(crate) use browser_data::*;
 pub(crate) use plugins::*;
 pub(crate) use terminal::*;
 

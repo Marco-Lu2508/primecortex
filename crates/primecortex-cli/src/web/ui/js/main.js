@@ -28,6 +28,8 @@ import "./providers-b.js";
 import "./vault.js";
 import "./terminal-core.js";
 import "./browser-view.js";
+import "./browser-parity.js";
+import "./annotate.js";
 import "./terminal-ws.js";
 import "./workspace.js";
 import "./subagents.js";
@@ -53,3 +55,11 @@ import "./attachments.js";
 import "./proactive-cards.js";
 import "./settings-ui.js";
 import "./auth-overlay.js";
+import "./shell-bridge.js";
+import "./command-menu.js";
+import { loadProviders } from "./providers-a.js";
+
+// The model control in the message box shows the active model from the start.
+void loadProviders();
+// Where the app starts is the first place to come back to.
+document.dispatchEvent(new CustomEvent("pc:place"));

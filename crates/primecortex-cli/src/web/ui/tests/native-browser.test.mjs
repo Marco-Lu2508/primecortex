@@ -16,7 +16,8 @@ test("no form is nested inside another form (HTML drops the inner one)", () => {
 
 test("the native browser bridge is inert in a normal web browser", async () => {
   const posted = [];
-  globalThis.document = new Proxy({}, { get: (_, k) => (k === "querySelectorAll" ? () => [] : () => null) });
+  const documentElement = { classList: { add() {} } };
+  globalThis.document = new Proxy({ documentElement }, { get: (d, k) => d[k] ?? (k === "querySelectorAll" ? () => [] : () => null) });
   globalThis.window = { ipc: { postMessage: (m) => posted.push(m) } };
   const src = readFileSync(new URL("../js/native-browser.js", import.meta.url), "utf8").replace(/^import .*$/gm, "");
   const run = new Function("t", "escapeHtml", "$", src.replace(/^export .*$/m, "return { nativeBrowser, sendNative };"));

@@ -284,6 +284,23 @@ pub(crate) async fn exec_open(
 /// (irreversible labels halt with `needs_confirmation` and the
 /// mouse is never pressed), then human-click the centre.
 pub(crate) async fn exec_click(sess: &mut BrowserSession, act: &serde_json::Value) -> StepOutcome {
+    exec_click_inner(sess, act, false).await
+}
+
+/// Confirmed click (row B6): the person already confirmed this
+/// sensitive label, so the gate is skipped this once.
+pub(crate) async fn exec_click_confirmed(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+) -> Option<StepOutcome> {
+    Some(exec_click_inner(sess, act, true).await)
+}
+
+async fn exec_click_inner(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+    confirmed: bool,
+) -> StepOutcome {
     let resolved = match resolve_target(sess, act).await {
         Ok(r) => r,
         Err(reason) => {
@@ -293,7 +310,7 @@ pub(crate) async fn exec_click(sess: &mut BrowserSession, act: &serde_json::Valu
             );
         }
     };
-    if gate_click(&resolved.label) == ActionGate::NeedsConfirmation {
+    if !confirmed && gate_click(&resolved.label) == ActionGate::NeedsConfirmation {
         return StepOutcome::halted(
             serde_json::json!({"type": "click", "status": "needs_confirmation", "label": resolved.label.clone()}),
             Halt::NeedsConfirmation(resolved.label.clone()),

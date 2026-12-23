@@ -31,6 +31,28 @@ impl CdpConn {
         allow_private_fetch: AllowPrivateFetch,
         private_allowlist: Arc<PrivateOriginAllowlist>,
     ) -> Arc<Self> {
+        Self::spawn_with_policy(
+            ws,
+            frame_tx,
+            meta_tx,
+            diagnostics,
+            allow_private_fetch,
+            private_allowlist,
+            super::fetch_policy::FetchPolicy::default(),
+        )
+    }
+
+    /// [`Self::spawn`] with an explicit site/download policy.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_policy(
+        ws: CdpWs,
+        frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
+        meta_tx: watch::Sender<BrowserPageMeta>,
+        diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
+        allow_private_fetch: AllowPrivateFetch,
+        private_allowlist: Arc<PrivateOriginAllowlist>,
+        policy: super::fetch_policy::FetchPolicy,
+    ) -> Arc<Self> {
         let (mut ws_sink, ws_stream) = ws.split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let write_task = tokio::spawn(async move {
@@ -55,6 +77,7 @@ impl CdpConn {
             diagnostics,
             allow_private_fetch,
             private_allowlist,
+            policy,
         )
     }
 }

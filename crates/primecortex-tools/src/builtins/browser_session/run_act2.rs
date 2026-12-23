@@ -60,6 +60,22 @@ const SUBMIT_FORM_JS: &str = r#"(() => {
 /// like the `browser.cua` `fill_form` submit click, then click it
 /// (or `requestSubmit()` when the form has no button).
 pub(crate) async fn exec_submit(sess: &mut BrowserSession, act: &serde_json::Value) -> StepOutcome {
+    exec_submit_inner(sess, act, false).await
+}
+
+/// Confirmed submit (row B6): the person already confirmed.
+pub(crate) async fn exec_submit_confirmed(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+) -> Option<StepOutcome> {
+    Some(exec_submit_inner(sess, act, true).await)
+}
+
+async fn exec_submit_inner(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+    confirmed: bool,
+) -> StepOutcome {
     let spec = serde_json::json!({
         "selector": spec_string(act, "selector"),
         "text": spec_string(act, "text"),
@@ -80,7 +96,7 @@ pub(crate) async fn exec_submit(sess: &mut BrowserSession, act: &serde_json::Val
             .and_then(|v| v.as_str())
             .unwrap_or_default(),
     );
-    if gate_click(&label) == ActionGate::NeedsConfirmation {
+    if !confirmed && gate_click(&label) == ActionGate::NeedsConfirmation {
         return StepOutcome::halted(
             serde_json::json!({"type": "submit", "status": "needs_confirmation", "label": label.clone()}),
             Halt::NeedsConfirmation(label),
@@ -146,6 +162,24 @@ pub(crate) async fn exec_follow_link(
     act: &serde_json::Value,
     allowlist: &PrivateOriginAllowlist,
 ) -> StepOutcome {
+    exec_follow_link_inner(sess, act, allowlist, false).await
+}
+
+/// Confirmed follow-link (row B6): the person already confirmed.
+pub(crate) async fn exec_follow_link_confirmed(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+    allowlist: &PrivateOriginAllowlist,
+) -> Option<StepOutcome> {
+    Some(exec_follow_link_inner(sess, act, allowlist, true).await)
+}
+
+async fn exec_follow_link_inner(
+    sess: &mut BrowserSession,
+    act: &serde_json::Value,
+    allowlist: &PrivateOriginAllowlist,
+    confirmed: bool,
+) -> StepOutcome {
     let spec = serde_json::json!({
         "selector": spec_string(act, "selector"),
         "text": spec_string(act, "text"),
@@ -166,7 +200,7 @@ pub(crate) async fn exec_follow_link(
             .and_then(|v| v.as_str())
             .unwrap_or_default(),
     );
-    if gate_click(&label) == ActionGate::NeedsConfirmation {
+    if !confirmed && gate_click(&label) == ActionGate::NeedsConfirmation {
         return StepOutcome::halted(
             serde_json::json!({"type": "follow_link", "status": "needs_confirmation", "label": label.clone()}),
             Halt::NeedsConfirmation(label),
