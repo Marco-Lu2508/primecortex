@@ -1,5 +1,6 @@
 //! The person's permissions against a real Chromium: a download waits,
-//! and nothing reads a site while they sign in there.
+//! nothing reads a site while they sign in there, and pages of their own
+//! network work like any other.
 use super::*;
 use crate::builtins::browser_data::{BrowserDataStore, set_shared_store};
 use crate::builtins::browser_perm::{PermQuestion, answer, test_asker};
@@ -9,6 +10,7 @@ const KEY: &str = "permission-fixture";
 const PAGE: &str = r#"<!doctype html><title>Files</title>
 <a id=sent href=/file>sent as a file</a>
 <a id=named href=/plain download=named.txt>saved by the link</a>
+<button onclick="document.title='was sent'">Send now</button>
 <a id=made>made by the page</a><input type=password>
 <script>made.href=URL.createObjectURL(new Blob(["made"]));made.download="made.txt"</script>"#;
 
@@ -170,6 +172,64 @@ async fn downloads_and_sign_in_wait_for_the_person() {
             .is_ok()
     );
     close_browser_session(KEY).await;
+    set_shared_store(None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// No fixed origin is given here: only the access mode or a yes opens the
+/// home server.
+#[tokio::test]
+#[ignore = "needs a real Chromium binary via PRIMECORTEX_CHROMIUM env var"]
+async fn a_home_server_works_like_any_other_page() {
+    if std::env::var("PRIMECORTEX_CHROMIUM").map_or(true, |v| v.trim().is_empty()) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("pc-home-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let questions = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&questions);
+    let _asker = test_asker(Arc::new(move |q| {
+        seen.lock().expect("seen").push(q.slot);
+        Box::pin(async { answer::ONCE.to_owned() })
+    }))
+    .await;
+    let store = BrowserDataStore::in_memory();
+    store.update(|d| d.download_dir = dir.to_string_lossy().into_owned());
+    set_shared_store(Some(store));
+    let base = site().await;
+    for (chat, full, expected) in [
+        ("home-full-real", true, vec![]),
+        (
+            "home-ask-real",
+            false,
+            vec!["browse", "confirm", "download"],
+        ),
+    ] {
+        let _ = std::fs::remove_file(dir.join("sent.txt"));
+        questions.lock().expect("questions").clear();
+        allow_user_browser(chat, full);
+        let ctx = ToolContext {
+            cwd: dir.to_string_lossy().into_owned(),
+            session_id: chat.into(),
+        };
+        let steps = serde_json::json!({ "session": chat, "actions": [
+            { "type": "click", "text": "Send now" },
+            { "type": "click", "text": "sent as a file" },
+        ]});
+        let opened = BrowserOpenTool
+            .run(&ctx, serde_json::json!({ "session": chat, "url": base }))
+            .await
+            .expect("open");
+        assert!(opened.content.to_string().contains("Files"), "{opened:?}");
+        let ran = BrowserRunTool.run(&ctx, steps).await.expect("run");
+        assert!(appears(&dir.join("sent.txt")).await, "{chat}: {ran:?}");
+        let arc = lookup_web_browser(chat).expect("session");
+        let title = eval_string(&mut *arc.lock().await, "document.title").await;
+        assert_eq!(title.as_deref(), Some("was sent"), "{chat}: {ran:?}");
+        assert_eq!(*questions.lock().expect("questions"), expected, "{chat}");
+        close_browser_session(chat).await;
+        allow_user_browser(chat, false);
+    }
     set_shared_store(None);
     let _ = std::fs::remove_dir_all(&dir);
 }

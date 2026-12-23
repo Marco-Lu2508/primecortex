@@ -261,7 +261,9 @@ impl CdpConn {
                             .get("frameId")
                             .and_then(|v| v.as_str())
                             .is_some_and(|f| child_frames.contains(f));
-                        let site = if safe && is_document {
+                        // Also asked for a page of the private network:
+                        // the yes is what makes it reachable.
+                        let site = if is_document && (safe || url.starts_with("http")) {
                             policy_rd.document_verdict(url)
                         } else {
                             Verdict::Allow

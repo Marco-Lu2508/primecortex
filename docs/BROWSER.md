@@ -225,7 +225,11 @@ only from measured live runs per shape.
 
 - **Navigation:** every URL (`open`, `follow_link` hrefs) goes
   through `parse_http_url` + `guard_url_with_allowlist` with the
-  session's exact-origin private allowlist. A refused navigation
+  session's private allowlist: fixed exact origins, plus what the
+  person allowed the chat (full access, or a yes to that host). The
+  lookup happens per request, so it follows the access mode at once.
+  A public-looking name may resolve to a private address only with
+  full access (DNS rebinding). A refused navigation
   halts the batch with `blocked: true` and executes nothing.
 - **Consent:** after navigations the env consent policy
   (`PRIMECORTEX_BROWSER_CONSENT` = report | reject | off) runs
@@ -353,16 +357,17 @@ The desktop app's WebView2 tabs and the backend-launched Chromium
   guard in the reader, the page waits for the answer), new tabs,
   downloads, and uploads (`DOM.setFileInputFiles`). "Once" lasts
   until the user's next message. The prompt offers once / this site /
-  all sites / decline. Full access skips questions but a blocked
+  all sites / decline. Full access skips every question but a blocked
   site stays blocked. Page text can never grant a permission:
   answers come only from the person (settings or the approval
   card, `POST /api/sessions/:id/approve` with `browser_answer`).
 - **History search (B5).** `browser.history_search` asks every
-  time (once/decline only, never "always") and returns at most 10
+  time (once/decline only, never "always") unless full access is on,
+  and returns at most 10
   title/URL matches.
 - **Sensitive actions (B6).** Submitting, buying, changing
-  permissions and deleting ask inline before the click runs
-  (label gate in `browser_guard` + `browser_perm::confirm_sensitive`);
+  permissions and deleting ask inline before the click runs, except
+  with full access (label gate in `browser_guard` + `browser_perm::confirm_sensitive`);
   declining halts the batch without executing.
 - **Annotate / Adjust (B7/B8).** The editor is drawn **inside the
   page** through CDP (`Runtime.evaluate` of a DOM-only script,
@@ -375,7 +380,7 @@ The desktop app's WebView2 tabs and the backend-launched Chromium
   same CDP injection works; picking on the canvas is the fallback.
 - **Developer mode (B9).** Off by default. `browser.eval` (full
   CDP) needs the master switch plus a per-site approval (or the
-  site's standing CDP approval in Settings). On Windows the shell
+  site's standing CDP approval in Settings), or full access. On Windows the shell
   also opens DevTools on the active tab. Without a web/desktop
   layer (CLI/headless) eval keeps its tool-level approval only.
 - **Site tools / WebMCP (B10).** Implements the WebMCP Draft

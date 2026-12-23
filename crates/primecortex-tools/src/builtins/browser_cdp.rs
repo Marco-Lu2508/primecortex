@@ -195,9 +195,9 @@ async fn run_browser_fetch(
         .clamp(1, MAX_TIMEOUT_SECS as usize) as u64;
 
     let parsed = parse_http_url(&url)?;
-    guard_url_with_allowlist(&parsed, allow_private, &private_allowlist)?;
     // Site permission (row B4) before any Chromium launch.
     super::browser_session::guard_browse(ctx, &url).await?;
+    guard_url_with_allowlist(&parsed, allow_private, &private_allowlist)?;
     let target = parsed.to_string();
 
     let binary = configured_chromium()?;

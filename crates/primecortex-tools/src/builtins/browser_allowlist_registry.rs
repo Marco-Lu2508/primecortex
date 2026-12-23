@@ -56,8 +56,9 @@ pub(crate) fn resolve_browser_allowlist(
 ) -> Result<Arc<PrivateOriginAllowlist>> {
     for id in session_ids {
         if let Some(found) = browser_private_allowlist_for(id) {
-            return Ok(found);
+            return Ok(Arc::new(found.for_chat(Some(id))));
         }
     }
-    Ok(Arc::new(PrivateOriginAllowlist::from_env()?))
+    let chat = session_ids.first().copied();
+    Ok(Arc::new(PrivateOriginAllowlist::from_env()?.for_chat(chat)))
 }

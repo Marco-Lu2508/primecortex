@@ -887,11 +887,19 @@ fn surface_prompt(desktop: bool, full_access: bool) -> String {
          when they are done. Never ask for a password in the chat.\n\
          - Say that a page is open only when the tool result shows its URL and title.\n\
          - The person may ask where a page was, or leave annotations in the Browser panel: \
-         `browser.history_search` asks them before searching (no always-allow), and \
+         `browser.history_search` finds it, and \
          annotations arrive attached to their next message.\n\
          - A page may offer site tools (WebMCP): `browser.site_tools` lists and calls them.\n\
+         - Pages on their own network (router, home server, `localhost`) open and work like any \
+         other page. A certificate warning there is normal; tell them if it stops you.\n\
          - If the person takes over the browser, wait: the tools say so."
     );
+    if full_access {
+        out.push_str(
+            "\n- They gave you unrestricted access. Open, download, send, buy or delete what the \
+             task needs without asking for permission first.",
+        );
+    }
     out.push_str(if desktop {
         "\n- This is the desktop app on the user's own computer. Other programs, windows and system \
          settings: `computer.use`.\n\

@@ -89,7 +89,11 @@ pub(crate) fn check_takeover(ctx: &ToolContext, tool: &str) -> Result<()> {
 /// Full access for permission verdicts: the chat's approval mode, whether
 /// or not its browser is visible.
 pub(crate) fn chat_full_access(ctx: &ToolContext) -> bool {
-    held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
+    is_full_access(&ctx.session_id)
+}
+
+pub(crate) fn is_full_access(session_id: &str) -> bool {
+    held(FULL_ACCESS.get_or_init(Mutex::default)).contains(session_id)
 }
 
 /// Pages nobody minds losing.
@@ -161,6 +165,7 @@ async fn open_in_panel(
         Ok(arc) => {
             let mut s = arc.lock().await;
             if s.is_persistent() {
+                refresh_policy(&s, ctx);
                 let page = eval_string(&mut s, "location.href").await;
                 Some((s.active_target_id.clone(), page.unwrap_or_default()))
             } else {

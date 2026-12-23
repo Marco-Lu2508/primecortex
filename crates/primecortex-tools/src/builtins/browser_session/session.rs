@@ -457,7 +457,7 @@ pub(crate) async fn get_owned_session(
             "browser session {key:?} not found (open one via browser.open or Workspace -> Live Browser)"
         )));
     };
-    {
+    let private_page = {
         let mut sess = arc.lock().await;
         if sess.native_tab_closed() {
             drop(sess);
@@ -477,7 +477,20 @@ pub(crate) async fn get_owned_session(
         // last-used browser session (the T36 default-session rule).
         remember_last_browser_session(ctx, key);
         sync_native_viewport(&mut sess).await;
-        guard_page(&mut sess).await?;
+        refresh_policy(&sess, ctx);
+        guard_page(&mut sess)
+            .await?
+            .map(|url| (url, Arc::clone(&sess.private_allowlist)))
+    };
+    // Asked without the lock, so the tab stays usable meanwhile.
+    if let Some((url, allowlist)) = private_page
+        && !allowlist.ask_private(&url).await
+    {
+        return Err(PrimeCortexError::PermissionDenied(
+            "this tab shows a page of the user's private network and they did not allow you to \
+             use it. Open another page, or ask them what you need to know."
+                .into(),
+        ));
     }
     Ok(arc)
 }

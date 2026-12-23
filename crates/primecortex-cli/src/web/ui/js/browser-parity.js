@@ -100,7 +100,7 @@ function renderPermCards(pending) {
     const id = item.approval_id || "";
     if (!id || shownPerms.has(id)) continue;
     // Full access switched on while the question was open.
-    if (currentApprovalMode === "full_auto" && ["browse", "download", "upload"].includes(bp.slot)) {
+    if (currentApprovalMode === "full_auto" && bp.slot !== "signin") {
       void answerPerm(id, "once");
       continue;
     }
@@ -296,7 +296,7 @@ function initBrowserParity() {
   // The agent waits for the answer, so ask soon.
   setInterval(pollPerms, 1000);
   document.addEventListener("pc:full-access", () => {
-    for (const [id, bp] of [...shownPerms]) if (["browse", "download", "upload"].includes(bp.slot)) void answerPerm(id, "once");
+    for (const [id, bp] of [...shownPerms]) if (bp.slot !== "signin") void answerPerm(id, "once");
   });
 }
 

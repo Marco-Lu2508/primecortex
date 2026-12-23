@@ -1306,8 +1306,8 @@ impl Tool for BrowserCuaTool {
         });
         if let Some(u) = first_url {
             let parsed = parse_http_url(u)?;
-            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
             guard_browse(ctx, u).await?;
+            guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
         let (key, just_opened) = open_on_demand(ctx, key, first_url, &private_allowlist).await?;
 
@@ -1350,8 +1350,8 @@ impl Tool for BrowserCuaTool {
                     let url = action_field(act, "url").and_then(|v| v.as_str());
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
-                        guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                         guard_browse(ctx, u).await?;
+                        guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                     }
                     let tabs = web_browser_new_tab(&key, url).await?;
                     tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1467,8 +1467,8 @@ impl Tool for BrowserCuaTool {
                     let url = action_field(act, "url").and_then(|v| v.as_str());
                     if let Some(u) = url {
                         let parsed = parse_http_url(u)?;
-                        guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                         guard_browse(ctx, u).await?;
+                        guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
                         // Avoid losing in-progress form/quiz state if the tab is already on this exact URL.
                         let cur_url = eval_string(&mut sess, "location.href")
                             .await

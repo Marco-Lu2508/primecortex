@@ -212,7 +212,9 @@ async fn exec_follow_link_inner(
         .unwrap_or_default()
         .to_owned();
     if !href.is_empty() && (href.starts_with("http://") || href.starts_with("https://")) {
-        if let Err(reason) = guard_navigation_url(&href, allowlist) {
+        if let Err(reason) = guard_navigation_url(&href, allowlist)
+            && !allowlist.ask_private(&href).await
+        {
             return StepOutcome::halted(
                 serde_json::json!({"type": "follow_link", "status": "blocked", "label": label, "url": href, "error": reason.clone()}),
                 Halt::Blocked(reason),

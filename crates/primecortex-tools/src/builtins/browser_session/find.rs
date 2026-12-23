@@ -84,6 +84,7 @@ impl Tool for BrowserFindTool {
         if let Some(u) = &start_arg {
             // Identical guard (and error) as browser.open.
             let parsed = parse_http_url(u)?;
+            guard_browse(ctx, u).await?;
             guard_url_with_allowlist(&parsed, false, &private_allowlist)?;
         }
         // Session resolution is the shared T36 default-session
@@ -124,10 +125,10 @@ impl Tool for BrowserFindTool {
         };
         // Start URL guard parity even when it came from the page.
         let start_parsed = parse_http_url(&start_url)?;
-        guard_url_with_allowlist(&start_parsed, false, &private_allowlist)?;
         // Site permission (row B4): a blocked/declined start host
         // refuses the whole search; BFS stays same-origin after.
         guard_browse(ctx, &start_url).await?;
+        guard_url_with_allowlist(&start_parsed, false, &private_allowlist)?;
         {
             let cur = eval_string(&mut sess, "location.href")
                 .await
