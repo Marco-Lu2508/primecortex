@@ -73,6 +73,7 @@ pub enum UserEvent {
     Appshot(Result<primecortex_desktop_control::Appshot, String>),
 }
 
+#[cfg(windows)]
 const fn one() -> f64 {
     1.0
 }
