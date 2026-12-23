@@ -17,6 +17,8 @@ pub(in crate::web) struct FakeDesktop {
     busy_checks: AtomicU64,
     delay: Duration,
     stopped: std::sync::atomic::AtomicBool,
+    /// The user presses Esc a second time when a step fails.
+    esc_follows: bool,
     /// Program the gate sees: kind + id for every lookup.
     app_kind: Mutex<Option<(String, String)>>,
     /// Control text the gate sees.
@@ -32,6 +34,7 @@ impl Default for FakeDesktop {
             busy_checks: AtomicU64::new(0),
             delay: Duration::ZERO,
             stopped: std::sync::atomic::AtomicBool::new(false),
+            esc_follows: false,
             app_kind: Mutex::new(Some(("target.exe".to_owned(), "target.exe".to_owned()))),
             control_text: Mutex::new(None),
         }
@@ -61,6 +64,9 @@ impl Desktop for FakeDesktop {
     fn perform(&self, action: &Action, screen: ScreenRect, _: u32) -> Result<(), ControlError> {
         std::thread::sleep(self.delay);
         if let Some(e) = self.results.lock().expect("results").pop_front() {
+            if self.esc_follows {
+                self.stop();
+            }
             return Err(e);
         }
         self.performed
@@ -304,14 +310,32 @@ async fn a_takeover_waits_for_the_user_and_skips_the_rest() {
     assert_eq!(response["status"], "user_took_over");
     assert!(desktop.performed.lock().expect("performed").is_empty());
     assert_eq!(desktop.busy_checks.load(Ordering::SeqCst), 0);
-    let states: Vec<String> = seen
-        .iter()
+    assert_eq!(states(&seen), ["acting", "user", "watching"]);
+}
+
+fn states(seen: &[Output]) -> Vec<String> {
+    seen.iter()
         .filter_map(|o| match o {
             Output::Ui(v) => v["state"].as_str().map(str::to_owned),
             _ => None,
         })
-        .collect();
-    assert_eq!(states, ["acting", "user", "watching"]);
+        .collect()
+}
+
+/// The first Esc looks like the user taking over, the second one stops.
+#[tokio::test]
+async fn a_stop_during_a_take_over_is_shown_as_stopped() {
+    let (_, engine, mut rx) = engine(FakeDesktop {
+        results: Mutex::new([ControlError::UserActive].into()),
+        esc_follows: true,
+        ..FakeDesktop::default()
+    })
+    .await;
+    let step = serde_json::json!([{ "action": "keys", "keys": "a" }]);
+    engine.submit(call("a", step)).await;
+    let (seen, response) = until_response(&mut rx, "a").await;
+    assert_eq!(response["status"], "stopped");
+    assert_eq!(states(&seen).last().map(String::as_str), Some("stopped"));
 }
 
 #[tokio::test]
@@ -337,10 +361,7 @@ async fn a_stopped_session_stays_stopped_until_it_is_resumed() {
     engine.submit(call("a", step.clone())).await;
     let (seen, response) = until_response(&mut rx, "a").await;
     assert_eq!(response["status"], "stopped");
-    assert!(
-        !seen.iter().any(|o| matches!(o, Output::Ui(_))),
-        "the bar must not flicker"
-    );
+    assert!(states(&seen).iter().all(|s| s == "stopped"));
     assert!(desktop.performed.lock().expect("performed").is_empty());
     engine.resume();
     engine.submit(call("b", step)).await;

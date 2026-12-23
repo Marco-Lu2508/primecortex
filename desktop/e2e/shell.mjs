@@ -67,6 +67,22 @@ export async function shellChecks(check, ui, port) {
     await byHand(press(ALT_L, ALT_R));
     await sleep(2500);
     assert((await chips()).length === before, "taken although it is off");
+    // Alt alone opens the menu of a window; the app must not hang in it.
+    const wide = await ui.eval("innerWidth");
+    await key("+", 0xbb, 2);
+    await until("the app still reacts", async () => (await ui.eval("innerWidth")) < wide, 10000);
+    await key("0", 0x30, 2);
+  });
+  await check("the app reacts after both Alt keys in its own window", async () => {
+    ps(`(New-Object -ComObject WScript.Shell).AppActivate((Get-Process PrimeCortex | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1).Id)`);
+    await sleep(500);
+    await byHand(press(ALT_L, ALT_R));
+    await sleep(500);
+    shot("25-after-alt");
+    const wide = await ui.eval("innerWidth");
+    await key("+", 0xbb, 2);
+    await until("zoom", async () => (await ui.eval("innerWidth")) < wide, 10000);
+    await key("0", 0x30, 2);
   });
   await check("one icon beside the clock", async () => {
     const n = ps(`@(Get-Process PrimeCortex -ErrorAction SilentlyContinue).Count`);
