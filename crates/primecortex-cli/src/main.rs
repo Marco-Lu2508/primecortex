@@ -32,6 +32,14 @@ use primecortex_core::StoreSink;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    // Started by desktop control only, see `POINTER_WATCH`.
+    if let [first, pid] = argv.as_slice()
+        && first == primecortex_desktop_control::POINTER_WATCH
+        && let Ok(pid) = pid.parse()
+    {
+        primecortex_desktop_control::watch_pointer(pid);
+        return Ok(());
+    }
     let (command, args): (&str, &[String]) = if argv.is_empty() {
         let default_cmd = if stdin_is_terminal() { "tui" } else { "repl" };
         (default_cmd, &[])

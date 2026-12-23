@@ -5,6 +5,7 @@ import { t } from "./i18n.js";
 import { $, busy, currentId, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
 import { formatRelativeTime } from "./ui-helpers.js";
 import { notifyTurn } from "./shell-notify.js";
+import { explainEarlyEnd } from "./turn-end.js";
 import { addThinkingBlock, addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
 
 async function loadModelsHeader() {
@@ -214,6 +215,7 @@ async function attachLiveSessionStream(id) {
           if (reattachThinkingNode) reattachThinkingNode.classList.add("done");
           finalizeOpenToolCards();
           if (payload.text && !assistantText) addMsg("assistant", payload.text);
+          explainEarlyEnd(payload, assistantText || payload.text);
         }
       }
     }

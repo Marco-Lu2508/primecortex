@@ -11,6 +11,7 @@
 //! twice stops control until the user allows it again.
 
 use super::app_gate::Gate;
+use super::computer_use::{sign, verb};
 use primecortex_desktop_control::{Action, AppId, ControlError, Frame, Guard, ScreenRect};
 use primecortex_provider::ToolCallRequest;
 use primecortex_provider::gemini_live::LiveToolResponseItem;
@@ -521,6 +522,14 @@ impl Skydive {
             .await;
     }
 
+    /// The agent's own pointer on the screen; the system's is hidden while
+    /// it acts. What it does is written in the control bar.
+    async fn pointer(&self, state: &str, action: Option<&Action>, screen: ScreenRect) {
+        let mut overlay = sign(state, action, Some(screen));
+        overlay["items"][0]["bar"] = serde_json::json!(true);
+        let _ = self.out.send(Output::Overlay(overlay)).await;
+    }
+
     async fn run(&self, generation: u64, call: ToolCallRequest) {
         if generation != self.generation.load(Ordering::SeqCst) {
             let note = serde_json::json!({ "status": "cancelled", "reason": "the user spoke" });
@@ -596,6 +605,7 @@ impl Skydive {
             if generation != self.generation.load(Ordering::SeqCst) {
                 break;
             }
+            self.pointer(verb(&action), Some(&action), screen).await;
             let (desktop, glide) = (Arc::clone(&self.desktop), self.glide_ms);
             outcome = tokio::task::spawn_blocking(move || desktop.perform(&action, screen, glide))
                 .await
@@ -616,6 +626,7 @@ impl Skydive {
                 Err(ControlError::Stopped) => self.report_stop().await,
                 Err(ControlError::UserActive) => {
                     self.state("user").await;
+                    self.pointer("user", None, screen).await;
                     // Their input changed the screen, so the remaining steps
                     // are not repeated blindly.
                     while self.desktop.check() == Err(ControlError::UserActive)

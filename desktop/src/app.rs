@@ -164,9 +164,11 @@ impl App {
                 y,
                 w,
                 h,
+                scale,
             } => {
                 let shown = visible && w >= 40.0 && h >= 40.0;
-                return browser.set_bounds(shown.then_some((x, y, w, h)));
+                let pixels = [x, y, w, h].map(|v| v * scale.clamp(0.1, 10.0));
+                return browser.set_bounds(shown.then_some(pixels));
             }
             IpcMsg::Show => browser.ensure_tab(),
             IpcMsg::Navigate { url } => browser.navigate(&url),

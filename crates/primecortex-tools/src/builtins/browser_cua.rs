@@ -1158,7 +1158,7 @@ impl Tool for BrowserCuaTool {
             "text": {"type": "string", "description": "Text to type, paste, select, or prompt_text for js_dialog."},
             "value": {"type": "string", "description": "Value for set_value or select_option."},
             "paths": {"type": "array", "items": {"type": "string"}, "description": "Workspace file paths for upload_file (<input type=file>)."},
-            "width": {"type": "integer", "description": "Viewport width in CSS px for set_viewport (320..2560)."},
+            "width": {"type": "integer", "description": "Viewport width in CSS px for set_viewport (320..2560). Only to test a certain screen size on request; the page already fits the user's panel, and in the desktop app it cannot get wider than that."},
             "height": {"type": "integer", "description": "Viewport height in CSS px for set_viewport (320..1600)."},
             "checked": {"type": "boolean", "description": "Desired checked state for set_checked (default true)."},
             "accept": {"type": "boolean", "description": "For js_dialog: true=accept, false=dismiss (default true)."},
@@ -2033,6 +2033,13 @@ impl Tool for BrowserCuaTool {
                         .and_then(|v| v.as_u64())
                         .unwrap_or(800)
                         .clamp(320, 1600) as u32;
+                    // The visible browser: never wider or taller than its
+                    // panel, or the person sees only a part of the page.
+                    let (w, h) = if sess.native.is_some() {
+                        sess.limit_viewport(&ctx.session_id, w, h).await
+                    } else {
+                        (w, h)
+                    };
                     let mobile = w <= 500;
                     sess.cdp(
                         "Emulation.setDeviceMetricsOverride",

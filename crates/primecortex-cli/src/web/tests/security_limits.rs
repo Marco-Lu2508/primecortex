@@ -267,9 +267,20 @@ async fn builder_defaults_are_hardened() {
     }
     assert_eq!(web_default_bind(), "127.0.0.1");
     assert!(web_validate_bind("not-an-address").is_err());
-    assert_eq!(web_turn_timeout_secs(), 3600);
+    assert_eq!(web_turn_timeout_secs(), 24 * 3600);
     assert_eq!(web_turn_idle_secs(), 600);
     let d = AppSettings::default();
     assert_eq!(d.approval_mode, "ask");
-    assert_eq!(d.max_steps_per_turn, 25);
+    assert_eq!(d.max_steps_per_turn, 1_000);
+    // The old default sits in the settings files of earlier versions.
+    let dir = std::env::temp_dir().join(format!("pc-steps-{}", uuid::Uuid::new_v4()));
+    for (saved, used) in [(25, 1_000), (40, 40)] {
+        let old = AppSettings {
+            max_steps_per_turn: saved,
+            ..AppSettings::default()
+        };
+        old.save(&dir).expect("save");
+        assert_eq!(AppSettings::load(&dir).max_steps_per_turn, used);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

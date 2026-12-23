@@ -80,6 +80,8 @@ await check("model menu opens and accepts a custom id", async () => {
   shot("04-model-menu");
   const s = await ui.eval(`(() => { const i = document.getElementById("mp-custom-input"); const b = document.getElementById("mp-custom-use"); const a = i.getBoundingClientRect(), c = b.getBoundingClientRect(); return { sameRow: Math.abs(a.top - c.top) < 6, radius: getComputedStyle(i).borderRadius }; })()`);
   assert(s.sameRow && s.radius === "10px", JSON.stringify(s));
+  const m = await ui.eval(`(() => { const r = (q) => document.querySelector(q).getBoundingClientRect(); const p = r("#model-picker-popover"), a = r(".main"), h = r(".topbar"); return { over: [h.bottom - p.top, a.left - p.left, p.right - a.right, p.bottom - a.bottom].map(Math.round) }; })()`);
+  assert(m.over.every((v) => v <= 0), `the menu leaves the chat area: ${JSON.stringify(m)}`);
   await ui.eval(`document.body.click()`);
 });
 await check("agent drives its own private tab", async () => {

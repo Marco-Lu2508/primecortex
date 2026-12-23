@@ -8,6 +8,7 @@ import { activateView } from "./core-views.js";
 import { t } from "./i18n.js";
 import { newSession, openSession } from "./sessions.js";
 import { setNotifyHandler } from "./shell-notify.js";
+import { notice } from "./notice.js";
 import { $, currentId, sessionsCache } from "./state.js";
 
 const desktopApp = Boolean(window.__pcDesktop && window.ipc);
@@ -19,17 +20,6 @@ let downloads = { dir: "", ask: false };
 
 function sendShell(msg) {
   if (desktopApp) window.ipc.postMessage(JSON.stringify(msg));
-}
-
-// ---- Messages that belong to no chat ----
-function notice(text) {
-  document.querySelector(".pc-toast")?.remove();
-  const el = document.createElement("div");
-  el.className = "pc-toast";
-  el.setAttribute("role", "status");
-  el.textContent = text;
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 7000);
 }
 
 // ---- Settings and texts for the app ----

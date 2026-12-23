@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cdp, OUT, byHand, pixel, press, ps, shot, sleep, startTarget, targets, until, userInput } from "./lib.mjs";
+import { spawn } from "node:child_process";
+import { Cdp, OUT, blankPointer, byHand, moveMouse, pixel, pointerVisible, press, ps, shot, sleep, startTarget, targets, until, userInput, wheelAt } from "./lib.mjs";
 
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 
@@ -476,6 +477,113 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await idle();
     assert(JSON.stringify(model.requests[0].messages).includes("@Computer"), "the mention never reached the model");
   });
+  await check("only the agent's pointer is on the screen while it acts, the user's comes back at once", async () => {
+    assert(pointerVisible(), "no pointer before the start");
+    model.next = { name: "computer__use", args: {} };
+    model.then = [{ name: "computer__use", args: { steps: [{ action: "click", ...at.box }, { action: "wait", ms: 5000 }, { action: "wait", ms: 5000 }] } }];
+    await ask("@Computer klicke in das Feld");
+    await until("hidden", () => !pointerVisible(), 20000);
+    shot("26-agent-pointer");
+    await byHand(moveMouse(40, 40));
+    const back = Date.now();
+    await until("back", () => pointerVisible(), 6000);
+    await idle();
+    assert(told().includes("user_took_over"), told().slice(0, 300));
+    // Without the user's hand it comes back with the end of the task.
+    model.next = { name: "computer__use", args: {} };
+    model.then = [{ name: "computer__use", args: { steps: [{ action: "click", ...at.box }] } }];
+    await sleep(2000);
+    await ask("@Computer noch einmal");
+    await idle();
+    await until("back after the task", () => pointerVisible(), 8000);
+    return `back within ${Date.now() - back} ms incl. second task`;
+  });
+  await check("a crash does not leave the PC without a pointer", async () => {
+    const sleeper = spawn("powershell.exe", ["-NoProfile", "-Command", "Start-Sleep 60"], { stdio: "ignore" });
+    const backend = ps(`(Get-Process primecortex | Where-Object { $_.Path -like '*sidecar*' } | Select-Object -First 1).Path`);
+    const watcher = spawn(backend, ["pointer-watch", String(sleeper.pid)], { stdio: "ignore" });
+    blankPointer();
+    assert(!pointerVisible(), "the test could not hide it");
+    sleeper.kill();
+    await until("restored", () => pointerVisible(), 10000);
+    await until("watcher gone", () => watcher.exitCode !== null, 5000);
+  });
+  const counter = createServer((req, res) => {
+    res.setHeader("content-type", "text/html");
+    res.end(`<!doctype html><title>size</title><body style="margin:0"><p id="n">0</p><script>
+      let n = 0; setInterval(() => { document.getElementById("n").textContent = "move " + ++n; document.title = innerWidth + "x" + innerHeight + "@" + devicePixelRatio; }, 400);</script>`);
+  });
+  await new Promise((ok) => counter.listen(0, "127.0.0.1", ok));
+  /** Size of the page in front and of its place in the panel, in pixels of the screen. */
+  const sizes = async () => {
+    const m = (await active()).match(/(\d+)x(\d+)@([\d.]+)/);
+    const stage = await ui.eval(`(() => { const r = document.getElementById("split-browser-stage").getBoundingClientRect(); return [r.width * devicePixelRatio, r.height * devicePixelRatio, r.right, innerWidth]; })()`);
+    return m && { page: [m[1] * m[3], m[2] * m[3]], stage };
+  };
+  const fits = async () => {
+    const s = await sizes();
+    return s && Math.abs(s.page[0] - s.stage[0]) <= 2 && Math.abs(s.page[1] - s.stage[1]) <= 2 && s.stage[2] <= s.stage[3] + 1;
+  };
+  await check("a page has the size of the panel: at the start, zoomed, and after a test size", async () => {
+    model.next = { name: "browser__open", args: { url: `http://127.0.0.1:${counter.address().port}/` } };
+    await ask("öffne die Seite");
+    await until("page", sizes, 40000);
+    await idle();
+    await until("fits", fits, 8000).catch(async () => { throw new Error(JSON.stringify(await sizes())); });
+    const keys = (key, code) => ui.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, windowsVirtualKeyCode: code, modifiers: 2 });
+    for (const [key, code, times] of [["-", 0xbd, 2], ["+", 0xbb, 4]]) {
+      for (let i = 0; i < times; i++) await keys(key, code);
+      await sleep(600);
+      await until(`fits after ${times} times ${key}`, fits, 8000).catch(async (e) => { throw new Error(e.message + JSON.stringify(await sizes())); });
+      if (key === "-") shot("27-zoomed-out");
+    }
+    await keys("0", 0x30);
+    model.next = { name: "browser__cua", args: { actions: [{ type: "set_viewport", width: 2400, height: 1500 }] } };
+    await ask("teste 2400 Pixel Breite");
+    await idle();
+    await until("fits after the test size", fits, 8000).catch(async (e) => { throw new Error(e.message + JSON.stringify(await sizes())); });
+    shot("28-page-size");
+  });
+  await check("a long task does not stop in the middle: 60 looks at the same page", async () => {
+    const look = { name: "browser__cua", args: { actions: [{ type: "get_state" }] } };
+    model.requests.length = 0;
+    model.next = look;
+    model.then = Array(59).fill(look);
+    await ask("spiel bis zum Ende");
+    await idle(130000);
+    assert(model.next === null && model.requests.length >= 61, `stopped after ${model.requests.length} requests: ${told().slice(0, 200)}`);
+    assert(!JSON.stringify(model.requests.at(-1).messages).includes("loop-guard"), "a look was refused");
+    return `${model.requests.length} requests`;
+  });
+  await check("the app itself never scrolls, only the chat does", async () => {
+    await ui.eval(`document.querySelectorAll("#transcript details").forEach((d) => (d.open = true))`);
+    const where = () => ui.eval(`(() => { const s = document.scrollingElement, q = (x) => document.querySelector(x); return JSON.stringify([s.scrollTop, s.scrollHeight - innerHeight, Math.round(q(".shell").getBoundingClientRect().top), q(".main").scrollTop, q(".shell").scrollTop, Math.round(q(".composer-wrap").getBoundingClientRect().bottom - innerHeight)]); })()`);
+    const before = await where();
+    const list = () => ui.eval(`document.getElementById("transcript").scrollTop`);
+    const from = await list();
+    const spots = await ui.eval(`(() => { const o = [screenX + (outerWidth - innerWidth) / 2, screenY + outerHeight - innerHeight - 8]; return ["#transcript", ".drawer", ".composer-wrap", ".topbar"].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [(o[0] + r.left + r.width / 2) * devicePixelRatio, (o[1] + r.top + r.height / 2) * devicePixelRatio]; }); })()`);
+    for (const [x, y] of spots) { await byHand(`${wheelAt(x, y, -8)}; ${wheelAt(x, y, 4)}`); assert((await where()) === before, `moved: ${before} -> ${await where()}`); }
+    await ui.eval(`document.scrollingElement.scrollTop = 400; document.querySelector(".shell").scrollTop = 400; document.querySelector(".main").scrollTop = 400`);
+    assert((await where()) === before, `moved by script: ${await where()}`);
+    assert(before.startsWith("[0,0,0,0,0,"), before);
+    shot("29-long-chat");
+    return `${before}, chat list from ${from} to ${await list()}`;
+  });
+  await check("a task that hits a limit says so and goes on with one click", async () => {
+    const set = (n) => ui.eval(`fetch("/api/settings").then((r) => r.json()).then((d) => fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...d.settings, max_steps_per_turn: ${n} }) })).then((r) => r.status)`);
+    assert((await set(10)) === 200, "setting refused");
+    const look = { name: "browser__cua", args: { actions: [{ type: "get_state" }] } };
+    model.next = look;
+    model.then = Array(13).fill(look);
+    await ask("noch eine Runde");
+    await until("note", () => ui.eval(`Boolean(document.querySelector(".pc-continue"))`), 60000);
+    shot("35-continue");
+    await ui.eval(`document.querySelector(".pc-continue").click()`);
+    await until("went on", () => model.next === null, 60000);
+    await idle();
+    assert((await set(1000)) === 200, "setting refused");
+  });
+  counter.close();
   await check("a new shortcut works at once, and an allowed app can be removed (C10)", async () => {
     await ui.eval(`window.pcAppSettings = { ...window.pcAppSettings, live_backend: "standard" }; document.getElementById("profile-settings-btn").click(); window.openSettingsTab("live")`);
     await ui.eval(`(() => { const e = document.getElementById("set-live-backend"); e.value = "standard"; const k = document.getElementById("set-sky-hotkey"); k.value = "ctrl+alt+k"; k.dispatchEvent(new Event("change", { bubbles: true })); })()`);

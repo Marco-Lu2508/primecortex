@@ -8,6 +8,7 @@ import { attachLiveSessionStream, loadSessions, newSession } from "./sessions.js
 import { notifyBrowserAgentState, setSplitAgentBanner } from "./split-browser-a.js";
 import { t } from "./i18n.js";
 import { notifyTurn } from "./shell-notify.js";
+import { explainEarlyEnd } from "./turn-end.js";
 import { $, busy, currentApprovalMode, currentId, openToolCards, pendingAttachments, picker, setBusy, setPendingAttachments, transcript } from "./state.js";
 import { addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
 
@@ -165,18 +166,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
           if (usedBrowserThisTurn) {
             notifyBrowserAgentState("done");
           }
-          if (payload && payload.finished_cleanly === false && !payload.cancelled) {
-            const sr = String(payload.stop_reason || "");
-            let notice = "";
-            if (sr === "max_steps") {
-              notice = t("dyn_note_max_steps", payload.steps || 80);
-            } else if (sr === "stall_aborted") {
-              notice = t("dyn_note_stall");
-            } else if (!assistantText.trim()) {
-              notice = t("dyn_note_no_reply");
-            }
-            if (notice) addMsg("system", notice);
-          }
+          explainEarlyEnd(payload, assistantText);
           await loadSessions();
           // Refresh sidebar again shortly after so background AI-generated chat titles appear automatically!
           setTimeout(() => { void loadSessions(); }, 2400);

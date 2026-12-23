@@ -1329,40 +1329,31 @@ impl Agent {
                 // (that list holds calls actually executed).
                 let sig = tool_call_signature(&call.name, &call.arguments);
                 // Interactive tools (capability `interactive`: browser
-                // sessions, PTY shells, ...) observe mutable live state:
-                // executing a *different* action (e.g. clicking the next
-                // quiz answer) changes that state, so reset prior
-                // interactive loop counts for other signatures while
-                // still catching genuine back-to-back stuck repetitions
-                // (finding A16: keyed on the capability, not the name).
+                // sessions, PTY shells, ...) observe mutable live state,
+                // so the same call is often right again.
                 let call_caps = self
                     .tools
                     .capabilities(&call.name)
                     .unwrap_or_else(|| crate::guardrails::capabilities_for_name(&call.name, None));
                 let is_interactive = call_caps.interactive;
-                // A16 residual (CORE): interactive signatures are NOT
-                // reset here. The old retain() deleted every OTHER
-                // interactive signature's count, so alternating
-                // A/B/A/B interactive calls never tripped the guard.
-                // Whole-turn counting applies to interactive tools too
-                // (with their raised thresholds below).
+                // Interactive signatures are not reset by OTHER calls, so
+                // an A/B/A/B loop still trips the guard (finding A16).
+                // They start over when their own result changed.
+                if is_interactive {
+                    stall_tracker.note_live();
+                    if stall_tracker.saw_change(&sig) {
+                        loop_counts.remove(&sig);
+                    }
+                }
                 let loop_count = {
                     let entry = loop_counts.entry(sig).or_insert(0);
                     *entry += 1;
                     *entry
                 };
-                // Interactive flows legitimately repeat identical actions across consecutive
-                // state changes (e.g. clicking "Next" / flipping cards 4-5 times in a row), so allow a higher
-                // consecutive threshold before nudging/aborting while still catching real infinite loops.
-                let nudge_at = if is_interactive {
-                    LOOP_GUARD_NUDGE_AT + 3
+                let (nudge_at, abort_at) = if is_interactive {
+                    (LOOP_GUARD_LIVE_NUDGE_AT, LOOP_GUARD_LIVE_ABORT_AT)
                 } else {
-                    LOOP_GUARD_NUDGE_AT
-                };
-                let abort_at = if is_interactive {
-                    LOOP_GUARD_ABORT_AT + 5
-                } else {
-                    LOOP_GUARD_ABORT_AT
+                    (LOOP_GUARD_NUDGE_AT, LOOP_GUARD_ABORT_AT)
                 };
                 if loop_count >= abort_at {
                     prepared.push(Prepared::Abort {
@@ -1414,7 +1405,8 @@ impl Agent {
                         d,
                         Some(&call.arguments),
                         step,
-                        repeats,
+                        // Live tools have their own limit above.
+                        if is_interactive { 0 } else { repeats },
                     ),
                     None => GuardrailDecision::Deny,
                 };

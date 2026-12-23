@@ -76,6 +76,21 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/approval-mode.js"),
     ),
     (
+        "js/notice.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/notice.js"),
+    ),
+    (
+        "js/popover.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/popover.js"),
+    ),
+    (
+        "js/turn-end.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/turn-end.js"),
+    ),
+    (
         "js/approvals.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/approvals.js"),

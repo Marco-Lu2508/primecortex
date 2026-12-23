@@ -35,7 +35,7 @@ function syncNativeBounds() {
   const r = stage.getBoundingClientRect();
   const visible = r.width >= 40 && r.height >= 40 && !stageIsCovered(stage, r);
   const msg = visible
-    ? { type: "browser_bounds", visible, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+    ? { type: "browser_bounds", visible, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), scale: window.devicePixelRatio || 1 }
     : { type: "browser_bounds", visible: false };
   const key = JSON.stringify(msg);
   if (key === lastBounds) return;

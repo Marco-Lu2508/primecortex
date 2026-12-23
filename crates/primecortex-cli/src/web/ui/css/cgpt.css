@@ -134,6 +134,15 @@
   --type-hero: var(--pc-type-title);
 }
 html, body { font-size: var(--pc-type-body); }
+/* The window itself never scrolls or bounces; only lists inside it do. */
+html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+.shell { position: relative; height: 100%; overflow: clip; }
+.main, .inspector, .split-resizer { height: 100%; }
+#transcript, .mp-list, .session-list { overscroll-behavior: contain; }
+.pc-continue { display: block; margin: 8px auto 0; }
+.mp-loading { padding: 14px 10px; color: var(--pc-fg-3); font-size: var(--pc-type-small); text-align: center; }
+.model-picker-popover > * { flex-shrink: 0; }
+.model-picker-popover > .mp-list { flex: 0 1 auto; min-height: 96px; }
 body { background: var(--pc-bg); color: var(--pc-fg); }
 :focus-visible { outline: 2px solid var(--pc-switch); outline-offset: 1px; box-shadow: none; }
 /* Extra themes keep their own surfaces: when JS sets inline custom

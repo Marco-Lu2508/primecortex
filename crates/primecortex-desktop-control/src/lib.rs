@@ -17,6 +17,8 @@ mod win;
 #[cfg(windows)]
 mod win_app;
 #[cfg(windows)]
+mod win_pointer;
+#[cfg(windows)]
 mod win_uia;
 
 pub use app::{
@@ -209,6 +211,25 @@ pub fn capture(max_side: u32, quality: u8) -> Result<Frame> {
         let _ = (max_side, quality);
         Err(ControlError::Unsupported)
     }
+}
+
+/// First argument with which this program starts itself to bring the
+/// system pointer back after a crash; the second is the process to wait
+/// for. The host program passes it on to [`watch_pointer`].
+pub const POINTER_WATCH: &str = "pointer-watch";
+
+/// Wait until process `pid` has ended, then show the system pointer.
+pub fn watch_pointer(pid: u32) {
+    #[cfg(windows)]
+    win_pointer::watch(pid);
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Show the system pointer, in case an earlier run could not.
+pub fn restore_pointer() {
+    #[cfg(windows)]
+    win_pointer::restore();
 }
 
 /// Watches the user's own input while a session runs. Dropping it
