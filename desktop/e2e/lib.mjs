@@ -175,4 +175,7 @@ export const blankPointer = () => ps(`${POINTER} [PcPointer]::Blank()`);
 /** Move the mouse and turn its wheel by hand. */
 export const wheelAt = (x, y, notches) =>
   `[void][Pc.U]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}); Start-Sleep -Milliseconds 100; 1..${Math.abs(notches)} | ForEach-Object { [Pc.U]::mouse_event(0x800, 0, 0, ${notches < 0 ? "[uint32]4294967176" : 120}, [UIntPtr]::Zero); Start-Sleep -Milliseconds 30 }`;
+/** Put the app above every other window, or back among them. */
+export const raiseApp = (on) =>
+  `$h = [Pc.U]::FindWindow([NullString]::Value, 'PrimeCortex'); if ($h -eq 0) { throw 'no window' }; [void][Pc.U]::SetWindowPos($h, [IntPtr](${on ? -1 : -2}), 0, 0, 0, 0, 0x13); Start-Sleep -Milliseconds 300`;
 export const moveMouse = (dx, dy) => `[Pc.U]::mouse_event(1, ${dx}, ${dy}, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [Pc.U]::mouse_event(1, ${dx}, ${dy}, 0, [UIntPtr]::Zero)`;

@@ -28,6 +28,9 @@ function explainEarlyEnd(payload, text) {
     $("chat-form").requestSubmit();
   });
   note.append(go);
+  // The chat scrolled down before the button was there.
+  const list = $("transcript");
+  list.scrollTop = list.scrollHeight;
 }
 
 export { earlyEndKey, explainEarlyEnd };
