@@ -5,6 +5,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Namespace Pc -Name Dpi -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
 [Pc.Dpi]::SetProcessDPIAware() | Out-Null
 $form = New-Object System.Windows.Forms.Form
+# In front of the app, which stays open during `computer.use`.
+$form.TopMost = $true
 $form.Text = 'Control target'; $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point(120, 90)
 $form.ClientSize = New-Object System.Drawing.Size(560, 300)

@@ -240,19 +240,20 @@ export async function skydiveChecks(check, ui, gemini, pickMode) {
   });
   await check("full access asks nothing, and answers a question that is already there", async () => {
     const asked = () => ui.eval(`document.querySelectorAll("#transcript .approval button").length`);
-    const cua = { name: "browser__open_profile", args: { profile: "user", url: "https://example.net/" } };
-    model.next = cua;
+    model.next = { name: "browser__open", args: { url: "https://example.net/" } };
     await ask("und example.net");
     await until("page", async () => (await active()).includes("example.net"), 40000);
     assert(await asked() === 0, "asked although full access is on");
     await idle();
     await pickMode("ask");
     await until("ask mode", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-ask")`));
-    model.next = { ...cua, args: { ...cua.args, url: "https://example.edu/" } };
+    // Without full access this is the tool the model gets.
+    model.next = { name: "browser__open_profile", args: { profile: "user", url: "https://example.edu/" } };
     await ask("und example.edu");
     await until("question", async () => (await asked()) > 0, 40000);
     await pickMode("full_auto");
     await until("answered", async () => (await asked()) === 0);
+    await until("page", async () => (await active()).includes("example.edu"), 40000);
     await idle();
   });
   await check("computer.use shows that the agent is in control, and holds keys", async () => {
