@@ -101,6 +101,7 @@ impl Popouts {
             .with_visible(false)
             .build(target)
             .map_err(|e| e.to_string())?;
+        crate::menu_key::ignore(&window);
         // Only where a screen still is.
         let on_screen = |p: &Place| {
             window.available_monitors().any(|m| {

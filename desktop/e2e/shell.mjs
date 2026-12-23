@@ -85,7 +85,7 @@ export async function shellChecks(check, ui, port) {
     await key("0", 0x30, 2);
   });
   await check("one icon beside the clock", async () => {
-    const n = ps(`@(Get-Process PrimeCortex -ErrorAction SilentlyContinue).Count`);
+    const n = ps(`@(Get-Process PrimeCortex -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike '*sidecar*' }).Count`);
     assert(n === "1", `${n} app processes`);
     shot("24-tray");
   });

@@ -23,6 +23,8 @@ mod downloads;
 mod hotkeys;
 mod instance;
 #[cfg(windows)]
+mod menu_key;
+#[cfg(windows)]
 mod overlay;
 mod page;
 #[cfg(windows)]
@@ -304,6 +306,8 @@ fn main() {
             .build(&event_loop)
             .expect("create PrimeCortex window"),
     );
+    #[cfg(windows)]
+    menu_key::ignore(&window);
 
     let ipc_proxy = event_loop.create_proxy();
     let link_proxy = event_loop.create_proxy();

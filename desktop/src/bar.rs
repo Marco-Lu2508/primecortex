@@ -111,6 +111,7 @@ impl Bar {
             .with_visible(false)
             .build(target)
             .map_err(|e| e.to_string())?;
+        crate::menu_key::ignore(&window);
         let mut context = WebContext::new(Some(data_dir));
         let mut builder = WebViewBuilder::new_with_web_context(&mut context)
             .with_transparent(true)
