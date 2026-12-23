@@ -1,9 +1,8 @@
 //! Per-connection fetch policy for the CDP reader (rows B4, B9):
 //! the store verdict applied to every paused request, so redirects
 //! and click-away navigations are enforced too — not only the
-//! navigation a tool asked for. Private agent sessions fail an
-//! `Ask` main-document request and prompt in the background (the
-//! answer persists, so the agent's retry succeeds); the person's
+//! navigation a tool asked for. In private agent sessions an `Ask`
+//! page waits for the person's answer; the person's
 //! own browser (user profile / panel) only hard-blocks `Block`
 //! hosts, because a human driving that tab must never be stopped
 //! by an agent permission prompt.
@@ -55,6 +54,17 @@ impl FetchPolicy {
                 downloads: Arc::new(Mutex::new(Vec::new())),
             }),
         }
+    }
+
+    /// An agent session of `owner` with its own `store`.
+    #[cfg(test)]
+    pub(crate) fn with_store(
+        owner: &str,
+        store: crate::builtins::browser_data::BrowserDataStore,
+    ) -> Self {
+        let policy = Self::for_session(owner, true);
+        *policy.inner.store.lock().expect("store") = Some(store);
+        policy
     }
 
     /// Shared store handle (the reader's snapshot source).

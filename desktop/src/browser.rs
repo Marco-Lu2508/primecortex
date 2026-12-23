@@ -241,11 +241,21 @@ impl Host {
             }
         };
         let on_history = report.clone();
+        let starting = self.clone();
         let mut token = 0i64;
         // SAFETY: COM calls on the UI thread with a live webview.
         unsafe {
             let _ = core.add_SourceChanged(
-                &SourceChangedEventHandler::create(Box::new(move |view, _| {
+                &SourceChangedEventHandler::create(Box::new(move |view, args| {
+                    let mut new_page = BOOL(0);
+                    if let Some(args) = args {
+                        let _ = args.IsNewDocument(&mut new_page);
+                    }
+                    // The address changes before the page is there; until
+                    // then the tab still has the title of the last one.
+                    if new_page.as_bool() {
+                        starting.emit(id, TabEvent::Loading(true));
+                    }
                     report(view);
                     Ok(())
                 })),

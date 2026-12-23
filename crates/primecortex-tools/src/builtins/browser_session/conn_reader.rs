@@ -4,6 +4,37 @@
 //! Split out of `conn.rs` (B6) so the WebSocket constructor and
 //! the pipe constructor share exactly one reader implementation.
 use super::*;
+use crate::builtins::browser_data::Verdict;
+
+/// The reply to one paused request.
+struct PausedAnswer {
+    id: u64,
+    request_id: String,
+    /// Pipe transport: the flattened session the request came from.
+    session: Option<serde_json::Value>,
+}
+
+impl PausedAnswer {
+    fn message(self, allow: bool) -> String {
+        let mut reply = if allow {
+            serde_json::json!({
+                "id": self.id,
+                "method": "Fetch.continueRequest",
+                "params": { "requestId": self.request_id }
+            })
+        } else {
+            serde_json::json!({
+                "id": self.id,
+                "method": "Fetch.failRequest",
+                "params": { "requestId": self.request_id, "errorReason": "Aborted" }
+            })
+        };
+        if let Some(session) = self.session {
+            reply["sessionId"] = session;
+        }
+        reply.to_string()
+    }
+}
 
 impl CdpConn {
     /// Shared constructor over a text-message stream (WebSocket text
@@ -45,6 +76,7 @@ impl CdpConn {
         let mut stream = Box::pin(stream);
         let read_task = tokio::spawn(async move {
             let mut seq: u64 = 0;
+            let mut child_frames = std::collections::HashSet::<String>::new();
             while let Some(txt) = stream.next().await {
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
                     continue;
@@ -124,92 +156,67 @@ impl CdpConn {
                             .pointer("/request/url")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
-                        // Site permission (row B4): main documents of
-                        // private agent sessions follow the Browse
-                        // verdict for every hop — redirects and
-                        // click-away navigations included. On `Ask`
-                        // the request fails and a prompt runs in the
-                        // background; its durable answer lets the
-                        // agent's retry through. Subresources of an
-                        // allowed page are not host-gated (they ride
-                        // the page the person/the agent already
-                        // approved), only the SSRF guard applies.
-                        let resource_type = params
-                            .get("resourceType")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let is_document = resource_type == "Document"
-                            || params.pointer("/request/method").and_then(|v| v.as_str())
-                                == Some("GET")
-                                && params.get("frameId").is_some()
-                                && !url.is_empty()
-                                && resource_type.is_empty();
-                        let mut site_block = false;
-                        if is_document {
-                            match policy_rd.document_verdict(url) {
-                                crate::builtins::browser_data::Verdict::Allow => {}
-                                crate::builtins::browser_data::Verdict::Block => site_block = true,
-                                crate::builtins::browser_data::Verdict::Ask => {
-                                    site_block = true;
-                                    if let (Some(store), true) =
-                                        (policy_rd.store(), !policy_rd.session_id().is_empty())
-                                    {
-                                        let host = crate::builtins::browser_data::host_of(url);
-                                        let sid = policy_rd.session_id().to_owned();
-                                        let full = policy_rd.full_access();
-                                        tokio::spawn(async move {
-                                            let _ = crate::builtins::browser_perm::check_slot(
-                                                &store,
-                                                &sid,
-                                                "browse",
-                                                &host,
-                                                &format!("Open {host}"),
-                                                full,
-                                            )
-                                            .await;
-                                        });
-                                    }
-                                }
-                            }
-                        }
                         // Live shared flag (loaded per request): a
                         // flip on the session applies here immediately.
                         let allow_private = allow_private_fetch_rd.load(Ordering::Acquire);
-                        let verdict = if site_block {
-                            crate::builtins::browser_guard::FetchVerdict::Block
+                        let safe = crate::builtins::browser_guard::fetch_verdict_for(
+                            url,
+                            allow_private,
+                            &allowlist_rd,
+                        ) == crate::builtins::browser_guard::FetchVerdict::Allow;
+                        // Site permission (row B4) for every hop of a page,
+                        // redirects and clicked links included. What a page
+                        // loads or embeds rides on the page's approval;
+                        // blocked sites are refused in frames too.
+                        let is_document =
+                            params.get("resourceType").and_then(|v| v.as_str()) == Some("Document");
+                        let embedded = params
+                            .get("frameId")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|f| child_frames.contains(f));
+                        let site = if safe && is_document {
+                            policy_rd.document_verdict(url)
                         } else {
-                            crate::builtins::browser_guard::fetch_verdict_for(
-                                url,
-                                allow_private,
-                                &allowlist_rd,
-                            )
+                            Verdict::Allow
                         };
-                        let reply_id = ack_next_id.fetch_add(1, Ordering::Relaxed);
-                        let mut reply = match verdict {
-                            crate::builtins::browser_guard::FetchVerdict::Allow => {
-                                serde_json::json!({
-                                    "id": reply_id,
-                                    "method": "Fetch.continueRequest",
-                                    "params": { "requestId": request_id }
-                                })
-                            }
-                            crate::builtins::browser_guard::FetchVerdict::Block => {
-                                serde_json::json!({
-                                    "id": reply_id,
-                                    "method": "Fetch.failRequest",
-                                    "params": {
-                                        "requestId": request_id,
-                                        "errorReason": "Aborted"
-                                    }
-                                })
-                            }
+                        let answer = PausedAnswer {
+                            id: ack_next_id.fetch_add(1, Ordering::Relaxed),
+                            request_id: request_id.to_owned(),
+                            session: val.get("sessionId").cloned(),
                         };
-                        // Pipe transport: the Fetch reply must ride
-                        // the flattened session of the paused request.
-                        if let Some(sess) = val.get("sessionId") {
-                            reply["sessionId"] = sess.clone();
+                        match (site, policy_rd.store()) {
+                            (Verdict::Ask, Some(store)) if !embedded => {
+                                // The page waits for the person's answer.
+                                let host = crate::builtins::browser_data::host_of(url);
+                                let policy = policy_rd.clone();
+                                let tx = ack_tx.clone();
+                                tokio::spawn(async move {
+                                    let ok = crate::builtins::browser_perm::check_slot(
+                                        &store,
+                                        policy.session_id(),
+                                        "browse",
+                                        &host,
+                                        &format!("Open {host}"),
+                                        policy.full_access(),
+                                    )
+                                    .await;
+                                    let _ = tx.send(answer.message(ok));
+                                });
+                            }
+                            (site, _) => {
+                                let _ = ack_tx.send(answer.message(safe && site != Verdict::Block));
+                            }
                         }
-                        let _ = ack_tx.send(reply.to_string());
+                    }
+                    Some("Page.frameAttached") => {
+                        if let Some(id) = val.pointer("/params/frameId").and_then(|v| v.as_str()) {
+                            child_frames.insert(id.to_owned());
+                        }
+                    }
+                    Some("Page.frameDetached") => {
+                        if let Some(id) = val.pointer("/params/frameId").and_then(|v| v.as_str()) {
+                            child_frames.remove(id);
+                        }
                     }
                     Some("Page.downloadWillBegin") => {
                         // Downloads (row B3/B4): record the begin;

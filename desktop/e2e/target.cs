@@ -16,7 +16,7 @@ static class Target {
 
   static string Point(Control c, Rectangle s) {
     var p = c.PointToScreen(new Point(c.Width / 2, c.Height / 2));
-    return string.Format(CultureInfo.InvariantCulture, "{{\"x\":{0:F3},\"y\":{1:F3}}}",
+    return string.Format(CultureInfo.InvariantCulture, "{{\"x\":{0:F3},\"y\":{1:F3} }}",
       (p.X - s.X + 0.5) * 1000 / s.Width, (p.Y - s.Y + 0.5) * 1000 / s.Height);
   }
 

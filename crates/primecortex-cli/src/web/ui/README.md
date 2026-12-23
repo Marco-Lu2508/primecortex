@@ -133,8 +133,7 @@ Where removed first-view controls went (nothing lost):
 - Sidebar gear/routines/subagents rows → Workspace subnav, Plugins
   page, routines view, command menu (Ctrl+K).
 - Sidebar filter box → revealed by the Search rail button.
-- Theme/language footer controls → profile row expands
-  hidden; language and theme are in Settings > Interface & Chat.
+- Theme/language footer controls → Settings > Interface & Chat.
 - Topbar Chat/Workspace/Settings segment → removed; Settings is its
   own page (profile row / Ctrl+,), Workspace via its subnav.
 - Emblem, quick rows, cwd/branch anchor, Enter hints on the empty

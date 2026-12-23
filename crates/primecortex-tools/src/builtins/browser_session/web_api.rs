@@ -245,6 +245,9 @@ pub(crate) async fn web_browser_open_with(
         height: h,
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let fetch_policy = Arc::new(super::fetch_policy::FetchPolicy::for_session(
+        "shared", false,
+    ));
     let launched = match connect_launched_cdp(
         kind,
         &mut child,
@@ -258,6 +261,7 @@ pub(crate) async fn web_browser_open_with(
         Arc::clone(&allow_private_fetch),
         Arc::clone(&private_allowlist),
         pipe_parent.take(),
+        &fetch_policy,
     )
     .await
     {
@@ -294,9 +298,7 @@ pub(crate) async fn web_browser_open_with(
         kept_tabs: std::collections::HashSet::new(),
         allow_private_fetch,
         private_allowlist,
-        fetch_policy: Arc::new(super::fetch_policy::FetchPolicy::for_session(
-            "shared", false,
-        )),
+        fetch_policy,
         cursor_tx,
         frame_tx,
         meta_tx,

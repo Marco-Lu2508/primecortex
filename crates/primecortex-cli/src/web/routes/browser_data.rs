@@ -315,7 +315,7 @@ async fn ask_via_hub(
         },
     });
     let (_id, rx) = hub.register_perm(&q.session_id, arguments);
-    rx.await.unwrap_or_else(|_| answer::DECLINE.to_owned())
+    rx.await.unwrap_or_else(|_| answer::UNANSWERED.to_owned())
 }
 
 /// `GET /api/browser/permissions/pending` — parked permission

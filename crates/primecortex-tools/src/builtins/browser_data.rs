@@ -521,7 +521,7 @@ pub fn now_ms() -> u64 {
 /// to the CDP reader without a restart.
 #[derive(Clone)]
 pub struct BrowserDataStore {
-    path: PathBuf,
+    path: Option<PathBuf>,
     inner: Arc<Mutex<BrowserData>>,
 }
 
@@ -563,16 +563,16 @@ impl BrowserDataStore {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         Self {
-            path,
+            path: Some(path),
             inner: Arc::new(Mutex::new(data)),
         }
     }
 
-    /// In-memory store in a scratch dir (tests / no data dir).
+    /// A store that is never written to disk.
     #[must_use]
     pub fn in_memory() -> Self {
         Self {
-            path: PathBuf::from("browser-data.json"),
+            path: None,
             inner: Arc::new(Mutex::new(BrowserData::default())),
         }
     }
@@ -584,17 +584,17 @@ impl BrowserDataStore {
     }
 
     fn save_locked(&self, data: &BrowserData) {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
+        let Some(path) = &self.path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(text) = serde_json::to_string_pretty(data) {
-            let tmp = self.path.with_extension("json.tmp");
-            let write =
-                std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &self.path));
+            let tmp = path.with_extension("json.tmp");
+            let write = std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, path));
             if write.is_err() {
-                let _ = std::fs::write(&self.path, &text);
+                let _ = std::fs::write(path, &text);
             }
         }
     }

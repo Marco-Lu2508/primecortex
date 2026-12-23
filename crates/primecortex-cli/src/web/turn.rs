@@ -649,6 +649,7 @@ impl TurnRunner for AgentTurnRunner {
                 tx: events.clone(),
                 remote: self.remote.clone().map(|h| (h, session_id)),
             });
+            let _questions = approvals.questions_of_turn(&session_id.to_string());
             let approver: primecortex_core::SharedAsyncApprover = Arc::new(HubApprover {
                 hub: approvals,
                 events,
