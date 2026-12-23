@@ -7,10 +7,23 @@
 //! never matters. Only Windows has a backend; elsewhere every call
 //! returns [`ControlError::Unsupported`].
 
+mod appshot;
+#[cfg(windows)]
+pub(crate) mod appshot_win;
+#[cfg(windows)]
+mod appshot_win2;
+#[cfg(windows)]
+mod appshot_win3;
+#[cfg(windows)]
+mod appshot_win4;
 mod geometry;
 mod keys;
 #[cfg(windows)]
 mod win;
+
+pub use appshot::{Appshot, appshot_hook_fired, capture_front_window};
+#[cfg(windows)]
+pub use appshot_win::AltHook;
 
 pub use geometry::{Point, ScreenRect};
 pub use keys::{KeyCombo, parse_combo};
