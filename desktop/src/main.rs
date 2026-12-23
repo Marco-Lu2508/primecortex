@@ -81,6 +81,18 @@ enum IpcMsg {
     Activate { id: u64 },
     #[serde(rename = "browser_close")]
     Close { id: u64 },
+    /// Answer to a download folder question (row B3): chosen path or cancel.
+    #[serde(rename = "browser_download_answer")]
+    DownloadAnswer {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Annotate toggle from the toolbar (row B7/B13 mirrors).
+    #[serde(rename = "browser_annotate")]
+    Annotate,
+    /// "I'm done" on the sign-in bar (row B12).
+    #[serde(rename = "browser_signin_done")]
+    SigninDone { host: String },
     /// The app is needed, for example for an approval.
     #[serde(rename = "focus_app")]
     FocusApp,
@@ -332,6 +344,27 @@ impl App {
             IpcMsg::Skydive(_) => return,
             IpcMsg::Activate { id } => self.browser.activate(id),
             IpcMsg::Close { id } => self.browser.close(id),
+            IpcMsg::DownloadAnswer { path } => {
+                if let Some(p) = path {
+                    self.browser
+                        .set_downloads(Some(PathBuf::from(&p)), Some(false));
+                    let _ = self.webview.evaluate_script(&format!(
+                        "window.__pcBrowserDownloadSaved?.({})",
+                        serde_json::json!(p)
+                    ));
+                }
+            }
+            IpcMsg::Annotate => {
+                let _ = self.webview.evaluate_script(
+                    "document.dispatchEvent(new CustomEvent('pc:toggle-annotate'))",
+                );
+            }
+            IpcMsg::SigninDone { host } => {
+                let _ = self.webview.evaluate_script(&format!(
+                    "window.__pcBrowserSigninDone?.({})",
+                    serde_json::json!(host)
+                ));
+            }
         }
         self.push_tabs(false);
     }
@@ -478,6 +511,42 @@ impl App {
                 Reply::ok()
             }
             ControlOp::Focus => Reply::ok(),
+            ControlOp::ClearData {
+                profile,
+                kinds,
+                start_ms,
+                end_ms,
+            } => match self.browser.clear_data(&profile, kinds, start_ms, end_ms) {
+                Ok(n) => Reply {
+                    cleared: Some(n),
+                    ..Reply::ok()
+                },
+                Err(e) => Reply::err(e),
+            },
+            ControlOp::RecordVisit { url, title } => {
+                let _ = self.webview.evaluate_script(&format!(
+                    "window.__pcBrowserRecordVisit?.({}, {})",
+                    serde_json::json!(url),
+                    serde_json::json!(title)
+                ));
+                Reply::ok()
+            }
+            ControlOp::SetDownloadDir { dir } => {
+                self.browser.set_downloads(Some(PathBuf::from(&dir)), None);
+                Reply::ok()
+            }
+            ControlOp::SetAskDownload { ask } => {
+                self.browser.set_downloads(None, Some(ask));
+                Reply::ok()
+            }
+            ControlOp::ReloadHard => {
+                self.browser.reload_hard();
+                Reply::ok()
+            }
+            ControlOp::OpenDevTools => {
+                self.browser.open_devtools();
+                Reply::ok()
+            }
         };
         let _ = req.reply.send(reply);
         self.push_tabs(false);
@@ -701,6 +770,64 @@ fn main() {
             #[cfg(windows)]
             Event::UserEvent(UserEvent::Tab(id, event)) => {
                 let adopted = matches!(event, browser::TabEvent::Adopt);
+                match &event {
+                    browser::TabEvent::Shortcut(name) => match name.as_str() {
+                        "new_tab" => {
+                            let _ = app.browser.open(
+                                browser::USER_PROFILE,
+                                false,
+                                Some("https://www.google.com"),
+                            );
+                        }
+                        "close_tab" => {
+                            if let Some(active) = app.browser.active_id() {
+                                app.browser.close(active);
+                            }
+                        }
+                        "reopen_tab" => {
+                            let _ = app.browser.reopen_closed();
+                        }
+                        "focus_url" => {
+                            let _ = app
+                                .webview
+                                .evaluate_script("window.__pcBrowserFocusUrl?.()");
+                        }
+                        "back" => app.browser.history("back"),
+                        "forward" => app.browser.history("forward"),
+                        "reload" => app.browser.history("reload"),
+                        "reload_hard" => app.browser.reload_hard(),
+                        "copy_url" => {
+                            let u = app.browser.active_url();
+                            let _ = app.webview.evaluate_script(&format!(
+                                "window.__pcBrowserCopyUrl?.({})",
+                                serde_json::json!(u)
+                            ));
+                        }
+                        "toggle_annotate" => {
+                            let _ = app.webview.evaluate_script(
+                                "document.dispatchEvent(new CustomEvent('pc:toggle-annotate'))",
+                            );
+                        }
+                        "download_ask" => {
+                            let _ = app
+                                .webview
+                                .evaluate_script("window.__pcBrowserDownloadAsk?.()");
+                        }
+                        _ => {}
+                    },
+                    browser::TabEvent::Source { url, .. } => {
+                        // Person's own visits only (row B1/B2).
+                        if app.browser.is_user_tab(id) {
+                            let title = app.browser.tab_title(id);
+                            let _ = app.webview.evaluate_script(&format!(
+                                "window.__pcBrowserRecordVisit?.({}, {})",
+                                serde_json::json!(url),
+                                serde_json::json!(title)
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
                 if app.browser.on_event(id, event) {
                     app.push_tabs(adopted);
                 }

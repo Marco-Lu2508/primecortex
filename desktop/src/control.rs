@@ -49,6 +49,35 @@ pub enum ControlOp {
     },
     /// A second app launch brings the running window to the front.
     Focus,
+    /// Clear browsing data on the named profile (row B2):
+    /// `ClearBrowsingDataInTimeRange` with kind bits from types.
+    ClearData {
+        profile: String,
+        #[serde(default)]
+        kinds: i32,
+        #[serde(default)]
+        start_ms: i64,
+        #[serde(default)]
+        end_ms: i64,
+    },
+    /// Record a user-profile visit in the backend store (row B1/B2).
+    RecordVisit {
+        url: String,
+        title: String,
+    },
+    /// Set the downloads folder on every profile (row B3).
+    SetDownloadDir {
+        dir: String,
+    },
+    /// Ask-where-to-save for the next download (row B3): the shell
+    /// picks via a save dialog when `ask` is true.
+    SetAskDownload {
+        ask: bool,
+    },
+    /// Manual page reload bypassing cache (Ctrl+Shift+R, row B13).
+    ReloadHard,
+    /// Open DevTools on the active tab (developer mode, row B9/B13).
+    OpenDevTools,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +104,8 @@ pub struct Reply {
     pub target_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Vec<TabInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<usize>,
 }
 
 impl Reply {
