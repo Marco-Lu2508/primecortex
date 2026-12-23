@@ -422,8 +422,8 @@ fn type_text(guard: &HookThread, text: &str) -> Result<()> {
     for ch in text.chars().filter(|c| *c != '\r') {
         guard.check()?;
         match ch {
-            '\n' => press(&[0x0D])?,
-            '\t' => press(&[0x09])?,
+            '\n' => press(guard, &[0x0D], 0)?,
+            '\t' => press(guard, &[0x09], 0)?,
             _ => {
                 let mut units = [0u16; 2];
                 let inputs: Vec<INPUT> = ch
@@ -444,8 +444,21 @@ fn type_text(guard: &HookThread, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Press all keys, then release them in reverse order.
-fn press(codes: &[u16]) -> Result<()> {
+/// Sleep in short slices, so the user can take over at any time.
+fn pause(guard: &HookThread, ms: u32) -> Result<()> {
+    let end = now_ms() + u64::from(ms);
+    loop {
+        let left = end.saturating_sub(now_ms());
+        if left == 0 {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(left.min(20)));
+        guard.check()?;
+    }
+}
+
+/// Press all keys, hold them, then release them in reverse order.
+fn press(guard: &HookThread, codes: &[u16], hold_ms: u32) -> Result<()> {
     let flag = |c: u16| {
         if is_extended(c) {
             KEYEVENTF_EXTENDEDKEY
@@ -459,7 +472,7 @@ fn press(codes: &[u16]) -> Result<()> {
         .map(|c| key(*c, 0, flag(*c) | KEYEVENTF_KEYUP))
         .collect();
     let downs: Vec<INPUT> = codes.iter().map(|c| key(*c, 0, flag(*c))).collect();
-    let pressed = send(&downs);
+    let pressed = send(&downs).and_then(|()| pause(guard, hold_ms));
     let released = send(&ups);
     pressed.and(released)
 }
@@ -533,6 +546,7 @@ pub(crate) fn perform(
             Ok(())
         }
         Action::Type { text } => type_text(guard, text),
-        Action::Keys { keys } => press(&parse_combo(keys)?.codes),
+        Action::Keys { keys, hold_ms } => press(guard, &parse_combo(keys)?.codes, *hold_ms),
+        Action::Wait { ms } => pause(guard, *ms),
     }
 }

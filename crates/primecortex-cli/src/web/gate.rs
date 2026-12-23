@@ -524,20 +524,50 @@ where
 }
 
 /// Privileged-action step-up satisfied? Fresh re-auth (recorded by
-/// `POST /api/auth/step-up` within 5 min for this user) or the
-/// operator env `PRIMECORTEX_ALLOW_FULL_AUTO=1`.
+/// `POST /api/auth/step-up` within 5 min for this user), the window of
+/// the desktop app (it holds a random key that web pages, the agent and
+/// other programs do not have), or the operator env
+/// `PRIMECORTEX_ALLOW_FULL_AUTO=1`.
 pub(crate) async fn step_up_satisfied(
     state: &WebState,
     headers: &HeaderMap,
     peer_ip: Option<std::net::IpAddr>,
 ) -> bool {
-    if state.allow_privileged {
+    if state.allow_privileged || is_desktop_owner(state, headers) {
         return true;
     }
     match current_user_id(state, headers, peer_ip).await {
         Some(uid) => state.auth.step_up_fresh(&uid).await,
         None => false,
     }
+}
+
+/// Header with the key the desktop app gives its own window.
+const OWNER_KEY_HEADER: &str = "x-primecortex-owner";
+/// The same key, handed to the backend at launch.
+pub(crate) const OWNER_KEY_ENV: &str = "PRIMECORTEX_DESKTOP_OWNER_KEY";
+
+fn is_desktop_owner(state: &WebState, headers: &HeaderMap) -> bool {
+    let (Some(expected), Some(given)) = (state.owner_key.as_deref(), headers.get(OWNER_KEY_HEADER))
+    else {
+        return false;
+    };
+    // A short key would mean a broken launch, not a weak password.
+    expected.len() >= 32 && constant_time_eq(given.as_bytes(), expected.as_bytes())
+}
+
+/// Answer for an action that needs [`step_up_satisfied`]. The UI reacts to
+/// `code`: it asks for the password, or says what is missing.
+pub(crate) fn step_up_required(what: &str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": format!(
+                "{what} requires step-up authentication (POST /api/auth/step-up) or PRIMECORTEX_ALLOW_FULL_AUTO=1"
+            ),
+            "code": "step_up_required",
+        })),
+    )
 }
 
 #[cfg(test)]

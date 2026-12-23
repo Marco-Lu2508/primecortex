@@ -57,10 +57,7 @@ pub(crate) async fn connect_provider(
         if current_base.as_deref() != Some(u.trim())
             && !step_up_satisfied(&state, &headers, peer_ip).await
         {
-            return Err(err_json(
-                StatusCode::FORBIDDEN,
-                "changing a provider base_url requires step-up authentication (POST /api/auth/step-up)",
-            ));
+            return Err(step_up_required("changing a provider base_url"));
         }
     }
     let cleaned_allowed = body.allowed_models.clone().map(|list| {
@@ -225,10 +222,7 @@ pub(crate) async fn save_custom_provider(
         .await
         .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e))?;
     if !step_up_satisfied(&state, &headers, peer_ip).await {
-        return Err(err_json(
-            StatusCode::FORBIDDEN,
-            "saving a custom provider base_url requires step-up authentication (POST /api/auth/step-up)",
-        ));
+        return Err(step_up_required("saving a custom provider base_url"));
     }
     let wire = match body.wire.as_str() {
         "responses" => WireKind::Responses,

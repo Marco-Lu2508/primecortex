@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { OUT, shot, sleep, until } from "./lib.mjs";
+import { OUT, pixel, shot, sleep, until } from "./lib.mjs";
 
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 
@@ -23,6 +23,10 @@ class ChatModel {
   requests = [];
   results = [];
   next = null;
+  /** Calls for the following requests. */
+  then = [];
+  /** Thinking time before an answer without a call. */
+  delay = 0;
   act = null;
   async listen() {
     this.server = createServer((req, res) => {
@@ -38,11 +42,12 @@ class ChatModel {
         let call = null;
         if (tools.includes("screen__act")) {
           if (this.act) { call = { name: "screen__act", args: { steps: this.act } }; this.act = null; }
-        } else if (this.next && tools.includes(this.next.name)) { call = this.next; this.next = null; }
+        } else if (this.next && tools.includes(this.next.name)) { call = this.next; this.next = this.then.shift() || null; }
         const delta = call
           ? { tool_calls: [{ index: 0, id: `c${this.requests.length}`, function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
           : { content: "Erledigt." };
-        res.end(`data: ${JSON.stringify({ choices: [{ delta, finish_reason: call ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`);
+        const answer = `data: ${JSON.stringify({ choices: [{ delta, finish_reason: call ? "tool_calls" : "stop" }] })}\n\ndata: [DONE]\n\n`;
+        setTimeout(() => res.end(answer), call ? 0 : this.delay);
       });
     });
     await new Promise((ok) => this.server.listen(0, "127.0.0.1", ok));
@@ -51,7 +56,7 @@ class ChatModel {
   close() { this.server.close(); }
 }
 
-export async function skydiveChecks(check, ui, gemini) {
+export async function skydiveChecks(check, ui, gemini, pickMode) {
   const dir = mkdtempSync(join(tmpdir(), "pc-target-"));
   const target = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(import.meta.dirname, "target.ps1"), "-Dir", dir], { stdio: "inherit" });
   const state = () => ui.eval(`document.getElementById("live-control-state").textContent`);
@@ -232,6 +237,47 @@ export async function skydiveChecks(check, ui, gemini) {
     await sleep(1000);
     shot("09-chat-opens-page");
     return `visible after ${ms} ms`;
+  });
+  await check("full access asks nothing, and answers a question that is already there", async () => {
+    const asked = () => ui.eval(`document.querySelectorAll("#transcript .approval button").length`);
+    const cua = { name: "browser__open_profile", args: { profile: "user", url: "https://example.net/" } };
+    model.next = cua;
+    await ask("und example.net");
+    await until("page", async () => (await active()).includes("example.net"), 40000);
+    assert(await asked() === 0, "asked although full access is on");
+    await idle();
+    await pickMode("ask");
+    await until("ask mode", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-ask")`));
+    model.next = { ...cua, args: { ...cua.args, url: "https://example.edu/" } };
+    await ask("und example.edu");
+    await until("question", async () => (await asked()) > 0, 40000);
+    await pickMode("full_auto");
+    await until("answered", async () => (await asked()) === 0);
+    await idle();
+  });
+  await check("computer.use shows that the agent is in control, and holds keys", async () => {
+    // The frame around the screen is orange.
+    const framed = () => { const [r, g, b] = pixel(1, 500); return r > 150 && g > 60 && g < 170 && b < 130 && r > b + 70; };
+    const held = join(dir, "held.txt");
+    rmSync(saved, { force: true });
+    assert(!framed(), "frame before the start");
+    model.next = { name: "computer__use", args: {} };
+    model.then = [{ name: "computer__use", args: { steps: [
+      { action: "click", ...at.box }, { action: "keys", keys: "ctrl+a" }, { action: "type", text: "mit Anzeige" },
+      { action: "keys", keys: "f8", hold_ms: 700 }, { action: "wait", ms: 100 }, { action: "click", ...at.button },
+    ] } }];
+    model.delay = 9000;
+    await ask("schreib etwas in das Fenster");
+    const text = await until("saved", () => existsSync(saved) && readFileSync(saved, "utf8"), 40000);
+    await until("frame", framed, 6000);
+    shot("11-control-sign");
+    assert(text.startsWith("mit Anzeige|"), text);
+    const ms = Number(readFileSync(held, "utf8"));
+    assert(ms >= 600 && ms < 1500, `F8 was held for ${ms} ms`);
+    await idle();
+    model.delay = 0;
+    await until("frame gone", () => !framed(), 6000);
+    return `key held for ${ms} ms`;
   });
   await check("asked in the chat, skydive starts and does the task", async () => {
     rmSync(saved, { force: true });

@@ -157,6 +157,7 @@ impl Agent {
         let mut review_state = critic_run::ReviewTurnState::new(ctx, &cancel, &turn_user_text); // W6 T45
         // Set once the model has refused images.
         let mut blind = false;
+        let mut broken_off = 0;
         for step in 0..self.cfg.guardrails.max_steps {
             if cancel.is_cancelled() {
                 let steps = step;
@@ -908,6 +909,16 @@ impl Agent {
                 {
                     return Ok(out);
                 }
+                continue;
+            }
+            if calls.is_empty()
+                && saw_done
+                && !cancel.is_cancelled()
+                && runaway::broke_off(&finish_reason, &turn_text, broken_off)
+            {
+                broken_off += 1;
+                history.push(Message::user(runaway::broken_off_text(&finish_reason)));
+                persist_error |= self.notify_sink(history, ctx, step + 1);
                 continue;
             }
             if calls.is_empty() {

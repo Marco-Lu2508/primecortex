@@ -19,6 +19,8 @@ use serde::Deserialize;
 
 /// Longest text one action may type.
 pub const MAX_TYPE_CHARS: usize = 10_000;
+/// Longest time one step may hold keys or wait.
+pub const MAX_HOLD_MS: u32 = 5_000;
 /// How long the user must be idle before the agent may act again.
 pub const TAKEOVER_IDLE_MS: u64 = 1_200;
 /// Two Esc presses within this time stop the agent.
@@ -98,9 +100,16 @@ pub enum Action {
     Type {
         text: String,
     },
-    /// For example `ctrl+shift+t` or `enter`.
+    /// For example `ctrl+shift+t` or `enter`; `right+up` holds both.
     Keys {
         keys: String,
+        /// How long the keys stay down, for games.
+        #[serde(default)]
+        hold_ms: u32,
+    },
+    /// Let the program react before the next step.
+    Wait {
+        ms: u32,
     },
 }
 
@@ -108,6 +117,15 @@ impl Action {
     /// Reject bad input before anything is sent to the system.
     pub fn validate(&self) -> Result<()> {
         let point = |x: f64, y: f64| Point { x, y }.validate();
+        let limit = |name: &str, ms: u32| {
+            if ms <= MAX_HOLD_MS {
+                Ok(())
+            } else {
+                Err(ControlError::Invalid(format!(
+                    "{name} must be at most {MAX_HOLD_MS}"
+                )))
+            }
+        };
         match self {
             Self::Move { x, y } => point(*x, *y),
             Self::Click { x, y, count, .. } => {
@@ -139,7 +157,11 @@ impl Action {
                 }
                 Ok(())
             }
-            Self::Keys { keys } => parse_combo(keys).map(|_| ()),
+            Self::Keys { keys, hold_ms } => {
+                parse_combo(keys)?;
+                limit("hold_ms", *hold_ms)
+            }
+            Self::Wait { ms } => limit("ms", *ms),
         }
     }
 }
@@ -235,6 +257,17 @@ mod tests {
 
     fn parse(json: &str) -> Option<Action> {
         serde_json::from_str(json).ok()
+    }
+
+    #[test]
+    fn keys_can_be_held_but_not_forever() {
+        let ok = |json: &str| parse(json).is_some_and(|a| a.validate().is_ok());
+        assert!(ok(r#"{"action":"keys","keys":"right+up","hold_ms":600}"#));
+        assert!(ok(r#"{"action":"keys","keys":"enter"}"#));
+        assert!(ok(r#"{"action":"wait","ms":300}"#));
+        assert!(!ok(r#"{"action":"keys","keys":"right","hold_ms":5001}"#));
+        assert!(!ok(r#"{"action":"wait","ms":60000}"#));
+        assert!(!ok(r#"{"action":"wait"}"#));
     }
 
     #[test]

@@ -32,7 +32,6 @@ const app = spawn(exe, [], {
     PRIMECORTEX_DESKTOP_UI_DEBUG_PORT: String(UI),
     PRIMECORTEX_LIVE_WS_OVERRIDE: `ws://127.0.0.1:${geminiPort}`,
     GEMINI_API_KEY: "test",
-    PRIMECORTEX_ALLOW_FULL_AUTO: "1",
   },
   stdio: "inherit",
 });
@@ -104,8 +103,21 @@ await check("second launch focuses the running app", async () => {
   const r = spawnSync(exe, [], { timeout: 15000 });
   assert(r.status === 0, `second instance: status ${r.status} ${r.error || ""}`);
 });
-await check("full access is switched on", () => api("/api/approval-mode", { mode: "full_auto" }).then(() => ""));
-if (ui) await skydiveChecks(check, ui, gemini);
+// Like a user: by the button, without an environment variable that lifts the lock.
+const pickMode = (mode) => ui.eval(`document.querySelector('[data-approval-mode="${mode}"]').click()`);
+const modeButton = () => ui.eval(`document.getElementById("approval-mode-btn").className`);
+await check("other programs cannot switch full access on", async () => {
+  const r = await fetch(base + "/api/approval-mode", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "full_auto" }) });
+  assert(r.status === 403, `status ${r.status}`);
+  assert((await api("/api/approval-mode")).mode === "ask", "mode changed");
+});
+await check("the button switches full access on", async () => {
+  await pickMode("full_auto");
+  await until("button", async () => (await modeButton()).includes("mode-full_auto"));
+  assert((await api("/api/approval-mode")).mode === "full_auto", "the server still asks");
+  shot("06-full-access");
+});
+if (ui) await skydiveChecks(check, ui, gemini, pickMode);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {
   // By title: the process also owns the overlay and the control bar.

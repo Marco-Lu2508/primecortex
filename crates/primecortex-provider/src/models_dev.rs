@@ -804,12 +804,15 @@ pub fn infer_reasoning_support(model_id: &str) -> ReasoningSupport {
             max: 64_000,
         };
     }
-    // Gemini 2.5 / 3 / 4 / Helium thinking budget
-    if m.contains("gemini-2.5")
-        || m.contains("gemini-3")
-        || m.contains("gemini-4")
-        || m.contains("gemini-helium")
-    {
+    if m.contains("gemini-helium") {
+        return ReasoningSupport::Effort {
+            values: ["minimal", "low", "medium", "high", "xhigh"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+    }
+    // Gemini 2.5 / 3 / 4 thinking budget
+    if m.contains("gemini-2.5") || m.contains("gemini-3") || m.contains("gemini-4") {
         return ReasoningSupport::BudgetTokens {
             min: 0,
             max: 24_576,

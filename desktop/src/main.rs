@@ -171,6 +171,24 @@ const DESKTOP_FLAG_JS: &str = if cfg!(windows) {
     "window.__pcDesktop = true;"
 };
 
+/// Gives the key that allows privileged settings to the app's own page.
+/// WebView2 also runs this in frames (agent-made previews) and after a
+/// navigation, so the script checks where it is.
+fn owner_key_js(key: &str) -> String {
+    format!(
+        "if (window === window.top && location.hostname === \"{}\") window.__pcOwnerKey = \"{key}\";",
+        sidecar::DEFAULT_HOST
+    )
+}
+
+fn random_key() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
 fn escape_html(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -471,11 +489,12 @@ impl App {
 fn start_backend(
     proxy: EventLoopProxy<UserEvent>,
     native: Option<sidecar::NativeBrowserEnv>,
+    owner_key: String,
 ) -> std::sync::Arc<std::sync::Mutex<Option<sidecar::Sidecar>>> {
     let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let store = std::sync::Arc::clone(&slot);
     std::thread::spawn(move || {
-        let started = sidecar::Sidecar::spawn(native.as_ref()).and_then(|mut s| {
+        let started = sidecar::Sidecar::spawn(native.as_ref(), &owner_key).and_then(|mut s| {
             let ready = s.wait_ready().map(|()| s.url());
             if let Ok(mut guard) = store.lock() {
                 *guard = Some(s);
@@ -507,11 +526,9 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let token = random_key();
+    let owner_key = random_key();
+    let remote = sidecar::remote_server();
     let control_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let control_port = control::start(token.clone(), move |req| {
         control_proxy
@@ -540,6 +557,12 @@ fn main() {
     let mut ui_context = WebContext::new(Some(sidecar::app_dir().join("ui")));
     let builder = WebViewBuilder::new_with_web_context(&mut ui_context)
         .with_initialization_script(DESKTOP_FLAG_JS)
+        // Empty for a remote server: it has its own login.
+        .with_initialization_script(if remote.is_none() {
+            owner_key_js(&owner_key)
+        } else {
+            String::new()
+        })
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_owned()));
         })
@@ -598,12 +621,12 @@ fn main() {
     #[cfg(not(windows))]
     let native_env = None;
 
-    let backend = match sidecar::remote_server() {
+    let backend = match remote {
         Some(url) => {
             let _ = proxy.send_event(UserEvent::BackendReady(url));
             None
         }
-        None => Some(start_backend(proxy, native_env)),
+        None => Some(start_backend(proxy, native_env, owner_key)),
     };
 
     let update_proxy = event_loop.create_proxy();
@@ -727,6 +750,17 @@ mod tests {
         );
         assert!(parse(r#"{"type":"browser_bounds","visible":false}"#).is_some());
         assert!(parse(r#"{"type":"run_shell"}"#).is_none());
+    }
+
+    #[test]
+    fn the_owner_key_reaches_only_the_apps_own_page() {
+        let js = owner_key_js("abc");
+        assert!(
+            js.starts_with("if (window === window.top && location.hostname === \"127.0.0.1\")")
+        );
+        assert!(js.ends_with("window.__pcOwnerKey = \"abc\";"));
+        assert_eq!(random_key().len(), 64);
+        assert_ne!(random_key(), random_key());
     }
 
     #[test]

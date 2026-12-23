@@ -24,10 +24,43 @@ html,body{margin:0;height:100%;overflow:hidden;background:transparent}
 svg{position:fixed;inset:0;width:100%;height:100%}
 .line{fill:none;stroke:#e8834f;stroke-width:4;stroke-linecap:round;stroke-linejoin:round;filter:drop-shadow(0 1px 3px rgba(0,0,0,.6))}
 .label{position:fixed;max-width:360px;padding:6px 12px;border-radius:9px;background:#17181d;color:#f6f4f0;border:1px solid #e8834f;font:600 15px/1.4 "Segoe UI",system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+.frame{position:fixed;inset:0;border:4px solid #e8834f;box-shadow:inset 0 0 38px rgba(232,131,79,.55);animation:glow 2.2s ease-in-out infinite}
+.pill{position:fixed;top:14px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:9px 18px;border-radius:999px;background:#17181d;color:#f6f4f0;border:1px solid #e8834f;font:600 14px/1.3 "Segoe UI",system-ui,sans-serif;box-shadow:0 8px 26px rgba(0,0,0,.5);white-space:nowrap}
+.pill i{width:9px;height:9px;border-radius:50%;background:#e8834f;animation:glow 1.1s ease-in-out infinite}
+.pill small{font-size:12px;font-weight:500;color:#b9b6b0}
+.hand{position:fixed;left:0;top:0;transition:transform .18s ease-out;filter:drop-shadow(0 2px 4px rgba(0,0,0,.6))}
+.user .frame{border-color:#fbbf24;box-shadow:none;animation:none}.user .pill{border-color:#fbbf24}.user .pill i{background:#fbbf24}.user .hand{display:none}
+@keyframes glow{50%{opacity:.55}}
 </style></head><body><script>
+const TEXT = {
+  en: { who: "PrimeCortex controls your PC", look: "looking at the screen", move: "moving the mouse", click: "clicking", drag: "dragging", scroll: "scrolling", type: "typing", keys: "pressing", wait: "waiting", user: "You have control, the agent waits", stop: "Press Esc twice to stop" },
+  de: { who: "PrimeCortex steuert deinen PC", look: "schaut auf den Bildschirm", move: "bewegt die Maus", click: "klickt", drag: "zieht", scroll: "scrollt", type: "tippt", keys: "drückt", wait: "wartet", user: "Du steuerst, der Agent wartet", stop: "Zweimal Esc stoppt" },
+  fr: { who: "PrimeCortex contrôle votre PC", look: "regarde l'écran", move: "déplace la souris", click: "clique", drag: "fait glisser", scroll: "fait défiler", type: "écrit", keys: "appuie sur", wait: "attend", user: "Vous avez la main, l'agent attend", stop: "Échap deux fois pour arrêter" },
+};
+const T = TEXT[navigator.language.slice(0, 2)] || TEXT.en;
+// Kept between calls, so the pointer glides and the frame does not flicker.
+let sign = null;
+const control = (it) => {
+  if (!sign) {
+    sign = document.createElement("div");
+    sign.innerHTML = '<div class="frame"></div><svg class="hand" style="inset:auto;left:0;top:0;width:30px;height:30px;display:none" viewBox="0 0 24 24"><path d="M4 3l7.2 17 2.5-6.2L20 11.2 4 3z" fill="#e8834f" stroke="#fff" stroke-width="1.8"/></svg><div class="pill"><i></i><span></span><small></small></div>';
+    sign.querySelector("small").textContent = T.stop;
+    document.body.append(sign);
+  }
+  sign.className = it.state === "user" ? "user" : "";
+  const doing = (T[it.state] || "") + (it.keys ? " " + it.keys : "");
+  sign.querySelector("span").textContent = it.state === "user" ? T.user : T.who + ": " + doing;
+  if (it.x === undefined) return;
+  const hand = sign.querySelector(".hand");
+  hand.style.display = "";
+  hand.style.transform = `translate(${it.x / 1000 * innerWidth - 5}px,${it.y / 1000 * innerHeight - 4}px)`;
+};
 const NS = "http://www.w3.org/2000/svg";
 window.draw = (items) => {
-  document.body.replaceChildren();
+  const own = items.find((it) => it.kind === "control");
+  if (!own) sign = null;
+  document.body.replaceChildren(...(sign ? [sign] : []));
+  if (own) control(own);
   const svg = document.createElementNS(NS, "svg");
   document.body.append(svg);
   const W = innerWidth, H = innerHeight;
@@ -38,6 +71,7 @@ window.draw = (items) => {
     svg.append(el);
   };
   for (const it of items) {
+    if (it.kind === "control") continue;
     const x = it.x / 1000 * W, y = it.y / 1000 * H, w = it.w / 1000 * W, h = it.h / 1000 * H;
     let lx = x, ly = y;
     if (it.kind === "box") { add("rect", { x, y, width: w, height: h, rx: 8 }); ly = y + h + 10; }

@@ -78,3 +78,10 @@ export function shot(name) {
   console.log(`shot ${name}`);
   return file;
 }
+
+/** Colour of one point of the real screen, as [r, g, b]. */
+export function pixel(x, y) {
+  const ps = `Add-Type -AssemblyName System.Drawing;$i=New-Object System.Drawing.Bitmap(1,1);` +
+    `[System.Drawing.Graphics]::FromImage($i).CopyFromScreen(${x},${y},0,0,$i.Size);$c=$i.GetPixel(0,0);"$($c.R) $($c.G) $($c.B)"`;
+  return execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { encoding: "utf8" }).trim().split(" ").map(Number);
+}

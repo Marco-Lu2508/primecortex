@@ -60,10 +60,7 @@ pub(crate) async fn install_mcp_preset_handler(
     // Installing an MCP preset persists a stdio command the agent
     // will spawn: step-up re-auth, audited.
     if !step_up_satisfied(&state, &headers, peer_ip).await {
-        return Err(err_json(
-            StatusCode::FORBIDDEN,
-            "installing an MCP server requires step-up authentication (POST /api/auth/step-up)",
-        ));
+        return Err(step_up_required("installing an MCP server"));
     }
     let srv = crate::integrations::install_mcp_preset(
         &dir,
@@ -106,10 +103,7 @@ pub(crate) async fn add_custom_mcp_handler(
     // A custom MCP entry persists a stdio command + args the agent
     // will execute: step-up re-auth, audited.
     if !step_up_satisfied(&state, &headers, peer_ip).await {
-        return Err(err_json(
-            StatusCode::FORBIDDEN,
-            "adding an MCP server requires step-up authentication (POST /api/auth/step-up)",
-        ));
+        return Err(step_up_required("adding an MCP server"));
     }
     let srv = crate::integrations::add_custom_mcp(
         &dir,

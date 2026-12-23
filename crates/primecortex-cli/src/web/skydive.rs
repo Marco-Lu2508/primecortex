@@ -111,7 +111,7 @@ pub(super) fn act_steps_schema() -> serde_json::Value {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["move", "click", "drag", "scroll", "type", "keys"]
+                    "enum": ["move", "click", "drag", "scroll", "type", "keys", "wait"]
                 },
                 "x": number("0-1000 from the left. Not for type and keys."),
                 "y": number("0-1000 from the top. Not for type and keys."),
@@ -126,8 +126,10 @@ pub(super) fn act_steps_schema() -> serde_json::Value {
                 "text": { "type": "string", "description": "type: the text." },
                 "keys": {
                     "type": "string",
-                    "description": "keys: for example ctrl+shift+t or enter."
-                }
+                    "description": "keys: for example ctrl+shift+t or enter. right+up presses both."
+                },
+                "hold_ms": integer("keys: how long to hold them, for games. At most 5000."),
+                "ms": integer("wait: at most 5000.")
             },
             "required": ["action"]
         }

@@ -102,6 +102,9 @@ async function openSession(id) {
   resetWorkGroup();
   if (!(data.messages || []).length) addMsg("system", t("dyn_empty_session", id.slice(0, 8)), "empty-session-note");
   for (const m of data.messages || []) {
+    // Notes of the app to the model, not something the user wrote.
+    const first = typeof m.content === "string" ? m.content : m.content?.[0]?.text;
+    if (m.role === "user" && String(first || "").startsWith("[harness] ")) continue;
     if (m.role === "user") {
       finalizeOpenToolCards();
     }

@@ -252,9 +252,12 @@ pub(crate) fn is_gemini_3_or_newer(model: &str) -> bool {
     }
     if let Some(rest) = bare.strip_prefix("gemini-") {
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(major) = digits.parse::<u32>() {
-            return major >= 3;
-        }
+        // Named models (`gemini-helium`) came after version 3; only the
+        // first generation had no number either.
+        return match digits.parse::<u32>() {
+            Ok(major) => major >= 3,
+            Err(_) => !rest.starts_with("pro") && !rest.starts_with("ultra"),
+        };
     }
     false
 }
@@ -770,6 +773,24 @@ mod tests {
             max_tokens: Some(42),
             response_format: None,
         }
+    }
+
+    #[test]
+    fn helium_gets_a_thinking_level_not_a_budget() {
+        let config = |model: &str, effort: &str| {
+            gemini_thinking_config(model, effort)
+                .expect("effort")
+                .expect("config")
+        };
+        for model in ["gemini-helium", "google/gemini-helium"] {
+            assert_eq!(
+                config(model, "high"),
+                serde_json::json!({ "thinkingLevel": "high", "includeThoughts": true })
+            );
+        }
+        assert_eq!(config("gemini-helium", "max")["thinkingLevel"], "xhigh");
+        assert!(config("gemini-2.5-pro", "high")["thinkingBudget"].is_number());
+        assert!(!is_gemini_3_or_newer("gemini-pro"));
     }
 
     #[test]

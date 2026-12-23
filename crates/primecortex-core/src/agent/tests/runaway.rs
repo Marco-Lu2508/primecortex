@@ -444,3 +444,90 @@ async fn char_run_and_thinking_loop_both_abort_and_retry() {
     assert_eq!(out.text, "recovered", "{out:?}");
     assert_eq!(out.runaway.degenerate_aborts, 1, "{out:?}");
 }
+
+/// Ends its first replies with `reason` and nothing else.
+struct BreaksOff {
+    reason: &'static str,
+    times: usize,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl primecortex_provider::Provider for BreaksOff {
+    fn slug(&self) -> &str {
+        "fake"
+    }
+    fn default_model(&self) -> &str {
+        "fake-model"
+    }
+    async fn stream(
+        &self,
+        req: primecortex_provider::CompletionRequest,
+    ) -> primecortex_types::Result<
+        std::pin::Pin<
+            Box<
+                dyn futures::Stream<
+                        Item = primecortex_types::Result<primecortex_provider::ProviderEvent>,
+                    > + Send,
+            >,
+        >,
+    > {
+        use primecortex_provider::ProviderEvent;
+        let mut asked = self.asked.lock().expect("asked");
+        asked.push(
+            req.messages
+                .last()
+                .map(Message::plain_text)
+                .unwrap_or_default(),
+        );
+        let broken = asked.len() <= self.times;
+        let mut events = Vec::new();
+        if !broken {
+            events.push(Ok(ProviderEvent::TextDelta("all done".to_owned())));
+        }
+        events.push(Ok(ProviderEvent::Done {
+            finish_reason: if broken { self.reason } else { "stop" }.to_owned(),
+            prompt_tokens: Some(1),
+            completion_tokens: Some(1),
+        }));
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_breaks_off_is_asked_to_go_on() {
+    for (reason, times, requests, clean) in [
+        ("MALFORMED_FUNCTION_CALL", 1, 2, true),
+        ("TOO_MANY_TOOL_CALLS", 2, 3, true),
+        // It does not try forever, and a refusal is final.
+        ("MALFORMED_FUNCTION_CALL", 9, 3, false),
+        ("SAFETY", 9, 1, false),
+    ] {
+        let provider = Arc::new(BreaksOff {
+            reason,
+            times,
+            asked: std::sync::Mutex::default(),
+        });
+        let agent = Agent::new(
+            Arc::clone(&provider) as Arc<dyn primecortex_provider::Provider>,
+            Arc::new(primecortex_tools::ToolRegistry::new()),
+            AgentConfig::default(),
+        );
+        let ctx = ToolContext {
+            cwd: "/tmp".into(),
+            session_id: format!("s-broken-{reason}-{times}"),
+        };
+        let mut history = Vec::new();
+        let out = agent
+            .run_turn(&mut history, "play the game", &ctx)
+            .await
+            .expect("turn");
+        let asked = provider.asked.lock().expect("asked").clone();
+        assert_eq!(asked.len(), requests, "{reason} {times}: {asked:?}");
+        assert_eq!(out.finished_cleanly, clean, "{reason} {times}");
+        if requests > 1 {
+            assert!(asked[1].starts_with(runaway::HARNESS_NOTE), "{}", asked[1]);
+            assert!(asked[1].contains(&reason.to_ascii_lowercase()));
+        }
+    }
+}

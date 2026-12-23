@@ -142,7 +142,7 @@ pub struct Sidecar {
 }
 
 impl Sidecar {
-    pub fn spawn(native: Option<&NativeBrowserEnv>) -> Result<Self, String> {
+    pub fn spawn(native: Option<&NativeBrowserEnv>, owner_key: &str) -> Result<Self, String> {
         let bin = find_sidecar_bin()
             .ok_or("The bundled backend is missing. Please reinstall PrimeCortex.")?;
         let port = pick_port().map_err(|e| format!("No free local port: {e}"))?;
@@ -155,6 +155,7 @@ impl Sidecar {
         let mut cmd = Command::new(&bin);
         cmd.args(["web", "--host", DEFAULT_HOST, "--port", &port.to_string()])
             .env("PRIMECORTEX_EXIT_WITH_PARENT", "1")
+            .env("PRIMECORTEX_DESKTOP_OWNER_KEY", owner_key)
             .stdin(Stdio::piped())
             .stdout(log_file)
             .stderr(log_err);

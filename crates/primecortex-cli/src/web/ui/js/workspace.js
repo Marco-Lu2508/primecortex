@@ -53,7 +53,8 @@ $("cust-save")?.addEventListener("click", async () => {
       api_key: $("cust-key").value, default_model: $("cust-model").value.trim() || "default",
     }),
   });
-  if (res.ok) { $("cust-key").value = ""; $("custom-prov-modal")?.classList.remove("open"); await loadProviders(); }
+  if (!res.ok) { alert((await res.json().catch(() => ({}))).error || t("dyn_failed_word")); return; }
+  $("cust-key").value = ""; $("custom-prov-modal")?.classList.remove("open"); await loadProviders();
 });
 
 async function loadWorkspaceFiles() {

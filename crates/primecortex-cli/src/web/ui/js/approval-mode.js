@@ -1,4 +1,6 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
+import { approveOpenRequests } from "./approvals.js";
+import { t } from "./i18n.js";
 import { $, currentApprovalMode, setCurrentApprovalMode } from "./state.js";
 
 // ---- Approval Mode Selector (Composer Footer) ----
@@ -20,6 +22,12 @@ function renderApprovalMode(mode) {
     el.classList.toggle("active", el.dataset.approvalMode === currentApprovalMode);
   });
 }
+function showModeError(text) {
+  const el = $("approval-mode-error");
+  if (!el) return;
+  el.textContent = text;
+  el.style.display = text ? "" : "none";
+}
 async function loadApprovalMode() {
   try {
     const res = await fetch("/api/approval-mode");
@@ -36,19 +44,23 @@ $("approval-mode-btn")?.addEventListener("click", (e) => {
 document.querySelectorAll("[data-approval-mode]").forEach((opt) => {
   opt.addEventListener("click", async () => {
     const mode = opt.dataset.approvalMode;
-    $("approval-popover")?.classList.remove("open");
-    renderApprovalMode(mode);
+    showModeError("");
+    // The button shows what the server applies, never just the wish.
     try {
       const res = await fetch("/api/approval-mode", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode }),
       });
-      if (res.ok) {
-        const d = await res.json();
-        renderApprovalMode(d.mode || mode);
-      }
-    } catch (e) {}
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.error || `HTTP ${res.status}`);
+      renderApprovalMode(d.mode || mode);
+      $("approval-popover")?.classList.remove("open");
+      // "Without asking" also means the question on the screen.
+      if (currentApprovalMode === "full_auto") approveOpenRequests();
+    } catch (e) {
+      showModeError(t("dyn_mode_not_changed", e.message));
+    }
   });
 });
 document.addEventListener("click", (e) => {

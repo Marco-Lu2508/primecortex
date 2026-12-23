@@ -89,13 +89,71 @@ import { $ } from "./state.js";
     void refreshAuthStatus(msg);
   };
 
+  /** Ask for the password or token again; null when cancelled. */
+  function askCredential(kind) {
+    return new Promise((resolve) => {
+      const back = document.createElement("div");
+      back.id = "step-up-overlay";
+      back.style.cssText = overlay.style.cssText.replace("display: none", "display: flex");
+      back.innerHTML = `
+        <form style="width:100%;max-width:380px;background:var(--bg-menu,#1a1917);border:1px solid var(--border);border-radius:14px;padding:20px;display:flex;flex-direction:column;gap:12px;">
+          <h2 style="margin:0;font-size:16px;">${t("dyn_step_up_title")}</h2>
+          <p style="margin:0;font-size:12.5px;color:var(--muted);line-height:1.45;">${t("dyn_step_up_text")}</p>
+          <div class="field"><label for="step-up-input">${t(kind === "password" ? "dyn_password" : "dyn_web_token")}</label><input id="step-up-input" class="input" type="password" autocomplete="${kind === "password" ? "current-password" : "off"}"></div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;"><button class="btn ghost" type="button">${t("dyn_step_up_cancel")}</button><button class="btn accent" type="submit">${t("dyn_step_up_ok")}</button></div>
+        </form>`;
+      const done = (value) => { back.remove(); resolve(value); };
+      back.querySelector("form").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        done({ [kind]: back.querySelector("input").value });
+      });
+      back.querySelector("button[type=button]").addEventListener("click", () => done(null));
+      back.addEventListener("keydown", (ev) => { if (ev.key === "Escape") done(null); });
+      document.body.appendChild(back);
+      back.querySelector("input").focus();
+    });
+  }
+
+  /** The server wants proof that this is the user. Returns the text to
+   * show, or "" when the request can be repeated. */
+  async function stepUp() {
+    const m = authMeta?.methods || {};
+    const kind = m.password ? "password" : m.token ? "token" : "";
+    if (!kind) return t("dyn_step_up_unavailable");
+    const credential = await askCredential(kind);
+    if (!credential) return t("dyn_step_up_cancelled");
+    const r = await rawFetch("/api/auth/step-up", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(credential),
+    });
+    return r.ok ? "" : t(r.status === 429 ? "dyn_step_up_locked" : "dyn_step_up_wrong");
+  }
+
+  // Set by the desktop app for its own window only.
+  const ownerKey = window.__pcOwnerKey || "";
+
   // Wrap global fetch to send HttpOnly cookies on same-origin calls and pop login modal on 401
   const rawFetch = window.fetch.bind(window);
   window.fetch = async (input, init) => {
     const url = typeof input === "string" ? input : (input && input.url) || "";
     const isApi = url.startsWith("/api/") || url.startsWith("/v1/");
     const opts = isApi ? Object.assign({ credentials: "same-origin" }, init || {}) : init;
-    const resp = await rawFetch(input, opts);
+    if (isApi && ownerKey) {
+      opts.headers = new Headers(opts.headers);
+      opts.headers.set("X-PrimeCortex-Owner", ownerKey);
+    }
+    let resp = await rawFetch(input, opts);
+    if (isApi && resp.status === 403) {
+      const body = await resp.clone().json().catch(() => ({}));
+      if (body.code === "step_up_required") {
+        const error = await stepUp();
+        resp = error
+          ? new Response(JSON.stringify({ ...body, error }), { status: 403, headers: { "Content-Type": "application/json" } })
+          : await rawFetch(input, opts);
+      }
+    }
     if (isApi && resp.status === 401 && !url.startsWith("/api/auth/")) {
       window.pcShowLoginModal(t("dyn_session_expired"));
     }

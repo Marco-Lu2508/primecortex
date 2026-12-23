@@ -394,10 +394,7 @@ pub(super) async fn set_settings_handler(
     if matches!(mode, ApprovalMode::FullAuto)
         && !super::step_up_satisfied(&state, &headers, peer_ip).await
     {
-        return Err(err_json(
-            StatusCode::FORBIDDEN,
-            "full_auto requires step-up authentication (POST /api/auth/step-up) or PRIMECORTEX_ALLOW_FULL_AUTO=1",
-        ));
+        return Err(super::step_up_required("full_auto"));
     }
     state.approvals.set_mode(mode);
     body.approval_mode = mode.as_str().to_owned();

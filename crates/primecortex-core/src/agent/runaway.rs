@@ -135,6 +135,45 @@ pub fn truncated_continuation_text(reported: Option<u32>, cap: Option<u32>) -> S
     )
 }
 
+/// How often a turn goes on after the model broke off without output.
+pub const MAX_BROKEN_OFF_RECOVERIES: usize = 2;
+
+/// Whether to ask the model to go on: it ended without text, without a
+/// tool call and not with a normal stop. Gemini does that for a tool call
+/// it could not write properly. A refusal stays a refusal.
+#[must_use]
+pub fn broke_off(finish_reason: &str, text: &str, recoveries: usize) -> bool {
+    const FINAL: [&str; 9] = [
+        "stop",
+        "safety",
+        "prohibited_content",
+        "blocklist",
+        "spii",
+        "recitation",
+        "content_filter",
+        "refusal",
+        "language",
+    ];
+    recoveries < MAX_BROKEN_OFF_RECOVERIES
+        && text.trim().is_empty()
+        && !finish_reason.is_empty()
+        && !FINAL.contains(&finish_reason)
+}
+
+/// Marks notes to the model that the user did not write; the chat hides
+/// them.
+pub const HARNESS_NOTE: &str = "[harness] ";
+
+/// User-side note after [`broke_off`].
+#[must_use]
+pub fn broken_off_text(finish_reason: &str) -> String {
+    format!(
+        "{HARNESS_NOTE}Your last reply ended without text or a valid tool call ({finish_reason}). If the \
+         task is not finished, go on with one correct tool call. Otherwise say briefly what \
+         you did and what is still open."
+    )
+}
+
 /// Streaming degenerate-repetition detector over one text channel
 /// (assistant text or thinking, kept separate so interleaved
 /// channels cannot manufacture a false repeat).

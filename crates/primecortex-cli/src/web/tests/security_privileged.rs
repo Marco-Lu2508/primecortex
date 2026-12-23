@@ -495,3 +495,49 @@ async fn team_peer_token_cannot_ingest_other_peers_entry() {
     abort.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// The desktop app has no login. Its own window proves itself with the key
+/// the app made at launch; anyone else on the machine stays locked out.
+#[tokio::test]
+async fn the_desktop_window_may_switch_full_access_on() {
+    let key = "k".repeat(64);
+    let state_with_key = |owner: Option<String>| {
+        let runner: Arc<dyn TurnRunner> = Arc::new(AgentTurnRunner::new(
+            Arc::new(primecortex_provider::fake::FakeProvider::text_only("ok")),
+            Arc::new(ToolRegistry::new()),
+            Default::default(),
+        ));
+        let store = Arc::new(SessionStore::in_memory().expect("store"));
+        let mut state = WebState::new(store, runner, "fake", "m", None::<String>, "/tmp")
+            .with_allow_privileged(false);
+        state.owner_key = owner;
+        Arc::new(state)
+    };
+    let client = reqwest::Client::new();
+    for (owner, sent, status) in [
+        (Some(key.clone()), Some(key.clone()), 200),
+        (Some(key.clone()), Some("x".repeat(64)), 403),
+        (Some(key.clone()), None, 403),
+        (None, Some(key.clone()), 403),
+        (Some(String::new()), Some(String::new()), 403),
+    ] {
+        let state = state_with_key(owner);
+        let (base, abort) = serve(Arc::clone(&state)).await;
+        let mut req = client
+            .post(format!("{base}/api/approval-mode"))
+            .json(&serde_json::json!({"mode": "full_auto"}));
+        if let Some(sent) = &sent {
+            req = req.header("x-primecortex-owner", sent);
+        }
+        let resp = req.send().await.expect("send");
+        assert_eq!(resp.status(), status, "{sent:?}");
+        if status == 403 {
+            let body: serde_json::Value = resp.json().await.expect("json");
+            assert_eq!(body["code"], "step_up_required");
+            assert_eq!(state.approvals.mode(), ApprovalMode::Ask);
+        } else {
+            assert_eq!(state.approvals.mode(), ApprovalMode::FullAuto);
+        }
+        abort.abort();
+    }
+}

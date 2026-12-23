@@ -2,6 +2,12 @@
 import { t } from "./i18n.js";
 import { currentId, transcript } from "./state.js";
 
+/** Requests on the screen that wait for an answer. */
+const openRequests = new Set();
+function approveOpenRequests() {
+  for (const answer of [...openRequests]) void answer(true);
+}
+
 async function askApproval(payload, target = transcript, sessionId = currentId) {
   const box = document.createElement("div"); box.className = "approval";
   const label = document.createElement("div");
@@ -9,6 +15,7 @@ async function askApproval(payload, target = transcript, sessionId = currentId) 
   const yes = document.createElement("button"); yes.type = "button"; yes.className = "btn accent"; yes.textContent = t("dyn_approve_btn");
   const no = document.createElement("button"); no.type = "button"; no.className = "btn secondary"; no.textContent = t("dyn_deny_btn");
   const answer = async (approved) => {
+    openRequests.delete(answer);
     yes.remove(); no.remove();
     box.style.opacity = "0.75";
     label.textContent = (approved ? t("dyn_approved_prefix", payload.tool) : t("dyn_denied_prefix", payload.tool));
@@ -16,7 +23,10 @@ async function askApproval(payload, target = transcript, sessionId = currentId) 
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ approval_id: payload.approval_id, approved }),
     });
+    // The tool card below shows what ran; only a refusal needs its own line.
+    if (approved) box.remove();
   };
+  openRequests.add(answer);
   yes.onclick = () => answer(true); no.onclick = () => answer(false);
   box.append(label, yes, no); target.appendChild(box); target.scrollTop = target.scrollHeight;
 }
@@ -45,4 +55,4 @@ function addSteerCard(payload) {
   transcript.appendChild(d); transcript.scrollTop = transcript.scrollHeight;
 }
 
-export { addRefineCard, addSteerCard, addTaskCard, askApproval, taskCards };
+export { addRefineCard, addSteerCard, addTaskCard, approveOpenRequests, askApproval, taskCards };

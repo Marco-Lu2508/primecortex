@@ -18,6 +18,11 @@ $list = New-Object System.Windows.Forms.ListBox
 $list.SetBounds(200, 90, 230, 160)
 1..200 | ForEach-Object { [void]$list.Items.Add("Row $_") }
 $button.Add_Click({ [IO.File]::WriteAllText("$Dir\saved.txt", $box.Text + "|" + $list.TopIndex) })
+# How long F8 was down.
+$watch = New-Object System.Diagnostics.Stopwatch
+$form.KeyPreview = $true
+$form.Add_KeyDown({ if ($_.KeyCode -eq 'F8' -and -not $watch.IsRunning) { $watch.Restart() } })
+$form.Add_KeyUp({ if ($_.KeyCode -eq 'F8') { $watch.Stop(); [IO.File]::WriteAllText("$Dir\held.txt", [string]$watch.ElapsedMilliseconds) } })
 $form.Controls.AddRange(@($box, $button, $list))
 $form.Add_Shown({
   $form.Activate()

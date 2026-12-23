@@ -66,11 +66,12 @@ function renderMcpPresetsList() {
         token = prompt(t("dyn_token_for", p.name, p.token_hint || t("dyn_api_token")));
         if (token === null) return;
       }
-      await fetch("/api/mcp/install", {
+      const r = await fetch("/api/mcp/install", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ preset: p.id, token: token || undefined }),
       });
+      if (!r.ok) alert((await r.json().catch(() => ({}))).error || t("dyn_mcp_add_failed"));
       loadMcpIntegrations();
     };
     row.querySelector(".mcp-row-right").appendChild(btn);

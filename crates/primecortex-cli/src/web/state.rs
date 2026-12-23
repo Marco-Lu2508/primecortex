@@ -443,6 +443,8 @@ pub struct WebState {
     /// set in tests). Production with no auth method configured
     /// never satisfies step-up through this flag alone.
     pub allow_privileged: bool,
+    /// Key of the desktop app's own window (`PRIMECORTEX_DESKTOP_OWNER_KEY`).
+    pub owner_key: Option<String>,
     /// Opt-in proactive always-on agent store (default disabled = 0 solo cost).
     pub proactive: Arc<primecortex_orchestrate::ProactiveStore>,
     /// Persistent multi-day open loops & `L0..L3` autonomy tiers.
@@ -514,6 +516,7 @@ impl WebState {
             bind_addr: None,
             pair_limiter: Arc::new(super::ratelimit::IpRateLimiter::new()),
             allow_privileged: std::env::var("PRIMECORTEX_ALLOW_FULL_AUTO").as_deref() == Ok("1"),
+            owner_key: std::env::var(super::gate::OWNER_KEY_ENV).ok(),
             proactive: Arc::new(primecortex_orchestrate::ProactiveStore::in_memory()),
             open_loops: Arc::new(primecortex_orchestrate::OpenLoopStore::in_memory()),
             action_ledger: Arc::new(primecortex_orchestrate::ActionLedger::in_memory()),

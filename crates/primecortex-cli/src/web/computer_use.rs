@@ -7,7 +7,7 @@
 
 use super::skydive::{Desktop, LocalDesktop, act_steps_schema, parse_steps};
 use async_trait::async_trait;
-use primecortex_desktop_control::{ControlError, Frame, ScreenRect};
+use primecortex_desktop_control::{Action, ControlError, Frame, ScreenRect};
 use primecortex_tools::{Tool, ToolCapabilities, ToolContext, ToolRegistry};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::sync::{Arc, Mutex};
@@ -58,6 +58,70 @@ impl ComputerUse {
     }
 }
 
+impl Drop for ComputerUse {
+    /// The turn is over: take the "agent is in control" sign away.
+    fn drop(&mut self) {
+        let used = self.desktop.get_mut().is_ok_and(|d| d.take().is_some());
+        if used && let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(show(sign("off", None, None)));
+        }
+    }
+}
+
+/// How long the sign stays without news, in case the turn dies.
+const SIGN_SECONDS: u64 = 60;
+
+/// Request for the app's overlay: a frame around the screen, what the
+/// agent is doing, and where. It never contains typed text.
+fn sign(state: &str, action: Option<&Action>, screen: Option<ScreenRect>) -> serde_json::Value {
+    let Some(s) = screen.filter(|_| state != "off") else {
+        return serde_json::json!({ "op": "overlay", "items": [], "seconds": 1 });
+    };
+    let mut item = serde_json::json!({ "kind": "control", "state": state });
+    let point = match action {
+        Some(
+            Action::Move { x, y }
+            | Action::Click { x, y, .. }
+            | Action::Scroll { x, y, .. }
+            | Action::Drag {
+                to_x: x, to_y: y, ..
+            },
+        ) => Some((x, y)),
+        _ => None,
+    };
+    if let Some((x, y)) = point {
+        item["x"] = serde_json::json!(x);
+        item["y"] = serde_json::json!(y);
+    }
+    if let Some(Action::Keys { keys, .. }) = action {
+        item["keys"] = serde_json::json!(keys);
+    }
+    serde_json::json!({
+        "op": "overlay",
+        "screen": [s.left, s.top, s.width, s.height],
+        "items": [item],
+        "seconds": SIGN_SECONDS,
+    })
+}
+
+const fn verb(action: &Action) -> &'static str {
+    match action {
+        Action::Move { .. } => "move",
+        Action::Click { .. } => "click",
+        Action::Drag { .. } => "drag",
+        Action::Scroll { .. } => "scroll",
+        Action::Type { .. } => "type",
+        Action::Keys { .. } => "keys",
+        Action::Wait { .. } => "wait",
+    }
+}
+
+async fn show(request: serde_json::Value) {
+    if let Err(e) = primecortex_tools::desktop_app_request(request).await {
+        tracing::debug!("control sign: {e}");
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> std::result::Result<T, ControlError> + Send + 'static,
 ) -> std::result::Result<T, ControlError> {
@@ -73,7 +137,8 @@ impl Tool for ComputerUse {
             name: NAME.to_owned(),
             description: "See and control this computer's screen, mouse and keyboard. Call it \
                 without steps first to see the screen. Points are 0-1000 on both axes of the \
-                latest picture, origin top left. The steps run in order and you get a new picture \
+                latest picture, origin top left. In games hold keys with hold_ms and put \
+                several steps into one call. The steps run in order and you get a new picture \
                 afterwards; check it before you continue. This app's own window may cover the \
                 target: switch with alt+tab or win+d, and click into a field before you type. Use \
                 the browser tools for web pages and the file tools for files; they are faster. \
@@ -113,6 +178,9 @@ impl Tool for ComputerUse {
             }),
             _ => {
                 let waited = tokio::time::Instant::now();
+                if !looking && desktop.check() == Err(ControlError::UserActive) {
+                    show(sign("user", None, screen)).await;
+                }
                 while !looking
                     && desktop.check() == Err(ControlError::UserActive)
                     && waited.elapsed() < WAIT_FOR_USER
@@ -123,6 +191,7 @@ impl Tool for ComputerUse {
                 for action in steps {
                     let (d, glide) = (Arc::clone(&desktop), self.glide_ms);
                     let Some(screen) = screen else { break };
+                    show(sign(verb(&action), Some(&action), Some(screen))).await;
                     outcome = blocking(move || d.perform(&action, screen, glide)).await;
                     if outcome.is_err() {
                         break;
@@ -132,6 +201,7 @@ impl Tool for ComputerUse {
                 match outcome {
                     Ok(()) => serde_json::json!({ "status": "done" }),
                     Err(ControlError::Stopped) => {
+                        show(sign("off", None, None)).await;
                         return Err(PrimeCortexError::PermissionDenied(
                             "the user stopped desktop control; do not use it again in this turn"
                                 .to_owned(),
@@ -151,6 +221,8 @@ impl Tool for ComputerUse {
         let d = Arc::clone(&desktop);
         let Frame { jpeg, screen, .. } = blocking(move || d.capture()).await.map_err(failed)?;
         *self.screen.lock().map_err(failed)? = Some(screen);
+        let user = result["status"] == "user_took_over";
+        show(sign(if user { "user" } else { "look" }, None, Some(screen))).await;
         if total > 0 {
             result["steps_done"] = serde_json::json!(done);
         }
@@ -197,6 +269,32 @@ mod tests {
         let look = tool.run(&ctx, serde_json::json!({})).await.expect("look");
         assert_eq!(look.content["status"], "done");
         assert!(tool.definition().requires_approval);
+    }
+
+    #[test]
+    fn the_sign_says_what_happens_but_never_what_is_typed() {
+        let screen = Some(ScreenRect {
+            left: -1920,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        });
+        let click: Action =
+            serde_json::from_value(serde_json::json!({ "action": "click", "x": 10, "y": 20 }))
+                .expect("click");
+        let s = sign(verb(&click), Some(&click), screen);
+        assert_eq!(s["screen"], serde_json::json!([-1920, 0, 1920, 1080]));
+        assert_eq!(s["items"][0]["state"], "click");
+        assert_eq!(s["items"][0]["x"], 10.0);
+        let typed = Action::Type {
+            text: "geheim".to_owned(),
+        };
+        let s = sign(verb(&typed), Some(&typed), screen);
+        assert_eq!(s["items"][0]["state"], "type");
+        assert!(!s.to_string().contains("geheim"));
+        for off in [sign("off", None, screen), sign("look", None, None)] {
+            assert_eq!(off["items"], serde_json::json!([]));
+        }
     }
 
     #[test]
