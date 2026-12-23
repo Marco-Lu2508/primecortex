@@ -60,6 +60,7 @@ impl App {
     }
 
     /// Call `window.<name>(...args)` in the UI if it exists.
+    #[cfg(windows)]
     fn call_ui(&self, name: &str, args: &[serde_json::Value]) {
         let args: Vec<String> = args.iter().map(ToString::to_string).collect();
         let _ = self

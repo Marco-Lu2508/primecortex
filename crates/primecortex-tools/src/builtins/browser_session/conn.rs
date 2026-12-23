@@ -23,6 +23,7 @@ pub(crate) struct CdpConn {
 }
 
 impl CdpConn {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn spawn(
         ws: CdpWs,
         frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
@@ -42,7 +43,7 @@ impl CdpConn {
         )
     }
 
-    /// [`Self::spawn`] with an explicit site/download policy.
+    /// Read a tab's socket under the given site/download policy.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_policy(
         ws: CdpWs,
