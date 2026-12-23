@@ -91,6 +91,17 @@ pub struct ApprovalHub {
     pub(crate) pending_perm: std::sync::Mutex<HashMap<String, PendingPerm>>,
 }
 
+/// See [`ApprovalHub::questions_of_turn`].
+pub(crate) struct TurnQuestions(std::sync::Arc<ApprovalHub>, String);
+
+impl Drop for TurnQuestions {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.pending_perm.lock() {
+            map.retain(|_, p| p.session_id != self.1);
+        }
+    }
+}
+
 impl ApprovalHub {
     /// Return the active approval mode.
     #[must_use]
@@ -170,7 +181,18 @@ impl ApprovalHub {
             m.values()
                 .filter(|(sid, _, _, _)| sid == session_id)
                 .count()
+        }) + self.pending_perm.lock().map_or(0, |m| {
+            m.values().filter(|p| p.session_id == session_id).count()
         })
+    }
+
+    /// Take the open browser questions of `session_id` back when the
+    /// returned value goes: with the turn, however it ends.
+    pub(crate) fn questions_of_turn(
+        self: &std::sync::Arc<Self>,
+        session_id: &str,
+    ) -> TurnQuestions {
+        TurnQuestions(std::sync::Arc::clone(self), session_id.to_owned())
     }
 
     /// Register a browser-permission ask; returns its id + receiver.
@@ -642,6 +664,18 @@ pub(crate) fn step_up_required(what: &str) -> (StatusCode, Json<serde_json::Valu
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn browser_questions_end_with_their_turn() {
+        let hub = std::sync::Arc::new(ApprovalHub::default());
+        let turn = hub.questions_of_turn("a");
+        let (_, mine) = hub.register_perm("a", serde_json::json!({}));
+        let (_, _other) = hub.register_perm("b", serde_json::json!({}));
+        assert_eq!(hub.pending_count_for_session("a"), 1, "the turn waits");
+        drop(turn);
+        assert!(mine.await.is_err(), "nobody answered");
+        assert_eq!(hub.pending_perms().len(), 1, "the other chat still asks");
+    }
 
     /// WEB-1: device credentials are scoped to remote surfaces.
     #[test]

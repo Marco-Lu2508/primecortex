@@ -64,6 +64,7 @@ pub(crate) async fn connect_launched_cdp(
     allow_private_fetch: AllowPrivateFetch,
     private_allowlist: Arc<PrivateOriginAllowlist>,
     pipe_parent: Option<PipeParent>,
+    policy: &super::fetch_policy::FetchPolicy,
 ) -> Result<LaunchedCdp> {
     #[cfg(not(unix))]
     let _ = pipe_parent;
@@ -74,13 +75,14 @@ pub(crate) async fn connect_launched_cdp(
                 .await
                 .map_err(|e| PrimeCortexError::Tool(format!("{context}: ws connect: {e}")))?;
             let target_id = ws_url.rsplit('/').next().unwrap_or_default().to_owned();
-            let conn = CdpConn::spawn(
+            let conn = CdpConn::spawn_with_policy(
                 ws,
                 frame_tx,
                 meta_tx,
                 diagnostics,
                 allow_private_fetch,
                 private_allowlist,
+                policy.clone(),
             );
             Ok(LaunchedCdp {
                 conn,
@@ -104,6 +106,7 @@ pub(crate) async fn connect_launched_cdp(
                 diagnostics,
                 allow_private_fetch,
                 private_allowlist,
+                policy.clone(),
             );
             let targets = tokio::time::timeout(
                 budget,

@@ -24,6 +24,9 @@ pub mod answer {
     pub const ALL: &str = "all";
     /// Refuse; for site permissions also block this site.
     pub const DECLINE: &str = "decline";
+    /// Nobody answered (no UI, or the turn was stopped): refused this
+    /// time, but nothing is remembered.
+    pub const UNANSWERED: &str = "unanswered";
 }
 
 /// One permission question.
@@ -61,7 +64,7 @@ pub fn set_permission_asker(asker: Option<PermissionAsker>) {
 }
 
 /// Ask the person one permission question. No asker installed, or
-/// the asker fails, answers `decline` (fail closed).
+/// the asker fails, answers `unanswered`, which allows nothing.
 pub async fn ask_permission(question: PermQuestion) -> String {
     let asker = {
         let guard = asker_slot().lock();
@@ -72,11 +75,21 @@ pub async fn ask_permission(question: PermQuestion) -> String {
             let out = ask(question).await;
             match out.as_str() {
                 answer::ONCE | answer::SITE | answer::ALL | answer::DECLINE => out,
-                _ => answer::DECLINE.to_owned(),
+                _ => answer::UNANSWERED.to_owned(),
             }
         }
-        None => answer::DECLINE.to_owned(),
+        None => answer::UNANSWERED.to_owned(),
     }
+}
+
+/// Answers the questions of one test; tests take turns, as the asker is
+/// shared by the process.
+#[cfg(test)]
+pub(crate) async fn test_asker(asker: PermissionAsker) -> tokio::sync::MutexGuard<'static, ()> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let turn = TURN.lock().await;
+    set_permission_asker(Some(asker));
+    turn
 }
 
 /// Whether an asker is installed (web UI present).
@@ -85,13 +98,49 @@ pub fn permission_asker_installed() -> bool {
     asker_slot().lock().is_ok_and(|g| g.is_some())
 }
 
+/// Hosts a chat may open until its next turn ("allow once"), as
+/// `(chat, host)`.
+static ONCE: Mutex<std::collections::BTreeSet<(String, String)>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Questions being asked right now, so that a page and a tool wanting
+/// the same site share one card.
+static ASKING: Mutex<std::collections::BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A new turn of `session_id` starts: "allow once" is over.
+pub fn forget_once(session_id: &str) {
+    held(&ONCE).retain(|(chat, _)| chat != session_id);
+}
+
+fn allowed_once(session_id: &str, host: &str) -> bool {
+    held(&ONCE).contains(&(session_id.to_owned(), host.to_owned()))
+}
+
+fn question_lock(session_id: &str, slot: &str, host: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut asking = held(&ASKING);
+    asking.retain(|_, lock| lock.strong_count() > 0);
+    let key = format!("{session_id}\n{slot}\n{host}");
+    if let Some(lock) = asking.get(&key).and_then(std::sync::Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    asking.insert(key, Arc::downgrade(&lock));
+    lock
+}
+
 /// Check one slot for one host and, on `Ask`, prompt the person.
 /// Returns `true` when the action may proceed.
 ///
 /// - `Block` refuses even in full access (row B4).
 /// - `full_access` skips the prompt for `Ask` but never a block.
 /// - The person's durable answers (`site`/`all`/`decline`) are
-///   written to the shared store here; `once` changes nothing.
+///   written to the shared store here; `once` opens the site until
+///   the next turn of the chat.
 pub async fn check_slot(
     store: &super::browser_data::BrowserDataStore,
     session_id: &str,
@@ -101,12 +150,21 @@ pub async fn check_slot(
     full_access: bool,
 ) -> bool {
     use super::browser_data::Verdict;
-    let verdict = match slot {
+    let verdict = || match slot {
         "download" => store.download_verdict(host, full_access),
         "upload" => store.upload_verdict(host, full_access),
-        _ => store.browse_verdict(host, full_access),
+        _ => match store.browse_verdict(host, full_access) {
+            Verdict::Ask if allowed_once(session_id, host) => Verdict::Allow,
+            v => v,
+        },
     };
-    match verdict {
+    if verdict() != Verdict::Ask {
+        return verdict() == Verdict::Allow;
+    }
+    let lock = question_lock(session_id, slot, host);
+    let _one = lock.lock().await;
+    // The answer to an earlier card may have settled this one.
+    match verdict() {
         Verdict::Allow => true,
         Verdict::Block => false,
         Verdict::Ask => {
@@ -118,7 +176,12 @@ pub async fn check_slot(
             })
             .await;
             match reply.as_str() {
-                answer::ONCE => true,
+                answer::ONCE => {
+                    if slot == "browse" {
+                        held(&ONCE).insert((session_id.to_owned(), host.to_owned()));
+                    }
+                    true
+                }
                 answer::SITE => {
                     store.update(|d| {
                         d.permissions.apply_answer(host, slot, "allow", "site");
@@ -131,12 +194,13 @@ pub async fn check_slot(
                     });
                     true
                 }
-                _ => {
+                answer::DECLINE => {
                     store.update(|d| {
                         d.permissions.apply_answer(host, slot, "block", "decline");
                     });
                     false
                 }
+                _ => false,
             }
         }
     }
@@ -222,6 +286,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_asker_fails_closed() {
+        let _turn = test_asker(Arc::new(|_| Box::pin(async { String::new() }))).await;
         set_permission_asker(None);
         let q = PermQuestion {
             session_id: "s1".into(),
@@ -229,7 +294,7 @@ mod tests {
             host: "example.com".into(),
             label: "Open example.com".into(),
         };
-        assert_eq!(ask_permission(q).await, answer::DECLINE);
+        assert_eq!(ask_permission(q).await, answer::UNANSWERED);
         assert!(!confirm_sensitive("s1", "Delete item").await);
     }
 
@@ -237,13 +302,14 @@ mod tests {
     async fn block_never_prompts_even_in_full_access() {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&calls);
-        set_permission_asker(Some(Arc::new(move |_q: PermQuestion| {
+        let _turn = test_asker(Arc::new(move |_q: PermQuestion| {
             let seen = Arc::clone(&seen);
             Box::pin(async move {
                 seen.fetch_add(1, Ordering::SeqCst);
                 answer::ONCE.to_owned()
             })
-        })));
+        }))
+        .await;
         let store = BrowserDataStore::in_memory();
         store.update(|d| {
             d.permissions
@@ -263,7 +329,7 @@ mod tests {
         let store = Arc::new(BrowserDataStore::in_memory());
         let scripted = Arc::new(Mutex::new(vec![answer::SITE.to_owned()]));
         let scripted2 = Arc::clone(&scripted);
-        set_permission_asker(Some(Arc::new(move |_q: PermQuestion| {
+        let _turn = test_asker(Arc::new(move |_q: PermQuestion| {
             let scripted2 = Arc::clone(&scripted2);
             Box::pin(async move {
                 let mut v = scripted2.lock().expect("script");
@@ -273,7 +339,8 @@ mod tests {
                 }
                 v.remove(0)
             })
-        })));
+        }))
+        .await;
         assert!(check_slot(&store, "s1", "browse", "good.example", "open", false).await);
         assert_eq!(
             store.permissions().browse_for("good.example"),

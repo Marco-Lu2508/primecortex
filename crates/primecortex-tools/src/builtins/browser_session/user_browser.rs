@@ -37,9 +37,10 @@ pub(crate) fn has_panel() -> bool {
     panel_profile().is_some()
 }
 
-/// Whether the user gave this chat full access, which includes their
-/// browser.
+/// A turn starts: whether the user gave this chat full access, which
+/// includes their browser.
 pub fn allow_user_browser(session_id: &str, allowed: bool) {
+    crate::builtins::browser_perm::forget_once(session_id);
     let mut set = held(FULL_ACCESS.get_or_init(Mutex::default));
     if allowed {
         set.insert(session_id.to_owned());

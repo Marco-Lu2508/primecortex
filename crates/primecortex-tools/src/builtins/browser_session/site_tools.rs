@@ -60,7 +60,7 @@ impl Tool for BrowserHistorySearchTool {
             },
         )
         .await;
-        if reply == crate::builtins::browser_perm::answer::DECLINE {
+        if reply != crate::builtins::browser_perm::answer::ONCE {
             return Ok(ToolOutput::ok(serde_json::json!({
                 "query": query,
                 "matches": [],

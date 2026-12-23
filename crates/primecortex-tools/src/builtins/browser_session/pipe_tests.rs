@@ -181,6 +181,7 @@ async fn pipe_launch_command_event_and_close_against_fake_peer() {
         allow_private_fetch_flag(false),
         Arc::new(PrivateOriginAllowlist::default()),
         pipe_parent.take(),
+        &super::fetch_policy::FetchPolicy::default(),
     )
     .await
     .expect("pipe launch handshake");

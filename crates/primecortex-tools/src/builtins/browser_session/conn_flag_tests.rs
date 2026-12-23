@@ -210,3 +210,96 @@ async fn fetch_guard_honours_exact_origin_allowlist() {
     drop(conn);
     fake.server_task.abort();
 }
+
+/// A page of an agent's tab waits for the answer to "may the agent open
+/// this site?"; "once" holds until the next turn.
+#[tokio::test]
+async fn a_page_waits_for_the_persons_answer() {
+    use crate::builtins::browser_data::BrowserDataStore;
+    use crate::builtins::browser_perm::{answer, check_slot, forget_once};
+    let store = BrowserDataStore::in_memory();
+    let policy = fetch_policy::FetchPolicy::with_store("waits", store.clone());
+    let (ws_url, mut fake) = start_fake_cdp().await;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect fake cdp");
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: String::new(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let conn = CdpConn::spawn_with_policy(
+        ws,
+        frame_tx,
+        meta_tx,
+        Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        allow_private_fetch_flag(false),
+        Arc::new(PrivateOriginAllowlist::default()),
+        policy,
+    );
+    let (asked_tx, mut asked) = mpsc::unbounded_channel::<oneshot::Sender<String>>();
+    let _asker = crate::builtins::browser_perm::test_asker(Arc::new(move |q| {
+        let (tx, rx) = oneshot::channel();
+        // Tests running at the same time get no answer.
+        if q.session_id == "waits" {
+            assert_eq!(q.slot, "browse");
+            let _ = asked_tx.send(tx);
+        }
+        Box::pin(async move { rx.await.unwrap_or_default() })
+    }))
+    .await;
+    let page = |id: &str, frame: &str, host: &str| {
+        serde_json::json!({
+            "method": "Fetch.requestPaused",
+            "params": {
+                "requestId": id, "frameId": frame, "resourceType": "Document",
+                "request": { "url": format!("https://{host}/"), "method": "GET" }
+            }
+        })
+        .to_string()
+    };
+    let send = |text: String| fake.send_tx.send(text).expect("send");
+    send(page("r1", "main", "93.184.216.34"));
+    let reply_to = asked.recv().await.expect("asked");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), fake.reply_rx.recv())
+            .await
+            .is_err(),
+        "nothing is decided before the answer"
+    );
+    let _ = reply_to.send(answer::ONCE.to_owned());
+    let reply = fake.reply_rx.recv().await.expect("reply");
+    assert_continued(&serde_json::from_str(&reply).expect("json"));
+
+    // The same site again: no second card.
+    send(page("r2", "main", "93.184.216.34"));
+    let reply = fake.reply_rx.recv().await.expect("reply");
+    assert_continued(&serde_json::from_str(&reply).expect("json"));
+
+    // A frame inside the page is not asked about.
+    send(r#"{"method":"Page.frameAttached","params":{"frameId":"ad"}}"#.to_owned());
+    send(page("r3", "ad", "93.184.216.35"));
+    let reply = fake.reply_rx.recv().await.expect("reply");
+    assert_continued(&serde_json::from_str(&reply).expect("json"));
+
+    // Next turn: asked again. A stopped turn refuses without blocking.
+    forget_once("waits");
+    send(page("r4", "main", "93.184.216.34"));
+    drop(asked.recv().await.expect("asked again"));
+    let reply = fake.reply_rx.recv().await.expect("reply");
+    assert_blocked(&serde_json::from_str(&reply).expect("json"));
+    let again = tokio::spawn({
+        let store = store.clone();
+        async move { check_slot(&store, "waits", "browse", "93.184.216.34", "", false).await }
+    });
+    let reply_to = asked.recv().await.expect("still asks");
+    let _ = reply_to.send(answer::DECLINE.to_owned());
+    assert!(!again.await.expect("task"));
+    send(page("r5", "main", "93.184.216.34"));
+    let reply = fake.reply_rx.recv().await.expect("reply");
+    assert_blocked(&serde_json::from_str(&reply).expect("json"));
+    drop(conn);
+    fake.server_task.abort();
+}

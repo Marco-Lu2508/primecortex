@@ -252,6 +252,7 @@ impl CdpConn {
         diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
         allow_private_fetch: AllowPrivateFetch,
         private_allowlist: Arc<PrivateOriginAllowlist>,
+        policy: super::fetch_policy::FetchPolicy,
     ) -> Arc<Self> {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
         let mut write_end = write;
@@ -273,7 +274,7 @@ impl CdpConn {
             diagnostics,
             allow_private_fetch,
             private_allowlist,
-            super::fetch_policy::FetchPolicy::default(),
+            policy,
         )
     }
 }
