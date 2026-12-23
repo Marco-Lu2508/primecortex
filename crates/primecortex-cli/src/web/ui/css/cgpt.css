@@ -142,7 +142,14 @@ html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
 .pc-continue { display: block; margin: 8px auto 0; }
 .mp-loading { padding: 14px 10px; color: var(--pc-fg-3); font-size: var(--pc-type-small); text-align: center; }
 .model-picker-popover > * { flex-shrink: 0; }
-.model-picker-popover > .mp-list { flex: 0 1 auto; min-height: 96px; }
+.model-picker-popover > .mp-list { flex: 0 1 auto; min-height: 128px; }
+/* Reasoning levels as one compact row, so the models get the room. */
+#effort-popover-inline { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 4px; }
+#effort-popover-inline .effort-opt { width: auto; height: 28px; min-height: 0; padding: 0 10px; border-radius: var(--pc-r-pill); font-size: var(--pc-type-small); }
+#effort-popover-inline .effort-opt.active { background: var(--pc-active); color: var(--pc-fg); }
+#effort-popover-inline .effort-opt .chk { display: none; }
+.mp-custom-row .btn { flex-shrink: 0; }
+#mp-manage-providers-btn { min-width: 0; white-space: normal; text-align: left; height: auto; min-height: 32px; }
 body { background: var(--pc-bg); color: var(--pc-fg); }
 :focus-visible { outline: 2px solid var(--pc-switch); outline-offset: 1px; box-shadow: none; }
 /* Extra themes keep their own surfaces: when JS sets inline custom
