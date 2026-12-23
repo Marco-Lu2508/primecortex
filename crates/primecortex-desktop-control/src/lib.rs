@@ -10,8 +10,11 @@
 mod app;
 mod geometry;
 mod keys;
+mod sensitive;
 #[cfg(windows)]
 mod win;
+
+pub use sensitive::{Sensitive, classify, classify_declared, classify_text};
 
 pub use app::{
     AppId, Refusal, control_text_at, focused_app, focused_control_text, is_forbidden_exe,
