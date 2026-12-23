@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { FakeGemini } from "./fake-gemini.mjs";
 import { Cdp, shot, sleep, targets, until } from "./lib.mjs";
 import { skydiveChecks } from "./skydive.mjs";
+import { shellChecks } from "./shell.mjs";
 
 const exe = process.argv[2];
 const UI = 9333;
@@ -118,6 +119,7 @@ await check("the button switches full access on", async () => {
   shot("06-full-access");
 });
 if (ui) await skydiveChecks(check, ui, gemini, pickMode);
+if (ui) await shellChecks(check, ui, api, base, app.pid);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {
   // By title: the process also owns the overlay and the control bar.
