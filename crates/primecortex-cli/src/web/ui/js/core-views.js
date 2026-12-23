@@ -58,6 +58,7 @@ function activateView(target) {
   else { stopTerminalPolling(); }
   if (target === "browser") { loadBrowserSessions(); }
   else { stopBrowserWs(); }
+  if (target === "general-settings") window.openSettingsTab?.();
   if (target === "providers") loadProviders();
   if (target === "mcp") loadMcpIntegrations();
   if (target === "teams") { loadTeams(); loadSubagentsTree(); }
@@ -67,6 +68,7 @@ function activateView(target) {
   if (target === "plugins") loadPlugins();
   if (target === "audit") { loadAudit(); loadRules(); }
   if (target === "assistants") { loadAssistants(); loadDevices(); }
+  document.dispatchEvent(new CustomEvent("pc:place"));
 }
 
 for (const tab of document.querySelectorAll(".mode-tab")) {

@@ -23,83 +23,63 @@ import { $, currentId, transcript } from "./state.js";
   // Desktop control ("Skydive"): off, or the state shown in the bar.
   let control = "off";
   let spoken = "";
-  // A pending gate question (app permission or review) in the bar.
-  let question = null;
 
   const setControl = (state, text = "") => {
-    if (state === "off" && control === "off" && !question) return;
-    control = state;
+    if (state === "off" && control === "off") return;
     const active = state !== "off" && state !== "error";
+    control = active ? state : "off";
     $("skydive-btn")?.classList.toggle("active", active);
     if ($("live-control-row")) $("live-control-row").style.display = active ? "flex" : "none";
     if ($("live-control-state")) $("live-control-state").textContent = active ? t(`dyn_sky_${state}`) : "";
     if ($("live-control-toggle")) $("live-control-toggle").textContent = t(state === "stopped" ? "dyn_sky_resume" : "dyn_sky_stop");
-    const s = window.pcAppSettings || {};
     sendNative({
       type: "skydive_state", state, text, muted: micMuted,
-      listening: !micMuted && control !== "off",
-      keep_focus: Boolean(s.skydive_keep_focus),
-      label: active ? t(`dyn_sky_${state}`) : "",
-      question: question ? {
-        id: question.id, kind: question.kind, app: question.app,
-        app_id: question.app_id, sensitive: question.sensitive,
-        description: question.description, seconds: question.seconds,
-      } : null,
-      titles: {
-        placeholder: t("dyn_sky_placeholder"), mute: t("stumm"), unmute: t("dyn_sky_unmute"),
-        stop: t("dyn_sky_stop"), resume: t("dyn_sky_resume"), end: t("dyn_sky_end"),
-        ask_app: t("dyn_sky_ask_app"), ask_app_hint: t("dyn_sky_ask_app_hint"),
-        always: t("dyn_sky_always"), allow: t("dyn_sky_allow"),
-        cancel: t("dyn_sky_cancel"), continue: t("dyn_sky_continue"),
-        sens_send: t("dyn_sky_sens_send"), sens_delete: t("dyn_sky_sens_delete"),
-        sens_buy: t("dyn_sky_sens_buy"), sens_security: t("dyn_sky_sens_security"),
-      },
+      keep_focus: Boolean(window.pcAppSettings?.skydive_keep_focus),
     });
-    if (!active) { control = "off"; question = null; }
-  };
-  // A gate question from the server: show it in the bar (the main
-  // window may be minimized) and answer back over the live socket.
-  const onQuestion = (msg) => {
-    question = msg;
-    window.__pcLastQuestion = question;
-    if (control !== "off") setControl(control, spoken);
-  };
-  const answerQuestion = (approved, always) => {
-    if (!question) return;
-    const id = question.id;
-    question = null;
-    window.__pcLastQuestion = null;
-    sendLive({ type: "gate_answer", id, approved, always: Boolean(always) });
-    if (control !== "off") setControl(control, spoken);
   };
   const sendLive = (msg) => {
     if (liveWs && liveWs.readyState === 1) liveWs.send(JSON.stringify(msg));
   };
-  const toggleMute = () => {
-    micMuted = !micMuted;
-    $("live-mute-btn").textContent = micMuted ? t("dyn_muted_on") : t("stumm");
-    // Unmuting without a stream retries the microphone, so typing
-    // and talking can switch in the same call.
-    if (!micMuted && !micStream && liveWs && liveWs.readyState === 1) {
-      navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
-        .then(async (stream) => {
-          micStream = stream;
-          if (!audioCtx) return;
-          await audioCtx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
-          const srcNode = audioCtx.createMediaStreamSource(micStream);
-          const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
-          workletNode.port.onmessage = (ev) => {
-            if (micMuted || !liveWs || liveWs.readyState !== 1) return;
-            const u8 = new Uint8Array(ev.data);
-            let bin = "";
-            for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
-            liveWs.send(JSON.stringify({ type: "audio", data: btoa(bin) }));
-          };
-          srcNode.connect(workletNode);
-        })
-        .catch(() => { micMuted = true; });
+  /** Send the microphone to the call. AudioWorklet downsamples to 16 kHz
+   * PCM16; served from this origin, so script-src 'self' suffices. */
+  const startMic = async () => {
+    const [socket, ctx] = [liveWs, audioCtx];
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    if (liveWs !== socket || !ctx) {
+      stream.getTracks().forEach((track) => track.stop()); // The call ended meanwhile.
+      return;
     }
-    if (control !== "off") setControl(control);
+    micStream = stream;
+    await ctx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
+    const node = new AudioWorkletNode(ctx, "pcm16-downsampler");
+    node.port.onmessage = (ev) => {
+      // The system voice is not covered by echo cancellation.
+      if (micMuted || (speakReplies && synth?.speaking) || liveWs?.readyState !== 1) return;
+      if (control !== "off") {
+        // Loudness for the waveform in the floating bar.
+        const pcm = new Int16Array(ev.data);
+        const rms = Math.sqrt(pcm.reduce((sum, v) => sum + v * v, 0) / pcm.length) / 32768;
+        sendNative({ type: "skydive_level", level: Math.min(1, rms * 6) });
+      }
+      let bin = "";
+      for (const byte of new Uint8Array(ev.data)) bin += String.fromCharCode(byte);
+      sendLive({ type: "audio", data: btoa(bin) });
+    };
+    ctx.createMediaStreamSource(stream).connect(node);
+  };
+  const setMuted = (muted) => {
+    micMuted = muted;
+    $("live-mute-btn").textContent = muted ? t("dyn_muted_on") : t("stumm");
+    if (control !== "off") setControl(control, spoken);
+  };
+  // Without a microphone the call goes on by typing; unmuting tries again.
+  const micFailed = (e) => {
+    appendLiveLine("System", t("dyn_sky_no_mic", e.message));
+    setMuted(true);
+  };
+  const toggleMute = () => {
+    setMuted(!micMuted);
+    if (!micMuted && !micStream) startMic().catch(micFailed);
   };
   const sendLiveText = (text) => {
     if (!text) return;
@@ -329,8 +309,6 @@ import { $, currentId, transcript } from "./state.js";
           spoken = "";
         } else if (msg.type === "notice") {
           appendLiveLine(t("dyn_live_notice"), msg.message);
-        } else if (msg.type === "control_question") {
-          onQuestion(msg);
         } else if (msg.type === "control") {
           setControl(msg.state, spoken);
         } else if (msg.type === "task_status") {
@@ -350,33 +328,7 @@ import { $, currentId, transcript } from "./state.js";
         setControl("off");
         setStatus(t("dyn_disconnected"), "var(--text-3)");
       };
-      try {
-        // Voice is optional: a call can start by typing alone, and
-        // the microphone can join (or leave) mid-call via mute.
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-
-        // AudioWorklet processor (pcm16-downsampler) downsamples mic
-        // Float32 -> 16 kHz PCM16 Mono; served as a same-origin asset so
-        // script-src 'self' suffices (no blob: script source needed).
-        await audioCtx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
-        const srcNode = audioCtx.createMediaStreamSource(micStream);
-        const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
-        workletNode.port.onmessage = (ev) => {
-          // The system voice is not covered by echo cancellation.
-          if (micMuted || (speakReplies && synth?.speaking) || !liveWs || liveWs.readyState !== 1) return;
-          const u8 = new Uint8Array(ev.data);
-          let bin = "";
-          for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
-          liveWs.send(JSON.stringify({ type: "audio", data: btoa(bin) }));
-        };
-        srcNode.connect(workletNode);
-      } catch (e) {
-        // No microphone (denied, missing, or no permission yet):
-        // the call continues by typing; unmuting retries the mic.
-        micMuted = true;
-        appendLiveLine("System", t("dyn_sky_no_mic", e.message));
-        if (control !== "off") setControl(control, spoken);
-      }
+      await startMic().catch(micFailed);
     } catch (e) {
       if (control !== "off") setControl("error");
       stopLiveCall();
@@ -417,15 +369,6 @@ import { $, currentId, transcript } from "./state.js";
     ev.target.value = "";
   });
 
-  // Test-only hook (set by the desktop e2e driver): approve reviews
-  // automatically so sequences that save their text can finish.
-  // The dedicated C3 check cancels one on purpose instead.
-  const autoAnswer = setInterval(() => {
-    if (window.__pcAutoApproveReviews && question && question.kind === "review") {
-      answerQuestion(true, false);
-    }
-  }, 400);
-
   // Desktop control exists only inside the Windows app.
   const skydiveCommand = (cmd) => {
     const off = control === "off";
@@ -438,7 +381,6 @@ import { $, currentId, transcript } from "./state.js";
       sendLiveText(String(cmd.text || "").trim());
     } else if (off) return;
     else if (cmd.action === "text") sendLiveText(String(cmd.text || "").trim());
-    else if (cmd.action === "answer") answerQuestion(Boolean(cmd.approved), Boolean(cmd.always));
     else if (cmd.action === "stop" || cmd.action === "resume") sendLive({ type: "control", action: cmd.action });
     else if (cmd.action === "mute") toggleMute();
     else if (cmd.action === "end") stopLiveCall();

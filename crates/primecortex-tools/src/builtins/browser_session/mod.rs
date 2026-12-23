@@ -137,7 +137,8 @@ pub use wait::BrowserWaitTool;
 pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
 pub use web_site_tools::{
-    web_browser_annotate_toggle, web_browser_site_tool_call, web_browser_site_tools,
+    ANNOTATE_IN_PAGE_JS, web_browser_annotate_result, web_browser_annotate_toggle,
+    web_browser_site_tool_call, web_browser_site_tools,
 };
 
 pub(crate) use banner::handle_consent_banner;
@@ -207,12 +208,10 @@ pub(crate) use shape_payload::{
 pub(crate) use tools_extra::{detect_captcha_challenge, eval_string};
 pub(crate) use types::{BrowserDiagnosticEntry, push_diagnostic};
 pub(crate) use user_browser::{
-    USER_PROFILE, chat_full_access, has_full_access, has_panel, is_user_browser, open_on_demand,
-    open_user_browser, user_browser_available,
+    USER_PROFILE, chat_full_access, check_takeover, has_full_access, has_panel, is_user_browser,
+    open_on_demand, open_user_browser, user_browser_available,
 };
-pub use user_browser::{
-    allow_user_browser, set_browser_panel_profile, set_tab_takeover, tab_taken_over,
-};
+pub use user_browser::{allow_user_browser, set_browser_panel_profile, set_browser_takeover};
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 
 #[cfg(test)]

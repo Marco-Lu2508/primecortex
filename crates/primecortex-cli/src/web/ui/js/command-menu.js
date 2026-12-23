@@ -4,9 +4,10 @@
 // view toggles, settings pc-switch + theme segment sync, font selects.
 // Bindings persist in localStorage; defaults follow commands.md (Linux/Windows).
 import { activateView } from "./core-views.js";
+import { navigate } from "./navigation.js";
 import { t } from "./i18n.js";
 import { $, setCurrentLang, themeState } from "./state.js";
-import { applyThemeState } from "./themes.js";
+import { NO_COLOURS, applyThemeState } from "./themes.js";
 import { openSplitPane, closeSplitPane } from "./split-pane.js";
 
 const BIND_KEY = "pc-keybindings-v1";
@@ -21,6 +22,8 @@ const CMD_DEFS = [
   { id: "select-effort", def: "Ctrl+Shift+M", run: () => { $("model-control-btn")?.click(); setTimeout(() => $("effort-cycle")?.focus(), 60); } },
   { id: "open-browser-tab", def: "Ctrl+T", run: () => { activateView("chat"); openSplitPane("browser"); } },
   { id: "focus-address-bar", def: "Ctrl+L", run: () => { activateView("chat"); openSplitPane("browser"); setTimeout(() => $("split-b-url")?.focus(), 60); } },
+  { id: "navigate-back", def: "Ctrl+[", run: () => void navigate(-1) },
+  { id: "navigate-forward", def: "Ctrl+]", run: () => void navigate(1) },
   { id: "back-to-chat", def: "Ctrl+Alt+B", run: () => activateView("chat") },
 ];
 let bindings = {};
@@ -30,7 +33,8 @@ function saveBindings() { try { localStorage.setItem(BIND_KEY, JSON.stringify(bi
 function comboOf(ev) {
   const parts = [];
   if (ev.ctrlKey || ev.metaKey) parts.push("Ctrl");
-  if (ev.altKey) parts.push("Alt");
+  // Many keyboards type brackets with AltGr, which counts as Ctrl+Alt.
+  if (ev.altKey && !(ev.ctrlKey && /^[[\]]$/.test(ev.key))) parts.push("Alt");
   if (ev.shiftKey) parts.push("Shift");
   let k = ev.key;
   if (k === " ") k = "Space";
@@ -134,7 +138,7 @@ document.querySelectorAll("[data-theme-mode]").forEach((b) => {
   b.addEventListener("click", () => {
     const sel = $("set-theme");
     if (sel) sel.value = b.dataset.themeMode;
-    applyThemeState({ mode: b.dataset.themeMode, preset: "" }, { persist: true });
+    applyThemeState({ mode: b.dataset.themeMode, preset: "", ...NO_COLOURS }, { persist: true });
     syncThemeSeg();
   });
 });
@@ -160,13 +164,6 @@ try {
   if (saved.ui_font || saved.code_font) applyFonts();
 } catch (_) {}
 
-// Language + theme controls live in the profile menu area: show the
-// sidebar extra row when the profile button is activated via settings.
-$("profile-settings-btn")?.addEventListener("click", () => {
-  const extra = $("sidebar-extra-controls");
-  if (extra) extra.style.display = extra.style.display === "flex" ? "none" : "flex";
-});
-
 // ---- Command menu (Ctrl+K) ----
 function ensureDialogs() {
   if ($("pc-cmdk-backdrop")) return;
@@ -178,10 +175,10 @@ function ensureDialogs() {
       <div id="pc-cmdk-list" class="pc-cmdk-list" role="listbox"></div>
     </div>
   </div>
-  <div id="pc-shortcuts-backdrop" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+  <div id="pc-shortcuts-backdrop" role="dialog" aria-modal="true" aria-label="${t("dyn_cmd_shortcuts")}">
     <div class="pc-dialog pc-cmdk-card" style="padding:16px 18px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-        <strong data-i18n="keyboard_shortcuts_title">Keyboard shortcuts</strong>
+        <strong>${t("dyn_cmd_shortcuts")}</strong>
         <button id="pc-shortcuts-close" class="btn ghost icon-only" type="button" aria-label="Close">×</button>
       </div>
       <div id="pc-shortcuts-list"></div>
@@ -202,7 +199,7 @@ function ensureDialogs() {
   $("pc-cmdk-input").addEventListener("keydown", (ev) => {
     const items = Array.from(document.querySelectorAll(".pc-cmdk-item"));
     const idx = items.findIndex((el) => el.classList.contains("active"));
-    if (ev.key === "ArrowDown") { ev.preventDefault(); items[(idx + 1) % items.length]?.click(); setCmdkActive((idx + 1) % items.length); }
+    if (ev.key === "ArrowDown") { ev.preventDefault(); setCmdkActive((idx + 1) % items.length); }
     else if (ev.key === "ArrowUp") { ev.preventDefault(); const n = (idx - 1 + items.length) % items.length; setCmdkActive(n); }
     else if (ev.key === "Enter") { ev.preventDefault(); items[idx]?.click(); }
     else if (ev.key === "Escape") { ev.preventDefault(); closeCmdk(); }
@@ -253,7 +250,7 @@ function renderShortcuts() {
     desc.textContent = t(scKey) === scKey ? c.id : t(scKey);
     const btn = document.createElement("button");
     btn.type = "button"; btn.className = "pc-kbd pc-kbd-btn"; btn.dataset.bindFor = c.id; btn.textContent = bindFor(c.id);
-    btn.title = "Click, then press a key combination";
+    btn.title = t("dyn_press_keys");
     btn.addEventListener("click", () => listenBind(btn, c.id));
     row.append(desc, btn);
     list.appendChild(row);

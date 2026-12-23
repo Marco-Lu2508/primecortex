@@ -64,8 +64,6 @@ function syncEffortUi() {
     return;
   }
   setHint(activeReasoningVisibility === "encrypted_only" ? t("dyn_reasoning_no_text") : "");
-  if (wrap) wrap.style.display = "inline-flex";
-  btn.style.display = "inline-flex";
   if (!activeReasoningLevels.includes(currentReasoningLevel)) {
     setCurrentReasoningLevel(nearestEffort(activeReasoningLevels, currentReasoningLevel));
     if ($("effort-label")) $("effort-label").textContent = formatEffortLabel(currentReasoningLevel);

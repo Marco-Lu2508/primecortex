@@ -1,256 +1,213 @@
-//! Pop-out chat windows: one chat in its own window without the
-//! sidebar, over the same backend and owner key as the main window.
-//! Size and position are remembered; closing never ends the app.
+//! A chat in its own window, over the same backend and login as the main
+//! window. Closing it never ends the app.
 
+use crate::{UserEvent, zoom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tao::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
-use tao::window::{Window, WindowBuilder, WindowId};
-use wry::{WebContext, WebView, WebViewBuilder};
+use tao::window::{Fullscreen, Window, WindowBuilder, WindowId};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+use wry::{WebView, WebViewBuilder, WebViewBuilderExtWindows as _};
 
-use crate::UserEvent;
-
-/// Remembered geometry of one pop-out chat.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PopoutGeometry {
-    pub x: i32,
-    pub y: i32,
-    pub w: u32,
-    pub h: u32,
-    pub always_on_top: bool,
+/// Where a chat's window was, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Place {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    #[serde(default)]
+    on_top: bool,
 }
 
-impl Default for PopoutGeometry {
-    fn default() -> Self {
-        Self {
-            x: 80,
-            y: 80,
-            w: 760,
-            h: 720,
-            always_on_top: true,
-        }
-    }
-}
-
-/// Path of the persisted pop-out geometry map.
-pub fn geometry_path() -> PathBuf {
-    crate::sidecar::app_dir().join("popouts.json")
-}
-
-/// Load the geometry map (empty on any failure).
-pub fn load_geometries() -> HashMap<String, PopoutGeometry> {
-    std::fs::read_to_string(geometry_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-/// Persist the geometry map.
-pub fn save_geometries(map: &HashMap<String, PopoutGeometry>) {
-    if let Ok(text) = serde_json::to_string(map) {
-        let _ = std::fs::write(geometry_path(), text);
-    }
-}
-
-/// One pop-out chat window.
-pub struct Popout {
-    // The webview must go before its window and context.
-    #[allow(dead_code)]
+struct Popout {
+    // The webview must go before its window.
     webview: WebView,
-    pub(crate) window: Window,
-    _context: WebContext,
-    pub chat_id: String,
+    window: Window,
+    chat_id: String,
+    zoom: f64,
 }
 
 pub struct Popouts {
     proxy: EventLoopProxy<UserEvent>,
-    ipc_proxy: EventLoopProxy<UserEvent>,
-    #[allow(dead_code)]
-    link_proxy: EventLoopProxy<UserEvent>,
-    owner_key: String,
-    remote: bool,
-    base_url: Option<String>,
+    owner_key_js: String,
     windows: HashMap<WindowId, Popout>,
-    geometries: HashMap<String, PopoutGeometry>,
+    places: HashMap<String, Place>,
+}
+
+/// Messages of a pop-out page about its own window.
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Message {
+    PopoutOnTop,
+    ShellShortcut { action: String },
+    Notify(crate::Notice),
+}
+
+fn places_path() -> PathBuf {
+    crate::sidecar::app_dir().join("popouts.json")
+}
+
+/// Chat ids become part of a URL.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 impl Popouts {
-    /// Create the registry. `owner_key` is injected exactly like the
-    /// main window unless `remote` (a remote server has its own login).
-    pub fn new(
-        proxy: EventLoopProxy<UserEvent>,
-        ipc_proxy: EventLoopProxy<UserEvent>,
-        #[allow(dead_code)] link_proxy: EventLoopProxy<UserEvent>,
-        owner_key: String,
-        remote: bool,
-    ) -> Self {
+    pub fn new(proxy: EventLoopProxy<UserEvent>, owner_key_js: String) -> Self {
+        let places = std::fs::read_to_string(places_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         Self {
             proxy,
-            ipc_proxy,
-            link_proxy,
-            owner_key,
-            remote,
-            base_url: None,
+            owner_key_js,
             windows: HashMap::new(),
-            geometries: load_geometries(),
+            places,
         }
     }
 
-    /// Remember the backend origin once known.
-    pub fn set_base_url(&mut self, url: &str) {
-        self.base_url = Some(url.trim_end_matches('/').to_owned());
-    }
-
-    /// Open (or focus) the pop-out for `chat_id`.
+    /// Open the window for a chat, or bring it to the front.
+    /// `environment` is the main window's: both share login and settings.
     pub fn open(
         &mut self,
         target: &EventLoopWindowTarget<UserEvent>,
+        environment: ICoreWebView2Environment,
+        base: &str,
         chat_id: &str,
-        platform_bar: bool,
+        on_top: bool,
     ) -> Result<(), String> {
-        if let Some(existing) = self.windows.values().find(|p| p.chat_id == chat_id) {
-            existing.window.set_minimized(false);
-            existing.window.set_focus();
+        if !valid_id(chat_id) {
+            return Err("this chat has no id yet".into());
+        }
+        if let Some(open) = self.windows.values().find(|p| p.chat_id == chat_id) {
+            open.window.set_minimized(false);
+            open.window.set_focus();
             return Ok(());
         }
-        let Some(base) = self.base_url.clone() else {
-            return Err("backend not ready yet".into());
-        };
-        let geo = self.geometries.get(chat_id).cloned().unwrap_or_default();
-        let title = "PrimeCortex — chat".to_string();
+        let place = self.places.get(chat_id).copied();
         let window = WindowBuilder::new()
-            .with_title(title)
-            .with_inner_size(LogicalSize::new(
-                f64::from(geo.w.max(420)),
-                f64::from(geo.h.max(480)),
-            ))
-            .with_min_inner_size(LogicalSize::new(420.0, 480.0))
-            .with_position(LogicalPosition::new(f64::from(geo.x), f64::from(geo.y)))
-            .with_always_on_top(geo.always_on_top)
+            .with_title("PrimeCortex chat")
+            .with_window_icon(crate::load_app_icon())
+            .with_inner_size(LogicalSize::new(560.0, 720.0))
+            .with_min_inner_size(LogicalSize::new(380.0, 420.0))
+            .with_always_on_top(place.map_or(on_top, |p| p.on_top))
+            .with_visible(false)
             .build(target)
             .map_err(|e| e.to_string())?;
-        let id = window.id();
-        let mut context = WebContext::new(Some(
-            crate::sidecar::app_dir().join("ui-popout").join(chat_id),
-        ));
-        let ipc_proxy = self.ipc_proxy.clone();
-        let pop_proxy = self.proxy.clone();
-        let _ = platform_bar;
-        let builder = WebViewBuilder::new_with_web_context(&mut context)
-            .with_initialization_script(crate::DESKTOP_FLAG_JS)
-            .with_initialization_script(
-                "
-                window.__pcPopout = true;
-                try {
-                  const q = new URLSearchParams(location.search);
-                  const id = q.get('popout');
-                  if (id) {
-                    const go = () => {
-                      if (window.__pcOpenChat) window.__pcOpenChat(id);
-                      else setTimeout(go, 50);
-                    };
-                    go();
-                  }
-                } catch (e) {}
-                ",
-            );
-        let builder = if self.remote {
-            builder
-        } else {
-            builder.with_initialization_script(crate::owner_key_js(&self.owner_key))
+        // Only where a screen still is.
+        let on_screen = |p: &Place| {
+            window.available_monitors().any(|m| {
+                let (at, size) = (m.position(), m.size());
+                p.x + 80 >= at.x
+                    && p.x + 80 < at.x + size.width as i32
+                    && p.y >= at.y
+                    && p.y + 40 < at.y + size.height as i32
+            })
         };
-        let webview = builder
+        if let Some(p) = place.filter(on_screen) {
+            window.set_inner_size(PhysicalSize::new(p.w, p.h));
+            window.set_outer_position(PhysicalPosition::new(p.x, p.y));
+        }
+        let id = window.id();
+        let (ipc, link) = (self.proxy.clone(), self.proxy.clone());
+        let webview = WebViewBuilder::new()
+            .with_environment(environment)
+            .with_initialization_script("window.__pcDesktop = true; window.__pcPopout = true;")
+            .with_initialization_script(self.owner_key_js.as_str())
             .with_ipc_handler(move |req| {
-                let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_owned()));
+                let _ = ipc.send_event(UserEvent::PopoutIpc(id, req.body().to_owned()));
             })
             .with_new_window_req_handler(move |url, _| {
-                let _ = pop_proxy.send_event(UserEvent::OpenLink(url));
+                let _ = link.send_event(UserEvent::OpenLink(url));
                 wry::NewWindowResponse::Deny
             })
-            .with_permission_handler(|kind| match kind {
-                wry::PermissionKind::Microphone => wry::PermissionResponse::Allow,
-                _ => wry::PermissionResponse::Default,
-            })
+            .with_permission_handler(crate::permission)
+            .with_url(format!("{}/?popout={chat_id}", base.trim_end_matches('/')))
             .build(&window)
             .map_err(|e| e.to_string())?;
-        let url = format!("{base}/?popout={chat_id}");
-        webview.load_url(&url).map_err(|e| e.to_string())?;
-        self.windows.insert(
-            id,
-            Popout {
-                webview,
-                window,
-                _context: context,
-                chat_id: chat_id.to_owned(),
-            },
-        );
+        window.set_visible(true);
+        window.set_focus();
+        let popout = Popout {
+            webview,
+            window,
+            chat_id: chat_id.to_owned(),
+            zoom: 1.0,
+        };
+        self.report_on_top(&popout);
+        self.windows.insert(id, popout);
         Ok(())
     }
 
-    /// Whether `id` belongs to a pop-out window.
-    pub fn is_popout(&self, id: WindowId) -> bool {
+    fn report_on_top(&self, p: &Popout) {
+        let _ = p.webview.evaluate_script(&format!(
+            "window.__pcOnTop = {0}; window.__pcOnTopChanged?.({0});",
+            p.window.is_always_on_top()
+        ));
+    }
+
+    /// A message of the pop-out's page; notices go to the main window.
+    pub fn message(&mut self, id: WindowId, raw: &str) -> Option<crate::Notice> {
+        let message = serde_json::from_str(raw).ok()?;
+        let p = self.windows.get_mut(&id)?;
+        match message {
+            Message::PopoutOnTop => {
+                p.window.set_always_on_top(!p.window.is_always_on_top());
+                let p = self.windows.get(&id)?;
+                self.report_on_top(p);
+            }
+            Message::ShellShortcut { action } => match action.as_str() {
+                "toggle_fullscreen" => {
+                    let full = p.window.fullscreen().is_none();
+                    p.window
+                        .set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
+                }
+                "close_window" => self.close(id),
+                action => {
+                    if let Some(z) = zoom(p.zoom, action) {
+                        p.zoom = z;
+                        let _ = p.webview.zoom(z);
+                    }
+                }
+            },
+            Message::Notify(notice) => return Some(notice),
+        }
+        None
+    }
+
+    pub fn contains(&self, id: WindowId) -> bool {
         self.windows.contains_key(&id)
     }
 
-    /// Close the pop-out for `id`, remembering its geometry.
-    /// Returns `true` when a pop-out was closed.
-    pub fn close(&mut self, id: WindowId) -> bool {
-        let Some(pop) = self.windows.remove(&id) else {
-            return false;
+    /// Close the window and remember where it was.
+    pub fn close(&mut self, id: WindowId) {
+        let Some(p) = self.windows.remove(&id) else {
+            return;
         };
-        let geo = geometry_of(&pop.window);
-        self.geometries.insert(pop.chat_id.clone(), geo);
-        save_geometries(&self.geometries);
-        true
-    }
-
-    /// Toggle always-on-top of the pop-out for `id`.
-    pub fn toggle_on_top(&mut self, id: WindowId) -> bool {
-        let Some(pop) = self.windows.get(&id) else {
-            return false;
+        if p.window.is_minimized() || p.window.fullscreen().is_some() {
+            return;
+        }
+        let Ok(at) = p.window.outer_position() else {
+            return;
         };
-        let now = !pop.window.is_always_on_top();
-        pop.window.set_always_on_top(now);
-        let chat = pop.chat_id.clone();
-        let mut geo = geometry_of(&pop.window);
-        geo.always_on_top = now;
-        self.geometries.insert(chat, geo);
-        save_geometries(&self.geometries);
-        now
-    }
-
-    /// Current always-on-top state of the pop-out for `id`.
-    #[allow(dead_code)]
-    pub fn on_top(&self, id: WindowId) -> Option<bool> {
-        self.windows.get(&id).map(|p| p.window.is_always_on_top())
-    }
-
-    /// Chat id shown in the window `id`, if it is a pop-out.
-    #[allow(dead_code)]
-    pub fn chat_of(&self, id: WindowId) -> Option<String> {
-        self.windows.get(&id).map(|p| p.chat_id.clone())
-    }
-
-    /// All pop-out windows.
-    pub fn windows(&self) -> impl Iterator<Item = (&WindowId, &Popout)> {
-        self.windows.iter()
-    }
-}
-
-fn geometry_of(window: &Window) -> PopoutGeometry {
-    let scale = window.scale_factor();
-    let pos = window
-        .outer_position()
-        .unwrap_or(PhysicalPosition::new(0, 0));
-    let size = window.inner_size();
-    PopoutGeometry {
-        x: (f64::from(pos.x) / scale).round() as i32,
-        y: (f64::from(pos.y) / scale).round() as i32,
-        w: ((f64::from(size.width) / scale).round() as u32).max(420),
-        h: ((f64::from(size.height) / scale).round() as u32).max(480),
-        always_on_top: window.is_always_on_top(),
+        let size = p.window.inner_size();
+        let place = Place {
+            x: at.x,
+            y: at.y,
+            w: size.width,
+            h: size.height,
+            on_top: p.window.is_always_on_top(),
+        };
+        self.places.insert(p.chat_id.clone(), place);
+        if let Ok(text) = serde_json::to_string(&self.places) {
+            let _ = std::fs::write(places_path(), text);
+        }
     }
 }
 
@@ -259,8 +216,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_geometry_is_usable() {
-        let g = PopoutGeometry::default();
-        assert!(g.w >= 420 && g.h >= 480 && g.always_on_top);
+    fn a_popout_page_only_talks_about_its_own_window() {
+        let parse = |s: &str| serde_json::from_str::<Message>(s).ok();
+        assert_eq!(
+            parse(r#"{"type":"popout_on_top"}"#),
+            Some(Message::PopoutOnTop)
+        );
+        assert!(parse(r#"{"type":"notify","title":"a","body":"b"}"#).is_some());
+        for other in ["browser_bounds", "skydive_state", "browser_navigate"] {
+            assert!(parse(&format!(r#"{{"type":"{other}","visible":true}}"#)).is_none());
+        }
+    }
+
+    #[test]
+    fn only_plain_ids_reach_the_address() {
+        assert!(valid_id("0b1f-22_x"));
+        for bad in ["", "a&b=c", "../x", "a b"] {
+            assert!(!valid_id(bad), "{bad}");
+        }
     }
 }

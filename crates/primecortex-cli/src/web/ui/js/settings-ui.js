@@ -4,22 +4,27 @@ import { loadApprovalMode } from "./approval-mode.js";
 import { activateView } from "./core-views.js";
 import { escapeHtml } from "./markdown.js";
 import { t } from "./i18n.js";
+import { sendNative } from "./native-browser.js";
 import { $, transcript, userPickedTheme } from "./state.js";
-import { applyThemeState } from "./themes.js";
+import { applyThemeState, ownColours } from "./themes.js";
 
 // ---------------------------------------------------------------------------
 // Central Comprehensive Settings Page (#view-general-settings) + Live Apply
 // ---------------------------------------------------------------------------
 (function initGeneralSettingsUi() {
-  function openSettingsTab(tabName) {
+  let openTab = "ui";
+  function openSettingsTab(tabName = openTab) {
+    openTab = tabName;
     document.querySelectorAll(".settings-tab-btn").forEach((b) => {
       const on = b.dataset.stab === tabName;
       b.classList.toggle("active", on);
-      b.classList.toggle("accent", on);
-      b.classList.toggle("secondary", !on);
+      if (on && $("settings-title")) {
+        $("settings-title").dataset.i18n = b.dataset.i18n;
+        $("settings-title").textContent = b.textContent;
+      }
     });
     document.querySelectorAll(".settings-pane").forEach((p) => {
-      p.style.display = p.dataset.spane === tabName ? "flex" : "none";
+      p.style.display = p.dataset.spane === tabName ? "" : "none";
     });
   }
   window.openSettingsTab = openSettingsTab;
@@ -37,7 +42,7 @@ import { applyThemeState } from "./themes.js";
     // the user just picked wins over this hydration.
     if (!userPickedTheme) {
       applyThemeState(
-        { mode: s.theme_mode || s.theme, preset: s.theme_preset, accent: s.accent_color },
+        { mode: s.theme_mode || s.theme, preset: s.theme_preset, accent: s.accent_color, background: s.theme_background, foreground: s.theme_foreground },
         { persist: false },
       );
     }
@@ -56,6 +61,7 @@ import { applyThemeState } from "./themes.js";
     }
     // Sync approval mode pill in composer if function exists
     if (typeof loadApprovalMode === "function") void loadApprovalMode();
+    document.dispatchEvent(new CustomEvent("pc:settings-applied"));
   }
 
   function populateSettingsForm(s) {
@@ -75,10 +81,9 @@ import { applyThemeState } from "./themes.js";
     setChk("set-auto-tts", !!s.auto_tts_replies);
     setChk("set-sound-notif", s.sound_notifications !== false);
     setVal("set-notify-mode", s.notification_mode || "background");
-    setVal("set-software", s.appshot_hotkey || "alt_alt");
+    setVal("set-appshot-hotkey", s.appshot_hotkey || "alt_alt");
     setVal("set-appshot-dest", s.appshot_destination || "automatic");
     setChk("set-popout-ontop", s.popout_always_on_top !== false);
-    if ($("set-software-row")) $("set-software-row").style.display = window.__pcDesktop ? "" : "none";
 
     setChk("set-live-one-click", s.live_one_click_start !== false);
     setVal("set-live-backend", s.live_backend || "auto");
@@ -89,7 +94,6 @@ import { applyThemeState } from "./themes.js";
     setVal("set-sky-pointer", String(s.skydive_pointer_ms ?? 140));
     setVal("set-sky-rules", s.skydive_instructions || "");
     setVal("set-sky-hotkey", s.skydive_hotkey || "ctrl+shift+space");
-    setVal("set-sky-model-speed", s.skydive_model_speed || "default");
     setChk("set-sky-keep-focus", !!s.skydive_keep_focus);
     setChk("set-live-barge-in", s.live_barge_in !== false);
     setChk("set-live-transcript", s.live_auto_transcript_to_chat !== false);
@@ -200,6 +204,7 @@ import { applyThemeState } from "./themes.js";
       alert(why.error?.message || why.error || t("dyn_browser_failed", ""));
       loadBrowserSettings();
     }
+    document.dispatchEvent(new CustomEvent("pc:browser-settings"));
   }
 
   async function searchBrowserHistory() {
@@ -236,6 +241,7 @@ import { applyThemeState } from "./themes.js";
       theme_mode: val("set-theme", "dark"),
       theme_preset: val("set-theme-preset", ""),
       accent_color: val("set-accent", ""),
+      ...ownColours(),
       font_scale: val("set-font-scale", "normal"),
       ui_font: val("set-ui-font", ""),
       code_font: val("set-code-font", ""),
@@ -246,7 +252,7 @@ import { applyThemeState } from "./themes.js";
       auto_tts_replies: chk("set-auto-tts", false),
       sound_notifications: chk("set-sound-notif", true),
       notification_mode: val("set-notify-mode", "background"),
-      appshot_hotkey: val("set-software", "alt_alt"),
+      appshot_hotkey: val("set-appshot-hotkey", "alt_alt"),
       appshot_destination: val("set-appshot-dest", "automatic"),
       popout_always_on_top: chk("set-popout-ontop", true),
 
@@ -261,7 +267,6 @@ import { applyThemeState } from "./themes.js";
       skydive_pointer_ms: parseInt(val("set-sky-pointer", "140"), 10) || 140,
       skydive_instructions: val("set-sky-rules", "").trim(),
       skydive_hotkey: val("set-sky-hotkey", "ctrl+shift+space").trim() || "ctrl+shift+space",
-      skydive_model_speed: val("set-sky-model-speed", "default"),
       skydive_keep_focus: chk("set-sky-keep-focus", false),
       skydive_memory: (window.pcAppSettings || {}).skydive_memory || "",
 
@@ -358,12 +363,6 @@ import { applyThemeState } from "./themes.js";
     } catch (_) {}
   }
   window.__pcRefreshAllowedApps = refreshAllowedApps;
-  window.__pcOpenSkydiveSettings = () => {
-    if (typeof activateView === "function") activateView("general-settings");
-    if (typeof window.openSettingsTab === "function") window.openSettingsTab("live");
-    const el = $("set-sky-hotkey");
-    if (el) el.scrollIntoView({ block: "center" });
-  };
   $("set-sky-reset-memory")?.addEventListener("click", async () => {
     try {
       await apiFetch("/api/settings/skydive/reset-memory", { method: "POST" });
@@ -395,6 +394,13 @@ import { applyThemeState } from "./themes.js";
   }
 
   $("settings-save-btn")?.addEventListener("click", () => void saveAllSettings());
+  // Every change saves itself. The browser section stores its own fields.
+  let saveTimer = 0;
+  $("view-general-settings")?.addEventListener("change", (e) => {
+    if (e.target.closest("#pc-browser-settings") || e.target.id === "set-import-file") return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => void saveAllSettings(), 250);
+  });
   for (const id of ["set-br-perm-browse", "set-br-perm-download", "set-br-perm-upload", "set-br-ask-download", "set-br-devmode"]) {
     $(id)?.addEventListener("change", () => void saveBrowserSettings());
   }
@@ -405,10 +411,16 @@ import { applyThemeState } from "./themes.js";
   });
   $("set-br-history-search")?.addEventListener("click", () => void searchBrowserHistory());
   $("set-br-clear")?.addEventListener("click", async () => {
-    await fetch("/api/browser/history/clear", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ range: $("set-br-clear-range")?.value || "all", kinds: ["history"] }),
-    });
+    const range = $("set-br-clear-range")?.value || "all";
+    const kinds = ["history", "cookies", "cache"].filter((k) => $("set-br-clear-" + k)?.checked);
+    if (kinds.includes("history")) {
+      await fetch("/api/browser/history/clear", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ range, kinds: ["history"] }),
+      });
+    }
+    const spans = { hour: 3_600_000, day: 86_400_000, week: 604_800_000, month: 2_592_000_000 };
+    sendNative({ type: "browser_clear_data", kinds, since_ms: spans[range] ? Date.now() - spans[range] : 0 });
     void searchBrowserHistory();
   });
   $("set-br-jpeg")?.addEventListener("input", () => {

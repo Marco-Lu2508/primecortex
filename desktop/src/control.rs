@@ -1,5 +1,6 @@
 //! Loopback control listener: the backend process asks the shell to
-//! open, list, activate or close browser tabs.
+//! open, list, activate or close browser tabs, to draw on the screen and to
+//! ask the user before a step of desktop control.
 //!
 //! One JSON line per connection, authenticated with a random token
 //! that only the backend child receives.
@@ -12,8 +13,6 @@ use std::time::Duration;
 
 /// Longest accepted request line.
 const MAX_LINE: u64 = 16 * 1024;
-/// How long the UI thread may take to answer.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(25);
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -49,35 +48,34 @@ pub enum ControlOp {
     },
     /// A second app launch brings the running window to the front.
     Focus,
-    /// Clear browsing data on the named profile (row B2):
-    /// `ClearBrowsingDataInTimeRange` with kind bits from types.
-    ClearData {
-        profile: String,
+    /// A step of desktop control waits for the user. The reply follows
+    /// with the answer.
+    Ask {
+        kind: String,
         #[serde(default)]
-        kinds: i32,
+        app: String,
         #[serde(default)]
-        start_ms: i64,
+        sensitive: String,
         #[serde(default)]
-        end_ms: i64,
+        seconds: u64,
     },
-    /// Record a user-profile visit in the backend store (row B1/B2).
-    RecordVisit {
-        url: String,
-        title: String,
+    /// `computer.use` begins or ends controlling the desktop in a chat.
+    Control {
+        active: bool,
+        #[serde(default)]
+        session_id: String,
     },
-    /// Set the downloads folder on every profile (row B3).
-    SetDownloadDir {
-        dir: String,
-    },
-    /// Ask-where-to-save for the next download (row B3): the shell
-    /// picks via a save dialog when `ask` is true.
-    SetAskDownload {
-        ask: bool,
-    },
-    /// Manual page reload bypassing cache (Ctrl+Shift+R, row B13).
-    ReloadHard,
-    /// Open DevTools on the active tab (developer mode, row B9/B13).
-    OpenDevTools,
+}
+
+impl ControlOp {
+    /// How long the UI thread may take to answer.
+    pub fn time_limit(&self) -> Duration {
+        match self {
+            Self::Ask { seconds, .. } if *seconds > 0 => Duration::from_secs(seconds + 10),
+            Self::Ask { .. } => Duration::from_secs(120),
+            _ => Duration::from_secs(25),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +91,8 @@ pub struct TabInfo {
     pub profile: String,
     pub title: String,
     pub url: String,
+    /// The tab the user sees.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -104,8 +104,11 @@ pub struct Reply {
     pub target_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tabs: Option<Vec<TabInfo>>,
+    /// Answer to `Ask`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cleared: Option<usize>,
+    pub approved: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub always: Option<bool>,
 }
 
 impl Reply {
@@ -164,9 +167,10 @@ fn serve(stream: TcpStream, token: &str, submit: &dyn Fn(ControlRequest) -> bool
     let reply = match parse(&line, token) {
         Err(e) => Reply::err(e),
         Ok(op) => {
+            let limit = op.time_limit();
             let (tx, rx) = mpsc::channel();
             if submit(ControlRequest { op, reply: tx }) {
-                rx.recv_timeout(REPLY_TIMEOUT)
+                rx.recv_timeout(limit)
                     .unwrap_or_else(|_| Reply::err("the desktop app did not answer"))
             } else {
                 Reply::err("the desktop app is closing")

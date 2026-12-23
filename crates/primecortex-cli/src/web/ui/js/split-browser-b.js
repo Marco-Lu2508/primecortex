@@ -79,7 +79,6 @@ let splitSessions = [];
 
 async function connectSplitBrowserWs(id) {
   streamId = id || null;
-  window.__pcSplitBrowserId = id || null;
   if (splitBrowserWs) { try { splitBrowserWs.close(); } catch (e) {} setSplitBrowserWs(null); }
   if (!id) return;
   // Fresh single-use ticket per (re)connect (api.js helper).
@@ -390,25 +389,6 @@ const splitBrowserSessions = () => splitSessions;
 
 export { applySplitBrowserFrame, applySplitBrowserMeta, cdpButtonName, cdpMods, connectSplitBrowserWs, followAgentBrowser, launchSplitBrowser, navigateSplitBrowser, renderSplitBinaryFrame, showSplitBrowserSession, splitBrowserCoords, splitBrowserSessions, syncSplitBrowserSessions };
 
-// B13 shortcuts dispatched by browser-parity.js (web path; the
-// native shell handles its own AcceleratorKeyPressed directly).
-document.addEventListener("pc:browser-shortcut", (e) => {
-  const name = e.detail?.name || "";
-  const act = (a) => {
-    if (nativeBrowser) sendNative({ type: "browser_action", action: a });
-    else if (splitBrowserId) sendSplitBrowserWs({ type: "action", action: a });
-  };
-  if (name === "back") act("back");
-  else if (name === "forward") act("forward");
-  else if (name === "reload" || name === "reload_hard") act(name === "reload_hard" ? "reload_hard" : "reload");
-  else if (name === "close_tab") {
-    if (nativeBrowser) { /* shell closes its active tab on its own event */ }
-    else $("split-b-close")?.click();
-  } else if (name === "copy_url") {
-    const u = $("split-b-url")?.value || "";
-    void navigator.clipboard?.writeText(u).catch?.(() => {});
-  }
-});
 // Settings history "Open" buttons land here.
 window.addEventListener("pc:open-browser-url", (e) => {
   const url = String(e.detail || "");

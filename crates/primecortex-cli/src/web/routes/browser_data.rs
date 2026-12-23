@@ -404,30 +404,53 @@ pub(crate) struct TakeoverBody {
     pub(crate) on: bool,
 }
 
-/// `POST /api/browser/takeover` — person takes over / returns a tab
-/// (row B11). Sets a process-local marker the tools consult via
-/// the store's sign-in-style list is deliberately NOT reused: this
-/// is a session flag, kept in the tools registry by id.
+/// `POST /api/browser/takeover` — the person drives the browser and the
+/// chat's agent has to wait, or gives it back. `id` is the chat.
 pub(crate) async fn browser_takeover_handler(
     Json(body): Json<TakeoverBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    primecortex_tools::set_tab_takeover(&body.id, body.on);
-    Ok(Json(serde_json::json!({ "ok": true, "on": body.on })))
+) -> Json<serde_json::Value> {
+    primecortex_tools::set_browser_takeover(&body.id, body.on);
+    Json(serde_json::json!({ "ok": true, "on": body.on }))
 }
 
 #[derive(Deserialize)]
 pub(crate) struct AnnotateBody {
     pub(crate) id: String,
+    /// Texts of the editor in the language of the UI.
+    #[serde(default)]
+    pub(crate) labels: serde_json::Value,
 }
 
-/// `POST /api/browser/annotate` — toggle annotation mode in the
-/// page (rows B7/B8). Native path goes through the shell IPC;
-/// this endpoint serves the web/screencast path and tests.
+/// `POST /api/browser/annotate` — open or close the annotation editor in
+/// the page of a browser session. The desktop app runs the same script
+/// in its own tabs.
 pub(crate) async fn browser_annotate_handler(
     Json(body): Json<AnnotateBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    match primecortex_tools::web_browser_annotate_toggle(&body.id).await {
-        Ok(v) => Ok(Json(v)),
-        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e.to_string())),
-    }
+    primecortex_tools::web_browser_annotate_toggle(&body.id, &body.labels)
+        .await
+        .map(Json)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))
+}
+
+/// `GET /api/browser/annotate?id=` — whether the editor is still open,
+/// and the annotation once it is saved.
+pub(crate) async fn browser_annotate_result_handler(
+    axum::extract::Query(query): axum::extract::Query<SiteToolsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    primecortex_tools::web_browser_annotate_result(&query.id)
+        .await
+        .map(Json)
+        .map_err(|e| err_json(StatusCode::BAD_REQUEST, &e.to_string()))
+}
+
+/// `GET /api/browser/annotate/script` — the editor for the desktop app.
+pub(crate) async fn browser_annotate_script_handler() -> impl axum::response::IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        primecortex_tools::ANNOTATE_IN_PAGE_JS.trim(),
+    )
 }

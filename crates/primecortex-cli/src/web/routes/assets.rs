@@ -116,6 +116,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/canvas.js"),
     ),
     (
+        "js/navigation.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/navigation.js"),
+    ),
+    (
         "js/command-menu.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/command-menu.js"),

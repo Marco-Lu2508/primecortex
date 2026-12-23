@@ -95,6 +95,7 @@ $("session-filter").addEventListener("input", renderSessionsList);
 
 async function openSession(id) {
   setCurrentId(id);
+  document.dispatchEvent(new CustomEvent("pc:place"));
   $("session-pill").textContent = id.slice(0, 8);
   const res = await fetch("/api/sessions/" + encodeURIComponent(id));
   if (!res.ok) return;

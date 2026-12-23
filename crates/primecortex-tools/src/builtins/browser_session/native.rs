@@ -51,6 +51,9 @@ pub(crate) struct NativeTabInfo {
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) url: String,
+    /// The tab the user sees.
+    #[serde(default)]
+    pub(crate) active: bool,
 }
 
 /// Parse the three env values (pure; unit-tested).
@@ -174,6 +177,49 @@ impl NativeBrowser {
         let all: Vec<NativeTabInfo> = serde_json::from_value(reply["tabs"].clone())
             .map_err(|e| PrimeCortexError::Tool(format!("desktop browser tabs: {e}")))?;
         Ok(all.into_iter().filter(|t| t.profile == profile).collect())
+    }
+
+    /// Run an expression in the tab the user sees and return its value.
+    /// The connection lives for this one call, so nothing is changed in
+    /// the user's tab.
+    pub(crate) async fn eval_in_front(&self, expression: &str) -> Result<serde_json::Value> {
+        use futures::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let failed = |e: String| PrimeCortexError::Tool(format!("desktop browser tab: {e}"));
+        let reply = self.request(serde_json::json!({ "op": "list" })).await?;
+        let tabs: Vec<NativeTabInfo> =
+            serde_json::from_value(reply["tabs"].clone()).map_err(|e| failed(e.to_string()))?;
+        let front = tabs
+            .into_iter()
+            .find(|t| t.active)
+            .ok_or_else(|| PrimeCortexError::NotFound("no page is open".into()))?;
+        let mut ws = connect_tab(&self.ws_url(&front.target_id)).await?;
+        let call = serde_json::json!({
+            "id": 1, "method": "Runtime.evaluate",
+            "params": { "expression": expression, "returnByValue": true, "awaitPromise": true },
+        });
+        let answer = tokio::time::timeout(Duration::from_secs(20), async {
+            ws.send(Message::Text(call.to_string().into()))
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            while let Some(message) = ws.next().await {
+                let Message::Text(text) = message.map_err(|e| failed(e.to_string()))? else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                if value["id"] == 1 {
+                    return Ok(value);
+                }
+            }
+            Err(failed("closed".into()))
+        })
+        .await
+        .map_err(|_| failed("no answer in time".into()))??;
+        let _ = ws.close(None).await;
+        Ok(answer
+            .pointer("/result/result/value")
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// CDP WebSocket URL of a tab.

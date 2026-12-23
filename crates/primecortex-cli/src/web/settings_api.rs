@@ -48,9 +48,12 @@ pub struct AppSettings {
     /// Code/mono font choice (`""` = theme default, `"system"`, `"jetbrains"`).
     #[serde(default)]
     pub code_font: String,
-    /// Custom background colour override (`""` = preset surface).
+    /// Own background colour, `#rrggbb` (`""` = the theme's).
     #[serde(default)]
     pub theme_background: String,
+    /// Own text colour, `#rrggbb` (`""` = the theme's).
+    #[serde(default)]
+    pub theme_foreground: String,
     pub show_thinking_collapsed: bool,
     pub compact_tool_groups: bool,
     pub auto_scroll_chat: bool,
@@ -135,7 +138,7 @@ pub struct AppSettings {
     // ---- 9. Desktop shell (Appshots, pop-out, notifications) ----
     /// Appshot destination: `automatic` | `current` | `new`.
     pub appshot_destination: String,
-    /// Appshot hotkey: `alt_alt` | `ctrl_shift_space` | `off`.
+    /// Appshot hotkey: `alt_alt` | `ctrl_alt_space` | `off`.
     pub appshot_hotkey: String,
     /// Notification mode: `always` | `background` | `never`.
     pub notification_mode: String,
@@ -154,6 +157,7 @@ impl Default for AppSettings {
             ui_font: String::new(),
             code_font: String::new(),
             theme_background: String::new(),
+            theme_foreground: String::new(),
             show_thinking_collapsed: true,
             compact_tool_groups: true,
             auto_scroll_chat: true,
@@ -287,6 +291,14 @@ fn normalize_theme_fields(s: &mut AppSettings) {
     s.theme = mode.clone();
     s.theme_mode = mode;
     s.theme_preset = preset;
+    for colour in [&mut s.theme_background, &mut s.theme_foreground] {
+        let hex = colour
+            .strip_prefix('#')
+            .is_some_and(|c| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !hex {
+            colour.clear();
+        }
+    }
 }
 
 impl AppSettings {
@@ -494,6 +506,8 @@ pub struct ThemeUpdateReq {
     pub code_font: Option<String>,
     #[serde(default)]
     pub theme_background: Option<String>,
+    #[serde(default)]
+    pub theme_foreground: Option<String>,
 }
 
 /// `POST /api/settings/theme` — update mode/preset/accent only.
@@ -527,6 +541,9 @@ pub(super) async fn set_theme_handler(
     }
     if let Some(v) = body.theme_background {
         s.theme_background = v;
+    }
+    if let Some(v) = body.theme_foreground {
+        s.theme_foreground = v;
     }
     normalize_theme_fields(&mut s);
     s.save(dir)
@@ -697,9 +714,13 @@ mod tests {
             theme_mode: String::new(),
             theme_preset: "nope".into(),
             accent_color: "amber".into(),
+            theme_background: "#12ab9F".into(),
+            theme_foreground: "red;}".into(),
             ..AppSettings::default()
         };
         normalize_theme_fields(&mut bad);
+        assert_eq!(bad.theme_background, "#12ab9F");
+        assert_eq!(bad.theme_foreground, "");
         assert_eq!(bad.theme_mode, "dark");
         assert_eq!(bad.theme_preset, "copper-graphite");
         assert_eq!(bad.accent_color, "");

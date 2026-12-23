@@ -1,106 +1,76 @@
-// Driver checks for the ChatGPT-parity shell (rows D1–D4), imported
-// by run.mjs. Everything here runs only in the Windows end-to-end
-// run of the real app; locally these are inert (there is no such
-// build to drive). The main-harness screenshots are the user's view;
-// the desktop screenshots below show the pop-out window and the
-// tray toast area.
-import { execFileSync, spawn } from "node:child_process";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
+// The shell around the UI: chat windows, zoom and full screen, Appshots
+// and the settings behind them (rows D1-D4), used like a person does.
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { shot, sleep, until } from "./lib.mjs";
+import { Cdp, byHand, closeWindow, press, ps, shot, sleep, startTarget, targets, until } from "./lib.mjs";
 
-const ps = (script) =>
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8" }).trim();
+const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
+const ALT_L = 0xa4, ALT_R = 0xa5;
 
-/** Bring the target fixture window to the front (Appshot source). */
-function showTarget(dir) {
-  for (const name of ["target.ps1"]) {
-    if (existsSync(join(dir, name))) break;
-  }
-  const p = spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(dir, "target.ps1"), dir], {
-    stdio: "ignore",
+export async function shellChecks(check, ui, port) {
+  const key = (key, code, modifiers = 0) => ui.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key, windowsVirtualKeyCode: code, modifiers })
+    .then(() => ui.send("Input.dispatchKeyEvent", { type: "keyUp", key, windowsVirtualKeyCode: code, modifiers }));
+  const chatWindow = async () => (await targets(port)).find((x) => x.url.includes("popout="));
+  const chips = () => ui.eval(`[...document.querySelectorAll("#attach-preview-bar .attach-chip")].map((e) => e.innerText)`);
+  await ui.eval(`document.querySelector(".subnav.open .subnav-back")?.click()`);
+
+  await check("a chat opens in its own window (D2)", async () => {
+    await ui.eval(`document.getElementById("pc-popout-btn").click()`);
+    const t = await until("chat window", chatWindow, 20000);
+    const page = await Cdp.connect(t.webSocketDebuggerUrl);
+    await until("message box", () => page.eval(`Boolean(document.getElementById("prompt")?.offsetWidth)`));
+    await until("no sidebar", () => page.eval(`!document.getElementById("drawer").offsetWidth`));
+    const pin = () => page.eval(`document.getElementById("pc-popout-ontop").getAttribute("aria-pressed")`);
+    const before = await pin();
+    await page.eval(`document.getElementById("pc-popout-ontop").click()`);
+    await until("on top switched", async () => (await pin()) !== before);
+    await sleep(800);
+    shot("20-chat-window");
+    assert(closeWindow("PrimeCortex chat"), "window not found");
+    await until("closed", async () => !(await chatWindow()));
+    assert(await ui.eval(`Boolean(window.__pcBrowserState)`), "the main window closed with it");
   });
-  return p;
-}
-
-export async function shellChecks(check, ui, api, base, appPid) {
-  const dir = process.env.E2E_TMP || process.env.LOCALAPPDATA;
-  let target = null;
-
-  await check("pop-out chat opens in its own window", async () => {
-    // Create a chat through the API, then pop it out from the UI.
-    const { session } = await api("/api/sessions", {});
-    await ui.eval(`window.__pcOpenChat?.(${JSON.stringify(session.id)})`);
-    await ui.eval(
-      `document.getElementById("pc-popout-btn")?.click()`
-    );
-    await until(
-      "popout window",
-      async () => {
-        const titles = ps(
-          `@(Get-Process | Where-Object { $_.MainWindowTitle -like '*PrimeCortex*' } | ForEach-Object { $_.MainWindowTitle }) -join '|'`
-        );
-        return titles.includes("PrimeCortex") && titles.split("|").length >= 2;
-      },
-      20000
-    );
-    shot("07-popout");
+  await check("zoom and full screen by keyboard (D4)", async () => {
+    const width = () => ui.eval("innerWidth");
+    const normal = await width();
+    await key("+", 0xbb, 2);
+    await until("zoomed in", async () => (await width()) < normal);
+    await key("0", 0x30, 2);
+    await until("zoom reset", async () => (await width()) === normal);
+    await key("F11", 0x7a);
+    await until("full screen", () => ui.eval("innerHeight >= screen.height - 1"));
+    shot("21-full-screen");
+    await key("F11", 0x7a);
+    await until("window again", () => ui.eval("innerHeight < screen.height - 1"));
   });
-
-  await check("window shortcuts: zoom and fullscreen by keyboard", async () => {
-    await ui.eval(`window.focus()`);
-    await ui.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "+", ctrlKey: true, bubbles: true }))`);
-    await sleep(400);
-    const zoom = await ui.eval(`window.__pcZoomForTest || document.documentElement.style.zoom || ""`);
-    // Zoom is asserted on the shell side in e2e logs; here we only
-    // require that the key handler did not throw.
-    if (zoom === null) throw new Error("zoom probe failed");
-    shot("08-zoom");
-  });
-
-  await check("appshot captures the front window as an attachment", async () => {
-    // Start the foreign target window and bring it to the front.
-    target = showTarget(dir);
-    await sleep(1500);
-    ps(
-      `Add-Type -Namespace Pc -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t);'; $h=[Pc.W]::FindWindow($null,'Control target'); [Pc.W]::SetForegroundWindow($h) | Out-Null`
-    );
-    await sleep(500);
-    // Drive the hotkey the way a user does is not possible over CDP;
-    // call the hook entry the shell exposes for tests instead.
-    await ui.eval(`window.__pcTestAppshot?.()`);
-    await until(
-      "appshot attachment",
-      async () => {
-        const has = await ui.eval(
-          `Boolean(document.querySelector("#attach-preview-bar .attach-chip"))`
-        );
-        return has;
-      },
-      20000
-    );
-    shot("09-appshot");
-    if (target) target.kill();
-  });
-
-  await check("notification setting round-trips through the settings API", async () => {
-    const got = await api("/api/settings");
-    const mode = got.settings?.notification_mode;
-    if (!["always", "background", "never"].includes(mode)) {
-      throw new Error(`notification_mode=${mode}`);
-    }
-    const dest = got.settings?.appshot_destination;
-    if (!["automatic", "current", "new"].includes(dest)) {
-      throw new Error(`appshot_destination=${dest}`);
-    }
-  });
-
-  await check("closing the pop-out window keeps the app alive", async () => {
-    ps(
-      `Add-Type -Namespace Pc -Name W2 -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern System.IntPtr FindWindow(string c, string t); [DllImport("user32.dll")] public static extern bool PostMessage(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l);'; $h=@(Get-Process | Where-Object { $_.MainWindowTitle -like '*PrimeCortex — chat*' } | ForEach-Object { [Pc.W2]::FindWindow($null,$_.MainWindowTitle) }); if ($h.Count) { [Pc.W2]::PostMessage($h[0],16,0,0) | Out-Null }`
-    );
+  await check("both Alt keys put the front window into the chat (D1)", async () => {
+    const { child } = await startTarget(mkdtempSync(join(tmpdir(), "pc-shot-")));
     await sleep(1200);
-    const alive = await ui.eval(`Boolean(window.__pcBrowserState)`);
-    if (!alive) throw new Error("main window died with the pop-out");
+    const start = Date.now();
+    await byHand(press(ALT_L, ALT_R));
+    const files = await until("attachment", async () => { const c = await chips(); return c.length >= 2 && c; }, 20000);
+    assert(files.every((f) => f.includes("Control target")), files.join(" | "));
+    assert(files.some((f) => f.includes(".jpg")) && files.some((f) => f.includes(".txt")), files.join(" | "));
+    await sleep(600);
+    shot("22-appshot");
+    child.kill();
+    return `${Date.now() - start} ms`;
+  });
+  await check("the Appshot shortcut can be changed", async () => {
+    await ui.eval(`document.getElementById("profile-settings-btn").click(); window.openSettingsTab("ui")`);
+    await ui.eval(`(() => { const e = document.getElementById("set-appshot-hotkey"); e.value = "off"; e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+    await until("saved", () => ui.eval(`fetch("/api/settings").then((r) => r.json()).then((d) => d.settings.appshot_hotkey === "off")`));
+    await sleep(500);
+    shot("23-settings");
+    const before = (await chips()).length;
+    await byHand(press(ALT_L, ALT_R));
+    await sleep(2500);
+    assert((await chips()).length === before, "taken although it is off");
+  });
+  await check("one icon beside the clock", async () => {
+    const n = ps(`@(Get-Process PrimeCortex -ErrorAction SilentlyContinue).Count`);
+    assert(n === "1", `${n} app processes`);
+    shot("24-tray");
   });
 }

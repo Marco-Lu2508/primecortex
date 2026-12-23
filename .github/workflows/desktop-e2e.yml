@@ -39,12 +39,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path app/sidecar | Out-Null
           Copy-Item desktop/target/release/PrimeCortex.exe app/PrimeCortex.exe
           Copy-Item target/release/primecortex.exe app/sidecar/primecortex.exe
-      - name: Build the e2e target window
-        shell: pwsh
+      - name: Build the program the test controls
+        shell: powershell
         run: |
-          cargo build --release --manifest-path desktop/e2e/target/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item desktop/e2e/target/target/release/pc-e2e-target.exe desktop/e2e/target.exe
+          Add-Type -Path desktop/e2e/target.cs -OutputAssembly "$PWD\desktop\e2e\target.exe" -OutputType WindowsApplication -ReferencedAssemblies System.Windows.Forms, System.Drawing
       - name: Drive the app
         shell: pwsh
         run: |

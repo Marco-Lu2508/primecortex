@@ -57,29 +57,36 @@ pub(crate) fn has_full_access(ctx: &ToolContext) -> bool {
         && held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
 }
 
-/// Full access for permission verdicts: the chat's approval mode,
-/// independent of whether its browser is visible (headless sessions
-/// still skip the prompt, but never a block — row B4).
-/// Tabs the person has taken over from the agent (row B11):
-/// agent tool steps on these tabs pause until returned.
+/// Chats whose agent has to wait because the person drives the browser.
 static TAKEOVER: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
 
-/// Mark a tab taken over (or returned) by the person.
-pub fn set_tab_takeover(id: &str, on: bool) {
+/// The person takes the browser over from a chat's agent, or returns it.
+pub fn set_browser_takeover(chat: &str, on: bool) {
     let mut set = held(TAKEOVER.get_or_init(Mutex::default));
     if on {
-        set.insert(id.to_owned());
+        set.insert(chat.to_owned());
     } else {
-        set.remove(id);
+        set.remove(chat);
     }
 }
 
-/// Whether the person currently holds this tab.
-#[must_use]
-pub fn tab_taken_over(id: &str) -> bool {
-    held(TAKEOVER.get_or_init(Mutex::default)).contains(id)
+/// Refuses browser tools while the person drives. Checked where every
+/// tool call passes, so no tool can forget it.
+pub(crate) fn check_takeover(ctx: &ToolContext, tool: &str) -> Result<()> {
+    if tool.starts_with("browser.")
+        && held(TAKEOVER.get_or_init(Mutex::default)).contains(&ctx.session_id)
+    {
+        return Err(PrimeCortexError::PermissionDenied(
+            "the user has taken over the browser and is working in it. Stop here, say what is \
+             left to do, and continue when they return control."
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
+/// Full access for permission verdicts: the chat's approval mode, whether
+/// or not its browser is visible.
 pub(crate) fn chat_full_access(ctx: &ToolContext) -> bool {
     held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
 }
@@ -254,5 +261,21 @@ mod tests {
         allow_user_browser("ub-a", false);
         assert!(!has_full_access(&ctx("ub-a")));
         set_browser_panel_profile(None);
+    }
+
+    #[test]
+    fn a_takeover_stops_every_browser_tool_of_that_chat_only() {
+        let ctx = |id: &str| ToolContext {
+            cwd: ".".into(),
+            session_id: id.into(),
+        };
+        set_browser_takeover("take-a", true);
+        for tool in ["browser.cua", "browser.run", "browser.open"] {
+            assert!(check_takeover(&ctx("take-a"), tool).is_err(), "{tool}");
+        }
+        assert!(check_takeover(&ctx("take-a"), "fs.read").is_ok());
+        assert!(check_takeover(&ctx("take-b"), "browser.cua").is_ok());
+        set_browser_takeover("take-a", false);
+        assert!(check_takeover(&ctx("take-a"), "browser.cua").is_ok());
     }
 }

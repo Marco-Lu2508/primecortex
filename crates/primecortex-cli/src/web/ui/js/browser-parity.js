@@ -1,13 +1,10 @@
-// Built-in browser parity (rows B1-B13): address-bar suggestions,
-// permission cards, sign-in + takeover bars, site-tools button,
-// download-ask, and the shell bridges the native app calls
-// (__pcBrowser*). Works in the web UI too (screencast path):
-// suggestions, permissions, sign-in and site tools are backend
-// features; annotate/adjust needs the native page (see annotate.js).
+// Browser panel: address suggestions, permission questions, the sign-in
+// and take-over bars, site tools and shortcuts. Annotations are in
+// annotate.js, tabs in native-browser.js (desktop app) and split-tabs.js.
+import { apiFetch } from "./api.js";
 import { t } from "./i18n.js";
 import { escapeHtml } from "./markdown.js";
-import { $, currentId, pendingAttachments, setPendingAttachments } from "./state.js";
-import { renderAttachmentPreviewBar } from "./attachments.js";
+import { $, currentId, splitBrowserId } from "./state.js";
 import { nativeBrowser, sendNative } from "./native-browser.js";
 
 const shownPerms = new Map();
@@ -17,7 +14,7 @@ function hostOf(url) {
 }
 
 async function fetchJson(url, opts) {
-  const res = await fetch(url, opts).catch(() => null);
+  const res = await apiFetch(url, opts).catch(() => null);
   if (!res || !res.ok) return null;
   return res.json().catch(() => null);
 }
@@ -84,7 +81,7 @@ function permLabel(slot, host, label) {
 async function answerPerm(id, choice) {
   shownPerms.delete(id);
   document.querySelectorAll(`[data-pc-perm="${CSS.escape(id)}"]`).forEach((el) => el.remove());
-  await fetch("/api/sessions/" + encodeURIComponent(currentId || "browser") + "/approve", {
+  await apiFetch("/api/sessions/" + encodeURIComponent(currentId || "browser") + "/approve", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ approval_id: id, approved: choice !== "decline", browser_answer: choice }),
   });
@@ -125,8 +122,6 @@ function renderPermCards(pending) {
     if (host && host.id === "split-browser-stage") host.before(card);
     else if ($("transcript")) $("transcript").appendChild(card);
     else document.body.appendChild(card);
-    // Native page paints over the stage: hide it while a card shows.
-    if (nativeBrowser) sendNative({ type: "browser_bounds", visible: false });
   }
 }
 
@@ -134,7 +129,6 @@ async function pollPerms() {
   const url = "/api/browser/permissions/pending" + (currentId ? "?session=" + encodeURIComponent(currentId) : "");
   const data = await fetchJson(url);
   renderPermCards(data?.pending || []);
-  // Hide is re-synced by native-browser.js observers once cards go.
 }
 
 // ---- B12: sign-in bar + B11: takeover bar (in-page, above stage) ----
@@ -153,7 +147,6 @@ function showBar(kind, text, actionLabel, onAction) {
   const stage = $("split-browser-stage");
   if (stage) stage.before(bar);
   else document.body.appendChild(bar);
-  if (nativeBrowser) sendNative({ type: "browser_bounds", visible: false });
   return bar;
 }
 function hideBar(kind) {
@@ -161,12 +154,11 @@ function hideBar(kind) {
 }
 
 async function signinDone(host) {
-  await fetch("/api/browser/signin", {
+  await apiFetch("/api/browser/signin", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ host, paused: false }),
   }).catch(() => {});
   hideBar("signin");
-  if (nativeBrowser) sendNative({ type: "browser_signin_done", host });
 }
 
 // ---- B10: site-tools button in the toolbar ----
@@ -178,10 +170,10 @@ function initSiteToolsButton() {
   btn.className = "btn ghost icon-only";
   btn.title = t("dyn_browser_site_tools");
   btn.setAttribute("aria-label", t("dyn_browser_site_tools"));
-  btn.textContent = "⚙";
+  btn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6.5a4 4 0 0 0 5 5L11 20a2.1 2.1 0 0 1-3-3l8.500-8.500"/><path d="M14.500 6.500l3-3"/></svg>';
   btn.addEventListener("click", async () => {
-    const id = window.__pcSplitBrowserId || "shared";
-    const res = await fetch("/api/browser/site-tools?id=" + encodeURIComponent(id)).catch(() => null);
+    const id = splitBrowserId || "shared";
+    const res = await apiFetch("/api/browser/site-tools?id=" + encodeURIComponent(id)).catch(() => null);
     const data = res && res.ok ? await res.json().catch(() => null) : null;
     const tools = data?.tools || [];
     if (!tools.length) {
@@ -203,14 +195,13 @@ function initSiteToolsButton() {
     bar.appendChild(wrap);
     const stage = $("split-browser-stage");
     if (stage) stage.before(bar); else document.body.appendChild(bar);
-    if (nativeBrowser) sendNative({ type: "browser_bounds", visible: false });
   });
   form.appendChild(btn);
 }
 
 async function callSiteTool(id, name, bar) {
   hideBar("sitetools");
-  const res = await fetch("/api/browser/site-tools/call", {
+  const res = await apiFetch("/api/browser/site-tools/call", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id, name, arguments: {} }),
   }).catch(() => null);
@@ -219,104 +210,46 @@ async function callSiteTool(id, name, bar) {
   showBar("sitetools", text, t("dyn_browser_perm_decline"), () => hideBar("sitetools"));
 }
 
-// ---- B3: download ask (native only; web uses Chromium's folder) ----
-async function downloadAsk() {
-  let chosen = null;
-  try {
-    const picker = window.showDirectoryPicker;
-    if (picker) {
-      const handle = await picker();
-      chosen = handle.name || null;
-    }
-  } catch { chosen = null; }
-  if (chosen) sendNative({ type: "browser_download_answer", path: chosen });
-  else sendNative({ type: "browser_download_answer", path: null });
-}
-
-// ---- B7/B8: annotations arrive as pendingAttachments ----
-async function addAnnotationAttachment(ann) {
-  const res = await fetch("/api/attachments", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      filename: "annotation.png", mime_type: "image/png",
-      data_base64: (ann.screenshotDataUrl || "").split(",")[1] || "",
-    }),
-  }).catch(() => null);
-  if (!res || !res.ok) return;
-  const meta = await res.json().catch(() => null);
-  if (!meta) return;
-  const summary = [
-    t("dyn_browser_annotation_summary"),
-    ann.url || "",
-    ann.selector ? "selector: " + ann.selector : "",
-    ann.text ? "text: " + ann.text : "",
-    ann.comment || "",
-    ...(ann.adjustments || []).map((a) => `${a.label}: ${a.oldValue} → ${a.newValue}`),
-  ].filter(Boolean).join("\n");
-  const note = await fetch("/api/attachments", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      filename: "annotation.txt", mime_type: "text/plain",
-      data_base64: btoa(unescape(encodeURIComponent(summary))),
-    }),
-  }).catch(() => null);
-  const noteMeta = note && note.ok ? await note.json().catch(() => null) : null;
-  const extra = noteMeta ? [noteMeta] : [];
-  setPendingAttachments([...pendingAttachments, meta, ...extra]);
-  renderAttachmentPreviewBar();
-}
-
 // ---- init + shell bridges ----
 window.__pcBrowserFocusUrl = () => { $("split-b-url")?.focus(); $("split-b-url")?.select(); };
 window.__pcBrowserCopyUrl = async (url) => {
   try { await navigator.clipboard.writeText(url || ""); } catch { /* clipboard may be denied */ }
 };
-window.__pcBrowserDownloadAsk = () => { void downloadAsk(); };
-window.__pcBrowserDownloadSaved = () => {};
-window.__pcBrowserSigninDone = (host) => { hideBar("signin"); };
 window.__pcBrowserRecordVisit = async (url, title) => {
   if (!url || url === "about:blank") return;
-  await fetch("/api/browser/history/record", {
+  await apiFetch("/api/browser/history/record", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ url, title: title || "" }),
   }).catch(() => {});
 };
 
 
-// ---- B11: take over / return control ----
-// The agent working in a tab shows a "Take over" button; clicking it
-// pauses agent automation on that tab (backend marker) and the
-// button becomes "Return control". On the native path the person
-// already drives the same WebView2 tab; the marker still stops the
-// agent's next tool step from acting (its tools check the marker
-// through the store's signin-style pause list is NOT reused here —
-// takeover is a UI hint + session flag via the takeover endpoint).
+// ---- Take over: the chat's agent waits while the person drives ----
+let takenOver = null;
 async function setTakeover(on) {
-  const id = window.__pcSplitBrowserId || "shared";
-  await fetch("/api/browser/takeover", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ id, on }),
-  }).catch(() => {});
-  const btn = $("split-b-takeover");
-  if (btn) btn.textContent = on ? t("dyn_browser_return_control") : t("dyn_browser_take_over");
-  if (on) showBar("takeover", t("dyn_browser_agent_control") + " — " + t("dyn_browser_take_over"), t("dyn_browser_return_control"), () => setTakeover(false));
+  const chat = on ? currentId : takenOver;
+  if (!chat) return;
+  const res = await apiFetch("/api/browser/takeover", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: chat, on }),
+  }).catch(() => null);
+  if (!res?.ok) return;
+  takenOver = on ? chat : null;
+  if ($("split-b-takeover")) $("split-b-takeover").textContent = t(on ? "dyn_browser_return_control" : "dyn_browser_take_over");
+  if (on) showBar("takeover", t("dyn_browser_you_control"), t("dyn_browser_return_control"), () => void setTakeover(false));
   else hideBar("takeover");
 }
 function initTakeover() {
   const btn = $("split-b-takeover");
-  btn?.addEventListener("click", () => {
-    const on = btn.textContent !== t("dyn_browser_return_control");
-    void setTakeover(on);
-  });
-  // Watch the agent banner: while it says the agent controls the
-  // browser, offer takeover.
   const banner = $("split-agent-banner");
-  if (banner) {
-    new MutationObserver(() => {
-      const working = banner.classList.contains("working") || banner.classList.contains("visible");
-      if (btn) btn.style.display = working ? "inline-flex" : "none";
-    }).observe(banner, { attributes: true, attributeFilter: ["class"] });
-  }
+  btn?.addEventListener("click", () => void setTakeover(!takenOver));
+  if (!btn || !banner) return;
+  // Offered while the banner says that the agent works in the browser.
+  const sync = () => {
+    const working = banner.classList.contains("working") || banner.classList.contains("visible");
+    btn.style.display = working || takenOver ? "inline-flex" : "none";
+  };
+  new MutationObserver(sync).observe(banner, { attributes: true, attributeFilter: ["class"] });
+  sync();
 }
 
 // ---- B12: sign-in detection on the web path ----
@@ -332,31 +265,33 @@ async function checkSigninOffer() {
   }
 }
 
-// ---- B13: keyboard shortcuts (web path; native uses the shell's
-// AcceleratorKeyPressed, which drives the same IPC events) ----
+// ---- Keyboard shortcuts while the panel itself has the focus. The page
+// of a native tab has its own (browser.rs in the desktop app). ----
 function initShortcuts() {
+  const click = (id) => $(id)?.click();
   document.addEventListener("keydown", (e) => {
     const stage = $("split-browser-stage");
-    const inBrowser = document.activeElement === stage || stage?.contains(document.activeElement) || document.activeElement === $("split-b-url");
-    if (!inBrowser) return;
+    const url = $("split-b-url");
+    if (e.repeat || !(stage?.contains(document.activeElement) || document.activeElement === url)) return;
     const ctrl = e.ctrlKey || e.metaKey;
-    const key = e.key.toLowerCase();
-    const fire = (name) => { e.preventDefault(); document.dispatchEvent(new CustomEvent("pc:browser-shortcut", { detail: { name } })); };
-    if (ctrl && !e.shiftKey && key === "t") { fire("new_tab"); openNewFromShortcut(); }
-    else if (ctrl && !e.shiftKey && key === "w") fire("close_tab");
-    else if (ctrl && e.shiftKey && key === "t") fire("reopen_tab");
-    else if (ctrl && !e.shiftKey && key === "l") { e.preventDefault(); $("split-b-url")?.focus(); $("split-b-url")?.select(); }
-    else if (e.altKey && !ctrl && e.key === "ArrowLeft") fire("back");
-    else if (e.altKey && !ctrl && e.key === "ArrowRight") fire("forward");
-    else if (ctrl && !e.shiftKey && key === "r") fire("reload");
-    else if (ctrl && e.shiftKey && key === "r") fire("reload_hard");
-    else if (ctrl && e.shiftKey && key === "c") fire("copy_url");
-    else if (ctrl && e.shiftKey && key === ".") { e.preventDefault(); document.dispatchEvent(new CustomEvent("pc:toggle-annotate")); }
-  });
-}
-function openNewFromShortcut() {
-  if (nativeBrowser) sendNative({ type: "browser_new_tab", url: "https://www.google.com" });
-  else $("split-b-newtab")?.click();
+    const combo = (ctrl ? "ctrl+" : "") + (e.altKey ? "alt+" : "") + (e.shiftKey ? "shift+" : "") + e.key.toLowerCase();
+    const run = {
+      "ctrl+t": () => click("split-b-newtab"),
+      "ctrl+l": () => { url?.focus(); url?.select(); },
+      "alt+arrowleft": () => click("split-b-back"),
+      "alt+arrowright": () => click("split-b-fwd"),
+      "ctrl+r": () => click("split-b-reload"),
+      "ctrl+shift+r": () => (nativeBrowser ? sendNative({ type: "browser_action", action: "reload_hard" }) : click("split-b-reload")),
+      "ctrl+shift+c": () => void window.__pcBrowserCopyUrl(url?.value),
+      "ctrl+w": () => document.querySelector(".insp-tab.active [data-native-close], .insp-tab.active button")?.click(),
+      "ctrl+shift+.": () => window.__pcAnnotateToggle?.(),
+      "ctrl+shift+:": () => window.__pcAnnotateToggle?.(),
+    }[combo];
+    if (!run) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    run();
+  }, true);
 }
 
 function initBrowserParity() {
@@ -368,29 +303,9 @@ function initBrowserParity() {
   setInterval(checkSigninOffer, 8000);
   pollPerms();
   setInterval(pollPerms, 2500);
-  // Annotate toggle (toolbar button + Ctrl+Shift+. via shell event).
-  const toggle = () => document.dispatchEvent(new CustomEvent("pc:toggle-annotate"));
-  $("split-b-annotate")?.addEventListener("click", toggle);
-  document.addEventListener("pc:toggle-annotate", () => {
-    // annotate.js (loaded separately) owns the in-page editor; on the
-    // web path without a native page it explains which surface works.
-    if (!nativeBrowser && !window.__pcAnnotateToggle) {
-      showBar("annotate", t("dyn_browser_annotate_web_note"), t("dyn_browser_perm_decline"), () => hideBar("annotate"));
-    }
-  });
-  document.addEventListener("pc:annotation-saved", (e) => {
-    void addAnnotationAttachment(e.detail || {});
-  });
-  // Sign-in pause detection helper for the screencast path: the
-  // backend owns the pause state; poll the store view cheaply.
-  const stage = $("split-browser-stage");
-  if (stage) {
-    const obs = new MutationObserver(() => { /* bars re-render via poll */ });
-    obs.observe(stage, { childList: true, subtree: true });
-  }
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initBrowserParity);
 else initBrowserParity();
 
-export { addAnnotationAttachment, hostOf, renderPermCards, showBar, hideBar, signinDone };
+export { hostOf, renderPermCards, showBar, hideBar, signinDone };

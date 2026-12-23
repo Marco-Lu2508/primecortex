@@ -1,0 +1,125 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+:root{--bg:#2b2b2b;--field:#3a3a3a;--fg:#f0f0f0;--dim:#b4b4b4;--line:rgba(255,255,255,.12);--hover:rgba(255,255,255,.09);--main:#fff;--on-main:#0d0d0d;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171;--work:#d97a4a}
+@media (prefers-color-scheme:light){:root{--bg:#fff;--field:#f4f4f4;--fg:#0d0d0d;--dim:#5d5d5d;--line:rgba(0,0,0,.12);--hover:rgba(0,0,0,.06);--main:#0d0d0d;--on-main:#fff;--ok:#1e8e4f;--warn:#b45309;--bad:#c62828;--work:#b85a2b}}
+*{box-sizing:border-box}
+html,body{margin:0;background:transparent;color:var(--fg);font:14px/20px "Segoe UI",system-ui,sans-serif;user-select:none;overflow:hidden}
+#wrap{padding:10px}
+#bar{border-radius:26px;background:var(--bg);border:1px solid var(--line);box-shadow:0 3px 9px rgba(0,0,0,.28)}
+.row{display:flex;align-items:center;gap:6px;padding:7px 8px 7px 16px;cursor:grab}
+#dot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:none}
+.watching #dot{background:var(--ok)}.acting #dot{background:var(--work);animation:pulse 1.2s ease-in-out infinite}
+.user #dot,.connecting #dot{background:var(--warn)}.stopped #dot,.error #dot{background:var(--bad)}
+@keyframes pulse{50%{opacity:.35}}
+#wave{display:none;align-items:center;gap:3px;width:27px;height:20px;flex:none}
+#wave i{width:3px;height:4px;border-radius:2px;background:var(--ok);transition:height .1s linear}
+.listening #wave{display:flex}.listening #dot{display:none}
+#label{flex:none;font-weight:600;margin-right:4px}
+#input{flex:1;min-width:0;height:36px;padding:0 6px;border:0;background:transparent;color:inherit;font:inherit;outline:none;cursor:text;user-select:text}
+#input::placeholder{color:var(--dim)}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:transparent}
+button:focus-visible{outline:2px solid var(--dim);outline-offset:1px}
+.icon{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;flex:none}
+.icon:hover{background:var(--hover)}
+.icon svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+#toggle{background:var(--main);color:var(--on-main)}
+#mute.off{color:var(--bad)}
+#text{display:none;padding:0 18px 10px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;direction:rtl;text-align:left}
+#text.on{display:block}
+#ask{display:none;padding:14px 16px 12px;border-bottom:1px solid var(--line)}
+#ask.on{display:block}
+#q{font-weight:600}
+#hint{color:var(--dim);font-size:12px;line-height:16px;margin-top:2px}
+.answers{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.answers button{height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line);font-weight:600}
+.answers button:hover{background:var(--hover)}
+.answers .main{background:var(--main);color:var(--on-main);border-color:transparent}
+.answers .main:hover{background:var(--main);opacity:.88}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+</style></head><body><div id="wrap"><div id="bar">
+<div id="ask" role="alertdialog" aria-labelledby="q"><div id="q"></div><div id="hint"></div>
+<div class="answers"><button id="no"></button><button id="always"></button><button id="yes" class="main"></button></div></div>
+<div class="row" id="row"><span id="dot"></span><span id="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span id="label"></span><input id="input" autocomplete="off" maxlength="2000">
+<button id="mute" class="icon"></button><button id="toggle" class="icon"></button><button id="end" class="icon"></button></div>
+<div id="text"><bdi></bdi></div>
+</div></div>
+<script>
+const $ = (id) => document.getElementById(id);
+const send = (m) => window.ipc.postMessage(JSON.stringify(m));
+const icon = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+const MIC = '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>';
+const ICONS = {
+  mic: icon(MIC), off: icon(MIC + '<path d="M4 4l16 16"/>'),
+  stop: icon('<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/>'),
+  play: icon('<path d="M8 5l11 7-11 7z" fill="currentColor"/>'), end: icon('<path d="M6 6l12 12M18 6L6 18"/>'),
+};
+let stopped = false, asked = null, timer = null;
+const button = (id, art, title, shown = true) => {
+  const b = $(id);
+  b.innerHTML = ICONS[art];
+  b.title = title || "";
+  b.setAttribute("aria-label", title || "");
+  b.style.display = shown ? "" : "none";
+};
+const answer = (approved, always = false) => {
+  if (!asked) return;
+  send({ action: "answer", id: asked.id, approved, always });
+  clearInterval(timer);
+  asked = null;
+};
+function ask(q, t) {
+  $("ask").className = q ? "on" : "";
+  if (q?.id === asked?.id) return;
+  clearInterval(timer);
+  asked = q;
+  if (!q) return;
+  const app = q.kind === "app";
+  $("q").textContent = app ? (t.ask_app || "{0}?").replace("{0}", q.app) : t["sens_" + q.sensitive] || q.sensitive;
+  $("no").textContent = t.cancel || "Cancel";
+  $("always").textContent = t.always || "Always allow";
+  $("always").style.display = app ? "" : "none";
+  $("yes").textContent = (app ? t.allow : t.continue) || "OK";
+  $("hint").textContent = app ? t.ask_app_hint || "" : "";
+  if (app) return;
+  const end = Date.now() + q.seconds * 1000;
+  const tick = () => {
+    const left = Math.ceil((end - Date.now()) / 1000);
+    $("hint").textContent = (t.runs_in || "{0}").replace("{0}", Math.max(left, 0));
+    if (left <= 0) answer(true);
+  };
+  tick();
+  timer = setInterval(tick, 200);
+}
+window.render = ({ s, t, q }) => {
+  t = t || {};
+  stopped = s.state === "stopped";
+  const listening = s.state === "watching" && !s.muted && !s.chat;
+  $("bar").className = s.state + (listening ? " listening" : "");
+  $("label").textContent = t["state_" + s.state] || "";
+  $("text").firstChild.textContent = s.text;
+  $("text").className = s.text ? "on" : "";
+  $("input").placeholder = t.placeholder || "";
+  button("mute", s.muted ? "off" : "mic", s.muted ? t.unmute : t.mute, !s.chat);
+  $("mute").classList.toggle("off", s.muted);
+  button("toggle", stopped ? "play" : "stop", stopped ? t.resume : t.stop);
+  button("end", "end", t.end, !s.chat);
+  ask(q, t);
+};
+const SHAPE = [0.5, 0.8, 1, 0.75, 0.45];
+window.level = (v) => [...$("wave").children].forEach((bar, i) => { bar.style.height = `${4 + 16 * v * SHAPE[i]}px`; });
+$("input").addEventListener("keydown", (e) => {
+  const text = $("input").value.trim();
+  if (e.key !== "Enter" || !text) return;
+  e.stopPropagation();
+  $("input").value = "";
+  send({ action: "text", text });
+});
+$("mute").onclick = () => send({ action: "mute" });
+$("toggle").onclick = () => send({ action: stopped ? "resume" : "stop" });
+$("end").onclick = () => send({ action: "end" });
+$("no").onclick = () => answer(false);
+$("yes").onclick = () => answer(true);
+$("always").onclick = () => answer(true, true);
+$("row").addEventListener("mousedown", (e) => { if (!e.target.closest("input,button")) send({ action: "drag" }); });
+document.addEventListener("keydown", (e) => { if (asked && e.key === "Escape") answer(false); });
+new ResizeObserver(() => send({ action: "size", height: $("wrap").offsetHeight })).observe($("wrap"));
+</script></body></html>

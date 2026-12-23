@@ -75,11 +75,11 @@ await check("back button works", async () => {
   await until("back", async () => (await strip()).find((x) => x.active && x.url.includes("google")));
 });
 await check("model menu opens and accepts a custom id", async () => {
-  await ui.eval(`document.getElementById("provider-pill").click()`);
+  await ui.eval(`document.getElementById("model-control-btn").click()`);
   await sleep(700);
   shot("04-model-menu");
   const s = await ui.eval(`(() => { const i = document.getElementById("mp-custom-input"); const b = document.getElementById("mp-custom-use"); const a = i.getBoundingClientRect(), c = b.getBoundingClientRect(); return { sameRow: Math.abs(a.top - c.top) < 6, radius: getComputedStyle(i).borderRadius }; })()`);
-  assert(s.sameRow && s.radius === "7px", JSON.stringify(s));
+  assert(s.sameRow && s.radius === "10px", JSON.stringify(s));
   await ui.eval(`document.body.click()`);
 });
 await check("agent drives its own private tab", async () => {
@@ -119,9 +119,9 @@ await check("the button switches full access on", async () => {
   assert((await api("/api/approval-mode")).mode === "full_auto", "the server still asks");
   shot("06-full-access");
 });
-if (ui) await browserParityChecks(check, ui, api, base);
-if (ui) await skydiveChecks(check, ui, gemini, pickMode);
-if (ui) await shellChecks(check, ui, api, base, app.pid);
+if (ui) await browserParityChecks(check, ui, api, strip);
+if (ui) await skydiveChecks(check, ui, gemini, pickMode, UI + 1);
+if (ui) await shellChecks(check, ui, UI);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {
   // By title: the process also owns the overlay and the control bar.

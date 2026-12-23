@@ -1306,13 +1306,6 @@ impl Tool for BrowserCuaTool {
             guard_browse(ctx, u).await?;
         }
         let (key, just_opened) = open_on_demand(ctx, key, first_url, &private_allowlist).await?;
-        // Take over (row B11): the person holds this tab; the agent
-        // pauses here until control is returned.
-        if crate::builtins::browser_session::tab_taken_over(&key) {
-            return Err(PrimeCortexError::PermissionDenied(format!(
-                "the person has taken over browser session {key:?} (Take over in the browser panel);                  wait until they return control"
-            )));
-        }
 
         let mut action_log: Vec<serde_json::Value> = Vec::with_capacity(actions.len());
         let mut handoff_reason: Option<String> = None;

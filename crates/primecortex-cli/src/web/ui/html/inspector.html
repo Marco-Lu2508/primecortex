@@ -41,18 +41,18 @@
       <!-- Split Panel 1: Shared Human + Agent Live Browser (Multi-Tab + Edge-to-Edge + Live Agent Cursor!) -->
       <div id="split-panel-browser" class="split-pane-panel active">
         <div id="split-browser-tabs-strip" style="display:none;align-items:center;gap:4px;padding:5px 8px;border-bottom:1px solid var(--border);background:var(--bg-panel);overflow-x:auto;flex-shrink:0;"></div>
-        <form id="split-browser-form" style="display:flex;gap:5px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-rail);flex-shrink:0;">
-          <button id="split-b-back" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Back" data-i18n-title="back" disabled>←</button>
-          <button id="split-b-fwd" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Forward" data-i18n-title="forward" disabled>→</button>
-          <button id="split-b-reload" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Reload" data-i18n-title="reload" disabled>↻</button>
-          <input id="split-b-url" class="input mono" style="flex:1;height:28px;font-size:12px;border-radius:999px;padding:0 12px;" placeholder="https://www.google.com">
-          <button id="split-b-newtab" class="btn ghost icon-only" style="width:28px;height:28px;display:none;font-size:16px;" type="button" title="New tab" data-i18n-title="new_tab">+</button>
-          <button id="split-b-annotate" class="btn ghost icon-only" style="width:28px;height:28px;font-size:14px;" type="button" title="Annotate" data-i18n-title="dyn_browser_annotate_title" aria-label="Annotate" data-i18n-aria="dyn_browser_annotate_title">A</button>
+        <form id="split-browser-form" style="display:flex;gap:5px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg);flex-shrink:0;">
+          <button id="split-b-back" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Back" data-i18n-title="back" disabled><svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg></button>
+          <button id="split-b-fwd" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Forward" data-i18n-title="forward" disabled><svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg></button>
+          <button id="split-b-reload" class="btn ghost icon-only" style="width:28px;height:28px;" type="button" title="Reload" data-i18n-title="reload" disabled><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></button>
+          <input id="split-b-url" class="input" style="flex:1;min-width:0;height:32px;border-radius:999px;padding:0 14px;" placeholder="https://www.google.com">
+          <button id="split-b-newtab" class="btn ghost icon-only" style="width:28px;height:28px;display:none;font-size:16px;" type="button" title="New tab" data-i18n-title="new_tab"><svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+          <button id="split-b-annotate" class="btn ghost icon-only" style="width:28px;height:28px;font-size:14px;" type="button" title="Annotate" data-i18n-title="dyn_browser_annotate_title" aria-label="Annotate" data-i18n-aria="dyn_browser_annotate_title"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
           <button id="split-b-takeover" class="btn ghost" style="height:28px;padding:0 10px;font-size:11.5px;display:none;" type="button" title="Take over" data-i18n="dyn_browser_take_over">Take over</button>
           <button id="split-b-launch" class="btn accent" style="height:28px;padding:0 10px;font-size:11.5px;display:none;" type="button" data-i18n="start">Start</button>
-          <button id="split-b-close" class="btn ghost icon-only" style="width:28px;height:28px;font-size:14px;color:var(--muted);display:none;" type="button" title="Close browser" data-i18n-title="close_browser">×</button>
+          <button id="split-b-close" class="btn ghost icon-only" style="width:28px;height:28px;font-size:14px;color:var(--muted);display:none;" type="button" title="Close browser" data-i18n-title="close_browser"><svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
         </form>
-        <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:#0a0908;outline:none;display:flex;align-items:center;justify-content:center;">
+        <div id="split-browser-stage" tabindex="0" style="flex:1;position:relative;overflow:hidden;background:var(--bg);outline:none;display:flex;align-items:center;justify-content:center;">
           <canvas id="split-browser-canvas" style="display:none;width:100%;height:100%;user-select:none;touch-action:none;cursor:default;"></canvas>
           <img id="split-browser-img" alt="Browser" style="display:none;width:100%;height:100%;object-fit:fill;user-select:none;" draggable="false">
           <div id="split-agent-banner" class="agent-browser-banner" aria-live="polite">

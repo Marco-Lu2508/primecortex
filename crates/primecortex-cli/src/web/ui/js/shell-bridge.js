@@ -1,235 +1,199 @@
-// Desktop shell bridge: Appshots, pop-out windows, notifications and
-// window shortcuts. Only active inside the desktop app
-// (`window.__pcDesktop`); in a normal browser every hook is inert.
-import { t } from "./i18n.js";
+// Bridge to the desktop app: Appshots, chat windows, notifications,
+// window shortcuts and the settings the app needs outside of this page.
+// In a normal browser every function here does nothing.
+import { addSteerCard } from "./approvals.js";
+import { uploadBrowserFiles } from "./attachments.js";
+import { apiFetch } from "./api.js";
 import { activateView } from "./core-views.js";
+import { t } from "./i18n.js";
 import { newSession, openSession } from "./sessions.js";
-import { currentId, pendingAttachments, setPendingAttachments, transcript, $ } from "./state.js";
-import { renderAttachmentPreviewBar } from "./attachments.js";
-import { addMsg } from "./markdown.js";
 import { setNotifyHandler } from "./shell-notify.js";
+import { $, currentId, sessionsCache } from "./state.js";
 
 const desktopApp = Boolean(window.__pcDesktop && window.ipc);
-
-/** Last user interaction (Appshot destination "Automatic", 60 s). */
-let lastTouchAt = 0;
-let lastChatId = null;
+const popout = Boolean(window.__pcPopout);
+/** An Appshot continues the last chat within this time. */
+const RECENT_MS = 60_000;
+let lastTouch = 0;
+let downloads = { dir: "", ask: false };
 
 function sendShell(msg) {
   if (desktopApp) window.ipc.postMessage(JSON.stringify(msg));
 }
 
-function touch() {
-  lastTouchAt = Date.now();
-  const id = currentId || lastChatId || "";
-  if (id) lastChatId = id;
-  sendShell({ type: "touch", chat_id: id });
+// ---- Messages that belong to no chat ----
+function notice(text) {
+  document.querySelector(".pc-toast")?.remove();
+  const el = document.createElement("div");
+  el.className = "pc-toast";
+  el.setAttribute("role", "status");
+  el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 7000);
 }
 
-function settingsMode() {
-  const s = window.pcAppSettings || {};
-  return s.notification_mode || "background";
+// ---- Settings and texts for the app ----
+function barTexts() {
+  const texts = {};
+  for (const state of ["connecting", "watching", "acting", "user", "stopped"]) texts["state_" + state] = t(`dyn_sky_${state}`);
+  for (const key of ["placeholder", "unmute", "stop", "resume", "end", "ask_app", "ask_app_hint", "always", "allow", "cancel", "continue", "runs_in", "sens_send", "sens_delete", "sens_buy", "sens_security"]) {
+    texts[key] = t(`dyn_sky_${key}`);
+  }
+  texts.mute = t("stumm");
+  return texts;
 }
 
-function settingsDestination() {
-  const s = window.pcAppSettings || {};
-  return s.appshot_destination || "automatic";
-}
-
-/** Show a desktop notification when the setting allows it. */
-function maybeNotify(kind, chatId, title, body) {
-  const mode = settingsMode();
-  if (mode === "never") return;
-  const visible = !document.hidden;
-  if (mode === "background" && visible) return;
-  const safeBody = kind === "approval"
-    ? String(body || "").slice(0, 120)
-    : String(body || "").slice(0, 180);
+function pushSettings() {
+  const s = window.pcAppSettings;
+  if (!desktopApp || popout || !s) return;
   sendShell({
-    type: "notify",
-    kind,
-    chat_id: chatId || "",
-    title: title || "PrimeCortex",
-    body: safeBody,
-    visible,
+    type: "shell_settings",
+    skydive_hotkey: s.skydive_hotkey || "",
+    appshot_hotkey: s.appshot_hotkey || "alt_alt",
+    popout_on_top: s.popout_always_on_top !== false,
+    download_dir: downloads.dir,
+    ask_download: downloads.ask,
+    tray: { open: t("dyn_tray_open"), settings: t("dyn_tray_settings"), quit: t("dyn_tray_quit") },
+    bar: barTexts(),
   });
 }
 
-async function receiveAppshot(payload) {
-  const atts = payload.attachments || [];
-  if (!atts.length) return;
-  const dest = payload.destination || settingsDestination();
-  let targetId = payload.chat_id || null;
-  if (dest === "new") targetId = null;
-  if (dest === "automatic") {
-    const recent = Date.now() - lastTouchAt <= 60_000;
-    targetId = recent ? (lastChatId || targetId) : null;
-  }
-  if (dest === "current") {
-    targetId = currentId || lastChatId || targetId;
-  }
-  if (!targetId) {
-    await newSession();
-    targetId = currentId;
-  } else if (targetId !== currentId) {
-    await openSession(targetId);
-  }
+async function readDownloads() {
+  const res = await apiFetch("/api/browser/data").catch(() => null);
+  const data = res?.ok ? await res.json().catch(() => null) : null;
+  if (data) downloads = { dir: data.download_dir || "", ask: Boolean(data.ask_download_dir) };
+  pushSettings();
+}
+
+// ---- Appshots ----
+/** Chat an Appshot goes to; null means a new one. */
+function appshotChat(destination, chat, sinceTouch) {
+  if (destination === "new") return null;
+  if (destination === "current") return chat || null;
+  return sinceTouch <= RECENT_MS ? chat || null : null;
+}
+
+async function receiveAppshot(shot) {
+  const settings = window.pcAppSettings || {};
+  const chat = appshotChat(settings.appshot_destination, currentId, Date.now() - lastTouch);
   activateView("chat");
-  for (const att of atts) pendingAttachments.push(att);
-  setPendingAttachments(pendingAttachments);
-  renderAttachmentPreviewBar();
-  touch();
-  const label = payload.title
-    ? t("dyn_appshot_added", payload.title)
-    : t("dyn_appshot_added", "");
-  addMsg("system", label);
+  if (!chat) await newSession();
+  const name = (shot.title || "window").replace(/[^\p{L}\p{N} -]+/gu, " ").trim().slice(0, 60) || "window";
+  const jpeg = Uint8Array.from(atob(shot.jpeg), (c) => c.charCodeAt(0));
+  const files = [new File([jpeg], `Appshot ${name}.jpg`, { type: "image/jpeg" })];
+  if (shot.text) files.push(new File([shot.text], `Appshot ${name}.txt`, { type: "text/plain" }));
+  await uploadBrowserFiles(files);
   $("prompt")?.focus();
 }
 
-function openChat(id) {
+// ---- Chats ----
+async function openChat(id) {
   if (!id) return;
-  lastChatId = id;
-  touch();
-  void (async () => {
-    activateView("chat");
-    await openSession(id);
-  })();
+  activateView("chat");
+  if (id !== currentId) await openSession(id);
 }
 
-function testAppshot() {
-  // Test hook for desktop/e2e (Windows run only): fires the same
-  // capture the Alt hook triggers, without a physical key press.
-  sendShell({ type: "test_appshot" });
-}
-
-function shellShortcut(action) {
-  if (action === "open_settings") {
-    activateView("general-settings");
-  } else if (action === "toggle_sidebar") {
-    const shell = $("app-shell");
-    shell?.classList.toggle("drawer-collapsed");
-    document.dispatchEvent(new CustomEvent("pc:sidebar-toggle"));
+/** Stop or steer a chat from the floating bar. */
+async function chatControl(cmd) {
+  const chat = "/api/sessions/" + encodeURIComponent(cmd.session_id);
+  if (cmd.action === "stop" || cmd.action === "end") {
+    await apiFetch(chat + "/cancel", { method: "POST" });
+  } else if (cmd.action === "text") {
+    const res = await apiFetch(chat + "/steer", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: cmd.text }),
+    });
+    if (res.ok && cmd.session_id === currentId) addSteerCard({ from: t("dyn_you_live"), text: cmd.text });
   }
 }
 
-function pageShortcut(ev) {
-  const el = ev.target;
-  const tag = el && el.tagName ? String(el.tagName) : "";
-  const inText =
-    tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ||
-    Boolean(el && el.isContentEditable);
-  if (inText) return null;
+/** Called by the chat stream when a turn ends or needs an approval. */
+function notifyTurn(chatId, kind) {
+  const mode = window.pcAppSettings?.notification_mode || "background";
+  if (mode === "never") return;
+  sendShell({
+    type: "notify",
+    chat_id: chatId || "",
+    title: sessionsCache.find((s) => s.id === chatId)?.title || "PrimeCortex",
+    // What the approval is about stays in the app.
+    body: t(kind === "approval" ? "dyn_approval_waiting" : "dyn_turn_finished"),
+    always: mode === "always",
+  });
+}
+
+// ---- Window shortcuts ----
+function windowShortcut(ev) {
+  if (ev.altKey || ev.metaKey || ev.repeat) return null;
   if (ev.key === "F11") return "toggle_fullscreen";
+  if (!ev.ctrlKey) return null;
   switch (ev.key) {
-    case "[": return "navigate_back";
-    case "]": return "navigate_forward";
-    case "+":
-    case "=": return "zoom_in";
+    case "+": case "=": return "zoom_in";
     case "-": return "zoom_out";
     case "0": return "zoom_reset";
-    case "q":
-    case "Q": return "quit";
-    case ",": return "open_settings";
-    case "b":
-    case "B": return null; // sidebar toggle belongs to the design branch
+    case "q": return popout ? "close_window" : "quit";
+    case "w": return popout ? "close_window" : null;
     default: return null;
   }
 }
 
-function installShellBridge() {
-  // The pop-out button only exists in the desktop app; in a plain
-  // web browser the bridge stays inert (no button, no IPC).
-  if (!desktopApp) {
-    if (window.__pcPopout) document.body?.classList.add("pc-popout");
+function iconButton(id, title, path) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.id = id;
+  b.className = "btn ghost icon-only";
+  b.title = title;
+  b.setAttribute("aria-label", title);
+  b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${path}</svg>`;
+  return b;
+}
+
+function addWindowButton() {
+  const bar = document.querySelector(".topbar-right");
+  if (!bar) return;
+  if (popout) {
+    const pin = iconButton("pc-popout-ontop", t("dyn_popout_ontop_title"), '<path d="M9 4h6l-1 6 3 3H7l3-3z"/><path d="M12 13v7"/>');
+    window.__pcOnTopChanged = (on) => pin.setAttribute("aria-pressed", String(Boolean(on)));
+    window.__pcOnTopChanged(window.__pcOnTop);
+    pin.addEventListener("click", () => sendShell({ type: "popout_on_top" }));
+    bar.appendChild(pin);
     return;
   }
-  window.__pcAppshot = receiveAppshot;
-  window.__pcOpenChat = openChat;
-  window.__pcShellShortcut = shellShortcut;
-  window.__pcTestAppshot = testAppshot;
-  window.__pcShellError = (message) => {
-    addMsg("system", t("dyn_shell_error", String(message)));
-  };
-  // Pop-out parameters: ?popout=<chat id>
-  try {
-    const id = new URLSearchParams(location.search).get("popout");
-    if (id) {
-      lastChatId = id;
-      // openSession runs once the module graph is ready (see below).
-      queueMicrotask(() => openChat(id));
-      document.body?.classList.add("pc-popout");
-    }
-  } catch (_) {}
-  // Interaction tracking for the 60-second Appshot rule.
-  for (const ev of ["pointerdown", "keydown", "focusin"]) {
-    document.addEventListener(ev, () => touch(), { passive: true });
-  }
-  // Window shortcuts (Windows column): the shell has no global key
-  // hook for these, so the page forwards them. Browser-tab keys
-  // (Ctrl+T/W/L/R, Alt+arrows) and Ctrl+K / Ctrl+/ stay untouched.
+  const open = iconButton("pc-popout-btn", t("dyn_popout_title"), '<path d="M14 4h6v6"/><path d="M20 4l-8 8"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>');
+  open.addEventListener("click", async () => {
+    if (!currentId) await newSession();
+    if (currentId) sendShell({ type: "popout_open", chat_id: currentId });
+  });
+  bar.prepend(open);
+}
+
+function install() {
+  if (!desktopApp) return;
+  addWindowButton();
+  setNotifyHandler(notifyTurn);
   document.addEventListener("keydown", (ev) => {
-    if (ev.altKey || ev.metaKey) return;
-    if (!ev.ctrlKey && ev.key !== "F11") return;
-    const action = pageShortcut(ev);
+    const action = windowShortcut(ev);
     if (!action) return;
     ev.preventDefault();
     sendShell({ type: "shell_shortcut", action });
   });
-  // Pop-out button (created here so no shared HTML file changes).
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.id = "pc-popout-btn";
-  btn.className = "btn ghost";
-  btn.title = t("dyn_popout_title");
-  btn.textContent = "⧉";
-  btn.addEventListener("click", () => {
-    const id = currentId || lastChatId;
-    sendShell({ type: "popout_open", chat_id: id || undefined });
-  });
-  const anchor = $("chat-topbar-actions");
-  if (anchor) anchor.appendChild(btn);
-  else document.body.appendChild(btn);
-  // Always-on-top toggle inside the pop-out itself.
-  const onTop = document.createElement("button");
-  onTop.type = "button";
-  onTop.id = "pc-popout-ontop";
-  onTop.className = "btn ghost";
-  onTop.title = t("dyn_popout_ontop_title");
-  onTop.textContent = "📌";
-  onTop.addEventListener("click", () => sendShell({ type: "popout_on_top" }));
-  if (window.__pcPopout) {
-    btn.style.display = "none";
-    anchor?.appendChild(onTop);
-  } else {
-    onTop.style.display = "none";
+  window.__pcOpenChat = (id) => void openChat(id);
+  if (popout) {
+    document.body.classList.add("pc-popout");
+    void openChat(new URLSearchParams(location.search).get("popout"));
+    return;
   }
-}
-
-/** Called by the chat stream on done / approval events. */
-function notifyTurn(chatId, kind) {
-  const titleEl = document.querySelector(".session-row.active .stitle");
-  const title = titleEl?.textContent || "PrimeCortex";
-  if (kind === "approval") {
-    maybeNotify("approval", chatId, title, t("dyn_approval_waiting"));
-  } else {
-    maybeNotify("done", chatId, title, t("dyn_turn_finished"));
+  for (const type of ["pointerdown", "keydown"]) {
+    document.addEventListener(type, () => { lastTouch = Date.now(); }, { capture: true, passive: true });
   }
+  window.__pcAppshot = (shot) => void receiveAppshot(shot);
+  window.__pcChatControl = (cmd) => void chatControl(cmd);
+  window.__pcOpenSettings = () => activateView("general-settings");
+  window.__pcShellError = (message) => notice(t("dyn_shell_error", String(message)));
+  window.__pcHotkeyTaken = (keys) => notice(t("dyn_hotkey_taken", String(keys)));
+  document.addEventListener("pc:settings-applied", pushSettings);
+  document.addEventListener("pc:language", pushSettings);
+  document.addEventListener("pc:browser-settings", () => void readDownloads());
+  void readDownloads();
 }
+install();
 
-installShellBridge();
-setNotifyHandler(notifyTurn);
-
-export {
-  desktopApp,
-  installShellBridge,
-  maybeNotify,
-  notifyTurn,
-  openChat,
-  receiveAppshot,
-  sendShell,
-  testAppshot,
-  settingsDestination,
-  settingsMode,
-  shellShortcut,
-  touch,
-};
+export { appshotChat, desktopApp, notice, sendShell, windowShortcut };

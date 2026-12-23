@@ -1,84 +1,99 @@
-//! Tray thread for the desktop shell: owns the hidden tray window,
-//! shows toasts sent from the UI thread, and reports clicks. Split
-//! from `tray.rs` so each file stays reviewable.
+//! The icon in the notification area: a menu and Windows notifications.
+//!
+//! Its hidden window lives on the main thread, whose event loop already
+//! dispatches the messages.
 
-use std::sync::mpsc;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use crate::UserEvent;
+use std::cell::RefCell;
+use tao::event_loop::EventLoopProxy;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_REALTIME, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_NONE, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    IDI_APPLICATION, LoadIconW, RegisterClassW, TranslateMessage, WM_DESTROY, WM_USER, WNDCLASSW,
-    WS_OVERLAPPED,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::w;
+use windows::core::{HSTRING, PCWSTR, w};
 
-/// Tray callback message.
-pub const TRAY_CALLBACK: u32 = WM_USER + 41;
-const ICON_ID: u32 = 1;
+const CALLBACK: u32 = WM_APP + 41;
+/// Resource id that `winresource` gives the program icon.
+const PROGRAM_ICON: PCWSTR = PCWSTR(std::ptr::without_provenance(1));
 
-/// Clicks waiting for the event loop: `(chat hint, sequence)`. The
-/// chat id is attached by the shell when it shows the toast; the
-/// tray thread only reports the click itself.
-pub static CLICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Debug)]
+pub enum TrayEvent {
+    Open,
+    Settings,
+    Quit,
+    /// A notification was clicked; the chat it was about.
+    Toast(String),
+}
 
-unsafe extern "system" fn window_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // SAFETY: plain message dispatch; the callback bit only sets a flag.
-    unsafe {
-        if msg == TRAY_CALLBACK {
-            let event = (lparam.0 as u32) & 0xffff;
-            if event == 1024 || event == 1029 {
-                CLICKED.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            return LRESULT(0);
+/// Menu texts in the language of the UI.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(default)]
+pub struct Labels {
+    pub open: String,
+    pub settings: String,
+    pub quit: String,
+}
+
+impl Default for Labels {
+    fn default() -> Self {
+        Self {
+            open: "Open PrimeCortex".into(),
+            settings: "Settings".into(),
+            quit: "Quit".into(),
         }
-        if msg == WM_DESTROY {
-            return LRESULT(0);
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }
 
-fn wide(text: &str, cap: usize) -> Vec<u16> {
-    let mut v: Vec<u16> = text.encode_utf16().take(cap).collect();
-    v.push(0);
-    v
+struct State {
+    proxy: EventLoopProxy<UserEvent>,
+    labels: Labels,
+    toast_chat: String,
+    /// Explorer restarted and forgot all icons.
+    taskbar_created: u32,
 }
 
-/// Take a pending click flag.
-pub fn take_clicked() -> bool {
-    CLICKED.swap(false, std::sync::atomic::Ordering::SeqCst)
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-struct TrayWindow {
-    hwnd: HWND,
+fn emit(event: TrayEvent) {
+    STATE.with_borrow(|s| {
+        if let Some(s) = s {
+            let _ = s.proxy.send_event(UserEvent::Tray(event));
+        }
+    });
 }
 
-impl TrayWindow {
-    fn new() -> Result<Self, String> {
-        // SAFETY: registers a class whose proc outlives the window.
-        unsafe {
-            let class_name = w!("PrimeCortexTray");
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(window_proc),
-                hInstance: HINSTANCE::default(),
-                lpszClassName: class_name,
+pub struct Tray {
+    window: HWND,
+}
+
+impl Tray {
+    pub fn new(proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
+        // SAFETY: registers a class whose procedure lives as long as the
+        // program and creates one hidden window of it.
+        let window = unsafe {
+            let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(on_message),
+                hInstance: module.into(),
+                lpszClassName: w!("PrimeCortexTray"),
                 ..Default::default()
             };
-            let _ = RegisterClassW(&wc);
-            let mut pt = POINT { x: 0, y: 0 };
-            let _ = GetCursorPos(&mut pt);
-            let hwnd = CreateWindowExW(
-                Default::default(),
-                class_name,
-                w!("PrimeCortex"),
+            RegisterClassW(&raw const class);
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class.lpszClassName,
+                w!("PrimeCortex tray"),
                 WS_OVERLAPPED,
                 0,
                 0,
@@ -86,133 +101,163 @@ impl TrayWindow {
                 0,
                 None,
                 None,
-                Some(HINSTANCE::default()),
-                Some(std::ptr::null::<std::ffi::c_void>()),
-            )
-            .map_err(|e| e.to_string())?;
-            Ok(Self { hwnd })
-        }
-    }
-
-    fn data(&self, tip: &str) -> NOTIFYICONDATAW {
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: ICON_ID,
-            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-            uCallbackMessage: TRAY_CALLBACK,
-            ..Default::default()
-        };
-        let tip_w = wide(tip, 127);
-        data.szTip[..tip_w.len()].copy_from_slice(&tip_w);
-        // SAFETY: shared application icon; lives for the process.
-        unsafe {
-            if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
-                data.hIcon = icon;
-            }
-        }
-        data
-    }
-
-    fn install(&self) -> Result<(), String> {
-        let data = self.data("PrimeCortex");
-        // SAFETY: `data` outlives the call.
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
-            return Err("tray icon could not be added".into());
-        }
-        let mut versioned = data;
-        versioned.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-        // SAFETY: `versioned` outlives the call.
-        let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &versioned) };
-        Ok(())
-    }
-
-    fn toast(&self, title: &str, body: &str) {
-        let mut data = self.data("PrimeCortex");
-        data.uFlags |= NIF_INFO | NIF_REALTIME;
-        data.dwInfoFlags = NIIF_INFO;
-        let title_w = wide(title, 63);
-        data.szInfoTitle[..title_w.len()].copy_from_slice(&title_w);
-        let body_w = wide(body, 255);
-        data.szInfo[..body_w.len()].copy_from_slice(&body_w);
-        // SAFETY: `data` outlives the call.
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
-    }
-
-    fn pump_timeout(&self, timeout_ms: u32) -> bool {
-        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        // SAFETY: `msg` outlives each call.
-        let got = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::MsgWaitForMultipleObjects(
+                Some(module.into()),
                 None,
-                false,
-                timeout_ms,
-                windows::Win32::UI::WindowsAndMessaging::QS_ALLINPUT,
             )
+            .map_err(|e| e.to_string())?
         };
-        if got.0 == 0xffffffff {
-            return true;
-        }
-        // SAFETY: `msg` is filled by the retrieve below.
-        let retrieved = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if retrieved.0 <= 0 {
-            return false;
-        }
-        // SAFETY: `msg` is a live queued message.
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        true
+        STATE.set(Some(State {
+            proxy,
+            labels: Labels::default(),
+            toast_chat: String::new(),
+            // SAFETY: a constant, terminated string.
+            taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        }));
+        add_icon(window);
+        Ok(Self { window })
     }
-}
 
-impl Drop for TrayWindow {
-    fn drop(&mut self) {
-        let data = self.data("PrimeCortex");
-        // SAFETY: `data` outlives the call; handles are ours.
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            let _ = DestroyWindow(self.hwnd);
-        }
-    }
-}
-
-/// Start the tray thread. `ready` fires once the icon is installed;
-/// toasts arrive on the returned sender; clicks set `CLICKED`.
-pub fn spawn(
-    ready: mpsc::Sender<()>,
-) -> (mpsc::Sender<(String, String)>, std::thread::JoinHandle<()>) {
-    let (toast_tx, toast_rx) = mpsc::channel::<(String, String)>();
-    let handle = std::thread::spawn(move || {
-        let Ok(window) = TrayWindow::new() else {
-            return;
-        };
-        if window.install().is_err() {
-            return;
-        }
-        let _ = ready.send(());
-        loop {
-            match toast_rx.try_recv() {
-                Ok((title, body)) => window.toast(&title, &body),
-                Err(mpsc::TryRecvError::Disconnected) => break,
-                Err(mpsc::TryRecvError::Empty) => {
-                    if !window.pump_timeout(50) {
-                        break;
-                    }
-                }
+    pub fn set_labels(&self, labels: Labels) {
+        STATE.with_borrow_mut(|s| {
+            if let Some(s) = s {
+                s.labels = labels;
             }
+        });
+    }
+
+    /// Show a notification; a click reports `chat`.
+    pub fn toast(&self, chat: &str, title: &str, body: &str) {
+        STATE.with_borrow_mut(|s| {
+            if let Some(s) = s {
+                chat.clone_into(&mut s.toast_chat);
+            }
+        });
+        let mut data = icon_data(self.window);
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_NONE;
+        fill(&mut data.szInfoTitle, title);
+        fill(&mut data.szInfo, body);
+        // SAFETY: `data` outlives the call.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) };
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        let data = icon_data(self.window);
+        // SAFETY: our own icon and window.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &raw const data);
+            let _ = DestroyWindow(self.window);
         }
-    });
-    (toast_tx, handle)
+    }
+}
+
+/// Copy `text` into a fixed buffer, cut to fit and terminated.
+fn fill(to: &mut [u16], text: &str) {
+    let mut at = 0;
+    for c in text.chars() {
+        let mut units = [0; 2];
+        let units = c.encode_utf16(&mut units);
+        if at + units.len() >= to.len() {
+            break;
+        }
+        to[at..at + units.len()].copy_from_slice(units);
+        at += units.len();
+    }
+    to[at] = 0;
+}
+
+fn icon_data(window: HWND) -> NOTIFYICONDATAW {
+    // SAFETY: shared icons of this module and of the system.
+    let icon = unsafe {
+        GetModuleHandleW(None)
+            .and_then(|m| LoadIconW(Some(m.into()), PROGRAM_ICON))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+    };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+        uCallbackMessage: CALLBACK,
+        hIcon: icon.unwrap_or_default(),
+        ..Default::default()
+    };
+    fill(&mut data.szTip, "PrimeCortex");
+    data
+}
+
+fn add_icon(window: HWND) {
+    let mut data = icon_data(window);
+    data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    // SAFETY: `data` outlives the calls.
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &raw const data);
+        let _ = Shell_NotifyIconW(NIM_SETVERSION, &raw const data);
+    }
+}
+
+fn menu(window: HWND) {
+    let Some(labels) = STATE.with_borrow(|s| s.as_ref().map(|s| s.labels.clone())) else {
+        return;
+    };
+    // SAFETY: the menu is created, shown and destroyed here. The window
+    // has to be in front, or the menu would not close on a click outside.
+    let chosen = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, 1, &HSTRING::from(labels.open));
+        let _ = AppendMenuW(menu, MF_STRING, 2, &HSTRING::from(labels.settings));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(menu, MF_STRING, 3, &HSTRING::from(labels.quit));
+        let mut at = POINT::default();
+        let _ = GetCursorPos(&raw mut at);
+        let _ = SetForegroundWindow(window);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+        let chosen = TrackPopupMenu(menu, flags, at.x, at.y, None, window, None);
+        let _ = DestroyMenu(menu);
+        chosen.0
+    };
+    match chosen {
+        1 => emit(TrayEvent::Open),
+        2 => emit(TrayEvent::Settings),
+        3 => emit(TrayEvent::Quit),
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn on_message(
+    window: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == CALLBACK {
+        match lparam.0 as u32 & 0xffff {
+            NIN_SELECT => emit(TrayEvent::Open),
+            WM_CONTEXTMENU => menu(window),
+            NIN_BALLOONUSERCLICK => {
+                let chat = STATE.with_borrow(|s| s.as_ref().map(|s| s.toast_chat.clone()));
+                emit(TrayEvent::Toast(chat.unwrap_or_default()));
+            }
+            _ => {}
+        }
+        return LRESULT(0);
+    }
+    if STATE.with_borrow(|s| s.as_ref().is_some_and(|s| s.taskbar_created == msg)) {
+        add_icon(window);
+    }
+    // SAFETY: default handling of the unchanged message.
+    unsafe { DefWindowProcW(window, msg, wparam, lparam) }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn wide_caps_and_terminates() {
-        let v = super::wide("hello world", 3);
-        assert_eq!(v.len(), 4);
-        assert_eq!(v[3], 0);
+    fn long_texts_are_cut_between_characters() {
+        let mut buf = [7u16; 6];
+        super::fill(&mut buf, "abc🚀🚀");
+        let end = buf.iter().position(|c| *c == 0).unwrap();
+        assert_eq!(String::from_utf16(&buf[..end]).unwrap(), "abc🚀");
     }
 }

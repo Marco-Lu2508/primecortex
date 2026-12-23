@@ -407,7 +407,10 @@ impl Tool for CodeModeExecuteTool {
                         arguments: args_json,
                     };
                     let out = rt
-                        .block_on(async { tool.run(&ctx_call, call_req.arguments).await })
+                        .block_on(async {
+                            super::browser_session::check_takeover(&ctx_call, &call_req.name)?;
+                            tool.run(&ctx_call, call_req.arguments).await
+                        })
                         .map_err(|e| format!("tool {name} failed: {e}"))?;
                     Ok(json_to_dynamic(&out.content))
                 };

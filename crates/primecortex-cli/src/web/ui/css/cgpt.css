@@ -68,8 +68,9 @@
   --pc-shadow-composer: 0 2px 12px rgba(0, 0, 0, 0.08);
 }
 /* Keep the classic variable names the old sheets use, pointed at the
-   neutral tokens. theme.css loads before this file, so these win. */
-:root {
+   neutral tokens. theme.css loads before this file; its light block is
+   more specific, so the light selector is repeated here. */
+:root, :root[data-theme="light"] {
   --bg: var(--pc-bg);
   --bg-rail: var(--pc-sidebar);
   --bg-drawer: var(--pc-sidebar);
@@ -218,7 +219,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pc-switch); }
 
 /* ---------- topbar: no mode switch (A5) ---------- */
 .mode-segment { display: none !important; }
-.topbar { background: var(--pc-bg); border-bottom: 1px solid var(--pc-line); }
+.topbar { background: var(--pc-bg); border-bottom: 0; display: flex; align-items: center; justify-content: space-between; }
 .topbar-title { font-size: var(--pc-type-body); color: var(--pc-fg-2); }
 .meta-pill { border-radius: var(--pc-r-pill); color: var(--pc-fg-2); font-size: var(--pc-type-small); border: 1px solid var(--pc-line); background: transparent; }
 /* settings/workspace left rail comes from .subnav; restyle as rows */
@@ -255,6 +256,15 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pc-switch); }
 .send-circle.ready { background: var(--pc-primary); color: var(--pc-on-primary); }
 .stop-circle { font-size: 14px; border-radius: 50%; width: 32px; height: 32px; background: var(--pc-hover); color: var(--pc-fg); }
 .stop-circle:hover { background: var(--pc-active); }
+/* The message box adapts to its own width: the side panel can make it narrow. */
+.composer-wrap { container-type: inline-size; }
+@container (max-width: 600px) {
+  #approval-mode-label { display: none; }
+  .approval-chip { width: 32px; padding: 0; justify-content: center; }
+  #model-control-btn .mtxt { max-width: 150px; }
+  #model-control-btn { max-width: 230px; }
+}
+#skydive-btn { display: none !important; } /* the button lives beside the profile row */
 #plus-menu { position: relative; display: inline-flex; }
 .pc-plus-popover { position: absolute; bottom: 40px; left: 0; min-width: 210px; padding: 6px; z-index: 45; display: none; flex-direction: column; gap: 2px; }
 .pc-plus-popover.open { display: flex; }
@@ -292,10 +302,45 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pc-switch); }
 .page-head h1 { font-size: var(--pc-type-title); font-weight: 500; color: var(--pc-fg); }
 .hint, .field .helper { color: var(--pc-fg-3); font-size: var(--pc-type-small); }
 .field label { font-size: var(--pc-type-body); font-weight: 500; color: var(--pc-fg); }
-.settings-pane { border-bottom: 1px solid var(--pc-line); padding-bottom: 16px; }
-.settings-seg { display: inline-flex; background: var(--pc-hover); border-radius: var(--pc-r-pill); padding: 2px; gap: 2px; flex-wrap: wrap; }
-.settings-seg .settings-tab-btn { height: 28px; padding: 0 12px; border-radius: var(--pc-r-pill); border: 0; background: transparent; box-shadow: none; color: var(--pc-fg-3); font-family: inherit; font-size: var(--pc-type-body); cursor: pointer; white-space: nowrap; }
-.settings-seg .settings-tab-btn.active { background: var(--pc-surface); color: var(--pc-fg); box-shadow: inset 0 0 0 1px var(--pc-line); }
+/* One column of rows: title left, control right, a switch for yes/no. */
+#view-general-settings .page-head { margin-bottom: 8px; }
+.settings-pane h4 { margin: 28px 0 4px; font-size: var(--pc-type-body); font-weight: 600; color: var(--pc-fg); }
+.settings-pane > h4:first-child { margin-top: 8px; }
+.settings-pane .hint { margin: 0 0 4px; }
+.settings-pane .field, .settings-pane .settings-check, .pc-settings-row, .settings-pane .pc-row {
+  display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px 24px; min-height: 56px; padding: 10px 0; border-bottom: 1px solid var(--pc-line);
+}
+.settings-pane .field > label, .pc-settings-row > label:first-child, .settings-pane .settings-check > span, .settings-pane .pc-row-copy {
+  flex: 1 1 240px; min-width: 0; font-size: var(--pc-type-body); font-weight: 400; line-height: 1.4; color: var(--pc-fg);
+}
+.settings-pane .pc-row-title { font-weight: 400; }
+.settings-pane .field > .input, .pc-settings-row > .input, .settings-pane .pc-row .pc-select { flex: 0 0 auto; width: 320px; max-width: 100%; height: 36px; }
+.settings-pane .field > input[type="range"] { flex: 0 0 auto; width: 320px; accent-color: var(--pc-switch); }
+.settings-pane .field > textarea.input { flex: 1 1 100%; width: 100%; height: auto; padding: 10px 12px; resize: vertical; }
+.settings-pane .field > select + input { margin-left: auto; }
+.settings-pane .field:has(> .settings-check) { padding: 0; min-height: 0; border: 0; }
+.settings-pane .field > .settings-check { flex: 1 1 100%; }
+.settings-pane .settings-check { flex-direction: row-reverse; flex-wrap: nowrap; cursor: pointer; }
+.settings-pane .settings-check > input {
+  appearance: none; position: relative; flex-shrink: 0; width: 36px; height: 20px; margin: 0; cursor: pointer;
+  border-radius: var(--pc-r-pill); background: var(--pc-line-strong); transition: background 0.15s;
+}
+.settings-pane .settings-check > input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #ffffff; transition: transform 0.15s; }
+.settings-pane .settings-check > input:checked { background: var(--pc-switch); }
+.settings-pane .settings-check > input:checked::after { transform: translateX(16px); }
+.pc-colour { width: 52px; height: 32px; padding: 3px; border: 1px solid var(--pc-line-strong); border-radius: var(--pc-r-control); background: var(--pc-surface); cursor: pointer; }
+.pc-settings-section { gap: 0; }
+.settings-pane .field > .input.mono, .pc-settings-row > .input.mono { font-size: 13px; }
+.settings-pane .input { text-overflow: ellipsis; }
+/* Clear data: range on the first line, what to clear and the button below. */
+.pc-settings-row > .pc-check { flex: 0 0 auto; min-width: 0; display: inline-flex; align-items: center; gap: 8px; }
+.pc-settings-row:has(> .pc-check) > label:first-child { flex-basis: calc(100% - 344px); }
+.pc-settings-row:has(> .pc-check) > .btn { margin-left: auto; }
+/* A row's button sits before the field, so the fields stay in one column. */
+.pc-settings-row:not(:has(> .pc-check)) > .btn { order: 1; }
+.pc-settings-row:not(:has(> .pc-check)) > .input { order: 2; }
+.settings-actions { display: flex; flex-wrap: wrap; gap: 8px; padding-top: 16px; }
 
 /* ---------- side panel (A8) ---------- */
 .inspector { background: var(--pc-bg); border-left: 1px solid var(--pc-line); }
@@ -337,7 +382,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pc-switch); }
 .composer-box { border-radius: 26px !important; }
 .send-circle, .stop-circle { border-radius: 50% !important; }
 .btn, .btn.icon-only, .composer-chip, .approval-chip, .meta-pill, .pc-seg, .pc-seg-btn,
-.settings-seg .settings-tab-btn, .insp-tab, .pc-switch, .pc-kbd {
+.insp-tab, .pc-switch, .pc-kbd {
   border-radius: 9999px;
 }
 .input, select.input, select, .rail-btn, .subnav-btn, .newtab-tile, .pc-row .pc-select {
@@ -352,7 +397,6 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pc-switch); }
 @media (max-width: 760px) {
   .pc-row { flex-wrap: wrap; }
   .pc-row-control { margin-left: auto; }
-  #model-control-btn { max-width: 160px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
