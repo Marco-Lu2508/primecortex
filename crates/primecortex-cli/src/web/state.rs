@@ -585,6 +585,10 @@ impl WebState {
         // T17A: remembered ("always allow this exact call")
         // approval answers save exact-args rules into this dir.
         self.approvals.set_remember_dir(data_dir.clone());
+        // Browser history/permissions store (rows B1-B12) + the
+        // permission asker bridge onto this hub.
+        primecortex_tools::init_browser_data_dir(&data_dir);
+        super::routes::browser_data::install_permission_asker(Arc::clone(&self.approvals));
         if let Ok(pstore) = primecortex_orchestrate::ProactiveStore::open(&data_dir) {
             self.proactive = Arc::new(pstore);
         }

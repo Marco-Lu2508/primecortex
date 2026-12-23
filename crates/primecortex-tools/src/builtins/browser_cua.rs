@@ -1317,8 +1317,7 @@ impl Tool for BrowserCuaTool {
         let mut table_out: Option<serde_json::Value> = None;
         let mut tabs_output: Option<serde_json::Value> = None;
         let mut needs_confirmation_label: Option<String> = None;
-        let confirmed_labels: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let confirmed_labels: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut hard_error: Option<String> = None;
         let mut gate_halt = false;
 
