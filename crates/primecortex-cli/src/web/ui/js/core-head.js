@@ -35,13 +35,6 @@ $("copy-setup-cmd")?.addEventListener("click", async () => {
   if (el) { const sp = el.querySelectorAll("span")[1]; if (sp) { sp.textContent = t("dyn_copied_bang"); setTimeout(() => { sp.textContent = "primecortex setup"; }, 1200); } }
 });
 
-$("attach-mention")?.addEventListener("click", () => {
-  if (!promptEl) return;
-  promptEl.focus();
-  const sep = promptEl.value && !promptEl.value.endsWith(" ") ? " " : "";
-  promptEl.value += sep + "@";
-  promptEl.dispatchEvent(new Event("input"));
-});
 
 const VIEW_TITLES = {
   chat: "", files: "", teams: "", "general-settings": "", providers: "",

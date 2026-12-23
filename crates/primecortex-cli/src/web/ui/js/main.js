@@ -56,3 +56,4 @@ import "./proactive-cards.js";
 import "./settings-ui.js";
 import "./auth-overlay.js";
 import "./shell-bridge.js";
+import "./command-menu.js";

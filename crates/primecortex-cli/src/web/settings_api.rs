@@ -42,6 +42,15 @@ pub struct AppSettings {
     pub accent_color: String,
     /// `"compact"` | `"normal"` | `"comfortable"`
     pub font_scale: String,
+    /// UI font choice (`""` = theme default, `"system"`, `"inter"`).
+    #[serde(default)]
+    pub ui_font: String,
+    /// Code/mono font choice (`""` = theme default, `"system"`, `"jetbrains"`).
+    #[serde(default)]
+    pub code_font: String,
+    /// Custom background colour override (`""` = preset surface).
+    #[serde(default)]
+    pub theme_background: String,
     pub show_thinking_collapsed: bool,
     pub compact_tool_groups: bool,
     pub auto_scroll_chat: bool,
@@ -146,6 +155,9 @@ impl Default for AppSettings {
             theme_preset: "copper-graphite".to_owned(),
             accent_color: String::new(),
             font_scale: "normal".to_owned(),
+            ui_font: String::new(),
+            code_font: String::new(),
+            theme_background: String::new(),
             show_thinking_collapsed: true,
             compact_tool_groups: true,
             auto_scroll_chat: true,
@@ -487,6 +499,12 @@ pub struct ThemeUpdateReq {
     pub theme_preset: Option<String>,
     #[serde(default)]
     pub accent_color: Option<String>,
+    #[serde(default)]
+    pub ui_font: Option<String>,
+    #[serde(default)]
+    pub code_font: Option<String>,
+    #[serde(default)]
+    pub theme_background: Option<String>,
 }
 
 /// `POST /api/settings/theme` — update mode/preset/accent only.
@@ -511,6 +529,15 @@ pub(super) async fn set_theme_handler(
     }
     if let Some(a) = body.accent_color {
         s.accent_color = a;
+    }
+    if let Some(v) = body.ui_font {
+        s.ui_font = v;
+    }
+    if let Some(v) = body.code_font {
+        s.code_font = v;
+    }
+    if let Some(v) = body.theme_background {
+        s.theme_background = v;
     }
     normalize_theme_fields(&mut s);
     s.save(dir)

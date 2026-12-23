@@ -17,7 +17,8 @@ function closeEffortPopover() {
 }
 function renderEffortPopover() {
   const pop = $("effort-popover");
-  if (!pop) return;
+  const inline = $("effort-popover-inline");
+  if (!pop && !inline) return;
   pop.innerHTML = activeReasoningLevels.map((lvl) => {
     const active = lvl === currentReasoningLevel;
     return `<button type="button" class="effort-opt ${active ? "active" : ""}" data-effort="${escapeHtml(lvl)}" role="option" aria-selected="${active}">` +
@@ -38,6 +39,12 @@ function renderEffortPopover() {
       }).catch(() => {});
     };
   });
+  if (inline && inline !== pop) {
+    inline.innerHTML = pop.innerHTML;
+    inline.querySelectorAll("[data-effort]").forEach((opt) => {
+      opt.onclick = pop.querySelector(`[data-effort="${opt.dataset.effort}"]`)?.onclick || null;
+    });
+  }
 }
 function syncEffortUi() {
   const wrap = $("effort-wrap");
