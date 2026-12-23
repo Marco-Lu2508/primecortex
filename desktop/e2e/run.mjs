@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { FakeGemini } from "./fake-gemini.mjs";
 import { Cdp, shot, sleep, targets, until } from "./lib.mjs";
 import { skydiveChecks } from "./skydive.mjs";
+import { browserParityChecks } from "./browser-parity.mjs";
 
 const exe = process.argv[2];
 const UI = 9333;
@@ -117,6 +118,7 @@ await check("the button switches full access on", async () => {
   assert((await api("/api/approval-mode")).mode === "full_auto", "the server still asks");
   shot("06-full-access");
 });
+if (ui) await browserParityChecks(check, ui, api, base);
 if (ui) await skydiveChecks(check, ui, gemini, pickMode);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {
