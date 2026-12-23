@@ -70,6 +70,11 @@ import { applyThemeState } from "./themes.js";
     setChk("set-send-enter", s.send_on_enter !== false);
     setChk("set-auto-tts", !!s.auto_tts_replies);
     setChk("set-sound-notif", s.sound_notifications !== false);
+    setVal("set-notify-mode", s.notification_mode || "background");
+    setVal("set-software", s.appshot_hotkey || "alt_alt");
+    setVal("set-appshot-dest", s.appshot_destination || "automatic");
+    setChk("set-popout-ontop", s.popout_always_on_top !== false);
+    if ($("set-software-row")) $("set-software-row").style.display = window.__pcDesktop ? "" : "none";
 
     setChk("set-live-one-click", s.live_one_click_start !== false);
     setVal("set-live-backend", s.live_backend || "auto");
@@ -132,6 +137,10 @@ import { applyThemeState } from "./themes.js";
       send_on_enter: chk("set-send-enter", true),
       auto_tts_replies: chk("set-auto-tts", false),
       sound_notifications: chk("set-sound-notif", true),
+      notification_mode: val("set-notify-mode", "background"),
+      appshot_hotkey: val("set-software", "alt_alt"),
+      appshot_destination: val("set-appshot-dest", "automatic"),
+      popout_always_on_top: chk("set-popout-ontop", true),
 
       live_one_click_start: chk("set-live-one-click", true),
       live_backend: val("set-live-backend", "auto"),

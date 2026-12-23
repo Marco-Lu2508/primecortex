@@ -57,6 +57,7 @@ pub mod router;
 pub mod routes;
 pub mod security;
 pub mod settings_api;
+pub mod shell_settings;
 mod skydive;
 mod skydive_tool;
 pub mod state;
@@ -120,6 +121,7 @@ pub use router::{router, serve};
 pub use routes::delegations::{Mention, parse_mentions};
 pub use security::{ARTIFACT_CSP, global_csp, web_default_bind, web_validate_bind};
 pub use settings_api::AppSettings;
+pub(crate) use shell_settings::*;
 pub use state::{
     LiveTurnStream, PendingPairingCode, RemoteDevice, RemoteHub, SteerMessage,
     WEB_DELEGATION_DEPTH_ENV, WebAttachmentInput, WebState, delegation_depth_from_env,

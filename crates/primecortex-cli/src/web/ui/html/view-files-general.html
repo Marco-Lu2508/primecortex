@@ -94,6 +94,33 @@
               <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span data-i18n="enter_sendet_nachricht_shift_enter_zeilenumbruch">Enter sends the message (Shift+Enter = new line)</span></label>
               <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span data-i18n="antworten_automatisch_vorlesen_cloud_tts">Read replies aloud automatically (cloud TTS)</span></label>
               <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span data-i18n="dezente_sound_signale_bei_inbox_abschluss">Subtle sounds for inbox / completion</span></label>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-notify-mode" data-i18n="dyn_notify_mode_label">Notifications</label>
+                <select id="set-notify-mode" class="input">
+                  <option value="background" data-i18n="dyn_notify_background">Only in background</option>
+                  <option value="always" data-i18n="dyn_notify_always">Always</option>
+                  <option value="never" data-i18n="dyn_notify_never">Never</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;display:none;" id="set-software-row">
+                <label for="set-software" data-i18n="dyn_appshot_hotkey_label">Appshot shortcut</label>
+                <select id="set-software" class="input">
+                  <option value="alt_alt" data-i18n="dyn_appshot_alt_alt">Both Alt keys</option>
+                  <option value="ctrl_shift_space" data-i18n="dyn_appshot_ctrl_shift_space">Ctrl+Shift+Space</option>
+                  <option value="off" data-i18n="dyn_appshot_off">Off</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-appshot-dest" data-i18n="dyn_appshot_dest_label">Appshot destination</label>
+                <select id="set-appshot-dest" class="input">
+                  <option value="automatic" data-i18n="dyn_appshot_dest_automatic">Automatic (last chat within 60 s, else new)</option>
+                  <option value="current" data-i18n="dyn_appshot_dest_current">Current chat</option>
+                  <option value="new" data-i18n="dyn_appshot_dest_new">New chat</option>
+                </select>
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;margin-top:6px;">
+                  <input id="set-popout-ontop" type="checkbox"> <span data-i18n="dyn_popout_ontop_label">Pop-out window always on top</span>
+                </label>
+              </div>
             </div>
           </div>
 

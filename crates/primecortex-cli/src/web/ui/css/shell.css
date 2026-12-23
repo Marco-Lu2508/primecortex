@@ -1,0 +1,16 @@
+/* Desktop shell: pop-out chat window (see js/shell-bridge.js). */
+body.pc-popout .drawer,
+body.pc-popout #drawer,
+body.pc-popout .subnav,
+body.pc-popout #subnav-workspace,
+body.pc-popout #subnav-settings,
+body.pc-popout #inspector-toggle,
+body.pc-popout #drawer-toggle {
+  display: none !important;
+}
+body.pc-popout .shell {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+body.pc-popout #app-shell {
+  grid-template-columns: minmax(0, 1fr) !important;
+}

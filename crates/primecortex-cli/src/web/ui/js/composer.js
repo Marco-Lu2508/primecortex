@@ -7,6 +7,7 @@ import { handleWebSlash } from "./mentions.js";
 import { attachLiveSessionStream, loadSessions, newSession } from "./sessions.js";
 import { notifyBrowserAgentState, setSplitAgentBanner } from "./split-browser-a.js";
 import { t } from "./i18n.js";
+import { notifyTurn } from "./shell-notify.js";
 import { $, busy, currentApprovalMode, currentId, openToolCards, pendingAttachments, picker, setBusy, setPendingAttachments, transcript } from "./state.js";
 import { addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
 
@@ -146,6 +147,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
             setSplitAgentBanner("captcha", t("dyn_captcha"));
           }
         } else if (event === "approval_requested") {
+          notifyTurn(currentId, "approval");
           await askApproval(payload);
         } else if (event === "self_refine_feedback") {
           addRefineCard(payload);
@@ -156,6 +158,7 @@ $("chat-form").addEventListener("submit", async (ev) => {
         } else if (event === "error") {
           addMsg("system", "Error: " + (payload.error || "unknown"));
         } else if (event === "done") {
+          notifyTurn(currentId, "done");
           showReasoningTokens(Number(payload?.usage?.reasoning_tokens || 0) || reasoningTokens);
           finishThinking();
           finalizeOpenToolCards();

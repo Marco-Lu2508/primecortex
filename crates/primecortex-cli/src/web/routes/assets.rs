@@ -41,6 +41,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/css/overrides.css"),
     ),
     (
+        "css/shell.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/shell.css"),
+    ),
+    (
         "css/theme.css",
         "text/css; charset=utf-8",
         include_str!("../ui/css/theme.css"),
@@ -279,6 +284,16 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         "js/settings-ui.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/settings-ui.js"),
+    ),
+    (
+        "js/shell-notify.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/shell-notify.js"),
+    ),
+    (
+        "js/shell-bridge.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/shell-bridge.js"),
     ),
     (
         "js/skills.js",

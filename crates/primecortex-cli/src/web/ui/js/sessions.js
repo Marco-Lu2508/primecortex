@@ -4,6 +4,7 @@ import { addMsg, renderMarkdown } from "./markdown.js";
 import { t } from "./i18n.js";
 import { $, busy, currentId, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
 import { formatRelativeTime } from "./ui-helpers.js";
+import { notifyTurn } from "./shell-notify.js";
 import { addThinkingBlock, addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
 
 async function loadModelsHeader() {
@@ -208,6 +209,7 @@ async function attachLiveSessionStream(id) {
         } else if (evName === "tool_result") {
           addToolCard(payload.tool || "tool", null, true, Boolean(payload.is_error), payload.preview || payload.output || "");
         } else if (evName === "done") {
+          notifyTurn(id, "done");
           if (reattachThinkingNode) reattachThinkingNode.classList.add("done");
           finalizeOpenToolCards();
           if (payload.text && !assistantText) addMsg("assistant", payload.text);

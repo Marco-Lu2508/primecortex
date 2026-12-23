@@ -111,6 +111,16 @@ pub struct AppSettings {
 
     // ---- 8. Katalog & Sync ----
     pub auto_sync_models_dev: bool,
+
+    // ---- 9. Desktop shell (Appshots, pop-out, notifications) ----
+    /// Appshot destination: `automatic` | `current` | `new`.
+    pub appshot_destination: String,
+    /// Appshot hotkey: `alt_alt` | `ctrl_shift_space` | `off`.
+    pub appshot_hotkey: String,
+    /// Notification mode: `always` | `background` | `never`.
+    pub notification_mode: String,
+    /// Whether the pop-out chat window stays on top.
+    pub popout_always_on_top: bool,
 }
 
 impl Default for AppSettings {
@@ -171,6 +181,10 @@ impl Default for AppSettings {
             proactive_daily_token_budget: 50_000,
 
             auto_sync_models_dev: true,
+            appshot_destination: "automatic".to_owned(),
+            appshot_hotkey: "alt_alt".to_owned(),
+            notification_mode: "background".to_owned(),
+            popout_always_on_top: true,
         }
     }
 }
@@ -386,6 +400,7 @@ pub(super) async fn set_settings_handler(
     body.terminal_scrollback_kb = body.terminal_scrollback_kb.clamp(16, 1024);
     body.live_video_fps = body.live_video_fps.clamp(0.2, 5.0);
     body.skydive_pointer_ms = body.skydive_pointer_ms.clamp(0, 1_000);
+    crate::web::normalize_shell_fields(&mut body);
     normalize_theme_fields(&mut body);
 
     // 1. Apply approval mode live (step-up-gated for full_auto)
@@ -458,6 +473,7 @@ pub(super) async fn set_theme_handler(
         ));
     };
     let mut s = AppSettings::load(dir);
+    crate::web::normalize_shell_fields(&mut s);
     if let Some(m) = body.theme_mode.or(body.theme) {
         s.theme_mode = m;
         s.theme = s.theme_mode.clone();
