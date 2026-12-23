@@ -340,3 +340,94 @@ pub(crate) struct PermPendingQuery {
     #[serde(default)]
     pub(crate) session: Option<String>,
 }
+
+#[derive(Deserialize)]
+pub(crate) struct HistoryRecordBody {
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) title: String,
+}
+
+/// `POST /api/browser/history/record` — the shell reports the
+/// person's own visit (user-profile tabs only; enforced shell-side).
+pub(crate) async fn history_record_handler(
+    State(state): State<Arc<WebState>>,
+    Json(body): Json<HistoryRecordBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let Some(store) = store(&state) else {
+        return Err(err_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no browser data dir",
+        ));
+    };
+    store.record_history(&body.url, &body.title);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SiteToolsQuery {
+    pub(crate) id: String,
+}
+
+/// `GET /api/browser/site-tools?id=` — list the page's WebMCP tools.
+pub(crate) async fn site_tools_list_handler(
+    axum::extract::Query(query): axum::extract::Query<SiteToolsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match primecortex_tools::web_browser_site_tools(&query.id).await {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SiteToolCallHttpBody {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) arguments: serde_json::Value,
+}
+
+/// `POST /api/browser/site-tools/call` — call one site tool.
+pub(crate) async fn site_tool_call_handler(
+    Json(body): Json<SiteToolCallHttpBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match primecortex_tools::web_browser_site_tool_call(&body.id, &body.name, &body.arguments).await
+    {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e.to_string())),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TakeoverBody {
+    pub(crate) id: String,
+    pub(crate) on: bool,
+}
+
+/// `POST /api/browser/takeover` — person takes over / returns a tab
+/// (row B11). Sets a process-local marker the tools consult via
+/// the store's sign-in-style list is deliberately NOT reused: this
+/// is a session flag, kept in the tools registry by id.
+pub(crate) async fn browser_takeover_handler(
+    Json(body): Json<TakeoverBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    primecortex_tools::set_tab_takeover(&body.id, body.on);
+    Ok(Json(serde_json::json!({ "ok": true, "on": body.on })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AnnotateBody {
+    pub(crate) id: String,
+}
+
+/// `POST /api/browser/annotate` — toggle annotation mode in the
+/// page (rows B7/B8). Native path goes through the shell IPC;
+/// this endpoint serves the web/screencast path and tests.
+pub(crate) async fn browser_annotate_handler(
+    Json(body): Json<AnnotateBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    match primecortex_tools::web_browser_annotate_toggle(&body.id).await {
+        Ok(v) => Ok(Json(v)),
+        Err(e) => Err(err_json(StatusCode::BAD_REQUEST, &e.to_string())),
+    }
+}

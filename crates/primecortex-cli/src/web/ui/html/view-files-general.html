@@ -261,6 +261,64 @@
               <input id="set-br-diff" type="checkbox">
               <span data-i18n="visuelle_change_detection_pixel_identische_screenshots_u">Visual change detection (skip pixel-identical screenshots — saves vision tokens)</span>
             </label>
+            <div id="pc-browser-settings" class="pc-settings-section">
+              <h4 data-i18n="dyn_browser_settings_title">Built-in browser</h4>
+              <div class="pc-settings-row">
+                <label for="set-br-perm-browse" data-i18n="dyn_browser_perm_browse_label">Agent may browse new sites</label>
+                <select id="set-br-perm-browse" class="input">
+                  <option value="ask" data-i18n="dyn_browser_perm_opt_ask">Requires approval</option>
+                  <option value="always" data-i18n="dyn_browser_perm_opt_always">Always allow</option>
+                  <option value="block" data-i18n="dyn_browser_perm_opt_block">Block</option>
+                </select>
+              </div>
+              <div class="pc-settings-row">
+                <label for="set-br-perm-download" data-i18n="dyn_browser_perm_download_label">Agent may download files</label>
+                <select id="set-br-perm-download" class="input">
+                  <option value="ask" data-i18n="dyn_browser_perm_opt_ask">Requires approval</option>
+                  <option value="always" data-i18n="dyn_browser_perm_opt_always">Always allow</option>
+                  <option value="block" data-i18n="dyn_browser_perm_opt_block">Block</option>
+                </select>
+              </div>
+              <div class="pc-settings-row">
+                <label for="set-br-perm-upload" data-i18n="dyn_browser_perm_upload_label">Agent may upload files</label>
+                <select id="set-br-perm-upload" class="input">
+                  <option value="ask" data-i18n="dyn_browser_perm_opt_ask">Requires approval</option>
+                  <option value="always" data-i18n="dyn_browser_perm_opt_always">Always allow</option>
+                  <option value="block" data-i18n="dyn_browser_perm_opt_block">Block</option>
+                </select>
+              </div>
+              <div id="pc-br-sites"></div>
+              <div class="pc-settings-row">
+                <label for="set-br-download-dir" data-i18n="dyn_browser_download_dir_label">Downloads folder (empty = system Downloads)</label>
+                <input id="set-br-download-dir" class="input mono" placeholder="">
+                <button id="set-br-download-reset" class="btn secondary" type="button" data-i18n="dyn_browser_download_reset">Reset</button>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                <input id="set-br-ask-download" type="checkbox">
+                <span data-i18n="dyn_browser_ask_download_label">Ask where to save downloads</span>
+              </label>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                <input id="set-br-devmode" type="checkbox">
+                <span data-i18n="dyn_browser_devmode_label">Enable full CDP access (developer mode, per-site approval)</span>
+              </label>
+              <div class="pc-settings-row">
+                <label for="set-br-history-q" data-i18n="dyn_browser_history_label">Browsing history</label>
+                <input id="set-br-history-q" class="input" placeholder="">
+                <button id="set-br-history-search" class="btn secondary" type="button" data-i18n="dyn_browser_history_search">Search</button>
+              </div>
+              <div id="pc-br-history" class="pc-history-list"></div>
+              <div class="pc-settings-row">
+                <label for="set-br-clear-range" data-i18n="dyn_browser_clear_label">Clear browsing data</label>
+                <select id="set-br-clear-range" class="input">
+                  <option value="hour" data-i18n="dyn_browser_clear_hour">Last hour</option>
+                  <option value="day" data-i18n="dyn_browser_clear_day">Last day</option>
+                  <option value="week" data-i18n="dyn_browser_clear_week">Last week</option>
+                  <option value="month" data-i18n="dyn_browser_clear_month">Last month</option>
+                  <option value="all" data-i18n="dyn_browser_clear_all">All time</option>
+                </select>
+                <button id="set-br-clear" class="btn secondary" type="button" data-i18n="dyn_browser_clear_btn">Clear</button>
+              </div>
+            </div>
             <hr style="border:none;border-top:1px solid var(--border);margin:4px 0;">
             <div class="row" style="gap:12px;flex-wrap:wrap;">
               <div class="field" style="flex:1;min-width:180px;">

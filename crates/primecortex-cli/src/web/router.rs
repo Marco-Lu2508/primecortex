@@ -182,10 +182,15 @@ pub fn router(state: Arc<WebState>) -> Router {
             post(browser_site_perm_handler),
         )
         .route("/api/browser/signin", post(browser_signin_handler))
+        .route("/api/browser/takeover", post(browser_takeover_handler))
+        .route("/api/browser/annotate", post(browser_annotate_handler))
         .route(
             "/api/browser/permissions/pending",
             get(browser_perm_pending_handler),
         )
+        .route("/api/browser/history/record", post(history_record_handler))
+        .route("/api/browser/site-tools", get(site_tools_list_handler))
+        .route("/api/browser/site-tools/call", post(site_tool_call_handler))
         .route("/api/browser/open", post(open_browser_session_handler))
         .route("/api/browser/navigate", post(navigate_browser_handler))
         .route("/api/browser/action", post(action_browser_handler))

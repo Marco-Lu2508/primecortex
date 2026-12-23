@@ -105,6 +105,8 @@ import { applyThemeState } from "./themes.js";
     if ($("set-br-jpeg-val")) $("set-br-jpeg-val").textContent = String(s.browser_jpeg_quality || 65);
     setVal("set-br-settle", String(s.browser_smart_wait_settle_ms || 220));
     setChk("set-br-diff", s.browser_visual_diff_skip !== false);
+    // Built-in browser parity settings live in /api/browser/data.
+    void loadBrowserSettings();
 
     setVal("set-term-font", String(s.terminal_font_size || 12.5));
     if ($("set-term-font-val")) $("set-term-font-val").textContent = String(s.terminal_font_size || 12.5);
@@ -115,6 +117,103 @@ import { applyThemeState } from "./themes.js";
     setVal("set-proactive-iv", String(s.proactive_interval_secs || 900));
     setVal("set-proactive-budget", String(s.proactive_daily_token_budget || 50000));
     setChk("set-auto-sync-mdev", s.auto_sync_models_dev !== false);
+  }
+
+  async function loadBrowserSettings() {
+    const data = await fetch("/api/browser/data").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    if (!data || !data.available) return;
+    const perms = data.permissions || {};
+    const setSel = (id, v) => { const el = $(id); if (el) el.value = v || "ask"; };
+    setSel("set-br-perm-browse", perms.browse);
+    setSel("set-br-perm-download", perms.download);
+    setSel("set-br-perm-upload", perms.upload);
+    if ($("set-br-download-dir")) $("set-br-download-dir").value = data.download_dir || "";
+    if ($("set-br-download-dir")) $("set-br-download-dir").placeholder = data.system_downloads_dir || "";
+    if ($("set-br-ask-download")) $("set-br-ask-download").checked = !!data.ask_download_dir;
+    if ($("set-br-devmode")) $("set-br-devmode").checked = !!data.developer_mode;
+    renderSitePerms(perms.sites || []);
+  }
+
+  function renderSitePerms(sites) {
+    const wrap = $("pc-br-sites");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    for (const site of sites) {
+      const row = document.createElement("div");
+      row.className = "pc-settings-row";
+      const label = document.createElement("label");
+      label.textContent = site.host + (site.cdp ? " · CDP" : "");
+      const sel = document.createElement("select");
+      sel.className = "input";
+      sel.setAttribute("aria-label", site.host);
+      for (const [v, lbl] of [["", t("dyn_browser_perm_opt_ask") + " (site)"], ["always", t("dyn_browser_perm_opt_always")], ["block", t("dyn_browser_perm_opt_block")]]) {
+        const o = document.createElement("option"); o.value = v; o.textContent = lbl; sel.appendChild(o);
+      }
+      sel.value = site.browse || site.download || site.upload || "";
+      sel.addEventListener("change", async () => {
+        await fetch("/api/browser/permissions/site", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host: site.host, browse: sel.value }),
+        }).then((r) => { if (!r.ok) loadBrowserSettings(); });
+      });
+      const rm = document.createElement("button");
+      rm.type = "button"; rm.className = "btn ghost"; rm.textContent = t("dyn_browser_site_remove");
+      rm.addEventListener("click", async () => {
+        await fetch("/api/browser/permissions/site", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host: site.host, remove: true }),
+        });
+        loadBrowserSettings();
+      });
+      row.append(label, sel, rm);
+      wrap.appendChild(row);
+    }
+  }
+
+  async function saveBrowserSettings() {
+    const body = {
+      browse: $("set-br-perm-browse")?.value,
+      download: $("set-br-perm-download")?.value,
+      upload: $("set-br-perm-upload")?.value,
+      download_dir: $("set-br-download-dir")?.value ?? "",
+      ask_download_dir: $("set-br-ask-download")?.checked ?? false,
+      developer_mode: $("set-br-devmode")?.checked ?? false,
+    };
+    const res = await fetch("/api/browser/settings", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => null);
+    if (!res || !res.ok) {
+      const why = res ? await res.json().catch(() => ({})) : {};
+      alert(why.error?.message || why.error || t("dyn_browser_failed", ""));
+      loadBrowserSettings();
+    }
+  }
+
+  async function searchBrowserHistory() {
+    const q = $("set-br-history-q")?.value || "";
+    const data = await fetch("/api/browser/history?q=" + encodeURIComponent(q) + "&limit=50").then((r) => (r.ok ? r.json() : null)).catch(() => null);
+    const wrap = $("pc-br-history");
+    if (!wrap) return;
+    wrap.innerHTML = "";
+    for (const e of data?.entries || []) {
+      const row = document.createElement("div");
+      row.className = "pc-history-row";
+      const title = document.createElement("span"); title.className = "pc-history-title"; title.textContent = e.title || e.url;
+      const url = document.createElement("span"); url.className = "pc-history-url"; url.textContent = e.url;
+      const open = document.createElement("button"); open.type = "button"; open.className = "btn secondary"; open.textContent = t("dyn_browser_history_open");
+      open.addEventListener("click", () => { window.dispatchEvent(new CustomEvent("pc:open-browser-url", { detail: e.url })); });
+      const del = document.createElement("button"); del.type = "button"; del.className = "btn ghost"; del.textContent = t("dyn_browser_history_delete");
+      del.addEventListener("click", async () => {
+        await fetch("/api/browser/history/delete", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: e.url }),
+        });
+        searchBrowserHistory();
+      });
+      row.append(title, url, open, del);
+      wrap.appendChild(row);
+    }
   }
 
   function collectSettingsForm() {
@@ -228,6 +327,22 @@ import { applyThemeState } from "./themes.js";
   }
 
   $("settings-save-btn")?.addEventListener("click", () => void saveAllSettings());
+  for (const id of ["set-br-perm-browse", "set-br-perm-download", "set-br-perm-upload", "set-br-ask-download", "set-br-devmode"]) {
+    $(id)?.addEventListener("change", () => void saveBrowserSettings());
+  }
+  $("set-br-download-dir")?.addEventListener("change", () => void saveBrowserSettings());
+  $("set-br-download-reset")?.addEventListener("click", () => {
+    if ($("set-br-download-dir")) $("set-br-download-dir").value = "";
+    void saveBrowserSettings();
+  });
+  $("set-br-history-search")?.addEventListener("click", () => void searchBrowserHistory());
+  $("set-br-clear")?.addEventListener("click", async () => {
+    await fetch("/api/browser/history/clear", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ range: $("set-br-clear-range")?.value || "all", kinds: ["history"] }),
+    });
+    void searchBrowserHistory();
+  });
   $("set-br-jpeg")?.addEventListener("input", () => {
     if ($("set-br-jpeg-val")) $("set-br-jpeg-val").textContent = $("set-br-jpeg").value;
   });

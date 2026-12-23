@@ -107,6 +107,7 @@ mod view;
 mod wait;
 mod wait_change;
 mod web_api;
+mod web_site_tools;
 
 pub use clip_tool::BrowserClipTool;
 pub use find::BrowserFindTool;
@@ -135,6 +136,9 @@ pub use view::{
 pub use wait::BrowserWaitTool;
 pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
+pub use web_site_tools::{
+    web_browser_annotate_toggle, web_browser_site_tool_call, web_browser_site_tools,
+};
 
 pub(crate) use banner::handle_consent_banner;
 #[cfg(test)]
@@ -206,7 +210,9 @@ pub(crate) use user_browser::{
     USER_PROFILE, chat_full_access, has_full_access, has_panel, is_user_browser, open_on_demand,
     open_user_browser, user_browser_available,
 };
-pub use user_browser::{allow_user_browser, set_browser_panel_profile};
+pub use user_browser::{
+    allow_user_browser, set_browser_panel_profile, set_tab_takeover, tab_taken_over,
+};
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 
 #[cfg(test)]

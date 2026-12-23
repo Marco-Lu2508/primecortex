@@ -168,6 +168,11 @@ impl Tool for BrowserRunTool {
 
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
+        if crate::builtins::browser_session::tab_taken_over(&key) {
+            return Err(PrimeCortexError::PermissionDenied(format!(
+                "the person has taken over browser session {key:?} (Take over in the browser panel);                  wait until they return control"
+            )));
+        }
         refresh_policy(&sess, ctx);
         {
             let cur = eval_string(&mut sess, "location.href")

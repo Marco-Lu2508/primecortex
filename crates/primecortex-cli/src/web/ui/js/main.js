@@ -28,6 +28,8 @@ import "./providers-b.js";
 import "./vault.js";
 import "./terminal-core.js";
 import "./browser-view.js";
+import "./browser-parity.js";
+import "./annotate.js";
 import "./terminal-ws.js";
 import "./workspace.js";
 import "./subagents.js";

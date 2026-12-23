@@ -40,12 +40,14 @@ pub use builtins::browser_session::{
     BrowserCursorEvent, BrowserFrame, BrowserPageMeta, BrowserScreencastPacket, BrowserSessionInfo,
     BrowserTabInfo, allow_user_browser, close_all_browser_sessions,
     close_all_browser_sessions_sync, close_browser_session, current_browser_session,
-    desktop_app_available, desktop_app_request, set_browser_panel_profile, web_browser_action,
-    web_browser_available, web_browser_close, web_browser_close_tab, web_browser_cursor_at,
-    web_browser_frame, web_browser_key, web_browser_key_fast, web_browser_list, web_browser_mouse,
+    desktop_app_available, desktop_app_request, set_browser_panel_profile, set_tab_takeover,
+    tab_taken_over, web_browser_action, web_browser_annotate_toggle, web_browser_available,
+    web_browser_close, web_browser_close_tab, web_browser_cursor_at, web_browser_frame,
+    web_browser_key, web_browser_key_fast, web_browser_list, web_browser_mouse,
     web_browser_mouse_fast, web_browser_navigate, web_browser_new_tab, web_browser_open,
-    web_browser_resize, web_browser_resize_dpr, web_browser_subscribe_cursor,
-    web_browser_subscribe_stream, web_browser_switch_tab, web_browser_tabs,
+    web_browser_resize, web_browser_resize_dpr, web_browser_site_tool_call, web_browser_site_tools,
+    web_browser_subscribe_cursor, web_browser_subscribe_stream, web_browser_switch_tab,
+    web_browser_tabs,
 };
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

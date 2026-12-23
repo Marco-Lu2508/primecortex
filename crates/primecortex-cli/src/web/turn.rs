@@ -833,11 +833,15 @@ impl std::error::Error for TurnWatchdogError {}
 /// The tools [`surface_prompt`] names. A model has to see them at once:
 /// one that must search for them first may just claim it did the job.
 fn surface_tools(desktop: bool, full_access: bool) -> Vec<&'static str> {
-    let mut out = vec![if full_access {
-        "browser.open"
-    } else {
-        "browser.open_profile"
-    }];
+    let mut out = vec![
+        if full_access {
+            "browser.open"
+        } else {
+            "browser.open_profile"
+        },
+        "browser.history_search",
+        "browser.site_tools",
+    ];
     if desktop {
         out.extend(["desktop.skydive", "computer.use"]);
     }
@@ -860,7 +864,12 @@ fn surface_prompt(desktop: bool, full_access: bool) -> String {
          - Website for the user (mail, video, shop, ...): {open}. It appears in the Browser panel \
          beside this chat, in their own browser with their logins. If the page wants a login, tell \
          them to sign in there, then continue.\n\
-         - Say that a page is open only when the tool result shows its URL and title."
+         - Say that a page is open only when the tool result shows its URL and title.\n\
+         - The person may ask where a page was, or leave annotations in the Browser panel: \
+         `browser.history_search` asks them before searching (no always-allow), and \
+         annotations arrive attached to their next message.\n\
+         - A page may offer site tools (WebMCP): `browser.site_tools` lists and calls them.\n\
+         - If the person takes over a tab or pauses sign-in, wait: their tools say so."
     );
     out.push_str(if desktop {
         "\n- This is the desktop app on the user's own computer. Other programs, windows and system \
