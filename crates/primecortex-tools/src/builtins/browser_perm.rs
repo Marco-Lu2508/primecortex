@@ -121,6 +121,15 @@ fn once_key(session_id: &str, slot: &str, host: &str) -> (String, String, String
     (session_id.to_owned(), slot.to_owned(), host.to_owned())
 }
 
+/// The person has just agreed to a call that names `url`. A blocked
+/// site stays blocked.
+pub fn allow_once(session_id: &str, url: &str) {
+    let host = super::browser_data::host_of(url);
+    if !host.is_empty() {
+        held(&ONCE).insert(once_key(session_id, "browse", &host));
+    }
+}
+
 /// What the settings and the answers so far say, without asking.
 /// Uploads are asked about each time.
 pub(crate) fn verdict_now(

@@ -13,7 +13,7 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 - Extra themes colour the whole app. Before, parts kept the standard greys, and the light theme had beige areas.
 - The message box shows the active model from the start, fits beside the browser panel, and the side panel stays closed until you open it.
 - Live calls send at most one picture per second, the most Gemini Live accepts.
-- **Site permissions hold everywhere.** A page the agent opens, also through a redirect or a link, waits for your answer; before, it was cut off and stayed empty. "Allow once" lasts until your next message. A question you never answer no longer blocks the site for good. Downloads the agent starts are asked about too, including files a page makes itself.
+- **Site permissions hold everywhere.** A page the agent opens, also through a redirect or a link, waits for your answer; before, it was cut off and stayed empty. "Allow once" lasts until your next message. One action asks once: agreeing to a call that names an address covers that site. A question you never answer no longer blocks the site for good. Downloads the agent starts are asked about too, including files a page makes itself.
 - **Signing in:** the agent hands the page to you, waits, and sees nothing of that site until you press "I'm done". Then it goes on by itself.
 - A tab of yours that the agent has used still opens your router or home server. The agent cannot read such pages.
 - Switching to full access also answers a question about a site that is already open. Such questions appear in the chat when the browser panel is closed.

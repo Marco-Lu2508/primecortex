@@ -302,9 +302,41 @@ pub(crate) struct HubApprover {
 #[async_trait::async_trait]
 impl AsyncApprover for HubApprover {
     async fn approve(&self, session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
-        if self.hub.mode().auto_approves(tool) {
+        if self.hub.mode().auto_approves(tool) || only_hands_over(tool, arguments) {
             return true;
         }
+        let approved = self.ask(session_id, tool, arguments).await;
+        if approved && tool.starts_with("browser.") {
+            // The question showed the address, so it is not asked again.
+            for url in addresses(arguments) {
+                primecortex_tools::builtins::browser_perm::allow_once(session_id, url);
+            }
+        }
+        approved
+    }
+
+    /// Save an exact-args rule for this call into the hub's
+    /// remember dir (data-dir `rules.toml` only); no-op when no
+    /// remember dir is configured. The remembered-answer path in
+    /// production is `answer_remembered`; this trait override is
+    /// the same save for hosts that call it directly.
+    fn remember_approval(&self, tool: &str, arguments: &serde_json::Value) {
+        let dir = self
+            .hub
+            .remember_dir
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(dir) = dir
+            && let Err(e) = crate::remember_exact_approval(&dir, tool, arguments)
+        {
+            eprintln!("primecortex: WARN could not save always-allow rule for {tool}: {e}");
+        }
+    }
+}
+
+impl HubApprover {
+    async fn ask(&self, session_id: &str, tool: &str, arguments: &serde_json::Value) -> bool {
         let (id, rx) = self
             .hub
             .register_with_args(session_id, tool, arguments.clone());
@@ -335,25 +367,25 @@ impl AsyncApprover for HubApprover {
             rx.await.unwrap_or(false)
         }
     }
+}
 
-    /// Save an exact-args rule for this call into the hub's
-    /// remember dir (data-dir `rules.toml` only); no-op when no
-    /// remember dir is configured. The remembered-answer path in
-    /// production is `answer_remembered`; this trait override is
-    /// the same save for hosts that call it directly.
-    fn remember_approval(&self, tool: &str, arguments: &serde_json::Value) {
-        let dir = self
-            .hub
-            .remember_dir
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
-        if let Some(dir) = dir
-            && let Err(e) = crate::remember_exact_approval(&dir, tool, arguments)
-        {
-            eprintln!("primecortex: WARN could not save always-allow rule for {tool}: {e}");
-        }
-    }
+fn actions(arguments: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    arguments["actions"].as_array().into_iter().flatten()
+}
+
+/// Handing the browser to the user changes nothing, and it asks them
+/// itself.
+fn only_hands_over(tool: &str, arguments: &serde_json::Value) -> bool {
+    tool == "browser.cua"
+        && actions(arguments).next().is_some()
+        && actions(arguments).all(|a| a["type"] == "mark_handoff")
+}
+
+/// Addresses named in a browser call.
+fn addresses(arguments: &serde_json::Value) -> impl Iterator<Item = &str> {
+    std::iter::once(arguments)
+        .chain(actions(arguments))
+        .filter_map(|v| v["url"].as_str())
 }
 
 /// Approval wait bound for stateless surfaces in seconds
@@ -664,6 +696,22 @@ pub(crate) fn step_up_required(what: &str) -> (StatusCode, Json<serde_json::Valu
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+
+    #[test]
+    fn one_question_per_browser_action() {
+        let call = serde_json::json!({
+            "url": "https://a.example/",
+            "actions": [{ "type": "goto", "url": "https://b.example/" }, { "type": "wait" }]
+        });
+        let named: Vec<&str> = addresses(&call).collect();
+        assert_eq!(named, ["https://a.example/", "https://b.example/"]);
+        let hand_over = serde_json::json!({ "actions": [{ "type": "mark_handoff" }] });
+        assert!(only_hands_over("browser.cua", &hand_over));
+        assert!(!only_hands_over("browser.run", &hand_over));
+        assert!(!only_hands_over("browser.cua", &call));
+        let nothing = serde_json::json!({ "actions": [] });
+        assert!(!only_hands_over("browser.cua", &nothing));
+    }
 
     #[tokio::test]
     async fn browser_questions_end_with_their_turn() {

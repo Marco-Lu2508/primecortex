@@ -16,6 +16,7 @@ class ChatModel {
   next = null;
   /** Calls for the following requests. */
   then = [];
+  searched = false;
   /** Thinking time before an answer without a call. */
   delay = 0;
   act = null;
@@ -33,7 +34,12 @@ class ChatModel {
         let call = null;
         if (tools.includes("screen__act")) {
           if (this.act) { call = { name: "screen__act", args: { steps: this.act } }; this.act = null; }
-        } else if (this.next && tools.includes(this.next.name)) { call = this.next; this.next = this.then.shift() || null; }
+        } else if (this.next && tools.includes(this.next.name)) { call = this.next; this.next = this.then.shift() || null; this.searched = false; }
+        else if (this.next && tools.includes("tool_search") && !this.searched) {
+          // Held back until it is searched for, as with a real model.
+          this.searched = true;
+          call = { name: "tool_search", args: { query: this.next.name.replace("__", ".") } };
+        }
         const delta = call
           ? { tool_calls: [{ index: 0, id: `c${this.requests.length}`, function: { name: call.name, arguments: JSON.stringify(call.args) } }] }
           : { content: "Erledigt." };
@@ -301,7 +307,9 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await until("card", () => ui.eval(`Boolean(${card})`));
     await sleep(500);
     shot("17-sign-in");
-    assert(model.requests.length === 1, "the agent went on");
+    const asked = model.requests.length;
+    await sleep(1500);
+    assert(model.requests.length === asked, "the agent went on");
     await ui.eval(`${card}.querySelector("button").click()`);
     await idle();
     assert(told().includes("the person is done"), told().slice(0, 300));
@@ -345,20 +353,18 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await until("answered", async () => (await asked()) === 0);
     await until("page", async () => (await active()).includes("example.edu"), 40000);
     await idle();
-    // The question about a site, which comes after the one about the tool.
+    // The question names the address: a yes opens it, without a second one.
     await pickMode("ask");
     await until("ask mode", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-ask")`));
-    const sites = () => ui.eval(`document.querySelectorAll("[data-pc-perm]").length`);
     model.next = { name: "browser__open_profile", args: { profile: "user", url: "https://www.iana.org/" } };
     await ask("und iana.org");
-    await until("tool question", async () => (await asked()) > 0, 40000);
+    await until("question", async () => (await asked()) > 0, 40000);
+    shot("10-question");
     await ui.eval(`document.querySelector("#transcript .approval-allow-btn").click()`);
-    await until("site question", async () => (await sites()) > 0, 40000);
-    shot("10-site-question");
-    await pickMode("full_auto");
-    await until("site answered", async () => (await sites()) === 0);
-    await until("third page", async () => (await active()).includes("iana.org"), 40000);
+    await until("third page", async () => (await active()).includes("iana.org"), 15000);
     await idle();
+    await pickMode("full_auto");
+    await until("full access", () => ui.eval(`document.getElementById("approval-mode-btn").classList.contains("mode-full_auto")`));
   });
   await check("computer.use shows that the agent is in control, and holds keys", async () => {
     // The frame around the screen is orange.
