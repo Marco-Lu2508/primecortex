@@ -4,6 +4,8 @@ All notable changes to PrimeCortex. Numbers are measured, with the setup named n
 
 ## Unreleased
 
+- **The web UI looks like the ChatGPT desktop app now.** Neutral greys, near-black (light) / near-white (dark) primary pill buttons, blue only for switches and focus, 14px/20px text. Slim sidebar (new chat, search, browser, plugins, chat list, profile row with the Skydive button beside it), one short question with just the message box, model and reasoning level in ONE control, quiet one-line tool rows, a small approval card (Always allow / Cancel / Allow, Esc/Enter), split/full side-panel buttons, settings as rows (title, one grey line, control right) with Light/Dark/System plus the extra themes, fonts and accent, and Ctrl+K command menu with an editable Ctrl+/ shortcut list. Everything removed from the first view stays reachable from the `+` menu, settings or the command menu; element ids the JS and tests use are preserved.
+
 - **"Unrestricted access" works in the desktop app.** The button said it was on, but the server had refused: it wanted a second login, and the desktop app has none. The app's own window now proves itself with a key made at launch. Other programs, web pages and the agent still cannot switch it on. The same lock had blocked adding MCP servers and custom providers in the app.
 - The button shows what the server applies, and says why when a change is refused. On a server with a login it asks for the password. Switching to full access also answers the question that is already on the screen.
 - **Gemini Helium gets the thinking level you pick.** It was treated like Gemini 2.5 and got a token budget instead. The levels offered are the ones Google documents, `minimal` to `xhigh`.

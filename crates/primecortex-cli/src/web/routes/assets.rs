@@ -46,6 +46,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/css/theme.css"),
     ),
     (
+        "css/cgpt.css",
+        "text/css; charset=utf-8",
+        include_str!("../ui/css/cgpt.css"),
+    ),
+    (
         "css/views.css",
         "text/css; charset=utf-8",
         include_str!("../ui/css/views.css"),
@@ -89,6 +94,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         "js/canvas.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/canvas.js"),
+    ),
+    (
+        "js/command-menu.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/command-menu.js"),
     ),
     (
         "js/composer.js",

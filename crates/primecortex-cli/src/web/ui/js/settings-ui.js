@@ -13,6 +13,7 @@ import { applyThemeState } from "./themes.js";
   function openSettingsTab(tabName) {
     document.querySelectorAll(".settings-tab-btn").forEach((b) => {
       const on = b.dataset.stab === tabName;
+      b.classList.toggle("active", on);
       b.classList.toggle("accent", on);
       b.classList.toggle("secondary", !on);
     });
@@ -64,6 +65,8 @@ import { applyThemeState } from "./themes.js";
     setVal("set-theme-preset", s.theme_preset || "");
     setVal("set-accent", s.accent_color || "");
     setVal("set-font-scale", s.font_scale || "normal");
+    setVal("set-ui-font", s.ui_font || "");
+    setVal("set-code-font", s.code_font || "");
     setChk("set-show-thinking-collapsed", s.show_thinking_collapsed !== false);
     setChk("set-compact-tools", s.compact_tool_groups !== false);
     setChk("set-auto-scroll", s.auto_scroll_chat !== false);
@@ -126,6 +129,8 @@ import { applyThemeState } from "./themes.js";
       theme_preset: val("set-theme-preset", ""),
       accent_color: val("set-accent", ""),
       font_scale: val("set-font-scale", "normal"),
+      ui_font: val("set-ui-font", ""),
+      code_font: val("set-code-font", ""),
       show_thinking_collapsed: chk("set-show-thinking-collapsed", true),
       compact_tool_groups: chk("set-compact-tools", true),
       auto_scroll_chat: chk("set-auto-scroll", true),

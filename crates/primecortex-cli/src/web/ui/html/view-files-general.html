@@ -36,64 +36,65 @@
             </div>
           </div>
 
-          <div id="settings-tabs-bar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:10px;">
-            <button class="btn accent settings-tab-btn" data-stab="ui" type="button" style="height:30px;font-size:12px;" data-i18n="oberflache_amp_chat">Interface &amp; Chat</button>
-            <button class="btn secondary settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;" data-i18n="live_anruf_1_klick">Live call (1-click)</button>
-            <button class="btn secondary settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;" data-i18n="agent_amp_sicherheit">Agent &amp; Security</button>
-            <button class="btn secondary settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;" data-i18n="medien_amp_sprache">Media &amp; Voice</button>
-            <button class="btn secondary settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;" data-i18n="browser_amp_terminal">Browser &amp; Terminal</button>
-            <button class="btn secondary settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;" data-i18n="proaktiv_amp_backup">Proactive &amp; Backup</button>
+          <div id="settings-tabs-bar" class="settings-seg" style="margin-bottom:14px;">
+            <button class="btn ghost settings-tab-btn active" data-stab="ui" type="button" style="height:30px;font-size:12px;" data-i18n="oberflache_amp_chat">Interface &amp; Chat</button>
+            <button class="btn ghost settings-tab-btn" data-stab="live" type="button" style="height:30px;font-size:12px;" data-i18n="live_anruf_1_klick">Live call (1-click)</button>
+            <button class="btn ghost settings-tab-btn" data-stab="agent" type="button" style="height:30px;font-size:12px;" data-i18n="agent_amp_sicherheit">Agent &amp; Security</button>
+            <button class="btn ghost settings-tab-btn" data-stab="media" type="button" style="height:30px;font-size:12px;" data-i18n="medien_amp_sprache">Media &amp; Voice</button>
+            <button class="btn ghost settings-tab-btn" data-stab="browser-term" type="button" style="height:30px;font-size:12px;" data-i18n="browser_amp_terminal">Browser &amp; Terminal</button>
+            <button class="btn ghost settings-tab-btn" data-stab="proactive-backup" type="button" style="height:30px;font-size:12px;" data-i18n="proaktiv_amp_backup">Proactive &amp; Backup</button>
           </div>
 
           <!-- Tab 1: Interface & Chat -->
           <div class="card settings-pane" data-spane="ui" style="display:flex;flex-direction:column;gap:14px;">
             <h3 data-i18n="oberflache_design_amp_chat_verhalten">Interface, design &amp; chat behaviour</h3>
-            <div class="row" style="gap:12px;flex-wrap:wrap;">
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-theme" data-i18n="mode">Mode</label>
-                <select id="set-theme" class="input">
+            <h4 style="margin:0;" data-i18n="appearance">Appearance</h4>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="theme">Theme</span><span class="pc-row-desc" data-i18n="theme_desc">Use light, dark, or match your system</span></div><div class="pc-row-control"><div class="pc-seg" role="group" aria-label="Theme">
+              <button class="pc-seg-btn" data-theme-mode="light" type="button" data-i18n="light">Light</button>
+              <button class="pc-seg-btn" data-theme-mode="dark" type="button" data-i18n="dark">Dark</button>
+              <button class="pc-seg-btn" data-theme-mode="system" type="button" data-i18n="system">System</button>
+            </div><select id="set-theme" class="input pc-select" aria-label="Mode" data-i18n-aria="mode" style="display:none;">
                   <option value="dark" data-i18n="dark">Dark</option>
                   <option value="light" data-i18n="light">Light</option>
                   <option value="system" data-i18n="system">System</option>
-                </select>
-              </div>
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-theme-preset" data-i18n="theme_preset">Theme preset</label>
-                <select id="set-theme-preset" class="input">
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="theme_preset">Theme preset</span><span class="pc-row-desc" data-i18n="theme_preset_desc">Extra themes stay available</span></div><div class="pc-row-control"><select id="set-theme-preset" class="input pc-select">
                   <option value="copper-graphite" data-i18n="obsidian_dark">Obsidian (dark)</option>
                   <option value="paper-light" data-i18n="paper_light_light">Paper Light (light)</option>
                   <option value="tokyo-night" data-i18n="tokyo_night_dark">Tokyo Night (dark)</option>
                   <option value="catppuccin-mocha" data-i18n="catppuccin_mocha_dark">Catppuccin Mocha (dark)</option>
                   <option value="gruvbox-dark" data-i18n="gruvbox_dark_dark">Gruvbox Dark (dark)</option>
                   <option value="monochrome" data-i18n="monochrome_dark">Monochrome (dark)</option>
-                </select>
-              </div>
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-accent" data-i18n="accent_colour">Accent colour</label>
-                <select id="set-accent" class="input">
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="accent_colour">Accent colour</span><span class="pc-row-desc" data-i18n="accent_desc">Used for switches and focus only</span></div><div class="pc-row-control"><select id="set-accent" class="input pc-select">
                   <option value="" data-i18n="theme_default">Theme default</option>
                   <option value="emerald" data-i18n="emerald">Emerald</option>
                   <option value="cobalt" data-i18n="cobalt">Cobalt</option>
                   <option value="violet" data-i18n="violet">Violet</option>
                   <option value="rose" data-i18n="rose">Rose</option>
-                </select>
-              </div>
-              <div class="field" style="flex:1;min-width:180px;">
-                <label for="set-font-scale" data-i18n="schriftgro_e">Font size</label>
-                <select id="set-font-scale" class="input">
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="schriftgro_e">Font size</span><span class="pc-row-desc" data-i18n="font_scale_desc">Interface text size</span></div><div class="pc-row-control"><select id="set-font-scale" class="input pc-select" aria-label="Font size" data-i18n-aria="schriftgro_e">
                   <option value="compact" data-i18n="kompakt_92">Compact (92%)</option>
                   <option value="normal" data-i18n="normal_100">Normal (100%)</option>
                   <option value="comfortable" data-i18n="gro_amp_entspannt_110">Large &amp; relaxed (110%)</option>
-                </select>
-              </div>
-            </div>
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="ui_font">UI font</span><span class="pc-row-desc" data-i18n="ui_font_desc">Local fonts only</span></div><div class="pc-row-control"><select id="set-ui-font" class="input pc-select">
+                  <option value="" data-i18n="font_default">Default</option>
+                  <option value="system">System</option>
+                  <option value="inter">Inter</option>
+                </select></div></div>
+            <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="code_font">Code font</span><span class="pc-row-desc" data-i18n="code_font_desc">Mono font for code and terminals</span></div><div class="pc-row-control"><select id="set-code-font" class="input pc-select">
+                  <option value="" data-i18n="font_default">Default</option>
+                  <option value="system">System mono</option>
+                  <option value="jetbrains">JetBrains Mono</option>
+                </select></div></div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-show-thinking-collapsed" type="checkbox"> <span data-i18n="thinking_standardma_ig_zugeklappt_aufklappbar">Thinking collapsed by default (expandable)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-compact-tools" type="checkbox"> <span data-i18n="tool_calls_kompakt_arbeite_aufklappbar">Compact tool calls (“Working…” / expandable)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-scroll" type="checkbox"> <span data-i18n="chat_beim_streamen_automatisch_mitscrollen">Auto-scroll chat while streaming</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-send-enter" type="checkbox"> <span data-i18n="enter_sendet_nachricht_shift_enter_zeilenumbruch">Enter sends the message (Shift+Enter = new line)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-auto-tts" type="checkbox"> <span data-i18n="antworten_automatisch_vorlesen_cloud_tts">Read replies aloud automatically (cloud TTS)</span></label>
-              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;"><input id="set-sound-notif" type="checkbox"> <span data-i18n="dezente_sound_signale_bei_inbox_abschluss">Subtle sounds for inbox / completion</span></label>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="thinking_standardma_ig_zugeklappt_aufklappbar">Thinking collapsed by default (expandable)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-show-thinking-collapsed" role="switch" aria-checked="false" aria-label="Thinking collapsed by default (expandable)"></button><input id="set-show-thinking-collapsed" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="tool_calls_kompakt_arbeite_aufklappbar">Compact tool calls (“Working…” / expandable)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-compact-tools" role="switch" aria-checked="false" aria-label="Compact tool calls (“Working…” / expandable)"></button><input id="set-compact-tools" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="chat_beim_streamen_automatisch_mitscrollen">Auto-scroll chat while streaming</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-auto-scroll" role="switch" aria-checked="false" aria-label="Auto-scroll chat while streaming"></button><input id="set-auto-scroll" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="enter_sendet_nachricht_shift_enter_zeilenumbruch">Enter sends the message (Shift+Enter = new line)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-send-enter" role="switch" aria-checked="false" aria-label="Enter sends the message (Shift+Enter = new line)"></button><input id="set-send-enter" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="antworten_automatisch_vorlesen_cloud_tts">Read replies aloud automatically (cloud TTS)</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-auto-tts" role="switch" aria-checked="false" aria-label="Read replies aloud automatically (cloud TTS)"></button><input id="set-auto-tts" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
+              <div class="pc-row"><div class="pc-row-copy"><span class="pc-row-title" data-i18n="dezente_sound_signale_bei_inbox_abschluss">Subtle sounds for inbox / completion</span></div><div class="pc-row-control"><button type="button" class="pc-switch" data-pc-switch-for="set-sound-notif" role="switch" aria-checked="false" aria-label="Subtle sounds for inbox / completion"></button><input id="set-sound-notif" type="checkbox" style="position:absolute;opacity:0;width:1px;height:1px;"></div></div>
             </div>
           </div>
 
