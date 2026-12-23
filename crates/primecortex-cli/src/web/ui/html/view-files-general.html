@@ -185,6 +185,33 @@
                 <textarea id="set-sky-rules" class="input" rows="2" maxlength="4000" placeholder="For example: always use Firefox, never touch my mail." data-i18n-ph="sky_rules_ph"></textarea>
               </div>
             </div>
+            <div class="row" style="gap:12px;flex-wrap:wrap;">
+              <div class="field" style="flex:1;min-width:180px;">
+                <label for="set-sky-hotkey" data-i18n="sky_hotkey">Open Skydive shortcut</label>
+                <input id="set-sky-hotkey" class="input mono" placeholder="ctrl+shift+space" data-i18n-ph="sky_hotkey_ph">
+              </div>
+              <div class="field" style="flex:1;min-width:160px;">
+                <label for="set-sky-model-speed" data-i18n="sky_model_speed">Model speed</label>
+                <select id="set-sky-model-speed" class="input">
+                  <option value="default" data-i18n="sky_model_default">Default</option>
+                  <option value="fast" data-i18n="sky_model_fast">Fast</option>
+                  <option value="fastest" data-i18n="sky_model_fastest">Fastest (where the model allows it)</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;display:flex;align-items:flex-end;">
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;height:34px;"><input id="set-sky-keep-focus" type="checkbox"> <span data-i18n="sky_keep_focus">Keep focus in the bar</span></label>
+              </div>
+            </div>
+            <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-start;">
+              <div class="field" style="flex:2;min-width:260px;">
+                <label data-i18n="sky_always_allowed">Always allowed apps</label>
+                <div id="set-sky-apps" class="hint"></div>
+              </div>
+              <div class="field" style="flex:1;min-width:180px;">
+                <label>&nbsp;</label>
+                <button id="set-sky-reset-memory" type="button" class="btn secondary" data-i18n="sky_reset_memory">Reset Skydive's memory</button>
+              </div>
+            </div>
           </div>
 
           <!-- Tab 3: Agent & Sicherheit -->

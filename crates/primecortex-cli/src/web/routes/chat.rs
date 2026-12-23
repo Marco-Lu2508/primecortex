@@ -92,7 +92,9 @@ pub(crate) async fn chat(
                 Some(a) => (a.agent_id.clone(), Some(a)),
                 None => (name.clone(), None),
             },
-            Mention::File(_) | Mention::Session(_) => continue,
+            Mention::File(_) | Mention::Session(_) | Mention::Computer | Mention::App(_) => {
+                continue;
+            }
         };
         let task_text = text.clone();
         match delegation_context(&state, assistant).await {

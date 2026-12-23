@@ -19,6 +19,8 @@ mod control;
 #[cfg(windows)]
 mod overlay;
 mod sidecar;
+#[cfg(windows)]
+mod tray;
 mod updater;
 
 use control::{ControlOp, ControlRequest, Reply};
@@ -52,6 +54,7 @@ pub enum UserEvent {
 /// Messages of the UI (`js/native-browser.js`).
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "type")]
+#[allow(clippy::large_enum_variant)]
 enum IpcMsg {
     #[serde(rename = "browser_bounds")]
     Bounds {
@@ -267,6 +270,9 @@ struct App {
     overlay: Option<overlay::Overlay>,
     #[cfg(windows)]
     bar: Option<bar::Bar>,
+    /// Last keep-focus flag from the UI's bar state.
+    #[cfg(windows)]
+    keep_focus: bool,
 }
 
 impl App {
@@ -356,8 +362,10 @@ impl App {
             if self.bar.as_mut().is_some_and(bar::Bar::hide) || state.state == "error" {
                 self.focus();
             }
+            self.keep_focus = false;
             return;
         }
+        self.keep_focus = state.keep_focus;
         if self.bar.is_none() {
             let dir = sidecar::app_dir().join("bar");
             let made = bar::Bar::new(target, proxy.clone(), dir, ui_debug_port().is_some());
@@ -366,6 +374,13 @@ impl App {
         if self.bar.as_mut().is_some_and(|b| b.show(state)) {
             self.window.set_minimized(true);
         }
+    }
+
+    /// Whether the bar keeps the keyboard focus (from the last
+    /// state the UI reported; default false).
+    #[cfg(windows)]
+    fn bar_keep_focus(&self) -> bool {
+        self.keep_focus
     }
 
     /// Pass a command on to the UI, which runs the call.
@@ -381,7 +396,19 @@ impl App {
         if let Some(b) = &self.bar {
             match action {
                 bar::BarAction::Drag => return b.drag(),
-                bar::BarAction::Text { .. } | bar::BarAction::Resume => b.return_focus(),
+                bar::BarAction::Text { .. } | bar::BarAction::Resume => {
+                    b.return_focus(self.bar_keep_focus())
+                }
+                bar::BarAction::TraySettings => {
+                    // Right-click on the taskbar icon: open Settings
+                    // at the Skydive section, in the main window.
+                    self.focus();
+                    let _ = self
+                        .webview
+                        .evaluate_script("window.__pcOpenSkydiveSettings?.()");
+                    return;
+                }
+                bar::BarAction::Answer { .. } => b.return_focus(false),
                 _ => {}
             }
         }
@@ -519,6 +546,27 @@ fn ui_debug_port() -> Option<u16> {
         .ok()
 }
 
+/// The configured Skydive shortcut (`skydive_hotkey` in the backend
+/// settings; the default when unset or unreadable).
+#[cfg(windows)]
+fn skydive_hotkey() -> String {
+    let path = sidecar::app_dir()
+        .parent()
+        .map(|d| d.join("app-settings.json"))
+        .unwrap_or_default();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|v| {
+            v.get("settings")
+                .and_then(|s| s.get("skydive_hotkey"))
+                .and_then(|h| h.as_str())
+                .map(ToOwned::to_owned)
+        })
+        .filter(|h| !h.trim().is_empty())
+        .unwrap_or_else(|| "ctrl+shift+space".to_owned())
+}
+
 fn main() {
     if focus_running_instance() {
         return;
@@ -647,11 +695,13 @@ fn main() {
         overlay: None,
         #[cfg(windows)]
         bar: None,
+        #[cfg(windows)]
+        keep_focus: false,
     };
     let main_window = app.window.id();
     let _bar_proxy = event_loop.create_proxy();
     #[cfg(windows)]
-    bar::listen_for_hotkey(event_loop.create_proxy());
+    bar::listen_for_hotkey(event_loop.create_proxy(), &skydive_hotkey());
     event_loop.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {

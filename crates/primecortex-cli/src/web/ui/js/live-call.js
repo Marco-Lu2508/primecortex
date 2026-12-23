@@ -23,24 +23,52 @@ import { $, currentId, transcript } from "./state.js";
   // Desktop control ("Skydive"): off, or the state shown in the bar.
   let control = "off";
   let spoken = "";
+  // A pending gate question (app permission or review) in the bar.
+  let question = null;
 
   const setControl = (state, text = "") => {
-    if (state === "off" && control === "off") return;
+    if (state === "off" && control === "off" && !question) return;
     control = state;
     const active = state !== "off" && state !== "error";
     $("skydive-btn")?.classList.toggle("active", active);
     if ($("live-control-row")) $("live-control-row").style.display = active ? "flex" : "none";
     if ($("live-control-state")) $("live-control-state").textContent = active ? t(`dyn_sky_${state}`) : "";
     if ($("live-control-toggle")) $("live-control-toggle").textContent = t(state === "stopped" ? "dyn_sky_resume" : "dyn_sky_stop");
+    const s = window.pcAppSettings || {};
     sendNative({
       type: "skydive_state", state, text, muted: micMuted,
+      listening: !micMuted && control !== "off",
+      keep_focus: Boolean(s.skydive_keep_focus),
       label: active ? t(`dyn_sky_${state}`) : "",
+      question: question ? {
+        id: question.id, kind: question.kind, app: question.app,
+        app_id: question.app_id, sensitive: question.sensitive,
+        description: question.description, seconds: question.seconds,
+      } : null,
       titles: {
         placeholder: t("dyn_sky_placeholder"), mute: t("stumm"), unmute: t("dyn_sky_unmute"),
         stop: t("dyn_sky_stop"), resume: t("dyn_sky_resume"), end: t("dyn_sky_end"),
+        ask_app: t("dyn_sky_ask_app"), ask_app_hint: t("dyn_sky_ask_app_hint"),
+        always: t("dyn_sky_always"), allow: t("dyn_sky_allow"),
+        cancel: t("dyn_sky_cancel"), continue: t("dyn_sky_continue"),
+        sens_send: t("dyn_sky_sens_send"), sens_delete: t("dyn_sky_sens_delete"),
+        sens_buy: t("dyn_sky_sens_buy"), sens_security: t("dyn_sky_sens_security"),
       },
     });
-    if (!active) control = "off";
+    if (!active) { control = "off"; question = null; }
+  };
+  // A gate question from the server: show it in the bar (the main
+  // window may be minimized) and answer back over the live socket.
+  const onQuestion = (msg) => {
+    question = msg;
+    if (control !== "off") setControl(control, spoken);
+  };
+  const answerQuestion = (approved, always) => {
+    if (!question) return;
+    const id = question.id;
+    question = null;
+    sendLive({ type: "gate_answer", id, approved, always: Boolean(always) });
+    if (control !== "off") setControl(control, spoken);
   };
   const sendLive = (msg) => {
     if (liveWs && liveWs.readyState === 1) liveWs.send(JSON.stringify(msg));
@@ -48,6 +76,27 @@ import { $, currentId, transcript } from "./state.js";
   const toggleMute = () => {
     micMuted = !micMuted;
     $("live-mute-btn").textContent = micMuted ? t("dyn_muted_on") : t("stumm");
+    // Unmuting without a stream retries the microphone, so typing
+    // and talking can switch in the same call.
+    if (!micMuted && !micStream && liveWs && liveWs.readyState === 1) {
+      navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
+        .then(async (stream) => {
+          micStream = stream;
+          if (!audioCtx) return;
+          await audioCtx.audioWorklet.addModule("/ui/js/pcm-worklet.js");
+          const srcNode = audioCtx.createMediaStreamSource(micStream);
+          const workletNode = new AudioWorkletNode(audioCtx, "pcm16-downsampler");
+          workletNode.port.onmessage = (ev) => {
+            if (micMuted || !liveWs || liveWs.readyState !== 1) return;
+            const u8 = new Uint8Array(ev.data);
+            let bin = "";
+            for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+            liveWs.send(JSON.stringify({ type: "audio", data: btoa(bin) }));
+          };
+          srcNode.connect(workletNode);
+        })
+        .catch(() => { micMuted = true; });
+    }
     if (control !== "off") setControl(control);
   };
   const sendLiveText = (text) => {
@@ -278,6 +327,8 @@ import { $, currentId, transcript } from "./state.js";
           spoken = "";
         } else if (msg.type === "notice") {
           appendLiveLine(t("dyn_live_notice"), msg.message);
+        } else if (msg.type === "control_question") {
+          onQuestion(msg);
         } else if (msg.type === "control") {
           setControl(msg.state, spoken);
         } else if (msg.type === "task_status") {
@@ -298,6 +349,8 @@ import { $, currentId, transcript } from "./state.js";
         setStatus(t("dyn_disconnected"), "var(--text-3)");
       };
       try {
+        // Voice is optional: a call can start by typing alone, and
+        // the microphone can join (or leave) mid-call via mute.
         micStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
 
         // AudioWorklet processor (pcm16-downsampler) downsamples mic
@@ -316,9 +369,11 @@ import { $, currentId, transcript } from "./state.js";
         };
         srcNode.connect(workletNode);
       } catch (e) {
-        // Desktop control also works by typing.
-        if (!skydive) throw e;
+        // No microphone (denied, missing, or no permission yet):
+        // the call continues by typing; unmuting retries the mic.
+        micMuted = true;
         appendLiveLine("System", t("dyn_sky_no_mic", e.message));
+        if (control !== "off") setControl(control, spoken);
       }
     } catch (e) {
       if (control !== "off") setControl("error");
@@ -372,6 +427,7 @@ import { $, currentId, transcript } from "./state.js";
       sendLiveText(String(cmd.text || "").trim());
     } else if (off) return;
     else if (cmd.action === "text") sendLiveText(String(cmd.text || "").trim());
+    else if (cmd.action === "answer") answerQuestion(Boolean(cmd.approved), Boolean(cmd.always));
     else if (cmd.action === "stop" || cmd.action === "resume") sendLive({ type: "control", action: cmd.action });
     else if (cmd.action === "mute") toggleMute();
     else if (cmd.action === "end") stopLiveCall();
