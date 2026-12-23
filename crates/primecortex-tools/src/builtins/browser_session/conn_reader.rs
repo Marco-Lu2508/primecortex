@@ -14,6 +14,70 @@ struct PausedAnswer {
     session: Option<serde_json::Value>,
 }
 
+/// The page waits while the person is asked about `slot` on `host`.
+fn ask_then_answer(
+    policy: &super::fetch_policy::FetchPolicy,
+    slot: &'static str,
+    host: String,
+    answer: PausedAnswer,
+    tx: &mpsc::UnboundedSender<String>,
+) {
+    let (policy, tx) = (policy.clone(), tx.clone());
+    tokio::spawn(async move {
+        let ok = ask_about(&policy, slot, &host).await;
+        let _ = tx.send(answer.message(ok));
+    });
+}
+
+async fn ask_about(
+    policy: &super::fetch_policy::FetchPolicy,
+    slot: &'static str,
+    host: &str,
+) -> bool {
+    let Some(store) = policy.store() else {
+        return true;
+    };
+    crate::builtins::browser_perm::check_slot(
+        &store,
+        policy.session_id(),
+        slot,
+        host,
+        &format!("{slot} {host}"),
+        policy.full_access(),
+    )
+    .await
+}
+
+/// Whether the answer of a site is a file to save instead of a page.
+/// What this misses is caught when the download begins.
+fn is_download(params: &serde_json::Value) -> bool {
+    let header = |name: &str| {
+        params["responseHeaders"]
+            .as_array()?
+            .iter()
+            .find(|h| {
+                h["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+            })?
+            .get("value")?
+            .as_str()
+            .map(|v| v.trim().to_ascii_lowercase())
+    };
+    if header("content-disposition").is_some_and(|v| v.starts_with("attachment")) {
+        return true;
+    }
+    header("content-type").is_some_and(|v| {
+        [
+            "application/octet-stream",
+            "application/zip",
+            "application/x-msdownload",
+        ]
+        .iter()
+        .any(|t| v.starts_with(t))
+    })
+}
+
 impl PausedAnswer {
     fn message(self, allow: bool) -> String {
         let mut reply = if allow {
@@ -156,14 +220,37 @@ impl CdpConn {
                             .pointer("/request/url")
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
+                        let answer = PausedAnswer {
+                            id: ack_next_id.fetch_add(1, Ordering::Relaxed),
+                            request_id: request_id.to_owned(),
+                            session: val.get("sessionId").cloned(),
+                        };
+                        // The answer of the site: only a download is a
+                        // new question, hidden frames included.
+                        if params.get("responseStatusCode").is_some()
+                            || params.get("responseErrorReason").is_some()
+                        {
+                            let (host, verdict) = if is_download(params) {
+                                policy_rd.download_verdict(url, &meta_tx.borrow().url)
+                            } else {
+                                (String::new(), Verdict::Allow)
+                            };
+                            if verdict == Verdict::Ask {
+                                ask_then_answer(&policy_rd, "download", host, answer, &ack_tx);
+                            } else {
+                                let _ = ack_tx.send(answer.message(verdict == Verdict::Allow));
+                            }
+                            continue;
+                        }
                         // Live shared flag (loaded per request): a
                         // flip on the session applies here immediately.
                         let allow_private = allow_private_fetch_rd.load(Ordering::Acquire);
-                        let safe = crate::builtins::browser_guard::fetch_verdict_for(
-                            url,
-                            allow_private,
-                            &allowlist_rd,
-                        ) == crate::builtins::browser_guard::FetchVerdict::Allow;
+                        let safe = policy_rd.is_own_browser()
+                            || crate::builtins::browser_guard::fetch_verdict_for(
+                                url,
+                                allow_private,
+                                &allowlist_rd,
+                            ) == crate::builtins::browser_guard::FetchVerdict::Allow;
                         // Site permission (row B4) for every hop of a page,
                         // redirects and clicked links included. What a page
                         // loads or embeds rides on the page's approval;
@@ -179,33 +266,11 @@ impl CdpConn {
                         } else {
                             Verdict::Allow
                         };
-                        let answer = PausedAnswer {
-                            id: ack_next_id.fetch_add(1, Ordering::Relaxed),
-                            request_id: request_id.to_owned(),
-                            session: val.get("sessionId").cloned(),
-                        };
-                        match (site, policy_rd.store()) {
-                            (Verdict::Ask, Some(store)) if !embedded => {
-                                // The page waits for the person's answer.
-                                let host = crate::builtins::browser_data::host_of(url);
-                                let policy = policy_rd.clone();
-                                let tx = ack_tx.clone();
-                                tokio::spawn(async move {
-                                    let ok = crate::builtins::browser_perm::check_slot(
-                                        &store,
-                                        policy.session_id(),
-                                        "browse",
-                                        &host,
-                                        &format!("Open {host}"),
-                                        policy.full_access(),
-                                    )
-                                    .await;
-                                    let _ = tx.send(answer.message(ok));
-                                });
-                            }
-                            (site, _) => {
-                                let _ = ack_tx.send(answer.message(safe && site != Verdict::Block));
-                            }
+                        if site == Verdict::Ask && !embedded {
+                            let host = crate::builtins::browser_data::host_of(url);
+                            ask_then_answer(&policy_rd, "browse", host, answer, &ack_tx);
+                        } else {
+                            let _ = ack_tx.send(answer.message(safe && site != Verdict::Block));
                         }
                     }
                     Some("Page.frameAttached") => {
@@ -219,19 +284,59 @@ impl CdpConn {
                         }
                     }
                     Some("Page.downloadWillBegin") => {
-                        // Downloads (row B3/B4): record the begin;
-                        // the session enables Browser.setDownloadBehavior
-                        // with the folder from the store, and the
-                        // Download permission is checked when the
-                        // download is initiated through a tool.
-                        if let Some(params) = val.get("params")
-                            && let Ok(mut list) = downloads_rd.lock()
-                        {
+                        // Downloads (rows B3, B4) that no answer of a site
+                        // announced: `<a download>`, files made by the page.
+                        let Some(params) = val.get("params") else {
+                            continue;
+                        };
+                        let text = |key: &str| {
+                            params.get(key).and_then(|v| v.as_str()).unwrap_or_default()
+                        };
+                        let (guid, url) = (text("guid"), text("url"));
+                        let (host, verdict) =
+                            policy_rd.download_verdict(url, &meta_tx.borrow().url);
+                        let allowed = verdict == Verdict::Allow;
+                        if !allowed {
+                            let mut cancel = serde_json::json!({
+                                "id": ack_next_id.fetch_add(1, Ordering::Relaxed),
+                                "method": "Browser.cancelDownload",
+                                "params": { "guid": guid }
+                            });
+                            if let Some(session) = val.get("sessionId") {
+                                cancel["sessionId"] = session.clone();
+                            }
+                            let _ = ack_tx.send(cancel.to_string());
+                        }
+                        if verdict == Verdict::Ask {
+                            // Started again after a yes, from the same page.
+                            let policy = policy_rd.clone();
+                            let tx = ack_tx.clone();
+                            let script = format!(
+                                "(() => {{ const a = document.createElement('a'); a.href = {}; \
+                                 a.download = {}; a.click(); }})()",
+                                serde_json::json!(url),
+                                serde_json::json!(text("suggestedFilename")),
+                            );
+                            let mut again = serde_json::json!({
+                                "id": ack_next_id.fetch_add(1, Ordering::Relaxed),
+                                "method": "Runtime.evaluate",
+                                "params": { "expression": script, "userGesture": true }
+                            });
+                            if let Some(session) = val.get("sessionId") {
+                                again["sessionId"] = session.clone();
+                            }
+                            tokio::spawn(async move {
+                                if ask_about(&policy, "download", &host).await {
+                                    let _ = tx.send(again.to_string());
+                                }
+                            });
+                        }
+                        if let Ok(mut list) = downloads_rd.lock() {
                             list.push(serde_json::json!({
-                                "guid": params.get("guid").and_then(|v| v.as_str()).unwrap_or(""),
-                                "url": params.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-                                "suggestedFilename": params.get("suggestedFilename").and_then(|v| v.as_str()).unwrap_or(""),
-                                "state": "inProgress",
+                                "guid": guid,
+                                "url": url,
+                                "suggestedFilename": text("suggestedFilename"),
+                                "state": if allowed { "inProgress" } else { "canceled" },
                             }));
                             while list.len() > 20 {
                                 list.remove(0);

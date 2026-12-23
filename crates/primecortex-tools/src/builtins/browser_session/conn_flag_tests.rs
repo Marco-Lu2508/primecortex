@@ -303,3 +303,138 @@ async fn a_page_waits_for_the_persons_answer() {
     drop(conn);
     fake.server_task.abort();
 }
+
+/// Files wait for the person like pages do; a file the page made itself
+/// is cancelled until they agree.
+#[tokio::test]
+async fn a_download_of_the_agent_waits_for_the_persons_answer() {
+    use crate::builtins::browser_data::BrowserDataStore;
+    use crate::builtins::browser_perm::answer;
+    let store = BrowserDataStore::in_memory();
+    store.update(|d| {
+        d.permissions
+            .apply_answer("bad.example", "download", "block", "decline");
+    });
+    let policy = fetch_policy::FetchPolicy::with_store("downloads", store.clone());
+    let (ws_url, mut fake) = start_fake_cdp().await;
+    let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect fake cdp");
+    let (frame_tx, _) = watch::channel(None);
+    let (meta_tx, _) = watch::channel(BrowserPageMeta {
+        url: "https://page.example/".to_owned(),
+        title: String::new(),
+        width: 1280,
+        height: 800,
+    });
+    let conn = CdpConn::spawn_with_policy(
+        ws,
+        frame_tx,
+        meta_tx,
+        Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        allow_private_fetch_flag(false),
+        Arc::new(PrivateOriginAllowlist::default()),
+        policy,
+    );
+    let (asked_tx, mut asked) = mpsc::unbounded_channel::<(String, oneshot::Sender<String>)>();
+    let _asker = crate::builtins::browser_perm::test_asker(Arc::new(move |q| {
+        let (tx, rx) = oneshot::channel();
+        if q.session_id == "downloads" {
+            assert_eq!(q.slot, "download");
+            let _ = asked_tx.send((q.host, tx));
+        }
+        Box::pin(async move { rx.await.unwrap_or_default() })
+    }))
+    .await;
+    let response = |host: &str, name: &str, value: &str| {
+        serde_json::json!({
+            "method": "Fetch.requestPaused",
+            "params": {
+                "requestId": "r", "frameId": "main", "resourceType": "Document",
+                "request": { "url": format!("https://{host}/x"), "method": "GET" },
+                "responseStatusCode": 200,
+                "responseHeaders": [{ "name": name, "value": value }]
+            }
+        })
+        .to_string()
+    };
+    let attached = "attachment; filename=\"a.txt\"";
+    let begins = |url: &str| {
+        serde_json::json!({
+            "method": "Page.downloadWillBegin",
+            "params": { "guid": "g", "url": url, "suggestedFilename": "a.txt" }
+        })
+        .to_string()
+    };
+    let send = |text: String| fake.send_tx.send(text).expect("send");
+    let json = |text: Option<String>| -> serde_json::Value {
+        serde_json::from_str(&text.expect("reply")).expect("json")
+    };
+
+    send(response("page.example", "Content-Type", "text/html"));
+    assert_continued(&json(fake.reply_rx.recv().await));
+    send(response("bad.example", "Content-Disposition", attached));
+    assert_blocked(&json(fake.reply_rx.recv().await));
+
+    send(response("files.example", "content-disposition", attached));
+    let (host, reply_to) = asked.recv().await.expect("asked");
+    assert_eq!(host, "files.example");
+    let _ = reply_to.send(answer::ONCE.to_owned());
+    assert_continued(&json(fake.reply_rx.recv().await));
+
+    // Agreed a moment ago: the browser may start, the next reply belongs
+    // to the file the page made itself.
+    send(begins("https://files.example/x"));
+    send(begins("blob:https://page.example/1"));
+    let cancel = json(fake.reply_rx.recv().await);
+    assert_eq!(cancel["method"], "Browser.cancelDownload");
+    let (host, reply_to) = asked.recv().await.expect("asked about the page");
+    assert_eq!(host, "page.example");
+    let _ = reply_to.send(answer::SITE.to_owned());
+    let again = json(fake.reply_rx.recv().await);
+    assert_eq!(again["method"], "Runtime.evaluate", "started again");
+    send(begins("blob:https://page.example/2"));
+    send(response("page.example", "Content-Type", "text/html"));
+    assert_continued(&json(fake.reply_rx.recv().await));
+    drop(conn);
+    fake.server_task.abort();
+}
+
+/// In the user's own browser their home server loads; reading it is
+/// refused to the agent instead (`guard_page`).
+#[tokio::test]
+async fn the_users_own_tab_reaches_their_network() {
+    for (own, method) in [
+        (false, "Fetch.failRequest"),
+        (true, "Fetch.continueRequest"),
+    ] {
+        let policy = fetch_policy::FetchPolicy::default();
+        if own {
+            policy.mark_own_browser();
+        }
+        let (ws_url, mut fake) = start_fake_cdp().await;
+        let (ws, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .expect("connect fake cdp");
+        let (frame_tx, _) = watch::channel(None);
+        let (meta_tx, _) = watch::channel(BrowserPageMeta {
+            url: String::new(),
+            title: String::new(),
+            width: 1280,
+            height: 800,
+        });
+        let conn = CdpConn::spawn_with_policy(
+            ws,
+            frame_tx,
+            meta_tx,
+            Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            allow_private_fetch_flag(false),
+            Arc::new(PrivateOriginAllowlist::default()),
+            policy,
+        );
+        let reply = request_paused(&mut fake, "r", "http://192.168.1.1/").await;
+        assert_eq!(reply["method"], method, "own browser: {own}");
+        drop(conn);
+        fake.server_task.abort();
+    }
+}

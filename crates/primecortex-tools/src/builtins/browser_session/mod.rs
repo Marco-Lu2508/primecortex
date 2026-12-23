@@ -164,7 +164,7 @@ pub(crate) use digest_cache::{CachedDigest, DIGEST_CACHE_NOTE};
 pub(crate) use frame_parity::append_frame_blocks;
 pub(crate) use frames::{collect_child_frames, eval_oopif_target_for, find_iframe_viewport_offset};
 pub(crate) use guards::{
-    guard_browse, guard_cdp, guard_sign_in, record_user_visit, refresh_policy,
+    guard_browse, guard_cdp, guard_page, guard_sign_in, record_user_visit, refresh_policy,
 };
 pub(crate) use human::{
     human_click, human_click_opts, human_drag, human_move_mouse, human_scroll_at, human_type,
@@ -235,6 +235,8 @@ mod efficiency38_tests;
 mod efficiency_t59_tests;
 #[cfg(test)]
 mod find_tests;
+#[cfg(test)]
+mod permission_real_tests;
 #[cfg(test)]
 mod run_digest_tests;
 #[cfg(test)]

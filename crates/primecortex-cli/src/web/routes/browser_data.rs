@@ -146,7 +146,6 @@ pub(crate) async fn browser_data_handler(
         "download_dir": snap.download_dir,
         "ask_download_dir": snap.ask_download_dir,
         "developer_mode": snap.developer_mode,
-        "signin_paused": snap.signin_paused,
         "history_count": snap.history.len(),
         "system_downloads_dir": primecortex_tools::system_downloads_dir().to_string_lossy(),
     })))
@@ -264,30 +263,6 @@ pub(crate) async fn browser_site_perm_handler(
         }
     });
     Ok(Json(serde_json::json!({ "ok": true })))
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SigninBody {
-    pub(crate) host: String,
-    pub(crate) paused: bool,
-}
-
-/// `POST /api/browser/signin` — pause/resume sign-in for a host
-/// ("I'm done" clears the pause).
-pub(crate) async fn browser_signin_handler(
-    State(state): State<Arc<WebState>>,
-    Json(body): Json<SigninBody>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let Some(store) = store(&state) else {
-        return Err(err_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "no browser data dir",
-        ));
-    };
-    store.set_signin_paused(&body.host, body.paused);
-    Ok(Json(
-        serde_json::json!({ "ok": true, "paused": body.paused, "host": body.host }),
-    ))
 }
 
 /// Install the permission asker: parks on the shared hub's

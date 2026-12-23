@@ -283,6 +283,9 @@ pub(crate) async fn launch_native_session(
         owner,
         !persistent && owner != "shared",
     ));
+    if profile == USER_PROFILE {
+        fetch_policy.mark_own_browser();
+    }
     let conn = CdpConn::spawn_with_policy(
         ws,
         frame_tx.clone(),

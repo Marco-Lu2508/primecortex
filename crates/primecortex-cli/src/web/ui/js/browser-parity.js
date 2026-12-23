@@ -75,7 +75,8 @@ function permLabel(slot, host, label) {
   if (slot === "cdp") return t("dyn_browser_perm_cdp", host);
   if (slot === "history") return t("dyn_browser_perm_history");
   if (slot === "confirm") return t("dyn_browser_perm_confirm", label || "");
-  return t("dyn_browser_perm_slot", slot, host);
+  if (slot === "signin") return `${host}: ${t("dyn_browser_signin_text")}`;
+  return t(`dyn_browser_perm_${slot}`, host);
 }
 
 function removePermCard(id) {
@@ -120,7 +121,9 @@ function renderPermCards(pending) {
       b.addEventListener("click", () => answerPerm(id, choice));
       actions.appendChild(b);
     };
-    if (bp.slot === "history" || bp.slot === "confirm") {
+    if (bp.slot === "signin") {
+      mk("once", t("dyn_browser_signin_done"), "btn accent");
+    } else if (bp.slot === "history" || bp.slot === "confirm") {
       mk("once", t("dyn_browser_perm_once"), "btn accent");
     } else {
       mk("once", t("dyn_browser_perm_once"), "btn secondary");
@@ -142,11 +145,11 @@ async function pollPerms() {
   if (data) renderPermCards(data.pending || []);
 }
 
-// ---- B12: sign-in bar + B11: takeover bar (in-page, above stage) ----
+// ---- B11: takeover bar (in-page, above stage) ----
 function showBar(kind, text, actionLabel, onAction) {
   hideBar(kind);
   const bar = document.createElement("div");
-  bar.className = kind === "signin" ? "pc-signin-bar" : "pc-takeover-bar";
+  bar.className = "pc-takeover-bar";
   bar.dataset.pcBar = kind;
   bar.setAttribute("role", "status");
   const span = document.createElement("span");
@@ -162,14 +165,6 @@ function showBar(kind, text, actionLabel, onAction) {
 }
 function hideBar(kind) {
   document.querySelectorAll(`[data-pc-bar="${kind}"]`).forEach((el) => el.remove());
-}
-
-async function signinDone(host) {
-  await apiFetch("/api/browser/signin", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ host, paused: false }),
-  }).catch(() => {});
-  hideBar("signin");
 }
 
 // ---- B10: site-tools button in the toolbar ----
@@ -263,19 +258,6 @@ function initTakeover() {
   sync();
 }
 
-// ---- B12: sign-in detection on the web path ----
-// A password field on the current page offers the pause: the
-// person signs in on the page while the agent holds no screenshots
-// or field values (backend-enforced). "I'm done" resumes.
-async function checkSigninOffer() {
-  const data = await fetchJson("/api/browser/data");
-  const paused = data?.signin_paused || [];
-  if (paused.length && !document.querySelector('[data-pc-bar="signin"]')) {
-    const host = paused[0];
-    showBar("signin", t("dyn_browser_signin_text") + " (" + host + ")", t("dyn_browser_signin_done"), () => signinDone(host));
-  }
-}
-
 // ---- Keyboard shortcuts while the panel itself has the focus. The page
 // of a native tab has its own (browser.rs in the desktop app). ----
 function initShortcuts() {
@@ -310,8 +292,6 @@ function initBrowserParity() {
   initSiteToolsButton();
   initTakeover();
   initShortcuts();
-  checkSigninOffer();
-  setInterval(checkSigninOffer, 8000);
   pollPerms();
   // The agent waits for the answer, so ask soon.
   setInterval(pollPerms, 1000);
@@ -323,4 +303,4 @@ function initBrowserParity() {
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initBrowserParity);
 else initBrowserParity();
 
-export { hostOf, renderPermCards, showBar, hideBar, signinDone };
+export { hostOf, renderPermCards, showBar, hideBar };
