@@ -125,6 +125,15 @@ impl Tool for BrowserFindTool {
         // Start URL guard parity even when it came from the page.
         let start_parsed = parse_http_url(&start_url)?;
         guard_url_with_allowlist(&start_parsed, false, &private_allowlist)?;
+        // Site permission (row B4): a blocked/declined start host
+        // refuses the whole search; BFS stays same-origin after.
+        guard_browse(ctx, &start_url).await?;
+        {
+            let cur = eval_string(&mut sess, "location.href")
+                .await
+                .unwrap_or_default();
+            guard_sign_in(&sess, &cur)?;
+        }
         let origin = origin_key(&start_parsed);
 
         let mut queue: VecDeque<(String, usize)> = VecDeque::new();

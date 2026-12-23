@@ -15,11 +15,15 @@
 //! The batch stops at the first failure/gate/block and reports
 //! per-action status plus a bounded final extraction; later
 //! actions are `not_executed`.
-use super::run_act::{Halt, StepOutcome, exec_click, exec_open, guard_navigation_url};
-use super::run_act2::{exec_follow_link, exec_submit, exec_wait_for};
+use super::run_act::{
+    Halt, StepOutcome, exec_click, exec_click_confirmed, exec_open, guard_navigation_url,
+};
+use super::run_act2::{
+    exec_follow_link, exec_follow_link_confirmed, exec_submit, exec_submit_confirmed, exec_wait_for,
+};
 use super::run_action_keys::action_key_error;
 use super::run_extract::exec_extract;
-use super::run_fill::exec_fill;
+use super::run_fill::{exec_fill, exec_fill_confirmed};
 use super::*;
 
 use async_trait::async_trait;
@@ -153,6 +157,7 @@ impl Tool for BrowserRunTool {
             if let Some(u) = first_url {
                 guard_navigation_url(u, &private_allowlist)
                     .map_err(PrimeCortexError::PermissionDenied)?;
+                guard_browse(ctx, u).await?;
             }
             open_on_demand(ctx, key, first_url, &private_allowlist)
                 .await?
@@ -163,6 +168,13 @@ impl Tool for BrowserRunTool {
 
         let arc = get_owned_session(ctx, &key).await?;
         let mut sess = arc.lock().await;
+        refresh_policy(&sess, ctx);
+        {
+            let cur = eval_string(&mut sess, "location.href")
+                .await
+                .unwrap_or_default();
+            guard_sign_in(&sess, &cur)?;
+        }
         let mut log: Vec<serde_json::Value> = Vec::with_capacity(actions.len());
         let mut batch_warnings: Vec<String> = Vec::new();
         let mut last_extraction: Option<serde_json::Value> = None;
@@ -191,7 +203,16 @@ impl Tool for BrowserRunTool {
                     )
                 }
                 _ => match kind {
-                    "open" => exec_open(&mut sess, act, &private_allowlist).await,
+                    "open" => {
+                        let u = act.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        match guard_browse(ctx, u).await {
+                            Ok(_) => exec_open(&mut sess, act, &private_allowlist).await,
+                            Err(e) => StepOutcome::halted(
+                                serde_json::json!({"type": "open", "status": "blocked", "url": u, "error": e.to_string()}),
+                                Halt::Blocked(e.to_string()),
+                            ),
+                        }
+                    }
                     "click" => exec_click(&mut sess, act).await,
                     "fill" => exec_fill(&mut sess, act).await,
                     "submit" => exec_submit(&mut sess, act).await,
@@ -209,6 +230,29 @@ impl Tool for BrowserRunTool {
             {
                 outcome.entry["warnings"] = serde_json::json!([warning.clone()]);
                 batch_warnings.push(warning);
+            }
+            // Sensitive-action confirmation (row B6): a gated
+            // click/submit asks the person now; on confirm the
+            // action runs once here (the executor already resolved
+            // and gated it — re-running would gate again, so the
+            // confirm path clicks through the same resolved click
+            // the executor performs after its gate).
+            if matches!(outcome.halt, Some(Halt::NeedsConfirmation(_))) {
+                let label = outcome.entry["label"].as_str().unwrap_or("").to_owned();
+                if crate::builtins::browser_perm::confirm_sensitive(&ctx.session_id, &label).await {
+                    let retry = match kind {
+                        "click" => exec_click_confirmed(&mut sess, act).await,
+                        "submit" => exec_submit_confirmed(&mut sess, act).await,
+                        "fill" => exec_fill_confirmed(&mut sess, act).await,
+                        "follow_link" => {
+                            exec_follow_link_confirmed(&mut sess, act, &private_allowlist).await
+                        }
+                        _ => None,
+                    };
+                    if let Some(done) = retry {
+                        outcome = done;
+                    }
+                }
             }
             if let Some(consent) = &outcome.consent {
                 last_consent = Some(consent.clone());

@@ -273,6 +273,7 @@ impl CdpConn {
             diagnostics,
             allow_private_fetch,
             private_allowlist,
+            super::fetch_policy::FetchPolicy::default(),
         )
     }
 }

@@ -57,6 +57,13 @@ pub(crate) fn has_full_access(ctx: &ToolContext) -> bool {
         && held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
 }
 
+/// Full access for permission verdicts: the chat's approval mode,
+/// independent of whether its browser is visible (headless sessions
+/// still skip the prompt, but never a block — row B4).
+pub(crate) fn chat_full_access(ctx: &ToolContext) -> bool {
+    held(FULL_ACCESS.get_or_init(Mutex::default)).contains(&ctx.session_id)
+}
+
 /// Pages nobody minds losing.
 fn is_start_page(url: &str) -> bool {
     if url.is_empty() || url.starts_with("about:") || url.starts_with("chrome:") {

@@ -72,16 +72,17 @@ pub use builtins::pty_shell::{
 };
 pub use builtins::{
     BridgedProgrammaticTool, BrowserCloseTool, BrowserCuaTool, BrowserEvalTool, BrowserFetchTool,
-    BrowserFindTool, BrowserOpenProfileTool, BrowserOpenTool, BrowserRunTool,
-    BrowserScreenshotTool, BrowserSnapshotTool, BrowserWaitTool, CodeExecTool, CodeModeExecuteTool,
-    CodeModeSearchTool, ComputerClickTool, ComputerScreenshotTool, ComputerTypeTool, DiffViewTool,
-    EditFileTool, FsDeleteTool, FsMoveTool, GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool,
-    GrepTool, ImageGenerateTool, ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool,
-    ReadFileTool, RepoMapTool, RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend,
-    ShellKillTool, ShellListTool, ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool,
-    ShellWriteTool, TodoListTool, VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus,
-    VoiceTranscribeTool, WebFetchTool, WebSearchTool, WriteFileTool, register_codemode_tools,
-    register_codemode_tools_with_gate, voice_status,
+    BrowserFindTool, BrowserHistorySearchTool, BrowserOpenProfileTool, BrowserOpenTool,
+    BrowserRunTool, BrowserScreenshotTool, BrowserSiteToolsTool, BrowserSnapshotTool,
+    BrowserWaitTool, CodeExecTool, CodeModeExecuteTool, CodeModeSearchTool, ComputerClickTool,
+    ComputerScreenshotTool, ComputerTypeTool, DiffViewTool, EditFileTool, FsDeleteTool, FsMoveTool,
+    GitCommitTool, GitDiffTool, GitLogTool, GitStatusTool, GrepTool, ImageGenerateTool,
+    ImageReadTool, ListDirTool, LspDiagnosticsTool, ProgrammaticTool, ReadFileTool, RepoMapTool,
+    RlmSpawnBridge, SandboxBackend, SandboxOutput, ScreenshotBackend, ShellKillTool, ShellListTool,
+    ShellOpenTool, ShellReadTool, ShellRunTool, ShellWaitTool, ShellWriteTool, TodoListTool,
+    VisionAnalyzeTool, VoiceSpeakTool, VoiceStatus, VoiceTranscribeTool, WebFetchTool,
+    WebSearchTool, WriteFileTool, register_codemode_tools, register_codemode_tools_with_gate,
+    voice_status,
 };
 pub use mcp_bridge::{
     DeferredBuiltinTool, DeferredStore, LoadedMcp, McpConfig, McpServerConfig, ToolSearchTool,
@@ -174,6 +175,8 @@ pub fn builtin_registry() -> ToolRegistry {
     registry.register(std::sync::Arc::new(BrowserRunTool));
     registry.register(std::sync::Arc::new(BrowserFindTool));
     registry.register(std::sync::Arc::new(BrowserWaitTool));
+    registry.register(std::sync::Arc::new(BrowserHistorySearchTool));
+    registry.register(std::sync::Arc::new(BrowserSiteToolsTool));
     registry.register(std::sync::Arc::new(TodoListTool));
     registry.register(std::sync::Arc::new(LspDiagnosticsTool));
     // Pure-Rust Media Suite (all zero-leak deferred behind tool_search = 0 Turn-1 tokens).
@@ -535,7 +538,7 @@ mod tests {
         );
         assert_eq!(
             defs.len(),
-            55,
+            57,
             "audited built-in count changed; update docs/TOOL-AUDIT.md with the change"
         );
         // Audit snapshot for docs/TOOL-AUDIT.md (run with --nocapture):
@@ -571,10 +574,12 @@ mod tests {
                 "browser.eval",
                 "browser.fetch",
                 "browser.find",
+                "browser.history_search",
                 "browser.open",
                 "browser.open_profile",
                 "browser.run",
                 "browser.screenshot",
+                "browser.site_tools",
                 "browser.snapshot",
                 "browser.wait",
             ]

@@ -1,0 +1,305 @@
+//! Asking the person about browser permissions, gating sensitive
+//! actions, and the agent-facing history search (rows B4–B6, B12).
+//!
+//! The tools crate cannot reach the web layer's approval hub, so the
+//! web layer installs a [`PermissionAsker`] here (mirroring
+//! [`super::user_browser::allow_user_browser`]). Every asker call
+//! carries only PC-constructed fields (host, slot, action label) —
+//! never a string read out of a page — and the answer is one of the
+//! fixed wire values below. A page can therefore never grant itself
+//! a permission, however its text is phrased.
+//!
+//! With no asker installed (CLI/headless runs without the web layer),
+//! `Ask` answers deny: fail closed, never silently allow.
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Wire values for an answer.
+pub mod answer {
+    /// Allow this once; nothing durable changes.
+    pub const ONCE: &str = "once";
+    /// Allow and remember for this site.
+    pub const SITE: &str = "site";
+    /// Allow and remember for all sites (Browse/Download/Upload).
+    pub const ALL: &str = "all";
+    /// Refuse; for site permissions also block this site.
+    pub const DECLINE: &str = "decline";
+}
+
+/// One permission question.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermQuestion {
+    /// Chat session the question belongs to.
+    pub session_id: String,
+    /// `browse` | `download` | `upload` | `cdp` | `history`.
+    pub slot: String,
+    /// Host the question is about ("" for history).
+    pub host: String,
+    /// Human-readable action summary (PC-built, page-free).
+    pub label: String,
+}
+
+/// Asks one question; resolves with a wire answer (`once`, `site`,
+/// `all`, `decline`).
+pub type PermissionAsker = Arc<
+    dyn Fn(PermQuestion) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>>
+        + Send
+        + Sync,
+>;
+
+static ASKER: OnceLock<Mutex<Option<PermissionAsker>>> = OnceLock::new();
+
+fn asker_slot() -> &'static Mutex<Option<PermissionAsker>> {
+    ASKER.get_or_init(|| Mutex::new(None))
+}
+
+/// Install (or clear) the web layer's asker.
+pub fn set_permission_asker(asker: Option<PermissionAsker>) {
+    if let Ok(mut guard) = asker_slot().lock() {
+        *guard = asker;
+    }
+}
+
+/// Ask the person one permission question. No asker installed, or
+/// the asker fails, answers `decline` (fail closed).
+pub async fn ask_permission(question: PermQuestion) -> String {
+    let asker = {
+        let guard = asker_slot().lock();
+        guard.ok().and_then(|g| g.clone())
+    };
+    match asker {
+        Some(ask) => {
+            let out = ask(question).await;
+            match out.as_str() {
+                answer::ONCE | answer::SITE | answer::ALL | answer::DECLINE => out,
+                _ => answer::DECLINE.to_owned(),
+            }
+        }
+        None => answer::DECLINE.to_owned(),
+    }
+}
+
+/// Whether an asker is installed (web UI present).
+#[must_use]
+pub fn permission_asker_installed() -> bool {
+    asker_slot().lock().is_ok_and(|g| g.is_some())
+}
+
+/// Check one slot for one host and, on `Ask`, prompt the person.
+/// Returns `true` when the action may proceed.
+///
+/// - `Block` refuses even in full access (row B4).
+/// - `full_access` skips the prompt for `Ask` but never a block.
+/// - The person's durable answers (`site`/`all`/`decline`) are
+///   written to the shared store here; `once` changes nothing.
+pub async fn check_slot(
+    store: &super::browser_data::BrowserDataStore,
+    session_id: &str,
+    slot: &str,
+    host: &str,
+    label: &str,
+    full_access: bool,
+) -> bool {
+    use super::browser_data::Verdict;
+    let verdict = match slot {
+        "download" => store.download_verdict(host, full_access),
+        "upload" => store.upload_verdict(host, full_access),
+        _ => store.browse_verdict(host, full_access),
+    };
+    match verdict {
+        Verdict::Allow => true,
+        Verdict::Block => false,
+        Verdict::Ask => {
+            let reply = ask_permission(PermQuestion {
+                session_id: session_id.to_owned(),
+                slot: slot.to_owned(),
+                host: host.to_owned(),
+                label: label.to_owned(),
+            })
+            .await;
+            match reply.as_str() {
+                answer::ONCE => true,
+                answer::SITE => {
+                    store.update(|d| {
+                        d.permissions.apply_answer(host, slot, "allow", "site");
+                    });
+                    true
+                }
+                answer::ALL => {
+                    store.update(|d| {
+                        d.permissions.apply_answer(host, slot, "allow", "all");
+                    });
+                    true
+                }
+                _ => {
+                    store.update(|d| {
+                        d.permissions.apply_answer(host, slot, "block", "decline");
+                    });
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Sensitive-action confirmation (row B6): submitting data, buying,
+/// changing permissions, deleting, sending. Extends the existing
+/// label gate with purchase/permission-change wordings; the prompt
+/// itself goes through the same asker (slot `confirm`), so the
+/// person sees one consistent question card. Full access still
+/// confirms these (consequential actions are never auto-approved
+/// silently) — except `once`/`site`/`all` answers recorded per
+/// label kind in the store's site table are not used here: every
+/// sensitive click asks, every time.
+pub const SENSITIVE_PATTERNS: &[&str] = &[
+    "submit",
+    "pay",
+    "complete purchase",
+    "place order",
+    "buy now",
+    "checkout",
+    "delete",
+    "remove permanently",
+    "send",
+    "publish",
+    "grant",
+    "allow access",
+    "change permissions",
+];
+
+/// Whether `label` names a sensitive action worth a confirmation.
+#[must_use]
+pub fn is_sensitive_label(label: &str) -> bool {
+    let lower = label.to_ascii_lowercase();
+    SENSITIVE_PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+/// Confirm one sensitive action with the person. `false` (decline)
+/// when no asker is installed — callers must not execute then.
+pub async fn confirm_sensitive(session_id: &str, label: &str) -> bool {
+    let reply = ask_permission(PermQuestion {
+        session_id: session_id.to_owned(),
+        slot: "confirm".to_owned(),
+        host: String::new(),
+        label: format!("Confirm this action on the page: {label}"),
+    })
+    .await;
+    matches!(reply.as_str(), answer::ONCE | answer::SITE | answer::ALL)
+}
+
+/// Sign-in gate (row B12): while a host is paused for sign-in, the
+/// agent receives neither screenshots nor field values from it.
+/// Tools call [`sign_in_gate`] before reading page content; the
+/// person resumes with "I'm done" (settings/API), which clears the
+/// pause. Returns the host's paused host when blocked.
+#[must_use]
+pub fn sign_in_blocked_host(
+    store: &super::browser_data::BrowserDataStore,
+    url: &str,
+) -> Option<String> {
+    let host = super::browser_data::host_of(url);
+    if !host.is_empty() && store.signin_paused(&host) {
+        return Some(host);
+    }
+    None
+}
+
+/// Whether a page looks like a sign-in form worth pausing on.
+/// Deliberately narrow (password field present) so ordinary pages
+/// are unaffected; the pause itself is only set by the person or by
+/// `mark_handoff` with a sign-in reason — detection alone never
+/// blocks a read, it only offers the pause through the banner.
+#[must_use]
+pub fn page_has_password_field(dom_kinds: &[String]) -> bool {
+    dom_kinds.iter().any(|k| k.eq_ignore_ascii_case("password"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::browser_data::BrowserDataStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn no_asker_fails_closed() {
+        set_permission_asker(None);
+        let q = PermQuestion {
+            session_id: "s1".into(),
+            slot: "browse".into(),
+            host: "example.com".into(),
+            label: "Open example.com".into(),
+        };
+        assert_eq!(ask_permission(q).await, answer::DECLINE);
+        assert!(!confirm_sensitive("s1", "Delete item").await);
+    }
+
+    #[tokio::test]
+    async fn block_never_prompts_even_in_full_access() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        set_permission_asker(Some(Arc::new(move |_q: PermQuestion| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                answer::ONCE.to_owned()
+            })
+        })));
+        let store = BrowserDataStore::in_memory();
+        store.update(|d| {
+            d.permissions
+                .apply_answer("bad.example", "browse", "block", "decline")
+        });
+        assert!(!check_slot(&store, "s1", "browse", "bad.example", "open", true).await);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "blocked sites never prompt"
+        );
+        set_permission_asker(None);
+    }
+
+    #[tokio::test]
+    async fn site_answer_persists_and_once_does_not() {
+        let store = Arc::new(BrowserDataStore::in_memory());
+        let scripted = Arc::new(Mutex::new(vec![answer::SITE.to_owned()]));
+        let scripted2 = Arc::clone(&scripted);
+        set_permission_asker(Some(Arc::new(move |_q: PermQuestion| {
+            let scripted2 = Arc::clone(&scripted2);
+            Box::pin(async move {
+                let mut v = scripted2.lock().expect("script");
+                if v.is_empty() {
+                    // second prompt would mean the site answer was not saved
+                    return answer::DECLINE.to_owned();
+                }
+                v.remove(0)
+            })
+        })));
+        assert!(check_slot(&store, "s1", "browse", "good.example", "open", false).await);
+        assert_eq!(
+            store.permissions().browse_for("good.example"),
+            crate::builtins::browser_data::Perm::Always
+        );
+        // No second prompt now (always-allow).
+        assert!(check_slot(&store, "s1", "browse", "good.example", "open", false).await);
+        set_permission_asker(None);
+    }
+
+    #[test]
+    fn sensitive_labels_cover_b6_wordings() {
+        for label in [
+            "Submit",
+            "Pay now",
+            "Complete purchase",
+            "Place order",
+            "Delete",
+            "Send message",
+            "Publish",
+            "Grant access",
+            "Change permissions",
+        ] {
+            assert!(is_sensitive_label(label), "{label}");
+        }
+        assert!(!is_sensitive_label("Read more"));
+        assert!(!is_sensitive_label("Next page"));
+    }
+}

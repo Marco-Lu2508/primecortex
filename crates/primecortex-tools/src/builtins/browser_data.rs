@@ -99,10 +99,6 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-const fn ask() -> Perm {
-    Perm::Ask
-}
-
 impl Default for SitePermissions {
     fn default() -> Self {
         Self {
@@ -335,7 +331,7 @@ pub fn host_key(host: &str) -> String {
     if let Some(rest) = h.strip_prefix('[')
         && let Some(end) = rest.find(']')
     {
-        return rest[..end].to_owned();
+        return rest.get(..end).unwrap_or(rest).to_owned();
     }
     let h = h
         .strip_prefix('[')
