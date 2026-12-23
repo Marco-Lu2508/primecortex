@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { Cdp, OUT, blankPointer, byHand, moveMouse, pixel, pointerVisible, press, ps, shot, sleep, startTarget, targets, until, userInput, wheelAt } from "./lib.mjs";
+import { Cdp, OUT, blankPointer, byHand, moveMouse, pixel, pointerVisible, press, ps, raiseApp, shot, sleep, startTarget, targets, until, userInput, wheelAt } from "./lib.mjs";
 
 const assert = (ok, msg) => { if (!ok) throw new Error(msg); };
 
@@ -560,14 +560,30 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     const where = () => ui.eval(`(() => { const s = document.scrollingElement, q = (x) => document.querySelector(x); return JSON.stringify([s.scrollTop, s.scrollHeight - innerHeight, Math.round(q(".shell").getBoundingClientRect().top), q(".main").scrollTop, q(".shell").scrollTop, Math.round(q(".composer-wrap").getBoundingClientRect().bottom - innerHeight)]); })()`);
     const before = await where();
     const list = () => ui.eval(`document.getElementById("transcript").scrollTop`);
-    const from = await list();
+    await ui.eval(`window.__wheel = []; addEventListener("wheel", (e) => window.__wheel.push(e.target.closest("#transcript, .drawer, .composer-wrap, .topbar")?.matches("#transcript") ? "chat" : "other"), { capture: true, passive: true })`);
     const spots = await ui.eval(`(() => { const o = [screenX + (outerWidth - innerWidth) / 2, screenY + outerHeight - innerHeight - 8]; return ["#transcript", ".drawer", ".composer-wrap", ".topbar"].map((q) => { const r = document.querySelector(q).getBoundingClientRect(); return [(o[0] + r.left + r.width / 2) * devicePixelRatio, (o[1] + r.top + r.height / 2) * devicePixelRatio]; }); })()`);
-    for (const [x, y] of spots) { await byHand(`${wheelAt(x, y, -8)}; ${wheelAt(x, y, 4)}`); assert((await where()) === before, `moved: ${before} -> ${await where()}`); }
+    // The wheel goes to the window under the mouse: nothing may cover the app.
+    await byHand(raiseApp(true));
+    const from = await list();
+    let up = from;
+    for (const [i, [x, y]] of spots.entries()) {
+      for (const notches of [6, -12]) {
+        await ui.eval(`window.__wheel.length = 0`);
+        await byHand(wheelAt(x, y, notches));
+        await sleep(500);
+        const got = await ui.eval(`window.__wheel.join()`);
+        assert(got.length > 0 && got.includes("chat") === (i === 0), `the wheel did not reach spot ${i}: "${got}"`);
+        if (i === 0 && notches > 0) up = await list();
+        assert((await where()) === before, `moved: ${before} -> ${await where()}`);
+      }
+    }
+    assert(up < from, `the chat did not scroll: ${from} -> ${up}`);
     await ui.eval(`document.scrollingElement.scrollTop = 400; document.querySelector(".shell").scrollTop = 400; document.querySelector(".main").scrollTop = 400`);
     assert((await where()) === before, `moved by script: ${await where()}`);
     assert(before.startsWith("[0,0,0,0,0,"), before);
     shot("29-long-chat");
-    return `${before}, chat list from ${from} to ${await list()}`;
+    await byHand(raiseApp(false));
+    return `${before}, chat list from ${from} up to ${up} and back to ${await list()}`;
   });
   await check("a task that hits a limit says so and goes on with one click", async () => {
     const set = (n) => ui.eval(`fetch("/api/settings").then((r) => r.json()).then((d) => fetch("/api/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...d.settings, max_steps_per_turn: ${n} }) })).then((r) => r.status)`);
@@ -577,6 +593,8 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     model.then = Array(13).fill(look);
     await ask("noch eine Runde");
     await until("note", () => ui.eval(`Boolean(document.querySelector(".pc-continue"))`), 60000);
+    const seen = await ui.eval(`(() => { const r = document.querySelector(".pc-continue").getBoundingClientRect(), t = document.elementFromPoint(r.left + r.width / 2, r.bottom - 2); return [t?.className, Math.round(r.bottom), Math.round(document.querySelector(".composer-wrap").getBoundingClientRect().top)]; })()`);
+    assert(String(seen[0]).includes("pc-continue") && seen[1] <= seen[2], `the button is covered: ${JSON.stringify(seen)}`);
     shot("35-continue");
     await ui.eval(`document.querySelector(".pc-continue").click()`);
     await until("went on", () => model.next === null, 60000);
