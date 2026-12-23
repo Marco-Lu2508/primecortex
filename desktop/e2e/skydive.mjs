@@ -380,13 +380,16 @@ export async function skydiveChecks(check, ui, gemini, pickMode, barPort) {
     await byHand(`foreach ($t in 'PcTerm','Administrator:  PcTerm','Administrator: PcTerm') { $h = [Pc.U]::FindWindow([NullString]::Value, $t); if ($h -ne 0) { [void][Pc.U]::SetWindowPos($h, [IntPtr](-1), ${x - 250}, ${y - 150}, 500, 300, 64) } }`);
     await sleep(500);
     shot("15-terminal");
-    model.results.length = 0;
+    model.requests.length = 0;
     model.next = { name: "computer__use", args: {} };
     model.then = [{ name: "computer__use", args: { steps: [{ action: "click", x: (x * 1000) / at.screen.w, y: (y * 1000) / at.screen.h }] } }];
     await ask("klick in das Terminal");
-    const r = await until("refusal", () => model.results.find((t) => t.includes("denied")), 40000);
-    assert(r.includes("nothing was done"), r.slice(0, 300));
+    await until("both calls", () => model.requests.length >= 3, 40000);
     await idle();
+    // The picture follows the result, so the result is not the last message.
+    const told = model.requests.at(-1).messages.filter((m) => m.role === "tool").at(-1);
+    const r = JSON.stringify(told.content);
+    assert(r.includes("denied") && r.includes("nothing was done"), r.slice(0, 300));
     ps("Get-Process cmd,conhost -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*PcTerm*' } | Stop-Process -Force");
   });
   await check("@Computer in the prompt controls the desktop (C12)", async () => {

@@ -419,9 +419,16 @@ impl Skydive {
             let mut tick = tokio::time::interval(FRAME_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let (mut last, mut skipped) = (Vec::new(), 0);
+            let mut stopped = false;
             loop {
                 tick.tick().await;
                 let Some(engine) = eyes.upgrade() else { break };
+                // Esc twice while nothing runs: the bar has to know it too.
+                let now = engine.desktop.check() == Err(ControlError::Stopped);
+                if now && !stopped {
+                    engine.report_stop().await;
+                }
+                stopped = now;
                 let Ok(frame) = engine.look().await else {
                     continue;
                 };
@@ -465,6 +472,13 @@ impl Skydive {
 
     pub(super) fn resume(&self) {
         self.desktop.resume();
+    }
+
+    /// The user stopped control: drop what is queued and say so.
+    async fn report_stop(&self) -> serde_json::Value {
+        self.interrupt();
+        self.state("stopped").await;
+        stopped_note()
     }
 
     async fn look(&self) -> Result<Frame, ControlError> {
@@ -556,10 +570,10 @@ impl Skydive {
         let Some(screen) = self.screen.lock().ok().and_then(|s| *s) else {
             return serde_json::json!({ "error": "no image of the screen yet" });
         };
-        // Stays "stopped" without a flicker: "Continue" in the bar must not
-        // turn into "Stop" under the user's finger.
+        // Never "acting" meanwhile: "Continue" in the bar must not turn
+        // into "Stop" under the user's finger.
         if self.desktop.check() == Err(ControlError::Stopped) {
-            return stopped_note();
+            return self.report_stop().await;
         }
         self.state("acting").await;
         let total = steps.len();
@@ -599,11 +613,7 @@ impl Skydive {
                 Ok(()) => {
                     serde_json::json!({ "status": "cancelled", "reason": "the user spoke" })
                 }
-                Err(ControlError::Stopped) => {
-                    self.interrupt();
-                    self.state("stopped").await;
-                    stopped_note()
-                }
+                Err(ControlError::Stopped) => self.report_stop().await,
                 Err(ControlError::UserActive) => {
                     self.state("user").await;
                     // Their input changed the screen, so the remaining steps
@@ -613,10 +623,15 @@ impl Skydive {
                     {
                         tokio::time::sleep(TAKEOVER_POLL).await;
                     }
-                    serde_json::json!({
-                        "status": "user_took_over",
-                        "reason": "the user used mouse or keyboard; look at the new image first",
-                    })
+                    // The first Esc counts as input, the second one stops.
+                    if self.desktop.check() == Err(ControlError::Stopped) {
+                        self.report_stop().await
+                    } else {
+                        serde_json::json!({
+                            "status": "user_took_over",
+                            "reason": "the user used mouse or keyboard; look at the new image first",
+                        })
+                    }
                 }
                 Err(e) => serde_json::json!({ "error": e.to_string() }),
             }

@@ -23,6 +23,13 @@ export async function until(label, fn, timeoutMs = 30000, stepMs = 250) {
   throw new Error(`timeout waiting for ${label} (last: ${last?.message || JSON.stringify(last)})`);
 }
 
+/** `promise`, but an error with `what` after `ms`. */
+export function limit(promise, ms, what) {
+  let timer;
+  const late = new Promise((_, bad) => { timer = setTimeout(() => bad(new Error(what)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 export class Cdp {
   static async connect(url) {
     const c = new Cdp();
@@ -49,10 +56,10 @@ export class Cdp {
   }
   send(method, params = {}) {
     const id = ++this.id;
-    return new Promise((ok, bad) => {
+    return limit(new Promise((ok, bad) => {
       this.pending.set(id, { ok, bad });
       this.ws.send(JSON.stringify({ id, method, params }));
-    });
+    }), 30000, `no answer to ${method} ${String(params.expression || "").slice(0, 120)}`);
   }
   async eval(expression) {
     const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true });
@@ -74,7 +81,7 @@ export function shot(name) {
     `$i=New-Object System.Drawing.Bitmap($b.Width,$b.Height);` +
     `$g=[System.Drawing.Graphics]::FromImage($i);` +
     `$g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size);$i.Save('${file}')`;
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { stdio: "inherit" });
+  execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { stdio: "inherit", timeout: 60000 });
   console.log(`shot ${name}`);
   return file;
 }
@@ -83,12 +90,12 @@ export function shot(name) {
 export function pixel(x, y) {
   const ps = `Add-Type -AssemblyName System.Drawing;$i=New-Object System.Drawing.Bitmap(1,1);` +
     `[System.Drawing.Graphics]::FromImage($i).CopyFromScreen(${x},${y},0,0,$i.Size);$c=$i.GetPixel(0,0);"$($c.R) $($c.G) $($c.B)"`;
-  return execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { encoding: "utf8" }).trim().split(" ").map(Number);
+  return execFileSync("powershell.exe", ["-NoProfile", "-Command", ps], { encoding: "utf8", timeout: 60000 }).trim().split(" ").map(Number);
 }
 
 /** Run a script in Windows PowerShell and return what it prints. */
 export function ps(script) {
-  return execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8" }).trim();
+  return execFileSync("powershell.exe", ["-NoProfile", "-Command", script], { encoding: "utf8", timeout: 60000 }).trim();
 }
 
 const USER32 = `Add-Type -Namespace Pc -Name U -MemberDefinition '
@@ -119,8 +126,8 @@ export const clickAt = (x, y) =>
 
 export async function byHand(script) {
   const user = userInput(script);
-  await user.ready;
-  await user.fire();
+  await limit(user.ready, 30000, "PowerShell did not start");
+  await limit(user.fire(), 30000, "the key presses did not end");
 }
 
 /** Ask a window by title to close, as its X does; false without one. */

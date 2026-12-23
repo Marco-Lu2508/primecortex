@@ -4,7 +4,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FakeGemini } from "./fake-gemini.mjs";
-import { Cdp, shot, sleep, targets, until } from "./lib.mjs";
+import { Cdp, limit, shot, sleep, targets, until } from "./lib.mjs";
 import { skydiveChecks } from "./skydive.mjs";
 import { shellChecks } from "./shell.mjs";
 import { browserParityChecks } from "./browser-parity.mjs";
@@ -16,7 +16,7 @@ let failed = 0;
 async function check(name, fn) {
   const t0 = Date.now();
   try {
-    const note = await fn();
+    const note = await limit(fn(), 150000, "the check hangs");
     console.log(`PASS ${name} (${Date.now() - t0} ms)${note ? " " + note : ""}`);
   } catch (e) {
     failed++;
