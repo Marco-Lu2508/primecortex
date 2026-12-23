@@ -2,6 +2,7 @@
 //! one-time ticket auth, strict Same-Origin validation, and a non-blocking
 //! asynchronous Agent Lane (`live.run_task`, `live.task_status`, `live.task_update`).
 
+use super::app_gate as gate_mod;
 use super::live_backend::{CallRequest, Kind, live_models, open_call, standard_model};
 use super::skydive::{self, Skydive};
 use super::{TurnUiEvent, WebState, validate_ws_origin};
@@ -119,6 +120,9 @@ struct BrowserLiveStart {
     /// Let the model see this computer's screen and control it.
     #[serde(default)]
     skydive: bool,
+    /// Text in the floating bar while the pointer rests there.
+    #[serde(default)]
+    skydive_bar_text: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,6 +141,15 @@ enum BrowserLiveCommand {
     /// `stop` or `resume` desktop control; the call goes on.
     Control {
         action: String,
+    },
+    /// Answer a gate question shown in the floating bar.
+    GateAnswer {
+        /// Question id from the `control_question` frame.
+        id: String,
+        /// Whether the user approved (or did not cancel the review).
+        approved: bool,
+        /// With `approved: true` on an app question: remember it.
+        always: bool,
     },
     Stop,
 }
@@ -252,6 +265,7 @@ async fn handle_live_ws(
         session_id,
         ws_url_override,
         skydive: want_control,
+        skydive_bar_text: _bar_text,
     } = *start_box;
 
     let active_session_id = session_id.or(initial_session_id);
@@ -276,8 +290,32 @@ async fn handle_live_ws(
         .map(super::settings_api::AppSettings::load)
         .unwrap_or_default();
     if want_control {
+        // One gate per server: the live loop and `computer.use`
+        // share it, so an answer in the bar reaches both. Its
+        // questions go to the browser, which shows them in the
+        // floating bar even while the main window is minimized.
+        let gate = Arc::clone(&state.app_gate);
+        let ui_for_gate = ui_tx.clone();
+        gate.set_sink(std::sync::Arc::new(move |ask| {
+            let ui = ui_for_gate.clone();
+            Box::pin(async move {
+                let _ = ui.send(gate_mod::ask_json(&ask)).await;
+            })
+        }))
+        .await;
+        let full_access = state.approvals.mode() == super::gate::ApprovalMode::FullAuto;
         let started = if primecortex_tools::desktop_app_available() {
-            Skydive::start(settings.skydive_pointer_ms, control_tx)
+            // The frame rate depends on the chosen backend, which
+            // `open_call` resolves; start at the configured rate and
+            // never above the provider cap (see `frame_interval`).
+            let interval = skydive::frame_interval("gemini", &settings.skydive_model_speed);
+            Skydive::start(
+                settings.skydive_pointer_ms,
+                control_tx,
+                gate,
+                full_access,
+                interval,
+            )
         } else {
             Err("desktop control needs the PrimeCortex desktop app".to_owned())
         };
@@ -302,6 +340,10 @@ async fn handle_live_ws(
         let own = settings.skydive_instructions.trim();
         if !own.is_empty() {
             sys = format!("{sys}\n\nThe user's own rules:\n{own}");
+        }
+        let memory = settings.skydive_memory.trim();
+        if !memory.is_empty() {
+            sys = format!("{sys}\n\nWhat you remember from the last call:\n{memory}");
         }
     }
 
@@ -398,6 +440,10 @@ async fn handle_live_ws(
         }
     });
 
+    // Tail of the transcript, kept as memory for the next call
+    // (only when control runs; typeless text never leaves here).
+    let memory_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let memory_ev = Arc::clone(&memory_lines);
     let control_ev = control.clone();
     let ev_task = tokio::spawn(async move {
         while let Some(item) = live_events.recv().await {
@@ -435,11 +481,27 @@ async fn handle_live_ws(
                         .await;
                 }
                 LiveServerEvent::InputTranscript(text) => {
+                    {
+                        let mut lines = memory_ev.lock().await;
+                        lines.push(format!("User: {text}"));
+                        let excess = lines.len().saturating_sub(48);
+                        if excess > 0 {
+                            lines.drain(..excess);
+                        }
+                    }
                     let _ = ui_tx_ev
                         .send(serde_json::json!({ "type": "input_transcript", "text": text }))
                         .await;
                 }
                 LiveServerEvent::OutputTranscript(text) => {
+                    {
+                        let mut lines = memory_ev.lock().await;
+                        lines.push(format!("Assistant: {text}"));
+                        let excess = lines.len().saturating_sub(48);
+                        if excess > 0 {
+                            lines.drain(..excess);
+                        }
+                    }
                     let _ = ui_tx_ev
                         .send(serde_json::json!({ "type": "output_transcript", "text": text }))
                         .await;
@@ -559,6 +621,25 @@ async fn handle_live_ws(
                                 .send(serde_json::json!({ "type": "control", "state": state }))
                                 .await;
                         }
+                        BrowserLiveCommand::GateAnswer {
+                            id,
+                            approved,
+                            always,
+                        } => {
+                            if let Some(c) = &control {
+                                let gate = c.gate();
+                                if approved && always {
+                                    // The app id rides in the pending
+                                    // question; the bar sends it back
+                                    // as part of the answer frame, and
+                                    // the gate remembers it here.
+                                    if let Some(app_id) = gate.pending_app(&id).await {
+                                        gate.allow_always(&app_id);
+                                    }
+                                }
+                                let _ = gate.answer(&id, approved).await;
+                            }
+                        }
                         BrowserLiveCommand::Stop => break,
                         BrowserLiveCommand::Start(_) => {}
                     }
@@ -574,6 +655,26 @@ async fn handle_live_ws(
         let guard = task_cancels.lock().await;
         for tok in guard.values() {
             tok.cancel();
+        }
+    }
+    if control.is_some()
+        && let Some(dir) = state.data_dir.as_deref()
+    {
+        // Remember the tail of this call for the next one; the user
+        // can wipe it in Settings (reset memory).
+        let mut kept = super::settings_api::AppSettings::load(dir);
+        let tail: Vec<String> = memory_lines
+            .lock()
+            .await
+            .iter()
+            .rev()
+            .take(24)
+            .rev()
+            .cloned()
+            .collect();
+        if !tail.is_empty() {
+            kept.skydive_memory = tail.join("\n");
+            let _ = kept.save(dir);
         }
     }
     if let Some(c) = &control {

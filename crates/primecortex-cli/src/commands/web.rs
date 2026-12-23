@@ -59,6 +59,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         primecortex_vault::TeamSyncStore::open(&dir, shared_vault)
             .map_err(|e| anyhow::anyhow!("open team sync store: {e}"))?,
     );
+    let app_gate = Arc::new(primecortex_cli::web::Gate::new(Some(dir.clone())));
     let runner = Arc::new(
         primecortex_cli::web::AgentTurnRunner::new(
             Arc::clone(&provider),
@@ -138,6 +139,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_schedules(Arc::new(open_job_registry(&dir)?))
         .with_delegation_depth(depth)
         .with_subagents_manager(subagents_mgr)
+        .with_app_gate(Arc::clone(&app_gate))
         .with_inbox(inbox_store)
         .with_team_sync(team_sync_store)
         .with_remote_hub(remote_hub)

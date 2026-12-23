@@ -166,6 +166,8 @@ pub struct AgentTurnRunner {
     pub data_dir: Option<std::path::PathBuf>,
     /// Shared recursive subagent manager (exposed via `/api/subagents`).
     pub subagents: Arc<primecortex_core::SubagentManager>,
+    /// The desktop-control app gate (one per server; see `WebState`).
+    pub app_gate: Option<Arc<super::app_gate::Gate>>,
     /// Shared proactive inbox store (optional).
     pub inbox: Option<Arc<primecortex_orchestrate::InboxStore>>,
     /// Shared team knowledge sync store (optional).
@@ -190,6 +192,7 @@ impl AgentTurnRunner {
             remote: None,
             data_dir: None,
             subagents: primecortex_core::SubagentManager::new(),
+            app_gate: None,
             inbox: None,
             team_sync: None,
             fake_locked: false,
@@ -212,11 +215,17 @@ impl AgentTurnRunner {
 
     /// Share a [`primecortex_core::SubagentManager`] with the web server state.
     #[must_use]
-    pub fn with_subagents_manager(
-        mut self,
-        subagents: Arc<primecortex_core::SubagentManager>,
-    ) -> Self {
-        self.subagents = subagents;
+    pub fn with_subagents_manager(mut self, mgr: Arc<primecortex_core::SubagentManager>) -> Self {
+        self.subagents = mgr;
+        self
+    }
+
+    /// Share the desktop-control app gate with the web server state
+    /// (one gate per server, so the bar's answers reach both the
+    /// live engine and `computer.use`).
+    #[must_use]
+    pub fn with_app_gate(mut self, gate: Arc<super::app_gate::Gate>) -> Self {
+        self.app_gate = Some(gate);
         self
     }
 
@@ -404,7 +413,29 @@ impl TurnRunner for AgentTurnRunner {
                 let app_cfg = settings_api::AppSettings::load(dir);
                 let desktop = primecortex_tools::desktop_app_available();
                 if desktop {
-                    super::computer_use::register(&mut turn_tools, app_cfg.skydive_pointer_ms);
+                    // The gate for this turn: questions go to the
+                    // desktop app's control channel, which shows
+                    // them in the floating bar. Full access comes
+                    // from the approval hub, like everywhere else.
+                    let gate = self.app_gate.clone().unwrap_or_else(|| {
+                        std::sync::Arc::new(super::app_gate::Gate::new(Some(dir.clone())))
+                    });
+                    gate.set_sink(std::sync::Arc::new(|ask| {
+                        Box::pin(async move {
+                            let _ = primecortex_tools::desktop_app_request(
+                                super::app_gate::ask_json(&ask),
+                            )
+                            .await;
+                        })
+                    }))
+                    .await;
+                    let full_access = approvals.mode() == ApprovalMode::FullAuto;
+                    super::computer_use::register(
+                        &mut turn_tools,
+                        app_cfg.skydive_pointer_ms,
+                        gate,
+                        full_access,
+                    );
                     super::skydive_tool::register(&mut turn_tools);
                 }
                 let full_access = approvals.mode() == ApprovalMode::FullAuto;

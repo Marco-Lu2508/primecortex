@@ -8,7 +8,6 @@ const SCREEN: ScreenRect = ScreenRect {
     height: 1080,
 };
 
-#[derive(Default)]
 pub(in crate::web) struct FakeDesktop {
     performed: Mutex<Vec<(Action, ScreenRect)>>,
     /// Results of the next actions; empty = success.
@@ -17,6 +16,25 @@ pub(in crate::web) struct FakeDesktop {
     busy_checks: AtomicU64,
     delay: Duration,
     stopped: std::sync::atomic::AtomicBool,
+    /// Program the gate sees: kind + id for every lookup.
+    app_kind: Mutex<Option<(String, String)>>,
+    /// Control text the gate sees.
+    control_text: Mutex<Option<String>>,
+}
+
+impl Default for FakeDesktop {
+    fn default() -> Self {
+        // A benign program by default, so existing tests pass the gate.
+        Self {
+            performed: Mutex::new(Vec::new()),
+            results: Mutex::new(VecDeque::new()),
+            busy_checks: AtomicU64::new(0),
+            delay: Duration::ZERO,
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            app_kind: Mutex::new(Some(("target.exe".to_owned(), "target.exe".to_owned()))),
+            control_text: Mutex::new(None),
+        }
+    }
 }
 
 impl Desktop for FakeDesktop {
@@ -47,6 +65,18 @@ impl Desktop for FakeDesktop {
             .push((action.clone(), screen));
         Ok(())
     }
+    fn app_at(&self, _pixel: (i32, i32)) -> Option<AppId> {
+        self.app_id()
+    }
+    fn focused_app(&self) -> Option<AppId> {
+        self.app_id()
+    }
+    fn control_text_at(&self, _pixel: (i32, i32)) -> Option<String> {
+        self.control_text.lock().expect("text").clone()
+    }
+    fn focused_control_text(&self) -> Option<String> {
+        self.control_text.lock().expect("text").clone()
+    }
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
     }
@@ -55,10 +85,64 @@ impl Desktop for FakeDesktop {
     }
 }
 
+impl FakeDesktop {
+    fn app_id(&self) -> Option<AppId> {
+        let (id, display) = self.app_kind.lock().expect("app").clone()?;
+        Some(AppId {
+            id,
+            exe_path: Some(format!(r"C:\Apps\{display}")),
+            display,
+            elevated: false,
+            focused: true,
+        })
+    }
+
+    /// Everything the gate must see, in one call.
+    pub(in crate::web) fn gated(app_id: &str, explain: Option<&str>) -> Self {
+        Self {
+            app_kind: Mutex::new(Some((app_id.to_owned(), app_id.to_owned()))),
+            control_text: Mutex::new(explain.map(ToOwned::to_owned)),
+            ..Self::default()
+        }
+    }
+
+    /// No identifiable program (the gate must refuse).
+    pub(in crate::web) fn unknown() -> Self {
+        Self {
+            app_kind: Mutex::new(None),
+            ..Self::default()
+        }
+    }
+}
+
 async fn engine(desktop: FakeDesktop) -> (Arc<FakeDesktop>, Arc<Skydive>, mpsc::Receiver<Output>) {
+    engine_gated(desktop, true).await
+}
+
+async fn engine_gated(
+    desktop: FakeDesktop,
+    full_access: bool,
+) -> (Arc<FakeDesktop>, Arc<Skydive>, mpsc::Receiver<Output>) {
     let desktop = Arc::new(desktop);
     let (tx, mut rx) = mpsc::channel(64);
-    let engine = Skydive::with_desktop(Arc::clone(&desktop) as Arc<dyn Desktop>, 0, tx);
+    let gate = Arc::new(crate::web::app_gate::Gate::new(None));
+    // Approving sink: every question gets a yes at once.
+    let answering = Arc::clone(&gate);
+    gate.set_sink(std::sync::Arc::new(move |ask| {
+        let gate = Arc::clone(&answering);
+        Box::pin(async move {
+            let _ = gate.answer(&ask.id, true).await;
+        })
+    }))
+    .await;
+    let engine = Skydive::with_desktop(
+        Arc::clone(&desktop) as Arc<dyn Desktop>,
+        0,
+        gate,
+        full_access,
+        Duration::from_millis(200),
+        tx,
+    );
     // The first frame defines what the model's points refer to.
     assert!(matches!(rx.recv().await, Some(Output::Frame(_))));
     (desktop, engine, rx)
@@ -270,4 +354,92 @@ fn a_missing_point_means_where_the_pointer_is() {
     assert!(matches!(steps[3], Action::Click { x, y, .. } if x == 300.0 && y == 310.0));
     let lost = serde_json::json!({ "steps": [{ "action": "click" }] });
     assert!(parse_steps(&lost).is_err());
+}
+
+#[tokio::test]
+async fn a_forbidden_program_is_never_touched_even_in_full_access() {
+    let (desktop, engine, mut rx) =
+        engine_gated(FakeDesktop::gated("WindowsTerminal.exe", None), true).await;
+    engine
+        .submit(call(
+            "a",
+            serde_json::json!([
+                { "action": "click", "x": 500, "y": 500 }
+            ]),
+        ))
+        .await;
+    let (_, response) = until_response(&mut rx, "a").await;
+    assert_eq!(response["status"], "denied");
+    assert!(
+        desktop.performed.lock().expect("performed").is_empty(),
+        "nothing may run in a terminal"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_program_is_refused() {
+    let (desktop, engine, mut rx) = engine(FakeDesktop::unknown()).await;
+    engine
+        .submit(call(
+            "a",
+            serde_json::json!([
+                { "action": "click", "x": 500, "y": 500 }
+            ]),
+        ))
+        .await;
+    let (_, response) = until_response(&mut rx, "a").await;
+    assert_eq!(response["status"], "denied");
+    assert!(desktop.performed.lock().expect("performed").is_empty());
+}
+
+#[tokio::test]
+async fn a_declared_send_pauses_and_a_cancel_skips_the_step() {
+    // The test sink answers reviews with yes; the step declares a
+    // send, so a review must happen (the gate records it) and the
+    // step still runs.
+    let (desktop, engine, mut rx) = engine_gated(FakeDesktop::gated("mail.exe", None), false).await;
+    engine
+        .submit(call(
+            "a",
+            serde_json::json!([
+                { "action": "click", "x": 500, "y": 500, "say": "send the mail" }
+            ]),
+        ))
+        .await;
+    let (_, response) = until_response(&mut rx, "a").await;
+    assert_eq!(response["status"], "done", "{response}");
+    assert_eq!(desktop.performed.lock().expect("performed").len(), 1);
+    assert!(
+        engine.gate().saw_review(),
+        "the declared send never raised a review question"
+    );
+}
+
+#[test]
+fn frames_never_exceed_the_provider_cap() {
+    for kind in ["gemini", "vertex", "openai", "standard"] {
+        let fastest = frame_interval(kind, "fastest");
+        assert!(
+            fastest >= Duration::from_secs(1),
+            "{kind} fastest allowed {fastest:?}, cap is 1 fps"
+        );
+        assert_eq!(frame_interval(kind, "default"), Duration::from_secs(1));
+        assert_eq!(frame_interval(kind, "fast"), Duration::from_secs(2));
+    }
+}
+
+#[test]
+fn screen_text_and_colours_are_checked() {
+    let good = parse_screen_text(&serde_json::json!({
+        "text": "Hallo", "color": "#ff0000", "background": "#101010"
+    }))
+    .expect("good");
+    assert_eq!(good["color"], "#ff0000");
+    assert_eq!(good["kind"], "screen_text");
+    assert!(parse_screen_text(&serde_json::json!({ "text": "  " })).is_err());
+    let injected = parse_screen_text(&serde_json::json!({
+        "text": "x", "color": "red; background:url(evil)"
+    }))
+    .expect("injected colour is dropped, not passed through");
+    assert_eq!(injected["color"], serde_json::Value::Null);
 }

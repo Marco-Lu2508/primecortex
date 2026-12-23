@@ -239,6 +239,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/settings/theme", post(settings_api::set_theme_handler))
         .route(
+            "/api/settings/computer-use/apps",
+            get(settings_api::list_allowed_apps_handler).delete(settings_api::revoke_app_handler),
+        )
+        .route(
+            "/api/settings/skydive/reset-memory",
+            post(settings_api::reset_skydive_memory_handler),
+        )
+        .route(
             "/api/settings/reset",
             post(settings_api::reset_settings_handler),
         )

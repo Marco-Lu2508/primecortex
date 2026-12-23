@@ -5,9 +5,10 @@
 //! process for every step and take pixel positions. Each call needs an
 //! approval, unlike in a live call where the user is watching.
 
-use super::skydive::{Desktop, LocalDesktop, act_steps_schema, parse_steps};
+use super::app_gate::{Gate, Verdict, landing_pixel};
+use super::skydive::{Desktop, LocalDesktop, act_steps_schema, declared_says_for, parse_steps};
 use async_trait::async_trait;
-use primecortex_desktop_control::{Action, ControlError, Frame, ScreenRect};
+use primecortex_desktop_control::{Action, ControlError, Frame, ScreenRect, classify};
 use primecortex_tools::{Tool, ToolCapabilities, ToolContext, ToolRegistry};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
 use std::sync::{Arc, Mutex};
@@ -27,10 +28,19 @@ struct ComputerUse {
     desktop: Mutex<Option<Arc<dyn Desktop>>>,
     /// Screen of the last picture: what the model's points refer to.
     screen: Mutex<Option<ScreenRect>>,
+    /// The per-step app gate (shared shape with the live engine).
+    gate: Arc<Gate>,
+    /// Full access skips the app question, never the refusal.
+    full_access: bool,
 }
 
 /// Swap the old tools for this one.
-pub(super) fn register(registry: &mut ToolRegistry, glide_ms: u32) {
+pub(super) fn register(
+    registry: &mut ToolRegistry,
+    glide_ms: u32,
+    gate: Arc<Gate>,
+    full_access: bool,
+) {
     for old in ["computer.screenshot", "computer.click", "computer.type"] {
         registry.unregister(old);
     }
@@ -39,6 +49,8 @@ pub(super) fn register(registry: &mut ToolRegistry, glide_ms: u32) {
         glide_ms,
         desktop: Mutex::new(None),
         screen: Mutex::new(None),
+        gate,
+        full_access,
     }));
 }
 
@@ -55,6 +67,57 @@ impl ComputerUse {
         let desktop = (self.start)().map_err(failed)?;
         *slot = Some(Arc::clone(&desktop));
         Ok(desktop)
+    }
+
+    /// The per-step check, identical in shape to the live engine's:
+    /// identify the landing program, refuse what must never be
+    /// controlled, ask once per app, pause before a sensitive step.
+    async fn gate_step(
+        &self,
+        desktop: &Arc<dyn Desktop>,
+        action: &Action,
+        declared: Option<&str>,
+        screen: ScreenRect,
+    ) -> Verdict {
+        let pixel = landing_pixel(action, screen);
+        let app = match pixel {
+            Some(at) => desktop.app_at(at),
+            None => desktop.focused_app(),
+        };
+        let Some(app) = app else {
+            return Verdict::Deny(
+                "the program this step would use could not be identified; nothing was done"
+                    .to_owned(),
+            );
+        };
+        if primecortex_desktop_control::on_secure_desktop() {
+            return Verdict::Deny(
+                "a Windows security prompt is on screen; nothing was done".to_owned(),
+            );
+        }
+        if let Some(refusal) =
+            primecortex_desktop_control::refuse(&app, &primecortex_desktop_control::own_exe())
+        {
+            return Verdict::Deny(format!("nothing was done: {}", refusal.reason()));
+        }
+        if !self.full_access && !self.gate.is_allowed(&app.id) && !self.gate.ask_app(&app).await {
+            return Verdict::Deny(format!(
+                "the user did not allow PrimeCortex to use {}; nothing was done",
+                app.display
+            ));
+        }
+        let control_text = match pixel {
+            Some(at) => desktop.control_text_at(at),
+            None => desktop.focused_control_text(),
+        };
+        if let Some(kind) = classify(action, declared, control_text.as_deref())
+            && !self.gate.review(kind.name(), kind.description()).await
+        {
+            return Verdict::Deny(
+                "the user cancelled this step during the review pause; nothing was done".to_owned(),
+            );
+        }
+        Verdict::Allow
     }
 }
 
@@ -167,10 +230,12 @@ impl Tool for ComputerUse {
         } else {
             parse_steps(&arguments).map_err(PrimeCortexError::InvalidInput)?
         };
+        let declared = declared_says_for(&arguments);
         let desktop = self.desktop()?;
         let screen = *self.screen.lock().map_err(failed)?;
         let total = steps.len();
         let mut done = 0;
+        let mut denied: Option<String> = None;
         let mut result = match screen {
             None if !looking => serde_json::json!({
                 "status": "look_first",
@@ -188,9 +253,28 @@ impl Tool for ComputerUse {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 let mut outcome = Ok(());
-                for action in steps {
+                for (index, action) in steps.into_iter().enumerate() {
                     let (d, glide) = (Arc::clone(&desktop), self.glide_ms);
                     let Some(screen) = screen else { break };
+                    // The same per-step gate as the live engine:
+                    // identify the program, refuse what must never
+                    // be controlled, ask once per app, pause before
+                    // a sensitive step.
+                    match self
+                        .gate_step(
+                            &desktop,
+                            &action,
+                            declared.get(index).and_then(|d| d.as_deref()),
+                            screen,
+                        )
+                        .await
+                    {
+                        Verdict::Allow => {}
+                        Verdict::Deny(reason) => {
+                            denied = Some(reason);
+                            break;
+                        }
+                    }
                     show(sign(verb(&action), Some(&action), Some(screen))).await;
                     outcome = blocking(move || d.perform(&action, screen, glide)).await;
                     if outcome.is_err() {
@@ -198,23 +282,28 @@ impl Tool for ComputerUse {
                     }
                     done += 1;
                 }
-                match outcome {
-                    Ok(()) => serde_json::json!({ "status": "done" }),
-                    Err(ControlError::Stopped) => {
-                        show(sign("off", None, None)).await;
-                        return Err(PrimeCortexError::PermissionDenied(
-                            "the user stopped desktop control; do not use it again in this turn"
-                                .to_owned(),
-                        ));
+                if let Some(reason) = &denied {
+                    serde_json::json!({ "status": "denied", "reason": reason.clone() })
+                } else {
+                    match outcome {
+                        Ok(()) => serde_json::json!({ "status": "done" }),
+                        Err(ControlError::Stopped) => {
+                            show(sign("off", None, None)).await;
+                            return Err(PrimeCortexError::PermissionDenied(
+                                "the user stopped desktop control; do not use it again in this turn"
+                                    .to_owned(),
+                            ));
+                        }
+                        Err(ControlError::UserActive) => serde_json::json!({
+                            "status": "user_took_over",
+                            "reason": "the user used mouse or keyboard; look at the new picture first",
+                        }),
+                        Err(e) => return Err(failed(e)),
                     }
-                    Err(ControlError::UserActive) => serde_json::json!({
-                        "status": "user_took_over",
-                        "reason": "the user used mouse or keyboard; look at the new picture first",
-                    }),
-                    Err(e) => return Err(failed(e)),
                 }
             }
         };
+        let _ = denied;
         if done > 0 {
             tokio::time::sleep(SETTLE).await;
         }
@@ -245,6 +334,8 @@ mod tests {
             glide_ms: 0,
             desktop: Mutex::new(None),
             screen: Mutex::new(None),
+            gate: Arc::new(Gate::new(None)),
+            full_access: true,
         }
     }
 
@@ -300,7 +391,7 @@ mod tests {
     #[test]
     fn it_replaces_the_old_tools() {
         let mut registry = primecortex_tools::builtin_registry();
-        register(&mut registry, 0);
+        register(&mut registry, 0, Arc::new(Gate::new(None)), false);
         assert!(registry.get("computer.use").is_some());
         assert!(registry.get("computer.click").is_none());
     }
