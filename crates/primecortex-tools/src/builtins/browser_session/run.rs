@@ -148,7 +148,8 @@ impl Tool for BrowserRunTool {
         // created on demand with the first `open` URL, guarded
         // first, when nothing is open yet).
         let key = resolve_browser_session_or_shared(ctx, &arguments);
-        let key = if key == "shared" || key == ctx.session_id {
+        let missing = key == ctx.session_id && lookup_web_browser(&key).is_err();
+        let key = if key == "shared" || missing {
             let first_url = actions.iter().find_map(|a| {
                 (a.get("type").and_then(|v| v.as_str()) == Some("open"))
                     .then(|| a.get("url").and_then(|v| v.as_str()))

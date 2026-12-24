@@ -99,8 +99,8 @@ impl Tool for BrowserFindTool {
                     .into(),
             ));
         }
-        let own = start_arg.is_some() && key == ctx.session_id;
-        let key = if key == "shared" || own {
+        let own_missing = key == ctx.session_id && lookup_web_browser(&key).is_err();
+        let key = if key == "shared" || (start_arg.is_some() && own_missing) {
             open_on_demand(ctx, key, start_arg.as_deref(), &private_allowlist)
                 .await?
                 .0
