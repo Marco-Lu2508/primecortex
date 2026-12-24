@@ -58,6 +58,7 @@ pub(super) async fn run_critic(
         task,
         &facts.changed,
         &facts.facts.commands,
+        &facts.facts.failed_steps,
         DEFAULT_REVIEW_DIFF_TOKEN_BUDGET,
     );
     // Fresh context by construction: ONLY the built request

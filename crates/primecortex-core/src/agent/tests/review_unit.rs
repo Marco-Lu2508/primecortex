@@ -16,13 +16,13 @@ fn review_request_truncation_and_verdict_parsing() {
         diff: format!("+{big}"),
         created: false,
     }];
-    let (messages, truncated) = build_critic_request("task", &changed, &[], 10);
+    let (messages, truncated) = build_critic_request("task", &changed, &[], &[], 10);
     assert!(truncated, "over-budget diff section is truncated");
     assert!(
         messages[0].plain_text().contains("[review diff truncated"),
         "truncation is recorded in the request"
     );
-    let (messages, truncated) = build_critic_request("task", &changed, &[], 100_000);
+    let (messages, truncated) = build_critic_request("task", &changed, &[], &[], 100_000);
     assert!(!truncated);
     assert!(messages[0].plain_text().contains(&big));
 
@@ -32,7 +32,7 @@ fn review_request_truncation_and_verdict_parsing() {
         exit_code: Some(101),
         tail: "FAILED. 0 passed".to_owned(),
     }];
-    let (messages, _) = build_critic_request("task", &[], &commands, 100);
+    let (messages, _) = build_critic_request("task", &[], &commands, &[], 100);
     let body = messages[0].plain_text();
     assert!(body.contains("$ cargo test (exit 101)"), "{body}");
     assert!(body.contains("FAILED. 0 passed"), "{body}");
@@ -69,12 +69,14 @@ fn review_decision_exact_rule_matrix() {
         fs_changed: vec!["src.rs".to_owned()],
         fs_created: Vec::new(),
         commands: Vec::new(),
+        failed_steps: Vec::new(),
         any_tool_error: false,
     };
     let created_only = TurnChangeFacts {
         fs_changed: vec!["out.txt".to_owned()],
         fs_created: vec!["out.txt".to_owned()],
         commands: Vec::new(),
+        failed_steps: Vec::new(),
         any_tool_error: false,
     };
     let empty = TurnChangeFacts::default();
@@ -133,5 +135,53 @@ fn review_decision_exact_rule_matrix() {
     assert_eq!(
         review_decision(ReviewMode::Auto, &created_with_cmd, None, true, false),
         ReviewDecision::Run
+    );
+}
+
+/// A task named `input.csv`, only `input.tsv` existed, and the result was
+/// right. The critic did not see the failed read, objected, and the agent
+/// deleted the result because the note ordered it to fix every point.
+#[test]
+fn the_critic_sees_failed_steps_and_cannot_order_a_deletion() {
+    use crate::agent::critic::{ReviewIssue, render_revision_note};
+    let message = |role, part| Message {
+        role,
+        content: vec![part],
+    };
+    let history = [
+        Message::user("Read data/input.csv and write summary.txt"),
+        message(
+            Role::Assistant,
+            ContentPart::ToolCall {
+                id: "1".to_owned(),
+                name: "fs.read".to_owned(),
+                arguments: serde_json::json!({ "path": "data/input.csv" }),
+            },
+        ),
+        message(
+            Role::Tool,
+            ContentPart::ToolResult {
+                tool_call_id: "1".to_owned(),
+                name: "fs.read".to_owned(),
+                content: serde_json::json!("no such file"),
+                is_error: true,
+            },
+        ),
+    ];
+    let facts = crate::agent::critic_facts::turn_change_facts(&history);
+    let (messages, _) = build_critic_request("task", &[], &[], &facts.failed_steps, 100);
+    let body = messages[0].plain_text();
+    assert!(
+        body.contains("data/input.csv") && body.contains("no such file"),
+        "{body}"
+    );
+    let note = render_revision_note(&[ReviewIssue {
+        file: "summary.txt".to_owned(),
+        problem: "wrong source".to_owned(),
+        evidence: "input.tsv".to_owned(),
+    }]);
+    assert!(
+        note.contains("never delete") && !note.contains("Fix each one"),
+        "{note}"
     );
 }

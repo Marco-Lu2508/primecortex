@@ -21,6 +21,8 @@ pub(super) const MAX_SNAPSHOT_TOTAL_CHARS: usize = 400_000;
 pub(super) const MAX_TRACKED_PATHS: usize = 200;
 /// Trailing lines kept per executed command (§3: last 20 lines).
 pub(super) const COMMAND_TAIL_LINES: usize = 20;
+/// Failed steps handed to the critic.
+const MAX_FAILED_STEPS: usize = 8;
 
 /// Turn-start content snapshot of the files the turn changed.
 /// `None` = the file did not exist at turn start (or was not
@@ -195,9 +197,10 @@ pub(super) fn turn_change_facts(history: &[Message]) -> TurnChangeFacts {
                 ContentPart::ToolResult {
                     tool_call_id,
                     content,
+                    is_error,
                     ..
                 } => {
-                    let Some((_name, arguments, shell_like)) = pending.remove(tool_call_id) else {
+                    let Some((name, arguments, shell_like)) = pending.remove(tool_call_id) else {
                         continue;
                     };
                     if shell_like {
@@ -214,6 +217,9 @@ pub(super) fn turn_change_facts(history: &[Message]) -> TurnChangeFacts {
                                 tail: output_tail(content),
                             });
                         }
+                    } else if *is_error && facts.failed_steps.len() < MAX_FAILED_STEPS {
+                        let step = format!("{name} {arguments}: {content}");
+                        facts.failed_steps.push(step.chars().take(300).collect());
                     }
                 }
                 _ => {}
