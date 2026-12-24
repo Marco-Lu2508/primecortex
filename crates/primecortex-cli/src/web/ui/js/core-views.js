@@ -4,7 +4,7 @@ import { loadBrowserSessions, stopBrowserWs } from "./browser-view.js";
 import { VIEW_TITLES, WORKSPACE_VIEWS } from "./core-head.js";
 import { loadMcpIntegrations } from "./mcp.js";
 import { loadMemoryGraph } from "./memory-graph.js";
-import { loadMemory } from "./memory.js";
+import { loadLearning, loadMemory } from "./memory.js";
 import { nativeBrowser } from "./native-browser.js";
 import { loadPlugins } from "./plugins-view.js";
 import { loadProviders } from "./providers-a.js";
@@ -63,7 +63,7 @@ function activateView(target) {
   if (target === "mcp") loadMcpIntegrations();
   if (target === "teams") { loadTeams(); loadSubagentsTree(); }
   if (target === "routines") { loadRoutines(); loadSchedules(); }
-  if (target === "memory") { loadVault(); loadMemory(); loadMemoryGraph(); }
+  if (target === "memory") { loadVault(); loadLearning(); loadMemory(); loadMemoryGraph(); }
   if (target === "skills") loadSkills();
   if (target === "plugins") loadPlugins();
   if (target === "audit") { loadAudit(); loadRules(); }

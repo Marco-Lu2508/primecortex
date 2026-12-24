@@ -15,7 +15,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
     // explicitly on its normal/error ends; this guard sync-closes
     // whatever remains if the command unwinds instead.
     let _browser_guard = BrowserCleanupGuard;
-    let flags = parse_flags(args)?;
+    let mut flags = parse_flags(args)?;
     let dir = data_dir(&flags);
     primecortex_tools::builtins::media_suite::use_saved_provider_keys(&dir);
     let store = open_session_store(&dir)?;
@@ -27,13 +27,12 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         agent_config(flags.agent.reasoning.as_deref()),
         flags.agent.self_refine,
     );
-    attach_learning(
-        &mut web_cfg,
-        &flags,
-        &store,
-        &dir,
-        pick_provider_for_review(&flags),
-    );
+    attach_app_learning(&mut web_cfg, &mut flags, &store, &dir);
+    // One open store for the agent and the memory page.
+    let memory = match &web_cfg.profile_store {
+        Some(open) => Arc::clone(open),
+        None => Arc::new(std::sync::Mutex::new(open_memory_store(&dir)?)),
+    };
     if let Ok(rules) =
         primecortex_core::PolicyRuleSet::load_default(Some(&dir), Some(Path::new(&workdir)))
         && !rules.rules.is_empty()
@@ -134,7 +133,7 @@ pub(crate) async fn cmd_web(args: &[String]) -> anyhow::Result<()> {
         .with_teams(teams)
         .with_routines(routines)
         .with_data_dir(dir.clone())
-        .with_memory(Arc::new(std::sync::Mutex::new(open_memory_store(&dir)?)))
+        .with_memory(memory)
         .with_skills_dir(skills_root)
         .with_schedules(Arc::new(open_job_registry(&dir)?))
         .with_delegation_depth(depth)

@@ -103,6 +103,7 @@ import { applyThemeState, ownColours } from "./themes.js";
     setVal("set-max-steps", String(s.max_steps_per_turn || 1000));
     setVal("set-system-append", s.system_prompt_append || "");
     setChk("set-share-web-term", s.share_web_terminal_with_agent !== false);
+    setChk("set-learn-chats", s.learn_from_chats !== false);
 
     setVal("set-m-video", s.video_model || "");
     setVal("set-m-veo", s.veo_model || "");
@@ -275,6 +276,7 @@ import { applyThemeState, ownColours } from "./themes.js";
       max_steps_per_turn: parseInt(val("set-max-steps", "1000"), 10) || 1000,
       system_prompt_append: val("set-system-append", ""),
       share_web_terminal_with_agent: chk("set-share-web-term", true),
+      learn_from_chats: chk("set-learn-chats", true),
 
       browser_jpeg_quality: parseInt(val("set-br-jpeg", "65"), 10) || 65,
       browser_visual_diff_skip: chk("set-br-diff", true),

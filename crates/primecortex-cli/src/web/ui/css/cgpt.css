@@ -259,6 +259,18 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--pc-switch); }
 .msg.system { color: var(--pc-fg-3); font-size: var(--pc-type-small); }
 .code-block { border-radius: var(--pc-r-panel); border: 1px solid var(--pc-line); background: var(--pc-sidebar); }
 .msg code { font-size: var(--pc-type-small); }
+.msg.assistant ul, .msg.assistant ol { margin: 6px 0 10px; padding-left: 22px; }
+.msg.assistant li { margin: 3px 0; }
+.msg.assistant li > ul, .msg.assistant li > ol { margin: 3px 0; }
+.msg.assistant .md-h { font-weight: 600; margin: 14px 0 6px; }
+.msg.assistant .md-h:first-child { margin-top: 0; }
+.msg.assistant .md-h1 { font-size: 1.3em; }
+.msg.assistant .md-h2 { font-size: 1.18em; }
+.msg.assistant .md-h3 { font-size: 1.07em; }
+.msg.assistant a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.msg.assistant table { border-collapse: collapse; margin: 8px 0 12px; }
+.msg.assistant th, .msg.assistant td { border-bottom: 1px solid var(--border); padding: 6px 14px 6px 0; text-align: left; vertical-align: top; }
+.msg.assistant th { font-weight: 600; }
 
 /* ---------- composer (A4) ---------- */
 .composer-box { border-radius: var(--pc-r-composer); background: var(--pc-surface); box-shadow: var(--pc-shadow-composer); border: 1px solid var(--pc-line); padding: 12px 14px 10px; }

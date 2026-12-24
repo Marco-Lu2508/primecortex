@@ -174,6 +174,14 @@ pub struct AgentConfig {
     /// [`crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL`] (10).
     /// Clamped to ≤ 1000 by callers.
     pub profile_nudge_interval: usize,
+    /// Learn from every turn that did something, not only from what the
+    /// person states (see [`crate::experience`]). Replaces the profile
+    /// extraction and its interval: a host that builds an agent per
+    /// message never reaches the interval. Default `false`.
+    pub learn_from_tasks: bool,
+    /// The person switched learning off: nothing new is stored, what is
+    /// known is still used. Default `false`.
+    pub learning_paused: bool,
     /// Self-Refine iterations (Hermes-style FEEDBACK→REFINE at the
     /// same model): after a cleanly finished turn the model reviews
     /// its own answer; if the feedback says "continue" it refines
@@ -375,6 +383,8 @@ Extended tools, trust boundaries & steering:
             harness_notes: None,
             profile_store: None,
             profile_nudge_interval: crate::profile::DEFAULT_PROFILE_NUDGE_INTERVAL,
+            learn_from_tasks: false,
+            learning_paused: false,
             self_refine_rounds: 0,
             review: super::critic::ReviewMode::Auto,
             review_rounds: 1,

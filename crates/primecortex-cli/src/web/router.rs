@@ -351,6 +351,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/workspace/diff", get(workspace_diff_handler))
         .route("/api/memory", get(list_memory).post(add_memory))
         .route("/api/memory/graph", get(get_memory_graph))
+        .route(
+            "/api/memory/learn",
+            get(super::learning::learning_status).post(super::learning::learn_from_old_chats),
+        )
         .route("/api/memory/link", post(link_memory_nodes))
         .route("/api/memory/{id}", delete(delete_memory))
         .route("/api/skills", get(list_skills).post(save_skill))

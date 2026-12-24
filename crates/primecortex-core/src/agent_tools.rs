@@ -138,8 +138,22 @@ impl Tool for MemoryRecallTool {
         let mut query = RecallQuery::at(query_str, chrono::Utc::now().timestamp());
         query.tags = tags;
         let hits = guard.recall_scored(&query, limit)?;
+        // Without words: everything known, so the lessons as well, which
+        // are stored separately.
+        let lessons: Vec<serde_json::Value> = if query_str.trim().is_empty() {
+            let all = guard.all_lessons()?.into_iter().filter(|l| l.injectable);
+            all.take(limit)
+                .map(|l| serde_json::json!({ "id": l.id, "text": l.text }))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let rows: Vec<serde_json::Value> = hits
             .iter()
+            .filter(|h| {
+                let old = crate::profile::SUPERSEDED_TAG;
+                !h.entry.tags.iter().any(|t| t.eq_ignore_ascii_case(old))
+            })
             .map(|h| {
                 serde_json::json!({
                     "id": h.entry.id.to_string(),
@@ -152,7 +166,7 @@ impl Tool for MemoryRecallTool {
             })
             .collect();
         Ok(ToolOutput::ok(
-            serde_json::json!({ "hits": rows, "count": rows.len() }),
+            serde_json::json!({ "hits": rows, "count": rows.len(), "lessons": lessons }),
         ))
     }
 }

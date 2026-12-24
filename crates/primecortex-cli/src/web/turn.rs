@@ -428,6 +428,14 @@ impl TurnRunner for AgentTurnRunner {
                 let full_access = approvals.mode() == ApprovalMode::FullAuto;
                 primecortex_tools::allow_user_browser(&session_id.to_string(), full_access);
                 cfg.system.push_str(&surface_prompt(desktop, full_access));
+                let learns = app_cfg.learn_from_chats && cfg.profile_store.is_some();
+                cfg.system.push_str(super::learning::prompt(learns));
+                // Requests of other programs and background jobs are not
+                // the person talking.
+                cfg.learning_paused = !learns || !persist;
+                if !cfg.learning_paused && history.is_empty() {
+                    super::learning::mark_read(dir, &session_id.to_string());
+                }
                 visible_tools = surface_tools(desktop, full_access);
                 cfg.guardrails.max_steps = app_cfg.max_steps_per_turn.clamp(10, 5_000);
                 if !app_cfg.system_prompt_append.trim().is_empty() {
@@ -512,6 +520,13 @@ impl TurnRunner for AgentTurnRunner {
                         r.model,
                         r.region.as_deref(),
                     );
+                    // Learning uses the model of the chat, not the one the
+                    // server was started with.
+                    if cfg.reflector_provider.is_some() {
+                        let side = cfg.side_provider.clone();
+                        cfg.reflector_provider =
+                            Some(side.unwrap_or_else(|| Arc::clone(&active_provider)));
+                    }
                 }
                 // Attach pure-Rust SharedVault (`vault.note`/`search`/`history`/`sync`) + A2A tools.
                 let vault_dir = std::env::var("PRIMECORTEX_VAULT_DIR")

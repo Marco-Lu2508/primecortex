@@ -458,6 +458,8 @@ pub struct WebState {
     pub data_dir: Option<std::path::PathBuf>,
     /// Optional memory store for `/api/memory`.
     pub memory: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
+    /// Reading of old chats (`/api/memory/learn`).
+    pub catch_up: Arc<std::sync::Mutex<super::learning::CatchUp>>,
     /// Optional skills root directory (`<data_dir>/skills`) for `/api/skills`.
     pub skills_dir: Option<std::path::PathBuf>,
     /// Optional cron job registry (`schedule.json`) for `/api/schedules`.
@@ -546,6 +548,7 @@ impl WebState {
             routines: Arc::new(RoutineStore::in_memory()),
             data_dir: None,
             memory: None,
+            catch_up: Arc::default(),
             skills_dir: None,
             schedules: None,
             subagents: primecortex_core::SubagentManager::new(),

@@ -2,6 +2,7 @@
 // Merged into I18N by js/i18n.js; es/ja/zh fall back to en.
 export const STRINGS_SETTINGS = {
   en: {
+    "learned_title": "What I have learned", "learned_hint": "After every turn I keep what helps later: about you, your projects, and ways that worked. You can forget any entry.", "learn_from_chats_setting": "Learn from my chats (one more call to the chat model after each turn; the notes are stored locally)",
     "0_5_fps_sparsam": "0.5 FPS (Economical)", "1_fps_standard": "1 FPS (Default)",
     "1_klick_anruf_telefon_button_startet_sofort_ohne": "1-click call: the phone button starts immediately, no picker menu", "2_fps_flussig": "2 FPS (Smooth)",
     "90_day_action_audit": "90-day action audit", "accent_colour": "Accent colour",
@@ -108,6 +109,7 @@ export const STRINGS_SETTINGS = {
     "dyn_popout_ontop_label": "Pop-out window always on top",
   },
   de: {
+    "learned_title": "Was ich gelernt habe", "learned_hint": "Nach jedem Turn merke ich mir, was später hilft: über dich, deine Projekte und Wege, die funktioniert haben. Jeden Eintrag kannst du löschen.", "learn_from_chats_setting": "Aus meinen Chats lernen (ein zusätzlicher Aufruf des Chat-Modells nach jedem Turn; die Notizen werden lokal gespeichert)",
     "0_5_fps_sparsam": "0,5 FPS (Sparsam)", "1_fps_standard": "1 FPS (Standard)",
     "1_klick_anruf_telefon_button_startet_sofort_ohne": "1-Klick-Anruf: Telefon-Button startet sofort ohne Auswahl-Menü", "2_fps_flussig": "2 FPS (Flüssig)",
     "90_day_action_audit": "90-Tage-Aktionsaudit", "accent_colour": "Akzentfarbe",
@@ -214,6 +216,7 @@ export const STRINGS_SETTINGS = {
     "dyn_popout_ontop_label": "Popup-Fenster immer oben",
   },
   fr: {
+    "learned_title": "Ce que j’ai appris", "learned_hint": "Après chaque tour, je garde ce qui servira plus tard : sur vous, vos projets et les méthodes qui ont marché. Chaque entrée peut être oubliée.", "learn_from_chats_setting": "Apprendre de mes chats (un appel de plus au modèle après chaque tour ; les notes sont stockées localement)",
     "0_5_fps_sparsam": "0,5 IPS (Économique)", "1_fps_standard": "1 IPS (Par défaut)",
     "1_klick_anruf_telefon_button_startet_sofort_ohne": "Appel en 1 clic : le bouton téléphone démarre immédiatement, sans menu de sélection", "2_fps_flussig": "2 IPS (Fluide)",
     "90_day_action_audit": "Audit des actions sur 90 jours", "accent_colour": "Couleur d'accent",

@@ -125,6 +125,7 @@ pub(super) async fn run_learning_after_turn(
     profile_store: Option<Arc<std::sync::Mutex<primecortex_memory::MemoryStore>>>,
     profile_counter: Arc<std::sync::Mutex<usize>>,
     profile_interval: usize,
+    learn_from_tasks: bool,
     session_id: String,
     cwd: String,
     signal: crate::reflect::TurnSignal,
@@ -255,16 +256,28 @@ pub(super) async fn run_learning_after_turn(
         &lesson_call_log,
         &signal,
     );
-    extract_profile_after_turn(
-        profile_store.as_ref(),
-        reflector_provider.as_ref(),
-        &reflector_effort,
-        &profile_counter,
-        profile_interval,
-        &history,
-        signal.finished_cleanly,
-    )
-    .await;
+    if learn_from_tasks {
+        if let (Some(store), Some(provider)) = (&profile_store, &reflector_provider)
+            && crate::experience::turn_teaches(&history)
+        {
+            let chars = crate::experience::TURN_CHARS;
+            match crate::experience::learn(store, provider, &history, chars).await {
+                Some(new) => tracing::info!("learned {new} new entries from this turn"),
+                None => tracing::warn!("learning: the model gave no answer"),
+            }
+        }
+    } else {
+        extract_profile_after_turn(
+            profile_store.as_ref(),
+            reflector_provider.as_ref(),
+            &reflector_effort,
+            &profile_counter,
+            profile_interval,
+            &history,
+            signal.finished_cleanly,
+        )
+        .await;
+    }
     expel_and_curate_after_turn(
         profile_store.as_ref(),
         reflector_provider.as_ref(),

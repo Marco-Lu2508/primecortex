@@ -361,7 +361,7 @@ impl Agent {
                                 | primecortex_types::MemoryKind::Lesson
                                 | primecortex_types::MemoryKind::Preference
                                 | primecortex_types::MemoryKind::Procedure
-                        )
+                        ) && !crate::profile::preference_suppressed(&h.entry)
                     })
                     .take(5)
                     .collect();

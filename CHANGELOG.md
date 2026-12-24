@@ -2,6 +2,16 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
+## 1.9.3 — 2026-12-24
+
+- **The app learns from your chats.** It never did: learning was off unless a command-line switch was set, which the desktop app does not do. With the switch it would have learned only from every 10th turn of one agent, and the app builds a new agent per message. It would also have used the model from the program start instead of the chat's. Now every turn that did something is learned from, with the model of the chat: who you are and what you work on, how you want things done, and which way worked or failed.
+- This takes one more model call per turn. Settings, Agent, "Learn from my chats" turns it off.
+- **Learn from earlier chats:** a button on the memory page reads the chats from before, once, up to 40 at a time.
+- Asked what it has learned, the agent looks into its memory instead of asking you to tell it what to save.
+- Passwords and keys are left out before a chat is read. A web page cannot plant a standing wish.
+- The memory page starts with what was learned; replaced entries are hidden.
+- **Lists, headings, tables, italics and links in answers are shown as such.** They appeared as raw characters.
+
 ## 1.9.2 — 2026-12-24
 
 - **Live calls connect again.** Every encrypted live connection (Gemini Live, Vertex, OpenAI Realtime, also the Discord gateway) crashed while it was set up, because two crypto libraries were linked and none was chosen. The call only said "Disconnected". Root certificates are built in as well now, for computers whose own list is incomplete.

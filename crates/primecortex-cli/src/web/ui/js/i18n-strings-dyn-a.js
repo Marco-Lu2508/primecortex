@@ -2,6 +2,7 @@
 // Merged into I18N by js/i18n.js; es/ja/zh fall back to en.
 export const STRINGS_DYN_A = {
   en: {
+    "dyn_learn_old_btn": "Learn from {0} earlier chats", "dyn_learn_running": "Reading chats: {0} of {1}, {2} new entries", "dyn_learn_failed": "Not finished: {0}", "dyn_learn_done": "{0} chats read, {1} new entries.", "dyn_learn_off": "Learning is switched off (Settings, Agent).",
     "dyn_aborted": "cancelled", "dyn_activate_btn": "Activate",
     "dyn_activate_n": "Activate {0}", "dyn_active_n": "Active ({0})",
     "dyn_active_word": "active", "dyn_agent_bg": "Agent working in the background", "dyn_approval_waiting": "Waiting for your approval",
@@ -177,6 +178,7 @@ export const STRINGS_DYN_A = {
     "dyn_annotate_text": "Text",
   },
   de: {
+    "dyn_learn_old_btn": "Aus {0} früheren Chats lernen", "dyn_learn_running": "Lese Chats: {0} von {1}, {2} neue Einträge", "dyn_learn_failed": "Nicht fertig: {0}", "dyn_learn_done": "{0} Chats gelesen, {1} neue Einträge.", "dyn_learn_off": "Lernen ist ausgeschaltet (Einstellungen, Agent).",
     "dyn_aborted": "abgebrochen", "dyn_activate_btn": "Aktivieren",
     "dyn_activate_n": "{0} aktivieren", "dyn_active_n": "Aktiv ({0})",
     "dyn_active_word": "aktiv", "dyn_agent_bg": "Agent arbeitet im Hintergrund", "dyn_approval_waiting": "Wartet auf deine Freigabe",
@@ -352,6 +354,7 @@ export const STRINGS_DYN_A = {
     "dyn_annotate_text": "Text",
   },
   fr: {
+    "dyn_learn_old_btn": "Apprendre de {0} anciens chats", "dyn_learn_running": "Lecture des chats : {0} sur {1}, {2} nouvelles entrées", "dyn_learn_failed": "Inachevé : {0}", "dyn_learn_done": "{0} chats lus, {1} nouvelles entrées.", "dyn_learn_off": "L’apprentissage est désactivé (Paramètres, Agent).",
     "dyn_aborted": "annulé", "dyn_activate_btn": "Activer",
     "dyn_activate_n": "Activer {0}", "dyn_active_n": "Actif ({0})",
     "dyn_active_word": "actif", "dyn_agent_bg": "Agent travaillant en arrière-plan", "dyn_approval_waiting": "En attente de votre accord",
