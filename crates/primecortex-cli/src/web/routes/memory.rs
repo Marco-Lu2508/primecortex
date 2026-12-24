@@ -140,6 +140,7 @@ pub(crate) async fn list_memory(
     };
     let rows: Vec<serde_json::Value> = hits
         .into_iter()
+        .filter(|h| !primecortex_core::profile::preference_suppressed(&h.entry))
         .map(|h| {
             serde_json::json!({
                 "id": h.entry.id,

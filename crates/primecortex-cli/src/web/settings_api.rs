@@ -102,6 +102,8 @@ pub struct AppSettings {
     pub system_prompt_append: String,
     /// When true, the agent is automatically informed of open shared web PTY terminals (0 tokens if none open).
     pub share_web_terminal_with_agent: bool,
+    /// Keep what helps later from every chat turn (one more model call).
+    pub learn_from_chats: bool,
 
     // ---- 4. Browser-Agent & Vision ----
     pub browser_jpeg_quality: u8,
@@ -184,6 +186,7 @@ impl Default for AppSettings {
             max_steps_per_turn: DEFAULT_MAX_STEPS,
             system_prompt_append: String::new(),
             share_web_terminal_with_agent: true,
+            learn_from_chats: true,
 
             browser_jpeg_quality: 65,
             browser_visual_diff_skip: true,

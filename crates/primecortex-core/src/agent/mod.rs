@@ -238,6 +238,7 @@ pub mod gate;
 mod guards;
 mod learning;
 mod lessons;
+pub(crate) use lessons::discovered_guard::contains_secret_like;
 mod observer;
 mod outcome;
 pub(super) mod outcome_pairing;

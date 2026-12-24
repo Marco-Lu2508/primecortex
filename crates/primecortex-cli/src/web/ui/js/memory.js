@@ -4,6 +4,34 @@ import { loadMemoryGraph } from "./memory-graph.js";
 import { t } from "./i18n.js";
 import { $ } from "./state.js";
 
+// --- Learning ---
+let learnTimer = null;
+
+/** State of learning, and the button for the chats from before. */
+async function loadLearning() {
+  clearTimeout(learnTimer);
+  const [status, button] = [$("learn-status"), $("learn-old-chats")];
+  if (!status || !button) return;
+  const res = await fetch("/api/memory/learn").catch(() => null);
+  if (!res?.ok) return;
+  const { run, enabled, unread } = await res.json();
+  button.style.display = unread > 0 || run.running ? "" : "none";
+  button.disabled = run.running;
+  button.textContent = t("dyn_learn_old_btn", unread);
+  if (run.running) status.textContent = t("dyn_learn_running", run.done, run.total, run.learned);
+  else if (run.error) status.textContent = t("dyn_learn_failed", run.error);
+  else if (run.total) status.textContent = t("dyn_learn_done", run.done, run.learned);
+  else status.textContent = enabled ? "" : t("dyn_learn_off");
+  if (run.running) learnTimer = setTimeout(() => { void loadLearning(); void loadMemory(); }, 2000);
+}
+$("learn-old-chats")?.addEventListener("click", async () => {
+  $("learn-old-chats").disabled = true;
+  const res = await fetch("/api/memory/learn", { method: "POST" }).catch(() => null);
+  if (res?.ok) { await loadLearning(); return; }
+  $("learn-old-chats").disabled = false;
+  $("learn-status").textContent = t("dyn_learn_failed", (await res?.json().catch(() => null))?.error || "");
+});
+
 // --- Memory ---
 async function loadMemory() {
   const box = $("memory-list"); if (!box) return;
@@ -18,7 +46,7 @@ async function loadMemory() {
       row.style.cssText = "padding:7px 0;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:flex-start;justify-content:space-between;";
       const info = document.createElement("div");
       info.style.minWidth = "0";
-      info.innerHTML = `<div class="row" style="gap:5px;margin-bottom:4px;flex-wrap:wrap;"><span class="meta-pill">${escapeHtml(m.kind)}</span><span class="meta-pill mono">${escapeHtml(String(m.id).slice(0, 8))}</span></div><div>${escapeHtml(m.text)}</div>`;
+      info.innerHTML = `<div class="row" style="gap:5px;margin-bottom:4px;flex-wrap:wrap;"><span class="meta-pill">${escapeHtml(t(m.kind))}</span><span class="meta-pill mono">${escapeHtml(String(m.id).slice(0, 8))}</span></div><div>${escapeHtml(m.text)}</div>`;
       const acts = document.createElement("div"); acts.className = "row"; acts.style.flexShrink = "0";
       const fromBtn = document.createElement("button"); fromBtn.type = "button"; fromBtn.className = "btn secondary"; fromBtn.textContent = t("dyn_from_word");
       fromBtn.onclick = () => { $("link-from").value = m.id; };
@@ -42,4 +70,4 @@ $("mem-save").addEventListener("click", async () => {
   if (res.ok) { $("mem-text").value = ""; await loadMemory(); }
 });
 
-export { loadMemory };
+export { loadLearning, loadMemory };

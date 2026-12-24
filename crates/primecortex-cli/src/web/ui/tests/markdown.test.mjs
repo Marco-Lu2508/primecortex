@@ -45,4 +45,21 @@ describe("renderMarkdown", () => {
     assert.match(out, /<strong>strong<\/strong>/);
     assert.match(out, /<br>/);
   });
+  test("lists, also nested, numbered and with a blank line between items", () => {
+    const out = renderMarkdown("Before:\n- **A:** one\n- *B* two\n  - inner\n\n- C\nAfter\n\n3. x\n4. y");
+    assert.equal(out, 'Before:<ul><li><strong>A:</strong> one</li><li><em>B</em> two<ul><li>inner</li></ul></li><li>C</li></ul>After<ol start="3"><li>x</li><li>y</li></ol>');
+  });
+  test("headings and tables", () => {
+    assert.match(renderMarkdown("## Title\ntext"), /^<div class="md-h md-h2"[^>]*>Title<\/div>text$/);
+    const out = renderMarkdown("| a | b |\n|---|---|\n| 1 | **2** |");
+    assert.match(out, /<th>a<\/th><th>b<\/th>.*<td>1<\/td><td><strong>2<\/strong><\/td>/);
+  });
+  test("stars that are no emphasis stay, and code is left alone", () => {
+    assert.equal(renderMarkdown("8*3*2 and a * b * c"), "8*3*2 and a * b * c");
+    assert.equal(renderMarkdown("`*x* - [a](https://b.c)`"), "<code>*x* - [a](https://b.c)</code>");
+  });
+  test("only web links become links", () => {
+    assert.match(renderMarkdown("[a](https://b.c/d?e=1&f=2)"), /<a href="https:\/\/b\.c\/d\?e=1&amp;f=2" target="_blank" rel="noopener noreferrer">a<\/a>/);
+    for (const bad of ["[a](javascript:alert(1))", '[a](https://x" onclick="y)']) assert.ok(!renderMarkdown(bad).includes("<a "), bad);
+  });
 });

@@ -27,6 +27,12 @@ export async function twoChatChecks(check, ui) {
     req.on("end", () => {
       const r = JSON.parse(body);
       const from = r.messages.findLastIndex((m) => m.role === "user");
+      const learns = JSON.stringify(r.messages).includes("Known entries:");
+      if (learns && JSON.stringify(r.messages).includes("What have you learned?")) {
+        const facts = [{ kind: "fact", text: "Asks what the app has learned", entities: [], importance: 5, supersedes: null }];
+        res.setHeader("content-type", "text/event-stream");
+        return res.end(`data: ${JSON.stringify({ choices: [{ delta: { content: JSON.stringify({ facts }) }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+      }
       const x = /WORK-(\w)/.exec(JSON.stringify(r.messages[from]?.content))?.[1];
       const n = r.messages.slice(from).filter((m) => m.role === "tool").length;
       let call = null;
@@ -94,6 +100,14 @@ export async function twoChatChecks(check, ui) {
       assert(f.every((v, i) => !i || v > f[i - 1]), `page ${x} stood still: ${f}`);
     }
     return `frames ${frames.a.at(-1)} and ${frames.b.at(-1)}`;
+  });
+  await check("the app learns from a chat without being told to", async () => {
+    const known = () => ui.eval(`fetch("/api/memory?q=").then((r) => r.json()).then((d) => d.memories.map((m) => m.text))`);
+    await until("learned", async () => (await known()).includes("Asks what the app has learned"), 20000);
+    await ui.eval(`document.querySelector('[data-view="memory"]').click()`);
+    await until("on the page", () => ui.eval(`document.getElementById("memory-list").innerText.includes("Asks what the app has learned")`));
+    shot("52-learned");
+    await ui.eval(`document.querySelector(".subnav.open .subnav-back")?.click()`);
   });
   await check("an encrypted live connection arrives and a refusal is explained", async () => {
     const message = await ui.eval(`(async () => {

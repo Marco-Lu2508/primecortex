@@ -12,6 +12,7 @@ pub mod compression_guard;
 pub mod config_hooks;
 pub mod context;
 pub mod context_at;
+pub mod experience;
 pub mod guardrails;
 pub mod harness;
 pub mod hooks;

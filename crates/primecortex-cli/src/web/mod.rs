@@ -47,6 +47,7 @@ mod control_plane;
 mod control_plane_ui;
 mod dlq_api;
 pub mod gate;
+pub mod learning;
 pub mod live;
 mod live_backend;
 mod loops_api;

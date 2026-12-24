@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-a2a"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-acp"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-cli"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-core"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-db"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "memmap2",
  "serde",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-desktop-control"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "image",
  "serde",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-eval"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-memory"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-orchestrate"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-provider"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2164,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-skills"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "futures",
  "primecortex-provider",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-tools"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "axum",
@@ -2203,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-types"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "chrono",
  "serde",
@@ -2214,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-vault"
-version = "1.9.2"
+version = "1.9.3"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4616,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.2"
+version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 

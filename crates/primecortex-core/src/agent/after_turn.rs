@@ -411,7 +411,7 @@ impl Agent {
         lesson_call_log: &[String],
         structure: &crate::agent::lessons::discovered::TurnStructure,
     ) {
-        if signal.cancelled {
+        if signal.cancelled || self.cfg.learning_paused {
             return;
         }
         let reflections_store = self.cfg.reflections.clone();
@@ -430,6 +430,7 @@ impl Agent {
         let profile_store = self.cfg.profile_store.clone();
         let counter = Arc::clone(&self.profile_turn_counter);
         let interval = self.cfg.profile_nudge_interval;
+        let learn_from_tasks = self.cfg.learn_from_tasks;
         let session_id = ctx.session_id.clone();
         let cwd = ctx.cwd.clone();
         let history_owned = history.to_vec();
@@ -460,6 +461,7 @@ impl Agent {
                     profile_store,
                     counter,
                     interval,
+                    learn_from_tasks,
                     session_id,
                     cwd,
                     signal,
@@ -493,6 +495,7 @@ impl Agent {
             profile_store,
             counter,
             interval,
+            learn_from_tasks,
             session_id,
             cwd,
             signal,

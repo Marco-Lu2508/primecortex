@@ -8,6 +8,30 @@ PrimeCortex has **no cross-harness benchmark numbers** against
 Hermes/Prime/Claude Code/Codex/pi (see `docs/benchmarks/HISTORY.md` for what
 was actually measured locally).
 
+## Learning in the app (`primecortex-core::experience`)
+
+The web and desktop app learn from every turn that did some work or in
+which the person wrote more than a word or two. `PRIMECORTEX_LEARNING=0`,
+`learning = false` in the routing config, or the switch in the settings
+(`learn_from_chats`) turn it off. The command line stays opt-in.
+
+- **Input:** the request, the answer, and one line per tool call with
+  whether it worked. Page and file contents are not included. Lines that
+  may contain credentials are left out.
+- **Model:** the one selected in the chat, or `PRIMECORTEX_SIDE_MODEL`.
+  One call per turn, in the background.
+- **Output:** up to 5 entries of kind `fact`, `preference` or `procedure`.
+  Known entries are shown to the model, so that it replaces instead of
+  repeating them.
+- **Pages cannot pose as the person:** in a chat with outside content a
+  `preference` only counts when the person's own messages contain it
+  (word overlap, a heuristic); otherwise it is stored as a `fact`.
+- **Old chats:** `POST /api/memory/learn` reads up to 40 chats per run,
+  each once (`learned-chats.json`). Only on request, because each costs a
+  model call.
+- **Not measured:** whether this raises success rates. The benchmarks
+  below cover the older layers, not this one.
+
 ## The continual harness `H = (ρ, G, K, M)`
 
 Prime Agent models the harness as `H = (prompts ρ, subagents G,

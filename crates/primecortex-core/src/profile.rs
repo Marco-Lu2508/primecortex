@@ -299,7 +299,7 @@ pub fn related_profile_context(
 
 /// Crude keyword query from a transcript: alphanumeric tokens longer
 /// than 3 chars, most frequent first (max 8), space-joined (FTS OR).
-fn transcript_keywords(transcript_tail: &str) -> String {
+pub(crate) fn transcript_keywords(transcript_tail: &str) -> String {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for token in transcript_tail
         .to_lowercase()
@@ -474,6 +474,7 @@ pub fn parse_profile_facts(raw: &str) -> Vec<ProfileFact> {
         let kind = match item.get("kind").and_then(|v| v.as_str()) {
             Some("fact") => MemoryKind::Fact,
             Some("preference") => MemoryKind::Preference,
+            Some("procedure") => MemoryKind::Procedure,
             _ => continue, // unknown kinds discarded
         };
         let importance_raw = item.get("importance").and_then(|v| v.as_i64()).unwrap_or(5);
@@ -754,7 +755,12 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
         .recall("", 100)
         .unwrap_or_default()
         .into_iter()
-        .filter(|e| matches!(e.kind, MemoryKind::Fact | MemoryKind::Preference))
+        .filter(|e| {
+            matches!(
+                e.kind,
+                MemoryKind::Fact | MemoryKind::Preference | MemoryKind::Procedure
+            )
+        })
         .collect();
     let existing_keys: HashSet<(String, String)> = existing
         .iter()
@@ -802,7 +808,10 @@ pub fn persist_profile_facts(store: &MemoryStore, facts: &[ProfileFact]) -> (usi
             .map(str::trim)
             .filter(|id| !id.is_empty())
             && let Ok(Some(old)) = store.get(target_id)
-            && matches!(old.kind, MemoryKind::Fact | MemoryKind::Preference)
+            && matches!(
+                old.kind,
+                MemoryKind::Fact | MemoryKind::Preference | MemoryKind::Procedure
+            )
         {
             let target_id = old.id.to_string();
             let _ = store.add_relation(&row_id, RelationKind::Supersedes, &target_id, 1.0);

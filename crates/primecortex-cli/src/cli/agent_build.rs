@@ -157,6 +157,23 @@ pub(crate) fn attach_learning(
     cfg.paging_budget = paging_budget;
 }
 
+/// Learning for the app (web and desktop): on unless the environment or
+/// the config file says no. The person switches it in the settings, and
+/// nobody passes flags to a desktop app. A chat learns from every turn,
+/// because the app builds a new agent for each message.
+pub(crate) fn attach_app_learning(
+    cfg: &mut primecortex_core::AgentConfig,
+    flags: &mut Flags,
+    sessions: &Arc<primecortex_core::SessionStore>,
+    data: &Path,
+) {
+    flags.agent.learning |=
+        !flags.common.fake && !learning_disabled() && learning_from_config(flags) != Some(false);
+    let reviewer = pick_provider_for_review(flags);
+    attach_learning(cfg, flags, sessions, data, reviewer);
+    cfg.learn_from_tasks = true;
+}
+
 /// Lesson-store mode from a `PRIMECORTEX_LESSON_STORE` value
 /// (`off|readonly|readwrite|holdout`, see
 /// [`primecortex_memory::lessons::LessonStoreMode::from_env_value`]):
