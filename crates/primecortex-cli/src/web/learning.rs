@@ -185,9 +185,11 @@ pub(super) const fn prompt(learns: bool) -> &'static str {
          (who the person is, what they work on, how they want things done, which way worked). \
          Never ask them to tell you what to save. Asked what you know or have learned, call \
          `memory.recall` with an empty query and answer from it; old chats are not the memory.\
-         \n- When something about the person is needed (a name, a date, their device or employer) \
-         and neither the memory nor one search of old chats has it, say so and ask. Do not comb \
-         through the computer, the browser or other apps for it."
+         \n- What only the person can know (who they are, what they own, like or cannot tolerate, \
+         their dates, people and employer) is in your memory or in old chats, nowhere else. Search \
+         each once. If it is missing, say so and ask, or go on without it and name what you \
+         assumed. Do not comb through the computer, the browser or other apps for it. This is only \
+         about the person: when a command or a file fails, find the cause yourself."
     } else {
         "\n- The person has switched learning from chats off (Settings, Agent). Your memory only \
          has what was stored before or what they ask you to store."
