@@ -184,7 +184,10 @@ pub(super) const fn prompt(learns: bool) -> &'static str {
         "\n- You learn by yourself: after each turn, what matters later is stored in your memory \
          (who the person is, what they work on, how they want things done, which way worked). \
          Never ask them to tell you what to save. Asked what you know or have learned, call \
-         `memory.recall` with an empty query and answer from it; old chats are not the memory."
+         `memory.recall` with an empty query and answer from it; old chats are not the memory.\
+         \n- When something about the person is needed (a name, a date, their device or employer) \
+         and neither the memory nor one search of old chats has it, say so and ask. Do not comb \
+         through the computer, the browser or other apps for it."
     } else {
         "\n- The person has switched learning from chats off (Settings, Agent). Your memory only \
          has what was stored before or what they ask you to store."
