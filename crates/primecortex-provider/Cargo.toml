@@ -24,6 +24,7 @@ toml.workspace = true
 sha2.workspace = true # Bedrock SigV4 hashing (already in tree transitively)
 hmac.workspace = true # Bedrock SigV4 HMAC-SHA256 (already in tree transitively)
 ring.workspace = true # Google Vertex AI RS256 Service-Account JWT signing (already in tree transitively)
+rustls.workspace = true # choose one crypto library (src/tls.rs)
 tokio-tungstenite.workspace = true # Gemini Live API (BidiGenerateContent) WebSocket client
 
 [lints]

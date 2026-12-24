@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use primecortex_desktop_control::{Action, ControlError, Frame, ScreenRect};
 use primecortex_tools::{Tool, ToolCapabilities, ToolContext, ToolRegistry};
 use primecortex_types::{PrimeCortexError, Result, ToolDefinition, ToolOutput};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,8 +22,15 @@ const WAIT_FOR_USER: Duration = Duration::from_secs(20);
 
 type Start = fn() -> std::result::Result<Arc<dyn Desktop>, String>;
 
+/// Chat whose agent has mouse and keyboard. There is only one of each, so
+/// a second chat has to wait instead of clicking in between.
+static IN_CONTROL: Mutex<Option<String>> = Mutex::new(None);
+
 struct ComputerUse {
     start: Start,
+    in_control: &'static Mutex<Option<String>>,
+    /// This turn holds `in_control`. A subagent works under its chat's.
+    holds: AtomicBool,
     glide_ms: u32,
     /// Taken over with the first call, released with the turn.
     desktop: Mutex<Option<Arc<dyn Desktop>>>,
@@ -44,6 +52,8 @@ pub(super) fn register(
     }
     registry.register(Arc::new(ComputerUse {
         start: LocalDesktop::start,
+        in_control: &IN_CONTROL,
+        holds: AtomicBool::new(false),
         glide_ms,
         desktop: Mutex::new(None),
         screen: Mutex::new(None),
@@ -57,6 +67,19 @@ fn failed(e: impl std::fmt::Display) -> PrimeCortexError {
 }
 
 impl ComputerUse {
+    /// Take mouse and keyboard for `chat`; `false` while another has them.
+    fn take_control(&self, chat: &str) -> Result<bool> {
+        let mut holder = self.in_control.lock().map_err(failed)?;
+        match &*holder {
+            Some(other) => Ok(other.starts_with(chat) || chat.starts_with(other.as_str())),
+            None => {
+                *holder = Some(chat.to_owned());
+                self.holds.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+        }
+    }
+
     fn desktop(&self) -> Result<Arc<dyn Desktop>> {
         let mut slot = self.desktop.lock().map_err(failed)?;
         if let Some(d) = &*slot {
@@ -71,6 +94,11 @@ impl ComputerUse {
 impl Drop for ComputerUse {
     /// The turn is over: take the "agent is in control" sign away.
     fn drop(&mut self) {
+        if self.holds.load(Ordering::SeqCst)
+            && let Ok(mut holder) = self.in_control.lock()
+        {
+            *holder = None;
+        }
         let used = self.desktop.get_mut().is_ok_and(|d| d.take().is_some());
         if used && let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async {
@@ -185,6 +213,14 @@ impl Tool for ComputerUse {
         } else {
             parse_steps(&arguments).map_err(PrimeCortexError::InvalidInput)?
         };
+        if !self.take_control(&ctx.session_id)? {
+            return Ok(ToolOutput::ok(serde_json::json!({
+                "status": "busy",
+                "reason": "nothing was done: the agent of another chat is using mouse and \
+                    keyboard. Do what you can without them, or tell the user that this has to \
+                    wait until the other chat is done.",
+            })));
+        }
         let declared = declared_says(&arguments);
         let first = self.desktop.lock().is_ok_and(|d| d.is_none());
         let desktop = self.desktop()?;
@@ -285,6 +321,8 @@ mod tests {
     fn tool() -> ComputerUse {
         ComputerUse {
             start: || Ok(Arc::new(FakeDesktop::default())),
+            in_control: Box::leak(Box::default()),
+            holds: AtomicBool::new(false),
             glide_ms: 0,
             desktop: Mutex::new(None),
             screen: Mutex::new(None),
@@ -314,6 +352,31 @@ mod tests {
         let look = tool.run(&ctx, serde_json::json!({})).await.expect("look");
         assert_eq!(look.content["status"], "done");
         assert!(tool.definition().requires_approval);
+    }
+
+    #[tokio::test]
+    async fn only_one_chat_has_mouse_and_keyboard() {
+        let chat = |id: &str| ToolContext {
+            cwd: ".".into(),
+            session_id: id.into(),
+        };
+        let first = tool();
+        let with_same_mouse = || {
+            let mut other = tool();
+            other.in_control = first.in_control;
+            other
+        };
+        let (sub, second) = (with_same_mouse(), with_same_mouse());
+        let look = || serde_json::json!({});
+        let status = |r: Result<ToolOutput>| r.expect("run").content["status"].clone();
+        assert_eq!(status(first.run(&chat("a"), look()).await), "done");
+        assert_eq!(status(second.run(&chat("b"), look()).await), "busy");
+        assert_eq!(status(sub.run(&chat("a-sub"), look()).await), "done");
+        // The subagent is done, its chat still works.
+        drop(sub);
+        assert_eq!(status(second.run(&chat("b"), look()).await), "busy");
+        drop(first);
+        assert_eq!(status(second.run(&chat("b"), look()).await), "done");
     }
 
     #[test]

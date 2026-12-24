@@ -182,6 +182,10 @@ impl App {
                     .open(browser::USER_PROFILE, false, Some(url))
                     .map(|_| ())
             }
+            IpcMsg::ChatView { id } => {
+                browser.view_chat(&id);
+                Ok(())
+            }
             IpcMsg::Activate { id } => {
                 browser.activate(id);
                 Ok(())
@@ -475,17 +479,25 @@ impl App {
             None => Reply::err("no such tab"),
         };
         let reply = match req.op {
-            ControlOp::Open { profile, private } => {
-                browser.open_for_backend(&profile, private, req.reply);
-                return self.push_tabs(true);
+            ControlOp::Open {
+                profile,
+                private,
+                chat,
+            } => {
+                let shown = browser.open_for_backend(&profile, private, &chat, req.reply);
+                return self.push_tabs(shown);
+            }
+            ControlOp::ChatWorks { chat, working } => {
+                browser.chat_works(&chat, working);
+                Reply::ok()
             }
             ControlOp::List => Reply {
                 tabs: Some(browser.list()),
                 ..Reply::ok()
             },
-            ControlOp::Activate { target_id } => {
-                on_tab(browser.id_of(&target_id), &mut |id| browser.activate(id))
-            }
+            ControlOp::Activate { target_id } => on_tab(browser.id_of(&target_id), &mut |id| {
+                browser.activate_for_backend(id);
+            }),
             ControlOp::Close { target_id } => {
                 on_tab(browser.id_of(&target_id), &mut |id| browser.close(id))
             }
@@ -573,11 +585,12 @@ impl App {
             _ => {}
         }
         let adopted = matches!(event, E::Adopt);
-        if self.native.browser.on_event(id, event) {
+        let shown = self.native.browser.on_event(id, event);
+        if shown || adopted {
             if let Some((url, title)) = self.native.browser.new_visit(id) {
                 self.call_ui("__pcBrowserRecordVisit", &[url.into(), title.into()]);
             }
-            self.push_tabs(adopted);
+            self.push_tabs(adopted && shown);
         }
     }
 

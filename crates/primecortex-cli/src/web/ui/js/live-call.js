@@ -262,6 +262,7 @@ import { $, currentId, transcript } from "./state.js";
       );
 
       liveWs = socket;
+      let failure = "";
       audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
       void audioCtx.resume().catch(() => {}); // Started by the agent, not by a click.
       liveWs.onopen = () => {
@@ -288,7 +289,7 @@ import { $, currentId, transcript } from "./state.js";
           $("live-cam-btn").style.display = "";
           $("live-screen-btn").style.display = "";
           $("live-hangup-btn").style.display = "";
-          if ($("live-text-input")) $("live-text-input").style.display = "";
+          if ($("live-text-input")) $("live-text-input").style.display = msg.typing === false ? "none" : "";
           if (skydive) setControl("watching");
           // After the first picture, so the model knows what it acts on.
           if (task) setTimeout(() => { if (liveWs === socket) sendLiveText(task); }, 1000);
@@ -318,6 +319,7 @@ import { $, currentId, transcript } from "./state.js";
           sendNative({ type: "focus_app" });
           void askApproval(msg, $("live-transcript-box"), msg.session_id);
         } else if (msg.type === "error") {
+          failure = msg.message;
           if (control !== "off") setControl("error");
           setStatus(t("dyn_error", msg.message), "#ef4444");
           appendLiveLine(t("dyn_error_word"), msg.message);
@@ -325,8 +327,10 @@ import { $, currentId, transcript } from "./state.js";
       };
       liveWs.onclose = () => {
         if (liveWs !== socket) return; // Replaced or ended by the user.
-        setControl("off");
-        setStatus(t("dyn_disconnected"), "var(--text-3)");
+        stopLiveCall();
+        // The reason stays readable instead of a bare "disconnected".
+        if (failure) setStatus(t("dyn_error", failure), "#ef4444");
+        else setStatus(t("dyn_disconnected"), "var(--text-3)");
       };
       await startMic().catch(micFailed);
     } catch (e) {

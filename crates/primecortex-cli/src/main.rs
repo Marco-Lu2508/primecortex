@@ -31,6 +31,7 @@ use primecortex_core::StoreSink;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    primecortex_provider::tls::choose_tls();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // Started by desktop control only, see `POINTER_WATCH`.
     if let [first, pid] = argv.as_slice()

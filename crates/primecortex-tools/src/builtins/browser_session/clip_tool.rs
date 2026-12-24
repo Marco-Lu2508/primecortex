@@ -92,13 +92,17 @@ impl crate::Tool for BrowserClipTool {
         }
     }
 
-    async fn run(&self, _ctx: &crate::ToolContext, args: serde_json::Value) -> Result<ToolOutput> {
+    async fn run(&self, ctx: &crate::ToolContext, args: serde_json::Value) -> Result<ToolOutput> {
         let id = args
             .get("id")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("shared");
+            .map_or_else(
+                || super::resolve_browser_session_or_shared(ctx, &serde_json::json!({})),
+                ToOwned::to_owned,
+            );
+        let id = id.as_str();
         let params = parse_clip_params(&args);
 
         let mut jpegs: Vec<Vec<u8>> = Vec::with_capacity(params.frames);

@@ -8,6 +8,7 @@ import { Cdp, limit, shot, sleep, targets, until } from "./lib.mjs";
 import { skydiveChecks } from "./skydive.mjs";
 import { shellChecks } from "./shell.mjs";
 import { browserParityChecks } from "./browser-parity.mjs";
+import { twoChatChecks } from "./two-chats.mjs";
 
 const exe = process.argv[2];
 const UI = 9333;
@@ -123,6 +124,7 @@ await check("the button switches full access on", async () => {
 });
 if (ui) await browserParityChecks(check, ui, api, strip);
 if (ui) await skydiveChecks(check, ui, gemini, pickMode, UI + 1);
+if (ui) await twoChatChecks(check, ui);
 if (ui) await shellChecks(check, ui, UI);
 console.log("UI LOGS", JSON.stringify(ui?.logs || [], null, 1));
 await check("closing the window stops everything", async () => {

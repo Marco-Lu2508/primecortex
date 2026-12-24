@@ -4,7 +4,7 @@ export const STRINGS_DYN_A = {
   en: {
     "dyn_aborted": "cancelled", "dyn_activate_btn": "Activate",
     "dyn_activate_n": "Activate {0}", "dyn_active_n": "Active ({0})",
-    "dyn_active_word": "active", "dyn_agent_bg": "Agent working in the background",
+    "dyn_active_word": "active", "dyn_agent_bg": "Agent working in the background", "dyn_approval_waiting": "Waiting for your approval",
     "dyn_connect_provider": "Connect provider", "dyn_browser_failed": "Browser could not start: {0}",
     "dyn_agent_controlling": "Agent controlling", "dyn_agent_cursor": "Agent: {0}",
     "dyn_agent_task": "Agent task {0} ({1})", "dyn_already_active": "Already active",
@@ -179,7 +179,7 @@ export const STRINGS_DYN_A = {
   de: {
     "dyn_aborted": "abgebrochen", "dyn_activate_btn": "Aktivieren",
     "dyn_activate_n": "{0} aktivieren", "dyn_active_n": "Aktiv ({0})",
-    "dyn_active_word": "aktiv", "dyn_agent_bg": "Agent arbeitet im Hintergrund",
+    "dyn_active_word": "aktiv", "dyn_agent_bg": "Agent arbeitet im Hintergrund", "dyn_approval_waiting": "Wartet auf deine Freigabe",
     "dyn_connect_provider": "Provider verbinden", "dyn_browser_failed": "Browser konnte nicht starten: {0}",
     "dyn_agent_controlling": "Agent steuert", "dyn_agent_cursor": "Agent · {0}",
     "dyn_agent_task": "Agent-Task {0} ({1})", "dyn_already_active": "Bereits aktiv",
@@ -354,7 +354,7 @@ export const STRINGS_DYN_A = {
   fr: {
     "dyn_aborted": "annulé", "dyn_activate_btn": "Activer",
     "dyn_activate_n": "Activer {0}", "dyn_active_n": "Actif ({0})",
-    "dyn_active_word": "actif", "dyn_agent_bg": "Agent travaillant en arrière-plan",
+    "dyn_active_word": "actif", "dyn_agent_bg": "Agent travaillant en arrière-plan", "dyn_approval_waiting": "En attente de votre accord",
     "dyn_connect_provider": "Connecter un fournisseur", "dyn_browser_failed": "Le navigateur n'a pas pu démarrer : {0}",
     "dyn_agent_controlling": "Agent en contrôle", "dyn_agent_cursor": "Agent : {0}",
     "dyn_agent_task": "Tâche d’agent {0} ({1})", "dyn_already_active": "Déjà actif",

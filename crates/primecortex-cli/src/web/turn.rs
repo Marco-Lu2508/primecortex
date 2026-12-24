@@ -677,6 +677,7 @@ impl TurnRunner for AgentTurnRunner {
             } else {
                 String::new()
             };
+            primecortex_tools::browser_turn_begins(&ctx.session_id).await;
             let res = agent
                 .run_turn_cancellable_with_media(history, text, extra_parts, &ctx, cancel_token)
                 .await

@@ -86,6 +86,11 @@ pub(crate) const UI_ASSETS: &[(&str, &str, &str)] = &[
         include_str!("../ui/js/popover.js"),
     ),
     (
+        "js/turn-stream.js",
+        "text/javascript; charset=utf-8",
+        include_str!("../ui/js/turn-stream.js"),
+    ),
+    (
         "js/turn-end.js",
         "text/javascript; charset=utf-8",
         include_str!("../ui/js/turn-end.js"),

@@ -173,6 +173,19 @@ impl ApprovalHub {
         self.pending.try_lock().map_or(0, |m| m.len())
     }
 
+    /// Whether a question still waits for its answer.
+    #[must_use]
+    pub fn is_open(&self, approval_id: &str) -> bool {
+        // Busy for a moment: rather show a question once too often.
+        self.pending
+            .try_lock()
+            .map_or(true, |m| m.contains_key(approval_id))
+            || self
+                .pending_perm
+                .lock()
+                .is_ok_and(|m| m.contains_key(approval_id))
+    }
+
     /// Number of approvals waiting for `session_id` specifically:
     /// other sessions' pending approvals never count here.
     #[must_use]

@@ -324,3 +324,60 @@ async fn openai_concurrency_cap_rejects_excess() {
     unsafe { std::env::remove_var("PRIMECORTEX_WEB_TURN_IDLE_SECS") };
     abort.abort();
 }
+
+/// A chat whose agent is working opens at once: the saved part from the
+/// session, the running part from its stream.
+#[tokio::test]
+async fn a_working_chat_can_be_opened() {
+    let (state, tmp) = base_state(None);
+    let session = Session::new_draft("fake", "m", "/tmp");
+    let sid = session.id;
+    let old = [primecortex_types::Message::user("before")];
+    state.store.save(&session, &old).expect("save");
+    let live = crate::web::state::LiveTurnStream::new("go on");
+    live.from.set(1).expect("from");
+    state.live_turns.lock().await.insert(sid, Arc::clone(&live));
+    for word in ["one ", "two"] {
+        live.push(TurnUiEvent::TextDelta(word.into()));
+    }
+    // Answered already: must not be asked again.
+    live.push(TurnUiEvent::ApprovalRequested {
+        approval_id: "gone".into(),
+        tool: "bash".into(),
+        arguments: serde_json::json!({}),
+    });
+    let lock = state.turn_lock(sid).await;
+    let _working = lock.lock().await;
+    let (base, abort) = serve(Arc::clone(&state)).await;
+    let client = reqwest::Client::new();
+    let open = client.get(format!("{base}/api/sessions/{sid}")).send();
+    let opened: serde_json::Value = tokio::time::timeout(Duration::from_secs(5), open)
+        .await
+        .expect("must not wait for the turn")
+        .expect("open")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(
+        opened["live"],
+        serde_json::json!({ "from": 1, "text": "go on" })
+    );
+
+    let mut stream = client
+        .get(format!("{base}/api/sessions/{sid}/stream"))
+        .send()
+        .await
+        .expect("stream");
+    let mut seen = String::new();
+    while !seen.contains("event: live") {
+        let part = stream.chunk().await.expect("chunk").expect("open");
+        seen.push_str(&String::from_utf8_lossy(&part));
+    }
+    assert!(seen.contains(r#"{"text":"one two"}"#), "{seen}");
+    assert!(!seen.contains("approval_requested"), "{seen}");
+    live.push(TurnUiEvent::TextDelta(" three".into()));
+    let part = stream.chunk().await.expect("chunk").expect("open");
+    assert!(String::from_utf8_lossy(&part).contains(" three"));
+    abort.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

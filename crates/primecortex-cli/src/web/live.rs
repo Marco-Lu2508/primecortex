@@ -360,6 +360,7 @@ async fn handle_live_ws(
             "voice": call.voice,
             // Chat models answer with text; the browser reads it aloud.
             "speak": call.kind == Kind::Standard,
+            "typing": !primecortex_provider::gemini_duplex::is_duplex_model(&call.model),
         }))
         .await;
     for notice in call.notices {

@@ -125,17 +125,24 @@ function showSplitBrowserSession(id) {
 /** Show the session this chat's agent works in. Returns whether it is
  * on screen now. */
 async function followAgentBrowser() {
-  if (nativeBrowser || !currentId) return nativeBrowser;
+  const chat = currentId;
+  if (nativeBrowser || !chat) return nativeBrowser;
   try {
-    const res = await fetch("/api/browser/sessions?chat=" + encodeURIComponent(currentId));
+    const res = await fetch("/api/browser/sessions?chat=" + encodeURIComponent(chat));
     if (!res.ok) return false;
     const d = await res.json();
+    if (currentId !== chat) return false;
     splitSessions = d.sessions || [];
     if (!d.current) return false;
     showSplitBrowserSession(d.current);
     return true;
   } catch (e) { return false; }
 }
+
+document.addEventListener("pc:chat", () => {
+  const open = activeSplitTab === "browser" && $("codeg-inspector")?.classList.contains("open");
+  if (open) void followAgentBrowser();
+});
 
 async function syncSplitBrowserSessions(autoLaunch = true) {
   if (nativeBrowser) { sendNative({ type: "browser_show" }); return; }

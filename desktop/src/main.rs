@@ -145,6 +145,9 @@ pub enum IpcMsg {
     },
     #[serde(rename = "browser_activate")]
     Activate { id: u64 },
+    /// The chat on screen; empty for a new one.
+    #[serde(rename = "chat_view")]
+    ChatView { id: String },
     #[serde(rename = "browser_close")]
     Close { id: u64 },
     #[serde(rename = "browser_clear_data")]

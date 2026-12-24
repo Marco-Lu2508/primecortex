@@ -1018,7 +1018,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-a2a"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-acp"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-cli"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-core"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-db"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "memmap2",
  "serde",
@@ -2074,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-desktop-control"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "image",
  "serde",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-eval"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "futures",
@@ -2103,7 +2103,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-memory"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-orchestrate"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-provider"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2153,6 +2153,7 @@ dependencies = [
  "primecortex-types",
  "reqwest 0.12.28",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2163,7 +2164,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-skills"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "futures",
  "primecortex-provider",
@@ -2176,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-tools"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "axum",
@@ -2202,7 +2203,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-types"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "chrono",
  "serde",
@@ -2213,7 +2214,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-vault"
-version = "1.9.1"
+version = "1.9.2"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2610,7 +2611,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "wasm-streams 0.4.2",
  "web-sys",
- "webpki-roots",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3588,6 +3589,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tungstenite 0.30.0",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4067,6 +4069,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "0.26.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
+dependencies = [
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

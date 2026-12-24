@@ -20,6 +20,78 @@ pub(crate) struct CdpConn {
     /// the pipe transport; `None` on WebSocket connections, where
     /// each target has its own socket and messages carry no session.
     pub(crate) session_id: Arc<Mutex<Option<String>>>,
+    /// Connections of other tabs that ride on this pipe, by session.
+    pub(crate) forks: Forks,
+    /// Set on such a connection: the pipe it rides on, and where that
+    /// one delivers its messages. Weak, so the connection ends when the
+    /// pipe drops the route because the tab is gone.
+    pub(crate) base: Option<(Arc<CdpConn>, mpsc::WeakUnboundedSender<String>)>,
+}
+
+pub(crate) type Forks = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>>;
+
+impl CdpConn {
+    /// A connection for another tab over the pipe of `base`. It is bound
+    /// to its tab with [`pipe_attach_to_target`].
+    pub(crate) fn fork(
+        base: &Arc<Self>,
+        frame_tx: watch::Sender<Option<Arc<BrowserScreencastPacket>>>,
+        meta_tx: watch::Sender<BrowserPageMeta>,
+        diagnostics: Arc<Mutex<std::collections::VecDeque<BrowserDiagnosticEntry>>>,
+        allow_private_fetch: AllowPrivateFetch,
+        private_allowlist: Arc<PrivateOriginAllowlist>,
+        policy: super::fetch_policy::FetchPolicy,
+    ) -> Arc<Self> {
+        let base = base.base.as_ref().map_or(base, |(b, _)| b);
+        let (tx, rx) = mpsc::unbounded_channel::<String>();
+        let messages = futures::stream::unfold(rx, |mut rx| async move {
+            let text = rx.recv().await?;
+            Some((text, rx))
+        });
+        let mut conn = Self::spawn_stream(
+            base.out_tx.clone(),
+            tokio::spawn(async {}),
+            messages,
+            frame_tx,
+            meta_tx,
+            diagnostics,
+            allow_private_fetch,
+            private_allowlist,
+            policy,
+        );
+        if let Some(conn) = Arc::get_mut(&mut conn) {
+            conn.base = Some((Arc::clone(base), tx.downgrade()));
+        }
+        // Until the session is known.
+        let place = format!("new-{}", base.next_id.fetch_add(1, Ordering::Relaxed));
+        if let Ok(mut forks) = base.forks.lock() {
+            forks.insert(place, tx);
+        }
+        conn
+    }
+}
+
+/// Hand a message to the connection of the tab it belongs to. Returns
+/// `false` when it is for the pipe's own tab.
+pub(crate) fn route_to_fork(forks: &Forks, val: &serde_json::Value, text: &str) -> bool {
+    let Ok(mut forks) = forks.lock() else {
+        return false;
+    };
+    if forks.is_empty() {
+        return false;
+    }
+    // The tab was closed: its connection ends.
+    if val["method"] == "Target.detachedFromTarget"
+        && let Some(gone) = val.pointer("/params/sessionId").and_then(|v| v.as_str())
+        && forks.remove(gone).is_some()
+    {
+        return true;
+    }
+    let Some(tx) = val["sessionId"].as_str().and_then(|s| forks.get(s)) else {
+        return false;
+    };
+    let _ = tx.send(text.to_owned());
+    true
 }
 
 impl CdpConn {
@@ -92,6 +164,7 @@ impl CdpConn {
 
 impl Drop for CdpConn {
     fn drop(&mut self) {
+        self.set_session_id(None);
         self.tasks[0].abort();
         self.tasks[1].abort();
     }

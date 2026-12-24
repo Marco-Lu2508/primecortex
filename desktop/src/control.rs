@@ -21,6 +21,14 @@ pub enum ControlOp {
         profile: String,
         #[serde(default)]
         private: bool,
+        /// Chat whose agent works in the tab.
+        #[serde(default)]
+        chat: String,
+    },
+    /// The agent of a chat begins or ends a turn.
+    ChatWorks {
+        chat: String,
+        working: bool,
     },
     List,
     Activate {
@@ -233,8 +241,12 @@ mod tests {
     fn answers_authorized_requests_and_refuses_the_rest() {
         let port = start("secret-token".into(), |req| {
             let reply = match req.op {
-                ControlOp::Open { profile, private } => Reply {
-                    target_id: Some(format!("{profile}-{private}")),
+                ControlOp::Open {
+                    profile,
+                    private,
+                    chat,
+                } => Reply {
+                    target_id: Some(format!("{profile}-{private}{chat}")),
                     ..Reply::ok()
                 },
                 _ => Reply::ok(),
@@ -247,6 +259,8 @@ mod tests {
             r#"{"token":"secret-token","op":"open","profile":"agent","private":true}"#,
         );
         assert_eq!(ok["target_id"], "agent-true");
+        let works = r#"{"token":"secret-token","op":"chat_works","chat":"c","working":true}"#;
+        assert_eq!(exchange(port, works)["ok"], true);
         for bad in [
             r#"{"token":"secret-tokex","op":"list"}"#,
             r#"{"op":"list"}"#,

@@ -11,7 +11,7 @@ use crate::control::{Reply, TabInfo};
 use crate::downloads;
 use serde::Serialize;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -74,6 +74,8 @@ struct Tab {
     id: u64,
     profile: String,
     private: bool,
+    /// Chat whose agent works in the tab; empty for the user's own.
+    chat: String,
     target_id: String,
     title: String,
     url: String,
@@ -100,6 +102,8 @@ struct UiTab<'a> {
 
 struct Popup {
     id: u64,
+    /// The tab that opened it.
+    opener: u64,
     profile: String,
     private: bool,
     webview: WebView,
@@ -138,6 +142,13 @@ pub struct Browser {
     args: String,
     tabs: Vec<Tab>,
     active: Option<u64>,
+    /// The chat on screen. Tabs of other chats stay in the background.
+    /// `None` until the UI has said which one it is.
+    viewing: Option<String>,
+    /// The tab each chat's agent used last.
+    last_of_chat: HashMap<String, u64>,
+    /// Chats without a running turn: their hidden tabs may pause.
+    resting: HashSet<String>,
     /// Panel rectangle (left, top, width, height) in screen pixels;
     /// `None` while it is covered or closed.
     bounds: Option<[f64; 4]>,
@@ -154,6 +165,20 @@ fn inside([x, y, w, h]: [f64; 4], width: f64, height: f64) -> [f64; 4] {
         w.round().min(width - x).max(1.0),
         h.round().min(height - y).max(1.0),
     ]
+}
+
+/// Whether a tab of `chat` belongs to the chat on screen. Tabs without a
+/// chat always do; a subagent's id starts with that of its chat.
+fn in_view(chat: &str, viewing: Option<&str>) -> bool {
+    chat.is_empty() || viewing.is_none_or(|v| !v.is_empty() && chat.starts_with(v))
+}
+
+/// Whether a hidden tab must keep running.
+fn works_hidden(profile: &str, chat: &str, resting: &HashSet<String>) -> bool {
+    if chat.is_empty() {
+        return profile != USER_PROFILE;
+    }
+    !resting.contains(chat)
 }
 
 fn allowed_url(url: &str) -> bool {
@@ -215,6 +240,7 @@ impl Host {
                 if !allowed_url(&url) {
                     return NewWindowResponse::Deny;
                 }
+                let opener = id;
                 let id = popup.new_id();
                 let builder =
                     WebViewBuilder::new().with_environment(features.opener.environment.clone());
@@ -227,6 +253,7 @@ impl Host {
                 let core = webview.webview();
                 popup.popups.borrow_mut().push(Popup {
                     id,
+                    opener,
                     profile: popup_profile.clone(),
                     private,
                     webview,
@@ -443,6 +470,9 @@ impl Browser {
             ),
             tabs: Vec::new(),
             active: None,
+            viewing: None,
+            last_of_chat: HashMap::new(),
+            resting: HashSet::new(),
             bounds: None,
             waiting: HashMap::new(),
         }
@@ -450,6 +480,16 @@ impl Browser {
 
     /// Open a tab and bring it to the front.
     pub fn open(&mut self, profile: &str, private: bool, url: Option<&str>) -> Result<u64, String> {
+        self.open_for(profile, private, url, "")
+    }
+
+    fn open_for(
+        &mut self,
+        profile: &str,
+        private: bool,
+        url: Option<&str>,
+        chat: &str,
+    ) -> Result<u64, String> {
         let id = self.host.new_id();
         let environment: Option<ICoreWebView2Environment> =
             self.tabs.first().map(|t| t.webview.environment());
@@ -464,24 +504,73 @@ impl Browser {
             .with_url(url.filter(|u| allowed_url(u)).unwrap_or("about:blank"))
             .build_as_child(&*self.host.window)
             .map_err(|e| format!("The browser could not start: {e}"))?;
-        self.insert(id, profile.to_owned(), private, webview);
+        self.insert(id, profile.to_owned(), private, chat, webview);
         Ok(id)
     }
 
     /// Open a tab for the backend; the reply follows once the tab has
-    /// its CDP target id.
-    pub fn open_for_backend(&mut self, profile: &str, private: bool, reply: Sender<Reply>) {
-        match self.open(profile, private, None) {
+    /// its CDP target id. Returns whether the user sees the tab.
+    pub fn open_for_backend(
+        &mut self,
+        profile: &str,
+        private: bool,
+        chat: &str,
+        reply: Sender<Reply>,
+    ) -> bool {
+        match self.open_for(profile, private, None, chat) {
             Ok(id) => {
                 self.waiting.insert(id, reply);
+                self.active == Some(id)
             }
             Err(e) => {
                 let _ = reply.send(Reply::err(e));
+                false
             }
         }
     }
 
-    fn insert(&mut self, id: u64, profile: String, private: bool, webview: WebView) {
+    /// The agent goes on in `id`. The tab comes to the front when the
+    /// user is looking at its chat.
+    fn agent_uses(&mut self, id: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if !tab.chat.is_empty() {
+            self.last_of_chat.insert(tab.chat.clone(), id);
+        }
+        if in_view(&tab.chat, self.viewing.as_deref()) {
+            self.active = Some(id);
+        }
+        self.layout();
+    }
+
+    pub fn activate_for_backend(&mut self, id: u64) {
+        self.agent_uses(id);
+    }
+
+    /// The user looks at another chat: show the tab of its agent.
+    pub fn view_chat(&mut self, chat: &str) {
+        if self.viewing.as_deref() == Some(chat) {
+            return;
+        }
+        self.viewing = Some(chat.to_owned());
+        let last = self.last_of_chat.get(chat).copied();
+        if let Some(id) = last.filter(|id| self.tabs.iter().any(|t| t.id == *id)) {
+            self.active = Some(id);
+        }
+        self.layout();
+    }
+
+    pub fn chat_works(&mut self, chat: &str, working: bool) {
+        if working {
+            self.resting.remove(chat);
+        } else {
+            self.resting.insert(chat.to_owned());
+        }
+        self.layout();
+    }
+
+    fn insert(&mut self, id: u64, profile: String, private: bool, chat: &str, webview: WebView) {
         let controller = webview.controller();
         self.host
             .observe(id, &profile, &webview.webview(), &controller);
@@ -489,6 +578,7 @@ impl Browser {
             id,
             profile,
             private,
+            chat: chat.to_owned(),
             target_id: String::new(),
             title: String::new(),
             url: String::new(),
@@ -498,8 +588,7 @@ impl Browser {
             visited: String::new(),
             webview,
         });
-        self.active = Some(id);
-        self.layout();
+        self.agent_uses(id);
     }
 
     /// Apply a tab event; `true` when the UI strip must be refreshed.
@@ -513,9 +602,12 @@ impl Browser {
                     .map(|i| popups.remove(i))
             };
             if let Some(p) = popup {
-                self.insert(p.id, p.profile, p.private, p.webview);
+                let opener = self.tabs.iter().find(|t| t.id == p.opener);
+                let chat = opener.map(|t| t.chat.clone()).unwrap_or_default();
+                self.insert(p.id, p.profile, p.private, &chat, p.webview);
+                return self.active == Some(id);
             }
-            return true;
+            return false;
         }
         if let TabEvent::SaveTo(download, place) = event {
             self.finish_download(download, place);
@@ -578,6 +670,7 @@ impl Browser {
             return;
         };
         let closed_tab = self.tabs.remove(index);
+        self.last_of_chat.retain(|_, tab| *tab != id);
         if closed_tab.profile == USER_PROFILE
             && !closed_tab.url.is_empty()
             && closed_tab.url != "about:blank"
@@ -633,9 +726,10 @@ impl Browser {
         }
     }
 
-    /// A user tab in front; opens the start page when there is none.
+    /// A tab in front; opens the start page when there is none, or only
+    /// tabs in which other chats work in the background.
     pub fn ensure_tab(&mut self) -> Result<(), String> {
-        if self.tabs.is_empty() {
+        if self.active.is_none() {
             self.open(USER_PROFILE, false, Some(HOME_URL))?;
         }
         Ok(())
@@ -672,8 +766,10 @@ impl Browser {
         self.layout();
     }
 
-    /// Show the active tab in the panel. Hidden agent tabs are parked
-    /// off-screen, hidden user tabs are suspended.
+    /// Show the active tab in the panel. Hidden tabs in which an agent
+    /// works are parked off-screen and keep running: a tab that is not
+    /// visible is not drawn, and the agent would wait for it forever.
+    /// Other hidden tabs are suspended.
     fn layout(&self) {
         let window = self.host.window.inner_size();
         for tab in &self.tabs {
@@ -687,7 +783,10 @@ impl Browser {
                     };
                     (rect, true)
                 }
-                None => (parked(), tab.profile != USER_PROFILE),
+                None => (
+                    parked(),
+                    works_hidden(&tab.profile, &tab.chat, &self.resting),
+                ),
             };
             let _ = tab.webview.set_bounds(rect);
             let _ = tab.webview.set_visible(visible);
@@ -920,6 +1019,25 @@ mod tests {
         // AltGr is Ctrl+Alt.
         assert_eq!(shortcut_name(0x4C, true, false, true), None);
         assert_eq!(shortcut_name(0x43, true, false, false), None, "copy");
+    }
+
+    #[test]
+    fn only_the_chat_on_screen_brings_its_tab_to_the_front() {
+        assert!(in_view("", Some("chat-b")), "the user's own tab");
+        assert!(in_view("chat-a", None), "the UI has not started yet");
+        assert!(in_view("chat-a", Some("chat-a")));
+        assert!(in_view("chat-a-run1", Some("chat-a")), "a subagent");
+        assert!(!in_view("chat-a", Some("chat-b")));
+        assert!(!in_view("chat-a", Some("")), "no chat is open");
+    }
+
+    #[test]
+    fn a_working_agent_keeps_its_hidden_tab_running() {
+        let resting = HashSet::from(["done".to_owned()]);
+        assert!(works_hidden(USER_PROFILE, "busy", &resting));
+        assert!(!works_hidden(USER_PROFILE, "done", &resting));
+        assert!(!works_hidden(USER_PROFILE, "", &resting));
+        assert!(works_hidden("agent", "", &resting));
     }
 
     #[test]

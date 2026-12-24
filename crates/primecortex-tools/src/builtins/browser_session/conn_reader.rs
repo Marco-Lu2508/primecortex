@@ -137,6 +137,8 @@ impl CdpConn {
         let net_track = Arc::new(super::netidle::NetTrack::default());
         let net_track_rd = Arc::clone(&net_track);
         let ack_next_id = Arc::clone(&next_id);
+        let forks = super::conn::Forks::default();
+        let forks_rd = Arc::clone(&forks);
         let mut stream = Box::pin(stream);
         let read_task = tokio::spawn(async move {
             let mut seq: u64 = 0;
@@ -145,6 +147,9 @@ impl CdpConn {
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
                     continue;
                 };
+                if super::conn::route_to_fork(&forks_rd, &val, &txt) {
+                    continue;
+                }
                 if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
                     let tx = pending_rd.lock().ok().and_then(|mut map| map.remove(&id));
                     if let Some(tx) = tx {
@@ -483,6 +488,9 @@ impl CdpConn {
                     _ => {}
                 }
             }
+            if let Ok(mut forks) = forks_rd.lock() {
+                forks.clear();
+            }
             if let Ok(mut map) = pending_rd.lock() {
                 for (_, tx) in map.drain() {
                     let _ = tx.send(Err(PrimeCortexError::Tool(
@@ -499,6 +507,8 @@ impl CdpConn {
             net_track,
             tasks: [write_task, read_task],
             session_id: Arc::new(Mutex::new(None)),
+            forks,
+            base: None,
         })
     }
 }

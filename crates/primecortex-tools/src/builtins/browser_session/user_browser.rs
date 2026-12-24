@@ -2,7 +2,8 @@
 //! logins.
 //!
 //! In the desktop app these are the tabs of [`USER_PROFILE`], in the web
-//! UI it is the persistent `"shared"` session. The agent works there when
+//! UI it is the persistent `"shared"` session, in which every further
+//! chat has a tab of its own. The agent works there when
 //! the user approved `browser.open_profile`, or when they gave it full
 //! access for the chat; otherwise it gets a private session.
 use super::*;
@@ -54,8 +55,25 @@ type ResizedTab = (String, std::sync::Arc<super::CdpConn>);
 /// Visible tabs that show a page in a test size, by chat.
 static RESIZED: Mutex<Vec<ResizedTab>> = Mutex::new(Vec::new());
 
+/// Tell the desktop app whether the agent of a chat is working. Its tab
+/// keeps running behind other tabs as long as it does.
+async fn report_work(session_id: &str, working: bool) {
+    if let Some(shell) = native_browser() {
+        let body =
+            serde_json::json!({ "op": "chat_works", "chat": session_id, "working": working });
+        // Without it the tab only pauses in the background.
+        let _ = shell.request(body).await;
+    }
+}
+
+/// A turn begins.
+pub async fn browser_turn_begins(session_id: &str) {
+    report_work(session_id, true).await;
+}
+
 /// A turn is over: pages have the size of the panel again.
 pub async fn browser_turn_over(session_id: &str) {
+    report_work(session_id, false).await;
     let tabs: Vec<ResizedTab> = held(&RESIZED)
         .extract_if(.., |(chat, _)| chat == session_id)
         .collect();
@@ -168,7 +186,7 @@ async fn open_in_app(
     if let Ok(arc) = lookup_web_browser(&key) {
         let mut s = arc.lock().await;
         let mine = s.native.as_ref().is_some_and(|t| t.profile == USER_PROFILE);
-        if mine && !s.native_tab_closed() {
+        if mine && !s.tab_closed() {
             let target = s.active_target_id.clone();
             shell
                 .request(serde_json::json!({ "op": "activate", "target_id": target }))
@@ -192,6 +210,13 @@ async fn open_in_panel(
     url: Option<&str>,
     allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<String> {
+    if !shared_is_free(ctx) || lookup_web_browser(&ctx.session_id).is_ok() {
+        // Another chat works in the browser: a tab of its own.
+        if lookup_web_browser(SHARED_BROWSER_SESSION).is_ok() {
+            return open_own_tab(ctx, url).await;
+        }
+        close_browser_session(&ctx.session_id).await;
+    }
     let key = SHARED_BROWSER_SESSION;
     let running = match lookup_web_browser(key) {
         Ok(arc) => {
@@ -242,11 +267,17 @@ pub(crate) async fn open_on_demand(
 ) -> Result<(String, bool)> {
     let missing = lookup_web_browser(&key).is_err();
     let first_visit = url.is_some() && last_browser_session(ctx).is_none();
-    if key == SHARED_BROWSER_SESSION && has_full_access(ctx) && (missing || first_visit) {
+    let own = key == ctx.session_id;
+    let shared = key == SHARED_BROWSER_SESSION;
+    let needed = (missing && (own || shared)) || (shared && first_visit);
+    if needed && has_full_access(ctx) {
         let key = open_user_browser(ctx, url, Arc::clone(allowlist)).await?;
         return Ok((key, true));
     }
-    if missing {
+    if missing && own {
+        let allowlist = Arc::clone(allowlist);
+        web_browser_open_as(&key, &key, url, None, 1280, 800, allowlist).await?;
+    } else if missing {
         web_browser_open_with(&key, url, None, 1280, 800, Arc::clone(allowlist)).await?;
     }
     Ok((key, missing))

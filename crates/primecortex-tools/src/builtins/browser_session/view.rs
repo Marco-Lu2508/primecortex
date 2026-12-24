@@ -158,7 +158,7 @@ pub(crate) async fn attach_session_to_target_pipe(
 
 /// Shared post-attach setup (domains, Fetch guard, identity,
 /// stealth script, meta, screencast) for both transports.
-async fn enable_current_target(s: &mut BrowserSession, target_id: &str) {
+pub(crate) async fn enable_current_target(s: &mut BrowserSession, target_id: &str) {
     s.active_target_id = target_id.to_owned();
     s.refs.clear();
     if s.native.is_some() {

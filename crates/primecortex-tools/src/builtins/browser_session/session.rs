@@ -115,11 +115,6 @@ impl BrowserSession {
         }
     }
 
-    /// Whether the shell tab behind this session is gone.
-    pub(crate) fn native_tab_closed(&self) -> bool {
-        self.native.is_some() && self.conn.is_closed()
-    }
-
     pub(crate) async fn cdp(
         &mut self,
         method: &str,
@@ -384,6 +379,9 @@ pub(crate) fn insert_browser_session(
     if let Ok(sess) = arc.try_lock() {
         remember_stream(key, &sess);
     }
+    if key == SHARED_BROWSER_SESSION {
+        release_shared();
+    }
     table.insert(key.to_owned(), arc);
     Ok(())
 }
@@ -459,7 +457,7 @@ pub(crate) async fn get_owned_session(
     };
     let private_page = {
         let mut sess = arc.lock().await;
-        if sess.native_tab_closed() {
+        if sess.tab_closed() {
             drop(sess);
             close_browser_session(key).await;
             return Err(PrimeCortexError::NotFound(format!(

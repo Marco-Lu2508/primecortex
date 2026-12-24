@@ -39,6 +39,7 @@ pub async fn run_discord_gateway(
     cfg: DiscordConfig,
     driver: Arc<dyn GatewayDriver>,
 ) -> anyhow::Result<()> {
+    primecortex_provider::tls::choose_tls();
     let (ws, _) = tokio_tungstenite::connect_async(&cfg.ws_url)
         .await
         .map_err(|e| anyhow::anyhow!("discord ws connect: {e}"))?;

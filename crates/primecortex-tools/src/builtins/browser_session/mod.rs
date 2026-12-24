@@ -60,6 +60,7 @@ pub(crate) use super::web_http::{guard_url_with_allowlist, parse_http_url};
 pub(crate) use crate::{Tool, ToolContext};
 
 mod banner;
+mod chat_session;
 pub mod clip_encoder;
 pub mod clip_tool;
 mod conn;
@@ -134,8 +135,8 @@ pub use view::{
     web_browser_subscribe_cursor, web_browser_subscribe_stream,
 };
 pub use wait::BrowserWaitTool;
-pub(crate) use web_api::web_browser_open_with;
 pub use web_api::{web_browser_list, web_browser_open};
+pub(crate) use web_api::{web_browser_open_as, web_browser_open_with};
 pub use web_site_tools::{
     ANNOTATE_IN_PAGE_JS, web_browser_annotate_result, web_browser_annotate_toggle,
     web_browser_site_tool_call, web_browser_site_tools,
@@ -144,6 +145,9 @@ pub use web_site_tools::{
 pub(crate) use banner::handle_consent_banner;
 #[cfg(test)]
 pub(crate) use banner::handle_consent_banner_with_policy;
+pub(crate) use chat_session::{
+    claim_shared, new_session_key, open_own_tab, release_shared, shared_is_free,
+};
 pub(crate) use conn::{CdpConn, CdpWs};
 pub(crate) use conn_api::{decode_base64_std, decode_base64_std_pub};
 pub(crate) use consent::{
@@ -190,8 +194,9 @@ pub(crate) use profile::{
 };
 pub(crate) use render::fetch_rendered_via_session;
 pub(crate) use session::{
-    BrowserSession, apply_authentic_browser_identity, get_owned_session, insert_browser_session,
-    lookup_web_browser, now_ms, session_key, sessions_table, stop_session_sync, stream_views,
+    BROWSER_SESSION_IDLE_TTL_MS, BrowserSession, apply_authentic_browser_identity,
+    get_owned_session, insert_browser_session, lookup_web_browser, now_ms, session_key,
+    sessions_table, stop_session_sync, stream_views,
 };
 pub use session::{
     close_all_browser_sessions, close_all_browser_sessions_sync, close_browser_session,
@@ -212,7 +217,8 @@ pub(crate) use user_browser::{
     is_user_browser, open_on_demand, open_user_browser, user_browser_available,
 };
 pub use user_browser::{
-    allow_user_browser, browser_turn_over, set_browser_panel_profile, set_browser_takeover,
+    allow_user_browser, browser_turn_begins, browser_turn_over, set_browser_panel_profile,
+    set_browser_takeover,
 };
 pub(crate) use view::{attach_session_to_target, attach_session_to_target_pipe};
 

@@ -1,12 +1,12 @@
 // Extracted verbatim from web/index.html (T6 split); see ../README.md.
 import { activateView } from "./core-views.js";
-import { addMsg, renderMarkdown } from "./markdown.js";
+import { addMsg } from "./markdown.js";
 import { t } from "./i18n.js";
-import { $, busy, currentId, promptEl, sessionsCache, setBusy, setCurrentId, setSessionsCache, transcript } from "./state.js";
+import { $, currentId, promptEl, sessionsCache, setCurrentId, setSessionsCache, transcript } from "./state.js";
 import { formatRelativeTime } from "./ui-helpers.js";
 import { notifyTurn } from "./shell-notify.js";
-import { explainEarlyEnd } from "./turn-end.js";
-import { addThinkingBlock, addToolCard, finalizeOpenToolCards, newThinkingCard, resetWorkGroup, setThinkingSummary } from "./workgroup.js";
+import { attachLiveSessionStream, leaveStream } from "./turn-stream.js";
+import { addThinkingBlock, addToolCard, finalizeOpenToolCards, resetWorkGroup } from "./workgroup.js";
 
 async function loadModelsHeader() {
   try {
@@ -23,8 +23,26 @@ async function loadSessions() {
   const res = await fetch("/api/sessions");
   if (!res.ok) return;
   const data = await res.json();
+  const before = sessionsCache;
   setSessionsCache(data.sessions || []);
+  reportOtherChats(before, sessionsCache);
   renderSessionsList();
+  clearTimeout(watchTimer);
+  // Chats in the background say through the list when they are done.
+  if (sessionsCache.some((s) => s.running && s.id !== currentId)) {
+    watchTimer = setTimeout(() => { void loadSessions().catch(() => {}); }, 3000);
+  }
+}
+let watchTimer = null;
+
+/** Notify about chats the user is not looking at. */
+function reportOtherChats(before, after) {
+  for (const s of after) {
+    const old = before.find((o) => o.id === s.id);
+    if (!old || s.id === currentId) continue;
+    if (s.waiting && !old.waiting) notifyTurn(s.id, "approval");
+    else if (old.running && !s.running) notifyTurn(s.id, "done");
+  }
 }
 
 function renderSessionsList() {
@@ -70,7 +88,7 @@ function renderSessionsList() {
     del.onclick = async (ev) => {
       ev.stopPropagation();
       await fetch("/api/sessions/" + encodeURIComponent(s.id), { method: "DELETE" });
-      if (currentId === s.id) { setCurrentId(null); $("session-pill").textContent = "draft"; transcript.innerHTML = ""; }
+      if (currentId === s.id) { leaveStream(); setCurrentId(null); showChat(""); $("session-pill").textContent = "draft"; transcript.innerHTML = ""; }
       await loadSessions();
     };
     const age = document.createElement("span");
@@ -81,8 +99,9 @@ function renderSessionsList() {
     }
     if (s.running) {
       const dot = document.createElement("span");
-      dot.title = t("dyn_agent_bg");
-      dot.style.cssText = "width:7px;height:7px;border-radius:999px;background:#3fb950;flex:0 0 auto;box-shadow:0 0 0 3px rgba(63,185,80,0.22);";
+      dot.title = t(s.waiting ? "dyn_approval_waiting" : "dyn_agent_bg");
+      const color = s.waiting ? "210,153,34" : "63,185,80";
+      dot.style.cssText = `width:7px;height:7px;border-radius:999px;background:rgb(${color});flex:0 0 auto;box-shadow:0 0 0 3px rgba(${color},0.22);`;
       li.append(dot, span, age, ren, del);
     } else {
       li.append(span, age, ren, del);
@@ -94,17 +113,27 @@ function renderSessionsList() {
 
 $("session-filter").addEventListener("input", renderSessionsList);
 
+/** Tell the browser panel which chat is on screen. */
+const showChat = (id) => document.dispatchEvent(new CustomEvent("pc:chat", { detail: { id } }));
+
 async function openSession(id) {
+  // A turn of the chat before goes on, but not into this transcript.
+  leaveStream();
   setCurrentId(id);
+  showChat(id);
   document.dispatchEvent(new CustomEvent("pc:place"));
   $("session-pill").textContent = id.slice(0, 8);
   const res = await fetch("/api/sessions/" + encodeURIComponent(id));
   if (!res.ok) return;
   const data = await res.json();
+  if (currentId !== id) return; // Already in the next one.
+  // The running turn sends its own part.
+  const live = data.live;
+  const messages = (data.messages || []).slice(0, live ? live.from : undefined);
   transcript.innerHTML = "";
   resetWorkGroup();
-  if (!(data.messages || []).length) addMsg("system", t("dyn_empty_session", id.slice(0, 8)), "empty-session-note");
-  for (const m of data.messages || []) {
+  if (!messages.length && !live) addMsg("system", t("dyn_empty_session", id.slice(0, 8)), "empty-session-note");
+  for (const m of messages) {
     // Notes of the app to the model, not something the user wrote.
     const first = typeof m.content === "string" ? m.content : m.content?.[0]?.text;
     if (m.role === "user" && String(first || "").startsWith("[harness] ")) continue;
@@ -141,90 +170,9 @@ async function openSession(id) {
   }
   finalizeOpenToolCards();
   renderSessionsList();
-  // Auto-reattach live SSE if a detached background turn is currently running for this session
-  const matched = sessionsCache.find((s) => s.id === id);
-  if (matched && matched.running && !busy) {
-    attachLiveSessionStream(id);
-  }
-}
-
-async function attachLiveSessionStream(id) {
-  if (busy) return;
-  setBusy(true);
-  $("stop-turn").style.display = "inline-flex";
-  $("prompt").placeholder = t("dyn_bg_running_ph");
-  let assistantNode = null;
-  let assistantText = "";
-  let reattachThinkingNode = null;
-  let reattachThinkingText = "";
-  let reasoningTokens = 0;
-  resetWorkGroup();
-  try {
-    const res = await fetch("/api/sessions/" + encodeURIComponent(id) + "/stream");
-    if (!res.ok || !res.body) return;
-    const reader = res.body.getReader();
-    const dec = new TextDecoder();
-    let buf = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n\n")) !== -1) {
-        const raw = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        let evName = "message";
-        let dataLine = "";
-        for (const line of raw.split("\n")) {
-          if (line.startsWith("event:")) evName = line.slice(6).trim();
-          else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
-        }
-        if (!dataLine) continue;
-        let payload = {};
-        try { payload = JSON.parse(dataLine); } catch {}
-        if ((evName === "text_delta" || evName === "delta") && payload.text) {
-          if (reattachThinkingNode) reattachThinkingNode.classList.add("done");
-          if (!assistantNode) assistantNode = addMsg("assistant", "");
-          assistantText += payload.text;
-          assistantNode.innerHTML = renderMarkdown(assistantText);
-          transcript.scrollTop = transcript.scrollHeight;
-        } else if (evName === "reasoning_usage") {
-          reasoningTokens += Number(payload.reasoning_tokens || 0);
-          if (reasoningTokens > 0 && !reattachThinkingText.trim()) {
-            reattachThinkingNode ||= newThinkingCard(assistantNode);
-            setThinkingSummary(reattachThinkingNode, reasoningTokens);
-          }
-        } else if (evName === "thinking_delta" && payload.text) {
-          reattachThinkingText += payload.text;
-          if (!reattachThinkingNode) {
-            reattachThinkingNode = addThinkingBlock(reattachThinkingText, false);
-          } else {
-            reattachThinkingNode.querySelector(".thinking-body").textContent = reattachThinkingText;
-            if (reattachThinkingNode.classList.contains("no-text")) setThinkingSummary(reattachThinkingNode);
-          }
-        } else if (evName === "tool_started") {
-          assistantNode = null;
-          assistantText = "";
-          addToolCard(payload.tool || "tool", payload.arguments, false);
-        } else if (evName === "tool_finished") {
-          addToolCard(payload.tool || "tool", null, true, Boolean(payload.is_error));
-        } else if (evName === "tool_result") {
-          addToolCard(payload.tool || "tool", null, true, Boolean(payload.is_error), payload.preview || payload.output || "");
-        } else if (evName === "done") {
-          notifyTurn(id, "done");
-          if (reattachThinkingNode) reattachThinkingNode.classList.add("done");
-          finalizeOpenToolCards();
-          if (payload.text && !assistantText) addMsg("assistant", payload.text);
-          explainEarlyEnd(payload, assistantText || payload.text);
-        }
-      }
-    }
-  } catch (e) {}
-  finally {
-    setBusy(false);
-    $("stop-turn").style.display = "none";
-    $("prompt").placeholder = t("dyn_ask_pc");
-    loadSessions().catch(() => {});
+  if (live) {
+    if (live.text) addMsg("user", live.text);
+    void attachLiveSessionStream(id);
   }
 }
 
@@ -233,6 +181,7 @@ async function newSession() {
   if (!res.ok) return;
   const data = await res.json();
   const s = data.session || data;
+  leaveStream();
   setCurrentId(s.id);
   $("session-pill").textContent = s.id.slice(0, 8);
   await loadSessions();
@@ -245,4 +194,4 @@ $("new-session").addEventListener("click", () => {
   promptEl?.focus();
 });
 
-export { attachLiveSessionStream, loadModelsHeader, loadSessions, newSession, openSession, renderSessionsList };
+export { loadModelsHeader, loadSessions, newSession, openSession, renderSessionsList };

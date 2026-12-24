@@ -236,3 +236,38 @@ async fn a_failing_live_model_falls_back_to_the_chat_model() {
     let last = requests[1]["messages"].to_string();
     assert!(last.contains("unknown task_id"), "{last}");
 }
+
+/// Two crypto libraries are linked. Without a choice between them every
+/// encrypted live connection panicked, and the call just ended.
+#[tokio::test]
+async fn an_encrypted_connection_fails_with_a_reason() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+    let app = app(json!({ "providers": { "openai": {
+        "api_key": "test", "base_url": format!("https://{addr}/v1")
+    }}}))
+    .await;
+    let start = json!({ "type": "start", "backend": "openai" });
+    let seen = talk(&app, start, "", "error").await;
+    let why = find(&seen, "error")["message"].as_str().unwrap_or_default();
+    assert!(why.contains("OpenAI Realtime"), "{why}");
+}
+
+#[test]
+fn the_new_google_models_are_offered_without_a_refresh() {
+    let store = Arc::new(SessionStore::in_memory().expect("store"));
+    let runner = Arc::new(crate::web::live::tests::DummyRunner);
+    let state = WebState::new(store, runner, "fake", "fake", None, ".");
+    let models = live_models(&state, Kind::GeminiApi);
+    assert_eq!(models[0], "gemini-live-1", "{models:?}");
+    assert!(
+        models.contains(&"gemini-live-duplex-1".to_owned()),
+        "{models:?}"
+    );
+    let duplex = Some("gemini-live-duplex-1");
+    assert_eq!(
+        plan(None, duplex, |_| true)[0],
+        (Kind::GeminiApi, duplex.map(ToOwned::to_owned))
+    );
+}

@@ -256,7 +256,7 @@ async fn tab_operations_stay_inside_the_session_profile() {
 #[tokio::test]
 async fn page_tools_of_the_panel_ask_only_the_tab_in_front() {
     let fake = fake_shell().await;
-    fake.shell.open_tab("user", false).await.expect("tab");
+    fake.shell.open_tab("user", false, "").await.expect("tab");
     fake.shell.eval_in_front("1").await.expect("eval");
     let seen = fake.methods.lock().expect("methods").clone();
     assert_eq!(seen, [("T1".to_owned(), "Runtime.evaluate".to_owned())]);

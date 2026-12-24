@@ -70,6 +70,22 @@ launches under the agent session id and records that. Ownership
 is still enforced: resolving to a key never serves another agent
 session's browser.
 
+### Several chats at the same time
+
+`"shared"` belongs to the first chat that works in it, until it is closed
+or has been unused for the idle limit. Every further chat gets a session
+under its own id, with its own connection, pointer and page state:
+
+- **With full access:** a tab of its own in the person's browser, with the
+  same logins.
+- **Without it:** a private browser of its own.
+- **Desktop app:** every chat has its own tab from the start. The tab of the
+  chat on screen comes to the front; tabs of other chats keep running
+  behind it as long as their agent works, and pause afterwards.
+
+Mouse and keyboard of the computer exist once: while one chat uses
+`computer.use`, another one gets `"status": "busy"`.
+
 This fixes the live-trace mismatch on c5b003a, where
 `browser.open {url}` returned `reused_shared: true, session:
 "shared"` but the following calls defaulted to the agent session

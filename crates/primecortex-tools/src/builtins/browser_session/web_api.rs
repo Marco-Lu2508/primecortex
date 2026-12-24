@@ -84,6 +84,30 @@ pub(crate) async fn web_browser_open_with(
     height: u32,
     private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<BrowserSessionInfo> {
+    web_browser_open_as(
+        id,
+        SHARED_BROWSER_SESSION,
+        initial_url,
+        profile_dir,
+        width,
+        height,
+        private_allowlist,
+    )
+    .await
+}
+
+/// [`web_browser_open_with`] for the session of one chat, which only
+/// that chat (`owner`) may use.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn web_browser_open_as(
+    id: &str,
+    owner: &str,
+    initial_url: Option<&str>,
+    profile_dir: Option<&std::path::Path>,
+    width: u32,
+    height: u32,
+    private_allowlist: Arc<PrivateOriginAllowlist>,
+) -> Result<BrowserSessionInfo> {
     // Panel and agent may ask at the same moment; one browser is enough.
     static LAUNCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = LAUNCHING.lock().await;
@@ -91,7 +115,7 @@ pub(crate) async fn web_browser_open_with(
     let h = height.clamp(480, 1200);
     // A shell tab the user closed leaves a dead session behind.
     if let Ok(arc) = lookup_web_browser(id)
-        && arc.lock().await.native_tab_closed()
+        && arc.lock().await.tab_closed()
     {
         close_browser_session(id).await;
     }
@@ -125,10 +149,15 @@ pub(crate) async fn web_browser_open_with(
     }
 
     if let Some(shell) = native_browser() {
+        let profile = if owner == SHARED_BROWSER_SESSION {
+            AGENT_PROFILE.to_owned()
+        } else {
+            isolated_profile(id)
+        };
         let mut sess = launch_native_session(
             shell,
-            "shared",
-            AGENT_PROFILE,
+            owner,
+            &profile,
             false,
             initial_url,
             private_allowlist,
@@ -136,7 +165,7 @@ pub(crate) async fn web_browser_open_with(
         .await?;
         let info = BrowserSessionInfo {
             id: id.to_owned(),
-            owner: "shared".to_owned(),
+            owner: owner.to_owned(),
             url: eval_string(&mut sess, "location.href")
                 .await
                 .unwrap_or_default(),
@@ -164,8 +193,9 @@ pub(crate) async fn web_browser_open_with(
         (dir.to_path_buf(), None)
     } else {
         let dir = std::env::temp_dir().join(format!(
-            "primecortex-web-browser-{}-{port}",
-            std::process::id()
+            "primecortex-web-browser-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir)
             .map_err(|e| PrimeCortexError::Tool(format!("browser mkdir temp profile: {e}")))?;
@@ -246,7 +276,8 @@ pub(crate) async fn web_browser_open_with(
     });
     let diagnostics = Arc::new(Mutex::new(std::collections::VecDeque::new()));
     let fetch_policy = Arc::new(super::fetch_policy::FetchPolicy::for_session(
-        "shared", false,
+        owner,
+        owner != SHARED_BROWSER_SESSION,
     ));
     let launched = match connect_launched_cdp(
         kind,
@@ -273,7 +304,7 @@ pub(crate) async fn web_browser_open_with(
     };
     let mut sess = BrowserSession {
         proxy: Some(proxy_handle),
-        owner: "shared".to_owned(),
+        owner: owner.to_owned(),
         last_used_ms: now_ms(),
         child: Some(child),
         native: None,
@@ -354,7 +385,7 @@ pub(crate) async fn web_browser_open_with(
     sess.start_screencast().await;
     let info = BrowserSessionInfo {
         id: id.to_owned(),
-        owner: "shared".to_owned(),
+        owner: owner.to_owned(),
         url,
         title,
         width: w,
