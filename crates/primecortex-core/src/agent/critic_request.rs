@@ -12,7 +12,8 @@ use super::critic::{
 /// Build the critic request messages: the original task, the
 /// changed files with unified diffs (truncated to the token
 /// budget), and the executed commands with exit codes and the
-/// last [`REVIEW_COMMAND_TAIL_LINES`] output lines. Assistant
+/// last [`REVIEW_COMMAND_TAIL_LINES`] output lines, and the other
+/// steps that failed (a missing input file). Assistant
 /// prose is never included — the request is built from the user
 /// task text and tool facts only. Returns the messages and
 /// whether the diff section was truncated.
@@ -21,6 +22,7 @@ pub fn build_critic_request(
     task: &str,
     changed: &[ChangedFile],
     commands: &[ExecutedCommand],
+    failed_steps: &[String],
     diff_token_budget: usize,
 ) -> (Vec<Message>, bool) {
     let mut diff_text = String::new();
@@ -43,6 +45,12 @@ pub fn build_critic_request(
                 .exit_code
                 .map_or_else(|| "?".to_owned(), |c| c.to_string());
             body.push_str(&format!("$ {} (exit {code})\n{}\n", cmd.command, cmd.tail));
+        }
+    }
+    if !failed_steps.is_empty() {
+        body.push_str("\nOther steps that failed:\n");
+        for step in failed_steps {
+            body.push_str(&format!("- {step}\n"));
         }
     }
     (
@@ -127,8 +135,12 @@ pub fn has_json_object(raw: &str) -> bool {
 pub fn render_revision_note(issues: &[ReviewIssue]) -> String {
     let mut note = String::from(
         "[independent review] A fresh-context reviewer that saw only the task, \
-         the file changes and the executed commands found problems with the \
-         current state. Fix each one, re-verify, then finish:\n",
+         the file changes and the executed commands doubts the current state. It \
+         does not know what you read or what the user told you before, so it can be \
+         wrong. Check each point. Fix what is really wrong and re-verify. Where your \
+         work is right, leave it as it is: never delete or undo a requested result \
+         because of a doubt. Then finish with the answer for the user, without \
+         mentioning this review:\n",
     );
     for issue in issues {
         if issue.file.is_empty() {

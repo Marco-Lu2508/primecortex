@@ -214,6 +214,43 @@ lessons in all scopes, and stamps
 `lessons+<n>; reflections+<n>; playbook+<n>` deltas per row.
 
 
+## Learning from chats (1.9.3, 2026-12-24)
+
+PrimeCortex 1.9.3 (web API, as the app uses it) and Hermes Agent 1.1.0
+(official image), both with `meta/muse-ember-1.1` at reasoning effort
+`high`, on one 6-core machine. Each agent ran in a fresh container with
+2 CPUs and 4 GB; its server was running before the first message.
+
+**Learning:** 3 people, 5 chats each in which something can be learned,
+then 5 new chats that need it, 3 repetitions (45 checks per row). Chats and
+checks were fixed before the first run and are scored by code.
+
+| Agent | Passed | Median time per check | Tokens per chat |
+|---|---|---|---|
+| PrimeCortex 1.9.3 | 45/45 | 3.3 s | 22,800 |
+| Hermes, default settings | 32/45 | 8.1 s | 64,700 |
+| Hermes, `memory.nudge_interval: 1` | 37/45 | 8.2 s | 60,800 |
+
+Without the earlier chats PrimeCortex passed 4 and Hermes 3 of 15.
+Fisher's exact test against the better Hermes row: p = 0.006. This treats
+the checks as independent, which they are not quite, because 5 share one
+memory. In 1 failure of the default row and 2 of the other, Hermes knew the
+answer but wrote it into the wrong file; counted as passed, the rows are
+33/45 and 39/45 (p = 0.03 against the latter). The third row ran after the
+first two, not at the same time.
+
+**Tasks:** 13 tasks of Bank v3 (browser, code, shell), 3 repetitions.
+
+| Agent | Passed | Median time | Tokens per task |
+|---|---|---|---|
+| PrimeCortex 1.9.3 | 38/39 | 6.4 s | 60,400 |
+| Hermes, default settings | 39/39 | 19.4 s | 66,300 |
+
+Limits: we wrote the learning chats and the task bank. One model, one
+machine, short chats. No other agent was tested, and the effect over weeks
+was not measured. PrimeCortex makes more model calls per task (9.6 against
+5.3).
+
 ## Results (1.0.0 — `f7b7a6b`)
 
 ### Harness bench (Bank v3, `smart` ×3, `meta/muse-ember-1.1`)

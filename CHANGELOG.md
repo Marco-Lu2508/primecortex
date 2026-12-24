@@ -2,6 +2,12 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
+## 1.9.4 — 2026-12-24
+
+- **The built-in reviewer no longer orders the agent to undo right work.** It objected to things it could not see, such as a missing input file, and its note ordered every point to be fixed. It now sees the steps that failed, and its doubts have to be checked first. In the benchmark task where this happened, 2 of 9 runs ended with the right result deleted. With the change none of 15 did; one deleted it and wrote it again, and one refused to use the file it found instead of the missing one. The numbers are too small for proof.
+- **The agent asks when only you can know something.** It used to search the computer, the browser history and other apps, for up to two minutes. It now looks in its memory and in old chats, then asks. In 60 chats without prior knowledge this took 43,000 instead of 146,000 tokens on average. One kind of question still makes it search too long: a request that hints at a restriction it does not know.
+- First comparison with Hermes Agent on learning from chats: see `docs/BENCHMARKS.md`.
+
 ## 1.9.3 — 2026-12-24
 
 - **The app learns from your chats.** It never did: learning was off unless a command-line switch was set, which the desktop app does not do. With the switch it would have learned only from every 10th turn of one agent, and the app builds a new agent per message. It would also have used the model from the program start instead of the chat's. Now every turn that did something is learned from, with the model of the chat: who you are and what you work on, how you want things done, and which way worked or failed.

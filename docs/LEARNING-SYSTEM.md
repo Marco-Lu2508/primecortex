@@ -29,8 +29,8 @@ which the person wrote more than a word or two. `PRIMECORTEX_LEARNING=0`,
 - **Old chats:** `POST /api/memory/learn` reads up to 40 chats per run,
   each once (`learned-chats.json`). Only on request, because each costs a
   model call.
-- **Not measured:** whether this raises success rates. The benchmarks
-  below cover the older layers, not this one.
+- **Measured:** use of knowledge from earlier chats, see "Learning from
+  chats" in `docs/BENCHMARKS.md`. Not measured: the effect over weeks.
 
 ## The continual harness `H = (ρ, G, K, M)`
 

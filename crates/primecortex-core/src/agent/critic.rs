@@ -152,7 +152,10 @@ JSON object and nothing else: {\"verdict\":\"ok\",\"issues\":[]} when the change
 the task, or {\"verdict\":\"issues\",\"issues\":[{\"file\":\"...\",\"problem\":\"...\",\
 \"evidence\":\"...\"}]} with at most 3 issues otherwise. An issue needs concrete \
 evidence from the diffs or the command results; do not invent problems, and do not \
-flag style preferences.";
+flag style preferences. You do not see which files the author read, nor what the user told \
+them in earlier chats: a value, option or input whose origin you cannot see is not an \
+issue. When a named input does not exist and the obvious match was used instead, that is \
+not an issue either.";
 
 /// One changed file handed to the critic.
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +193,9 @@ pub struct TurnChangeFacts {
     pub fs_created: Vec<String>,
     /// Shell-like commands with exit codes and tails.
     pub commands: Vec<ExecutedCommand>,
+    /// Other steps that failed, with the reason: they explain why the
+    /// work took another way than the task names.
+    pub failed_steps: Vec<String>,
     /// Whether any executed tool result was an error.
     pub any_tool_error: bool,
 }

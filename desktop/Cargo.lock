@@ -1900,7 +1900,7 @@ checksum = "925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c"
 
 [[package]]
 name = "primecortex-desktop"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "primecortex-desktop-control"
-version = "1.9.3"
+version = "1.9.4"
 dependencies = [
  "image",
  "serde",

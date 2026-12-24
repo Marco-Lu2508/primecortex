@@ -1,6 +1,6 @@
 [package]
 name = "primecortex-desktop"
-version = "1.9.3"
+version = "1.9.4"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
