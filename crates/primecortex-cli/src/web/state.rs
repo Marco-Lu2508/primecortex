@@ -3,31 +3,66 @@
 
 use super::*;
 
+/// Events kept for windows that join later.
+const MAX_REPLAY: usize = 20_000;
+
 /// Replayable broadcast handle for a detached background agent turn so closing the browser
 /// never interrupts execution and reopening re-attaches to the live SSE stream seamlessly.
 pub struct LiveTurnStream {
-    pub(crate) replay: std::sync::Mutex<Vec<String>>,
+    /// Everything so far, for a window that joins later. Pieces of a text
+    /// that follow each other are one entry.
+    replay: std::sync::Mutex<Vec<TurnUiEvent>>,
+    /// Message that started the turn.
+    pub(crate) text: String,
+    /// Length of the saved history before the turn. The turn saves its
+    /// own steps while it runs; a window gets those from `replay`.
+    pub(crate) from: std::sync::OnceLock<usize>,
     pub(crate) tx: tokio::sync::broadcast::Sender<String>,
     pub(crate) finished: std::sync::atomic::AtomicBool,
 }
 
 impl LiveTurnStream {
-    pub(crate) fn new() -> Arc<Self> {
+    pub(crate) fn new(text: &str) -> Arc<Self> {
         let (tx, _) = tokio::sync::broadcast::channel(512);
         Arc::new(Self {
             replay: std::sync::Mutex::new(Vec::new()),
+            text: text.to_owned(),
+            from: std::sync::OnceLock::new(),
             tx,
             finished: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
-    pub(crate) fn push_frame(&self, frame: String) {
-        if let Ok(mut buf) = self.replay.lock()
-            && buf.len() < 4000
-        {
-            buf.push(frame.clone());
+    pub(crate) fn push(&self, event: TurnUiEvent) {
+        let frame = super::routes::sse_frame(&event);
+        let mut replay = self
+            .replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let full = replay.len() >= MAX_REPLAY;
+        match (replay.last_mut(), event) {
+            (Some(TurnUiEvent::TextDelta(all)), TurnUiEvent::TextDelta(more))
+            | (Some(TurnUiEvent::ThinkingDelta(all)), TurnUiEvent::ThinkingDelta(more)) => {
+                all.push_str(&more);
+            }
+            (_, event) if !full => replay.push(event),
+            // The end must arrive in any case.
+            (_, event @ (TurnUiEvent::Done { .. } | TurnUiEvent::Error { .. })) => {
+                replay.push(event);
+            }
+            _ => {}
         }
+        // Sent under the lock, so that `join` misses and repeats nothing.
         let _ = self.tx.send(frame);
+    }
+
+    /// The events so far, and the frames from here on.
+    pub(crate) fn join(&self) -> (Vec<TurnUiEvent>, tokio::sync::broadcast::Receiver<String>) {
+        let replay = self
+            .replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (replay.clone(), self.tx.subscribe())
     }
 
     pub(crate) fn finish(&self) {

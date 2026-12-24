@@ -11,6 +11,15 @@ impl CdpConn {
     /// Set (or clear, with `None`) the flattened pipe session id
     /// that page-level [`CdpConn::call`]/[`CdpConn::fire`] ride.
     pub(crate) fn set_session_id(&self, session_id: Option<String>) {
+        if let Some((base, tx)) = &self.base
+            && let Some(tx) = tx.upgrade()
+            && let Ok(mut forks) = base.forks.lock()
+        {
+            forks.retain(|_, other| !other.same_channel(&tx));
+            if let Some(id) = &session_id {
+                forks.insert(id.clone(), tx);
+            }
+        }
         if let Ok(mut guard) = self.session_id.lock() {
             *guard = session_id;
         }
@@ -58,7 +67,9 @@ impl CdpConn {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.call_scoped(None, method, params).await
+        // Answers without a session arrive at the pipe itself.
+        let conn = self.base.as_ref().map_or(self, |(base, _)| base);
+        conn.call_scoped(None, method, params).await
     }
 
     /// [`CdpConn::call`] explicitly scoped to a flattened session id
@@ -69,7 +80,8 @@ impl CdpConn {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
-        self.call_scoped(Some(session_id.to_owned()), method, params)
+        let conn = self.base.as_ref().map_or(self, |(base, _)| base);
+        conn.call_scoped(Some(session_id.to_owned()), method, params)
             .await
     }
 

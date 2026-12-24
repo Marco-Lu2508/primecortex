@@ -53,9 +53,12 @@ function notifyBrowserAgentState(mode, toolName, args) {
     setSplitAgentBanner("working", t("dyn_agent_controlling") + ", " + act + tgt);
   } else if (mode === "result") {
     ensureSplitBrowserStreamConnected(0);
-  } else if (mode === "done") {
+  } else if (mode === "captcha") {
+    setSplitAgentBanner("captcha", t("dyn_captcha"));
+  } else if (mode === "done" || mode === "left") {
+    // "left": the user went to another chat, so its question goes as well.
     const b = $("split-agent-banner");
-    if (b && !b.classList.contains("captcha")) {
+    if (b && (mode === "left" || !b.classList.contains("captcha"))) {
       setSplitAgentBanner("", "");
     }
     const cur = $("split-agent-cursor");
@@ -65,6 +68,8 @@ function notifyBrowserAgentState(mode, toolName, args) {
     }
   }
 }
+
+document.addEventListener("pc:browser-agent", ({ detail }) => notifyBrowserAgentState(detail.state, detail.tool, detail.args));
 
 function showAgentCursor(ev) {
   const cur = $("split-agent-cursor");
@@ -128,4 +133,4 @@ if (typeof ResizeObserver !== "undefined" && $("split-browser-stage")) {
   new ResizeObserver(scheduleSplitBrowserResize).observe($("split-browser-stage"));
 }
 
-export { activeSplitBrowserSurface, ensureSplitBrowserStreamConnected, notifyBrowserAgentState, scheduleSplitBrowserResize, sendSplitBrowserWs, setSplitAgentBanner, showAgentCursor };
+export { activeSplitBrowserSurface, ensureSplitBrowserStreamConnected, scheduleSplitBrowserResize, sendSplitBrowserWs, setSplitAgentBanner, showAgentCursor };

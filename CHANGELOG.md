@@ -2,6 +2,18 @@
 
 All notable changes to PrimeCortex. Numbers are measured, with the setup named next to them.
 
+## 1.9.2 — 2026-12-24
+
+- **Live calls connect again.** Every encrypted live connection (Gemini Live, Vertex, OpenAI Realtime, also the Discord gateway) crashed while it was set up, because two crypto libraries were linked and none was chosen. The call only said "Disconnected". Root certificates are built in as well now, for computers whose own list is incomplete.
+- When a call cannot start or ends early, the reason stays on the screen.
+- **Gemini Live 1 and Gemini Live Duplex 1.** Live 1 is the default for the Gemini API; both are in the list without a refresh. Duplex listens and speaks at the same time and uses Google's new Live Interactions protocol. It takes no typed text and is billed by the minute; hanging up ends the session at once. Tested against a simulated server, not yet in a real conversation.
+- With "Automatic" and a chosen model, the service that has this model is tried first.
+- **Several chats work in the browser at the same time.** All chats shared one browser session. Now the second chat gets its own tab in your browser (full access) or its own private browser. In the desktop app the tab of the chat you look at is in front, and the others keep working behind it.
+- **A running chat no longer writes into the one you opened.** Its answers and tool rows appeared in the new chat, and a message there was treated as a note for a running task. Each chat now shows only its own turn, and you can go back and forth while they work.
+- A chat whose agent is working opens at once, with everything so far. It stayed empty until the task was done.
+- The chat list shows which chats work (green) and which wait for your approval (yellow). You get a notification for chats in the background too.
+- Two chats cannot use mouse and keyboard at the same time; the second one is told to wait.
+
 ## 1.9.1 — 2026-12-23
 
 - **Long tasks run to their end.** The app stopped after 25 steps without a word, because the server and the window used different names for that limit. The limit is 1000 now (Settings, "Max. tool steps per turn"; the old value in a settings file is lifted), and a task may take 24 hours instead of one. If a task does end early, the chat says why and has a "Continue" button.

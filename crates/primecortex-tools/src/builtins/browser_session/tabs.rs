@@ -72,7 +72,12 @@ pub async fn web_browser_tabs(id: &str) -> Result<Vec<BrowserTabInfo>> {
 pub async fn web_browser_new_tab(id: &str, url: Option<&str>) -> Result<Vec<BrowserTabInfo>> {
     let arc = lookup_web_browser(id)?;
     if let Some(tab) = native_tab_of(&arc).await {
-        let target_id = tab.shell.open_tab(&tab.profile, !tab.persistent).await?;
+        let owner = arc.lock().await.owner.clone();
+        let chat = Some(owner.as_str()).filter(|o| *o != SHARED_BROWSER_SESSION);
+        let target_id = tab
+            .shell
+            .open_tab(&tab.profile, !tab.persistent, chat.unwrap_or_default())
+            .await?;
         native_attach(&arc, &tab, &target_id).await?;
         if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
             let mut s = arc.lock().await;
@@ -266,6 +271,7 @@ pub fn web_browser_close(id: &str) -> Result<bool> {
             .map_err(|_| PrimeCortexError::Tool("browser sessions lock poisoned".into()))?;
         table.remove(id)
     };
+    forget_last_browser_session(id);
     if let Some(arc) = &removed {
         stop_session_sync(arc);
     }

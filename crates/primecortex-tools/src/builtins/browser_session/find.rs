@@ -99,7 +99,8 @@ impl Tool for BrowserFindTool {
                     .into(),
             ));
         }
-        let key = if key == "shared" {
+        let own = start_arg.is_some() && key == ctx.session_id;
+        let key = if key == "shared" || own {
             open_on_demand(ctx, key, start_arg.as_deref(), &private_allowlist)
                 .await?
                 .0

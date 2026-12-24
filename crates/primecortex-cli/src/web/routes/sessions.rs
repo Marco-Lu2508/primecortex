@@ -65,6 +65,8 @@ pub(crate) async fn list_sessions(
         .map(|s| {
             let mut v = session_json(s);
             v["running"] = serde_json::json!(running.contains(&s.id));
+            let waiting = state.approvals.pending_count_for_session(&s.id.to_string());
+            v["waiting"] = serde_json::json!(waiting > 0);
             v
         })
         .collect();
@@ -93,12 +95,22 @@ pub(crate) async fn get_session(
     AxPath(id): AxPath<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let id = parse_id(&id)?;
-    let lock = state.turn_lock(id).await;
-    let _guard = lock.lock().await;
+    // Without the turn lock: a running turn holds it until it is done, and
+    // the chat must open meanwhile.
+    let live = state.live_turns.lock().await.get(&id).cloned();
+    let live = live.filter(|turn| !turn.is_finished());
     let (session, messages) = state.store.load(id).map_err(|e| store_err(&e))?;
+    let live = live.map(|turn| {
+        serde_json::json!({
+            "from": turn.from.get().copied().unwrap_or(messages.len()),
+            "text": turn.text,
+        })
+    });
     Ok(Json(serde_json::json!({
         "session": session_json(&session),
         "messages": messages,
+        // A turn is running: what belongs to it comes from `/stream`.
+        "live": live,
     })))
 }
 

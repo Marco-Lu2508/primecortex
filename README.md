@@ -117,7 +117,7 @@ Under `--profile smart` (default for TUI), heavy tools are deferred behind `tool
 | Code & Diagnostics | `code.exec`, `programmatic`, `lsp.diagnostics`, `todo.list`, `tool_search` | `unshare`/`bwrap` OS sandbox for `code.exec`; persistent RLM `python3` REPL |
 | Media & Voice | `image.read`, `image.generate`, `vision.analyze`, `voice.transcribe`, `voice.speak` | Local binaries (`whisper.cpp`, `espeak`/`piper`/`flite`) or OpenAI-compatible HTTP endpoints |
 | Desktop Automation | `computer.use` (Windows app); `computer.screenshot`, `computer.click`, `computer.type` elsewhere | Native capture and input on Windows; per-app permission with Always allow (saved in `computer-use-policy.toml`), terminals/own window/elevated/security prompts never controlled, sensitive steps pause for review; local `grim`/`scrot`/`import` + `xdotool` on Linux (returns `Unsupported` if absent) |
-| Live calls and Skydive | `/api/live/ws`, `screen.act`, `screen.annotate`, `screen.text` | Gemini Live, OpenAI Realtime, or any chat model with image input and tools; the same per-app gate and review pause; desktop control in the Windows app; `@Computer`/`@AppName` in the prompt |
+| Live calls and Skydive | `/api/live/ws`, `screen.act`, `screen.annotate`, `screen.text` | Gemini Live (`gemini-live-1` is the default; `gemini-live-duplex-1` listens and speaks at the same time and is billed by the minute), OpenAI Realtime, or any chat model with image input and tools; the same per-app gate and review pause; desktop control in the Windows app; `@Computer`/`@AppName` in the prompt |
 
 ### 3. Memory, Skills & Eval-Driven Learning
 

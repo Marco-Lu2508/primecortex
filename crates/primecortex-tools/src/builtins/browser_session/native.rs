@@ -160,9 +160,17 @@ impl NativeBrowser {
     }
 
     /// Open a tab in `profile` and return its CDP target id.
-    pub(crate) async fn open_tab(&self, profile: &str, private: bool) -> Result<String> {
+    /// It comes to the front when the user is looking at `chat`.
+    pub(crate) async fn open_tab(
+        &self,
+        profile: &str,
+        private: bool,
+        chat: &str,
+    ) -> Result<String> {
         let reply = self
-            .request(serde_json::json!({ "op": "open", "profile": profile, "private": private }))
+            .request(serde_json::json!({
+                "op": "open", "profile": profile, "private": private, "chat": chat,
+            }))
             .await?;
         reply["target_id"]
             .as_str()
@@ -266,7 +274,10 @@ pub(crate) async fn launch_native_session(
     initial_url: Option<&str>,
     private_allowlist: Arc<PrivateOriginAllowlist>,
 ) -> Result<BrowserSession> {
-    let target_id = shell.open_tab(profile, !persistent).await?;
+    let chat = Some(owner).filter(|o| *o != SHARED_BROWSER_SESSION);
+    let target_id = shell
+        .open_tab(profile, !persistent, chat.unwrap_or_default())
+        .await?;
     let ws = connect_tab(&shell.ws_url(&target_id)).await?;
     let (cursor_tx, _) = tokio::sync::broadcast::channel(256);
     let (frame_tx, _) = watch::channel(None);

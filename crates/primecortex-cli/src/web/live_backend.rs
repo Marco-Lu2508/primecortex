@@ -9,10 +9,13 @@
 use super::WebState;
 use super::live::{resolve_gemini_api_live_backend, resolve_vertex_live_backend};
 use primecortex_provider::catalog::{ProvidersConfig, find_provider};
+use primecortex_provider::gemini_duplex::{
+    GeminiDuplexConfig, connect_gemini_duplex, is_duplex_model,
+};
 use primecortex_provider::gemini_live::{
-    DEFAULT_GEMINI_API_LIVE_MODEL, DEFAULT_VERTEX_LIVE_MODEL, GeminiLiveConfig, GeminiLiveSession,
-    LiveServerEvent, VadSensitivity, is_live_capable_model, is_live_conversation_model,
-    sort_live_models,
+    DEFAULT_GEMINI_API_LIVE_MODEL, DEFAULT_VERTEX_LIVE_MODEL, GEMINI_API_LIVE_MODELS,
+    GeminiLiveBackend, GeminiLiveConfig, GeminiLiveSession, LiveServerEvent, VadSensitivity,
+    is_live_capable_model, is_live_conversation_model, sort_live_models,
 };
 use primecortex_provider::live_session::{LiveSender, LiveSession};
 use primecortex_provider::live_standard::{StandardLiveConfig, start_standard_live};
@@ -65,7 +68,9 @@ impl Kind {
     /// Whether `model` can run on this backend.
     fn fits(self, model: &str) -> bool {
         match self {
-            Self::Vertex | Self::GeminiApi => is_live_capable_model(model),
+            // Google offers Duplex only with an API key.
+            Self::Vertex => is_live_capable_model(model) && !is_duplex_model(model),
+            Self::GeminiApi => is_live_capable_model(model),
             Self::OpenAi => is_openai_realtime_model(model),
             Self::Standard => !is_live_capable_model(model) && !is_openai_realtime_model(model),
         }
@@ -136,7 +141,14 @@ pub(super) async fn open_call(state: &WebState, req: CallRequest) -> Result<Call
         .map(str::trim)
         .filter(|m| !m.is_empty());
     let mut failures = Vec::new();
-    for (kind, model) in plan(backend, model, |k| k.connected(state)) {
+    let mut order = plan(backend, model, |k| k.connected(state));
+    // Google's two services do not have the same models: first the one
+    // that is known to have the chosen one. Otherwise the order stays.
+    order.sort_by_key(|(k, m)| {
+        !m.as_ref()
+            .is_some_and(|m| live_models(state, *k).contains(m))
+    });
+    for (kind, model) in order {
         let opened = match connect(state, kind, model, &req).await {
             Ok((mut session, model, voice)) => match wait_ready(&mut session).await {
                 Ok(notices) => Ok((session, model, voice, notices)),
@@ -195,6 +207,8 @@ async fn connect(
     req: &CallRequest,
 ) -> Result<(LiveSession, String, String), String> {
     let model = model
+        // Tasks for desktop control are also typed or come from a chat.
+        .filter(|m| !(req.needs_vision && is_duplex_model(m)))
         .or_else(|| default_model(state, kind))
         .ok_or("no model is connected")?;
     let voice = req
@@ -219,6 +233,21 @@ async fn connect(
                 .iter()
                 .find(|v| v.eq_ignore_ascii_case(voice))
                 .map_or("Puck", |v| v);
+            if is_duplex_model(&model)
+                && let GeminiLiveBackend::GeminiApi { api_key } = &backend
+            {
+                let session = connect_gemini_duplex(GeminiDuplexConfig {
+                    api_key: api_key.clone(),
+                    model: model.clone(),
+                    voice: voice.to_owned(),
+                    system_instruction: req.system.clone(),
+                    tools: req.tools.clone(),
+                    base_override: req.ws_url_override.as_deref().and_then(http_origin),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                return Ok((session, model, voice.to_owned()));
+            }
             let vad =
                 |v: &Option<String>| VadSensitivity::from_str_lossy(v.as_deref().unwrap_or("high"));
             let session = GeminiLiveSession::connect(GeminiLiveConfig {
@@ -268,6 +297,12 @@ async fn connect(
             Ok((session, model, String::new()))
         }
     }
+}
+
+/// `http://host:port` of a `ws://` address.
+fn http_origin(ws: &str) -> Option<String> {
+    let host = ws.strip_prefix("ws://")?.split('/').next()?;
+    Some(format!("http://{host}"))
 }
 
 fn connect_standard(
@@ -396,6 +431,9 @@ pub(super) fn live_models(state: &WebState, kind: Kind) -> Vec<String> {
         found.extend(models.unwrap_or_default().iter().map(|m| m.id.clone()));
     }
     found.retain(|m| kind.fits(m));
+    if kind == Kind::GeminiApi {
+        found.extend(GEMINI_API_LIVE_MODELS.iter().map(|m| (*m).to_owned()));
+    }
     if matches!(kind, Kind::Vertex | Kind::GeminiApi) {
         found.retain(|m| is_live_conversation_model(m));
         sort_live_models(&mut found);

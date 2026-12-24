@@ -6,7 +6,8 @@
 //!    (recorded on every successful owned access and by the
 //!    `browser.open`/`browser.open_profile` creators), else
 //! 2. a session registered under the agent session id itself, else
-//! 3. the `"shared"` session `browser.open` creates/reuses, else
+//! 3. the `"shared"` session `browser.open` creates/reuses, while no
+//!    other chat works in it (see `chat_session`), else
 //! 4. a `NotFound` error naming `"shared"` — the session
 //!    `browser.open` would create.
 //!
@@ -45,6 +46,10 @@ pub(crate) fn remember_last_browser_session(ctx: &ToolContext, key: &str) {
         table.clear();
     }
     table.insert(ctx.session_id.clone(), key.to_owned());
+    drop(table);
+    if key == SHARED_BROWSER_SESSION {
+        claim_shared(ctx);
+    }
 }
 
 /// Forget every agent session whose last-used key is `key` (its
@@ -55,6 +60,10 @@ pub(crate) fn forget_last_browser_session(key: &str) {
         Err(poisoned) => poisoned.into_inner(),
     };
     table.retain(|_, v| v != key);
+    drop(table);
+    if key == SHARED_BROWSER_SESSION {
+        release_shared();
+    }
 }
 
 /// Forget all remembered defaults (every browser session is gone).
@@ -64,6 +73,8 @@ pub(crate) fn clear_last_browser_sessions() {
         Err(poisoned) => poisoned.into_inner(),
     };
     table.clear();
+    drop(table);
+    release_shared();
 }
 
 /// Browser session the agent of `session_id` works in right now.
@@ -249,12 +260,14 @@ pub(crate) fn resolve_browser_session(
         remember_last_browser_session(ctx, &ctx.session_id);
         return Ok(ctx.session_id.clone());
     }
-    if session_registered(SHARED_BROWSER_SESSION) {
+    // Unless another chat works there.
+    if session_registered(SHARED_BROWSER_SESSION) && shared_is_free(ctx) {
         remember_last_browser_session(ctx, SHARED_BROWSER_SESSION);
         return Ok(SHARED_BROWSER_SESSION.to_owned());
     }
+    let key = new_session_key(ctx);
     Err(PrimeCortexError::NotFound(format!(
-        "browser session {SHARED_BROWSER_SESSION:?} not found \
+        "browser session {key:?} not found \
          (open one via browser.open or Workspace -> Live Browser)"
     )))
 }
@@ -262,12 +275,12 @@ pub(crate) fn resolve_browser_session(
 /// [`resolve_browser_session`] for tools that create the shared
 /// session on demand (`browser.run`, `browser.find`, `browser.cua`
 /// with an open/goto first action or a guarded `start_url`):
-/// falls back to `"shared"` instead of erroring when nothing is
-/// open yet. An explicit session is still returned as-is.
+/// falls back to `"shared"`, or to the chat's own key while another
+/// chat works there, instead of erroring when nothing is open yet. An explicit session is still returned as-is.
 #[must_use]
 pub(crate) fn resolve_browser_session_or_shared(
     ctx: &ToolContext,
     arguments: &serde_json::Value,
 ) -> String {
-    resolve_browser_session(ctx, arguments).unwrap_or_else(|_| SHARED_BROWSER_SESSION.to_owned())
+    resolve_browser_session(ctx, arguments).unwrap_or_else(|_| new_session_key(ctx))
 }

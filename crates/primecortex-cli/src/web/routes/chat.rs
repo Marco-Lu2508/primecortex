@@ -198,7 +198,7 @@ pub(crate) async fn chat(
     let running = state.running_turns.clone();
     let live_turns = state.live_turns.clone();
     let inbox = state.inbox.clone();
-    let live = LiveTurnStream::new();
+    let live = LiveTurnStream::new(&text);
     let live_rx = live.tx.subscribe();
     {
         live_turns.lock().await.insert(id, Arc::clone(&live));
@@ -213,7 +213,7 @@ pub(crate) async fn chat(
         let mut rx = rx;
         while let Some(event) = rx.recv().await {
             let _ = tap_tx.try_send(event.clone());
-            live_pump.push_frame(sse_frame(&event));
+            live_pump.push(event);
         }
         live_pump.finish();
     });
@@ -249,6 +249,7 @@ pub(crate) async fn chat(
                 return;
             }
         };
+        let _ = live_done.from.set(history.len());
         // Steer messages queued by paired devices (or this tab) while no
         // turn ran land here as a system note ahead of the new prompt —
         // honest, visible in the transcript, never silently dropped.
@@ -386,12 +387,25 @@ pub(crate) async fn attach_session_stream(
     let Some(handle) = handle else {
         return Err(err_json(StatusCode::NOT_FOUND, "no active background turn"));
     };
-    let rx = handle.tx.subscribe();
-    let replay: Vec<String> = handle.replay.lock().map(|g| g.clone()).unwrap_or_default();
-    let replay_done = replay
-        .last()
-        .is_some_and(|f| f.starts_with("event: done\n") || f.starts_with("event: error\n"))
-        || handle.is_finished();
+    let (events, rx) = handle.join();
+    let replay_done = matches!(
+        events.last(),
+        Some(TurnUiEvent::Done { .. } | TurnUiEvent::Error { .. })
+    ) || handle.is_finished();
+    let mut replay: Vec<String> = events
+        .iter()
+        .filter(|event| match event {
+            // Answered in the meantime.
+            TurnUiEvent::ApprovalRequested { approval_id, .. } => {
+                state.approvals.is_open(approval_id)
+            }
+            _ => true,
+        })
+        .map(sse_frame)
+        .collect();
+    // What follows happens now. The end itself is the last frame.
+    let at = replay.len() - usize::from(replay_done && !replay.is_empty());
+    replay.insert(at, "event: live\ndata: {}\n\n".to_owned());
     let replay_stream =
         futures::stream::iter(replay.into_iter().map(Ok::<_, std::convert::Infallible>));
     let tail_stream =

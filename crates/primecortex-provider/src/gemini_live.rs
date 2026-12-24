@@ -41,13 +41,18 @@ pub const DEFAULT_VERTEX_LIVE_MODEL: &str = "gemini-3.8-live";
 
 /// Minimal offline fallback model for Gemini API Live (override via `PRIMECORTEX_LIVE_GEMINI_MODEL`,
 /// `media-models.json` settings, or dynamic `models.dev` / live discovery).
-pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-3.8-live";
+pub const DEFAULT_GEMINI_API_LIVE_MODEL: &str = "gemini-live-1";
 
 /// Minimal offline fallback slice for Vertex AI Live (dynamic discovery populates the full list).
 pub const VERTEX_LIVE_MODELS: &[&str] = &[DEFAULT_VERTEX_LIVE_MODEL];
 
-/// Minimal offline fallback slice for Gemini API Live (dynamic discovery populates the full list).
-pub const GEMINI_API_LIVE_MODELS: &[&str] = &[DEFAULT_GEMINI_API_LIVE_MODEL];
+/// Current Live models of the Gemini API. Always offered: the saved list
+/// of an account can be older than they are.
+pub const GEMINI_API_LIVE_MODELS: &[&str] = &[
+    DEFAULT_GEMINI_API_LIVE_MODEL,
+    "gemini-live-duplex-1",
+    "gemini-4-live",
+];
 
 /// True when a dynamically discovered model ID looks like a Gemini Live / native-audio model.
 #[must_use]
@@ -73,9 +78,11 @@ pub fn is_live_conversation_model(id: &str) -> bool {
 pub fn sort_live_models(models: &mut [String]) {
     models.sort_by_key(|id| {
         let low = id.to_ascii_lowercase();
-        let special = ["preview", "extended", "exp"]
+        let special = ["preview", "extended", "exp", "duplex"]
             .iter()
             .any(|w| low.contains(w));
+        // `gemini-live-1` is a series of its own that followed `gemini-4-live`.
+        let live_series = low.contains("gemini-live-");
         let mut version = low
             .split_once("gemini-")
             .map_or("", |(_, rest)| rest)
@@ -86,7 +93,7 @@ pub fn sort_live_models(models: &mut [String]) {
             .map(|n| n.parse::<u32>().unwrap_or(0));
         let major = version.next().unwrap_or(0);
         let minor = version.next().unwrap_or(0);
-        (special, std::cmp::Reverse((major, minor)))
+        (special, std::cmp::Reverse((live_series, major, minor)))
     });
 }
 
@@ -746,6 +753,7 @@ const LIVE_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Connect and send `setup`. `resume` continues an earlier session.
 async fn open_live_socket(cfg: &GeminiLiveConfig, resume: Option<&str>) -> Result<LiveSocket> {
+    crate::tls::choose_tls();
     let mut req = cfg
         .ws_url()
         .into_client_request()
@@ -1425,6 +1433,8 @@ mod tests {
             "gemini-robotics-er-2-streaming-preview",
             "gemini-4-live-translate",
             "gemini-transcribe-live-1",
+            "gemini-live-duplex-1",
+            "gemini-live-1",
         ]
         .map(ToOwned::to_owned)
         .to_vec();
@@ -1433,9 +1443,11 @@ mod tests {
         assert_eq!(
             ids,
             [
+                "gemini-live-1",
                 "gemini-4-live",
                 "gemini-3.8-live",
                 "gemini-2.5-flash-native-audio-latest",
+                "gemini-live-duplex-1",
                 "gemini-3.8-live-extended-thinking",
                 "gemini-3.1-flash-live-preview",
             ]

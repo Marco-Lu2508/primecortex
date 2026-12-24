@@ -105,6 +105,14 @@ impl Tool for BrowserOpenTool {
                     .into(),
             ));
         }
+        // Another chat works in the shared one: this chat has its own.
+        if !shared_is_persistent && explicit_session.is_none() && !shared_is_free(ctx) {
+            let key = ctx.session_id.clone();
+            let url = initial_url.as_deref();
+            web_browser_open_as(&key, &key, url, None, 1280, 800, private_allowlist).await?;
+            remember_last_browser_session(ctx, &key);
+            return describe_opened(&key, url).await;
+        }
         if !shared_is_persistent
             && (explicit_session.is_none() || explicit_session.as_deref() == Some("shared"))
         {

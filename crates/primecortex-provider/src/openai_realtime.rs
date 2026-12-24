@@ -479,6 +479,7 @@ type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn open(cfg: &OpenAiRealtimeConfig) -> Result<Socket> {
+    crate::tls::choose_tls();
     let failed = |e: String| PrimeCortexError::Provider(format!("OpenAI Realtime: {e}"));
     let url = build_realtime_ws_url(&cfg.base_url, &cfg.model, cfg.airgap)?;
     let mut req = url

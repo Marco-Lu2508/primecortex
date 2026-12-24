@@ -4,7 +4,7 @@
 // state the shell reports. In a normal web browser it does nothing.
 import { t } from "./i18n.js";
 import { escapeHtml } from "./markdown.js";
-import { $ } from "./state.js";
+import { $, currentId } from "./state.js";
 
 const nativeBrowser = Boolean(window.__pcNativeBrowser && window.ipc);
 if (window.__pcDesktop) document.documentElement.classList.add("pc-desktop");
@@ -93,6 +93,9 @@ function initNativeBrowser() {
     if (close) sendNative({ type: "browser_close", id: Number(close.dataset.nativeClose) });
     else if (tab) sendNative({ type: "browser_activate", id: Number(tab.dataset.nativeTab) });
   });
+  // The tab of the chat on screen comes to the front, not that of others.
+  sendNative({ type: "chat_view", id: currentId || "" });
+  document.addEventListener("pc:chat", (e) => sendNative({ type: "chat_view", id: e.detail.id }));
   new ResizeObserver(queueNativeSync).observe(stage);
   new MutationObserver(queueNativeSync).observe(document.body, {
     subtree: true, childList: true, attributes: true, attributeFilter: ["class", "style", "open", "hidden"],
